@@ -4,19 +4,17 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use aft_base::held_entry::HeldEntry;
 use lsp_types::FileChangeType;
 use serde_json::{json, Value};
 
 use super::content_target::{language_link, validate_content_path};
+use super::patch_diagnostics;
 use crate::context::AppContext;
 use crate::edit;
 use crate::edit::guarded::{remove_seen, ReplaceError, ReplacedFiles, NOT_OURS};
-use crate::edit::ports::PostWriteDiagnostics;
 use crate::error::AftError;
-use crate::lsp::manager::PostEditWaitOutcome;
 use crate::patch::apply::{apply_update_chunks, apply_update_chunks_reporting};
 use crate::patch::parser::{parse_patch, Hunk};
 use crate::protocol::{RawRequest, Response};
@@ -659,7 +657,7 @@ fn write_patched_file(
     // there, so leave that file out.
     if !deleted {
         ctx.lsp_notify_watched_config_file(path, change_type);
-        if !patch_wants_diagnostics(params) {
+        if !patch_diagnostics::wants_diagnostics(params) {
             let _ = ctx.lsp_post_write(path, &final_content, params);
         } else if admission.may_remove_later(path) {
             // A later hunk could delete or move this path. Send its write while
@@ -1595,21 +1593,7 @@ fn metadata_files(
     (diff, files, budget)
 }
 
-fn patch_wants_diagnostics(params: &Value) -> bool {
-    params.get("diagnostics").and_then(Value::as_bool) == Some(true)
-}
-
-fn patch_diagnostics(
-    ctx: &AppContext,
-    params: &Value,
-    applied: &[AppliedHunkResult],
-) -> Option<(usize, PostEditWaitOutcome)> {
-    let wait_ms = params
-        .get("wait_ms")
-        .and_then(Value::as_u64)
-        .unwrap_or(3000)
-        .min(10_000);
-    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+fn final_writes(applied: &[AppliedHunkResult]) -> BTreeMap<&Path, &str> {
     let mut final_writes = BTreeMap::new();
     for hunk in applied {
         if hunk.move_path.is_some() {
@@ -1621,39 +1605,7 @@ fn patch_diagnostics(
             final_writes.insert(hunk.display_path.as_path(), hunk.after.as_str());
         }
     }
-    let final_writes: Vec<_> = final_writes.into_iter().collect();
-    let file_count = final_writes.len();
-    let ready = file_count <= 1 || ctx.lsp_prime_patch_diagnostics(&final_writes, deadline);
-    let mut combined = None;
-    for (path, content) in final_writes {
-        // If the initial sync did not finish, keep using the existing
-        // fire-and-forget path without returning diagnostics for half the patch.
-        let remaining = if ready {
-            deadline.saturating_duration_since(Instant::now())
-        } else {
-            Duration::ZERO
-        };
-        let file = ctx.lsp_notify_and_collect_diagnostics(path, content, remaining);
-        let all: &mut PostEditWaitOutcome = combined.get_or_insert_with(Default::default);
-        all.diagnostics.extend(file.diagnostics);
-        all.server_selection_pending |= file.server_selection_pending;
-        all.not_for_this_caller |= file.not_for_this_caller;
-        for (servers, additional) in [
-            (&mut all.pending_servers, file.pending_servers),
-            (&mut all.unresponsive_servers, file.unresponsive_servers),
-            (&mut all.exited_servers, file.exited_servers),
-        ] {
-            for server in additional {
-                if !servers
-                    .iter()
-                    .any(|known| known.kind.id_str() == server.kind.id_str())
-                {
-                    servers.push(server);
-                }
-            }
-        }
-    }
-    combined.map(|outcome| (file_count, outcome))
+    final_writes
 }
 
 fn apply_patch(
@@ -1837,12 +1789,12 @@ fn apply_patch(
         mutation.writes_finished();
     }
     let params = command_params(req);
-    let lsp = if patch_wants_diagnostics(params) {
+    let lsp = if patch_diagnostics::wants_diagnostics(params) {
         // A surviving importer's diagnostics must see files added or removed
         // by the patch before the server analyzes the importer's new text.
         // Assigning None drops the mutation guard and releases it now.
         *mutation = None;
-        patch_diagnostics(ctx, params, &applied)
+        patch_diagnostics::collect(ctx, params, final_writes(&applied))
     } else {
         None
     };
@@ -1968,9 +1920,8 @@ fn apply_patch(
         "failures": failures,
         "metadata": { "diff": diff, "files": files },
     });
-    if let Some((file_count, lsp)) = lsp {
+    if let Some(lsp) = lsp {
         lsp.append_to(&mut result);
-        result["metadata"]["lsp_file_count"] = json!(file_count);
     }
     budget.finish(&mut result);
     if !write_warnings.is_empty() {

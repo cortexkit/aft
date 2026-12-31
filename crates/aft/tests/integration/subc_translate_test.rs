@@ -544,7 +544,7 @@ fn effective_hashline_edit_routes_before_legacy_translation() {
         &json!({ "patch": "[src/main.ts#ABCD]\nPUT 1\nconst value = 2;\n" }),
         Path::new("/project"),
         TranslateContext {
-            diagnostics_on_edit: false,
+            diagnostics_on_edit: true,
             preview: true,
             effective_hashline: true,
         },
@@ -556,6 +556,7 @@ fn effective_hashline_edit_routes_before_legacy_translation() {
         Value::Object(translated.args),
         json!({
             "patch": "[src/main.ts#ABCD]\nPUT 1\nconst value = 2;\n",
+            "diagnostics": true,
             "preview": true,
         })
     );
