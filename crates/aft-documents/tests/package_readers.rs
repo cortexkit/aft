@@ -245,7 +245,7 @@ fn word_google_docs_runs_in_strict_namespaces() {
         ],
     );
     let text = read(Format::Word, &bytes, &Limits::default()).unwrap();
-    assert!(text.text.starts_with("# لقاء שלום\n[map](https://example.invalid/map)\tone\u{a0}two\u{ad}<br>•42new [comment, Ink: check][^1][^2][picture: crater]"), "{}", text.text);
+    assert!(text.text.starts_with("# لقاء שלום\n[map](https://example.invalid/map)\tone\u{a0}two<br>•42new [comment, Ink: check][^1][^2][picture: crater]"), "{}", text.text);
     assert!(!text.text.contains("hidden code"));
     assert!(!text.text.contains("erased"));
     assert_eq!(text.text.matches("Moon header").count(), 1);
