@@ -319,7 +319,7 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
     #[cfg(unix)]
     {
         send(&mut daemon, FrameType::Request, 3, 1, 23, json!({
-            "op": "tool.call", "name": "bash", "arguments": {"command":"printf 'first line\n%01100000d\n' 0", "description":"Print a long line"},
+            "op": "tool.call", "name": "bash", "preset": "head", "arguments": {"command":"printf 'first line\n%01100000d\n' 0", "description":"Print a long line"},
         })).await;
         let frame = receive(&mut daemon, 3, 23).await;
         let value: Value = serde_json::from_slice(&frame.body).unwrap();
