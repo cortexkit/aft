@@ -1,0 +1,1 @@
+- In a folder that holds several repositories, `grep` and `glob` also find files in a folder beside the repositories when it's named (#2373, thanks to iceteaSA).
