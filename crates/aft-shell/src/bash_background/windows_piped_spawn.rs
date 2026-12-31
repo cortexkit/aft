@@ -380,7 +380,7 @@ impl BgTaskRegistry {
         let mut payload_may_have_run =
             !suspended && !matches!(&spawn_plan, SpawnPlan::WindowsHost(_));
         if payload_may_have_run {
-            super::note_command_started();
+            super::super::note_command_started();
         }
         child.declare_agent();
         if let (Some(runtime), Some(job)) = (local_proxy, &local_secret_job) {
@@ -413,7 +413,7 @@ impl BgTaskRegistry {
             release_piped_child(child, &spawn_plan, &paths, &env, suspended)?;
             // For a host escape the supervisor owns the command after handoff.
             // It creates the shell afterwards; failure appears in the task result.
-            super::note_command_started();
+            super::super::note_command_started();
             Ok(())
         };
         let released = if windows_job.is_some() {
