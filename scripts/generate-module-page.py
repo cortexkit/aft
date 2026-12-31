@@ -38,8 +38,8 @@ NOTE_KEYS = {"applies", "default", "description", "note", "only", "set_in", "tit
 NEXT_SESSION = " Applies to chats that start after the change."
 APPLIES = {
     "live": "at once",
-    "next_session": "to new sessions",
-    "new_sessions": "when a session next opens in the project",
+    "next_session": "to new chats",
+    "new_sessions": "when a chat next opens in the project",
     "module_restart": "after AFT restarts",
 }
 PLUGINS_ONLY = "only AFT's plugins for coding apps, not agents that run in CortexKit"
