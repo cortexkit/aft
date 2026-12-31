@@ -61,6 +61,8 @@ export interface ZoomResponseLike {
   kind?: string;
   range?: RangeShape;
   content?: string;
+  document_notice?: string;
+  document_pending?: boolean;
   context_before?: string[];
   context_after?: string[];
   annotations?: AnnotationsShape;
@@ -85,6 +87,10 @@ export function formatZoomText(targetLabel: string, response: ZoomResponseLike):
   const kind = response.kind ?? "symbol";
   const name = response.name ?? "";
   const contentText = typeof response.content === "string" ? response.content : "";
+  if (response.document_pending) return contentText;
+  if (kind === "document_cells") {
+    return `${targetLabel} [${name}]\n\n${contentText}${response.document_notice ?? ""}`;
+  }
   const ctxBefore = Array.isArray(response.context_before) ? response.context_before : [];
   const ctxAfter = Array.isArray(response.context_after) ? response.context_after : [];
 
@@ -145,6 +151,7 @@ export function formatZoomText(targetLabel: string, response: ZoomResponseLike):
     }
   }
 
+  if (response.document_notice) out.push(response.document_notice);
   return out.join("\n");
 }
 

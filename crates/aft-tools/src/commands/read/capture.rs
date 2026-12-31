@@ -362,8 +362,14 @@ impl Draft {
             }
             let rows = text_rows(data, shown, &clipped)
                 .chain(elided.map(|range| json!({"elidedFrom":range.start, "elidedTo":range.end})));
+            let document = data["kind"] == "document";
+            if document {
+                facts
+                    .fields
+                    .insert("documentFormat".into(), data["format"].clone());
+            }
             (
-                "text",
+                if document { "document" } else { "text" },
                 page_detail(
                     json!({"lines": []}),
                     "lines",

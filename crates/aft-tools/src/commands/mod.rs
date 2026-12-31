@@ -255,5 +255,6 @@ pub mod parent_query;
 mod parent_query_tests;
 mod unscanned_task;
 
+pub(crate) mod document;
 #[cfg(all(test, target_os = "linux"))]
 mod main_parity_capture;

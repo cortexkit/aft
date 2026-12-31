@@ -196,7 +196,7 @@ fn read_summary(tool: &str) -> Summary {
     };
     // Failed or missing records have neither of these success-only fields.
     let (field, is) = if tool == "read" {
-        ("readKind", json!(["text", "picture", "binary"]))
+        ("readKind", json!(["text", "document", "picture", "binary"]))
     } else {
         ("coverage", json!(["complete", "incomplete"]))
     };

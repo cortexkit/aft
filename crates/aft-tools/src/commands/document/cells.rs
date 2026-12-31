@@ -1,0 +1,360 @@
+//! Select cells from the extractor's Markdown table, never from the workbook.
+
+use std::fmt::Write as _;
+use std::path::Path;
+
+use aft_documents::{DocumentText, GapKind, Part};
+use serde_json::json;
+
+use crate::protocol::Response;
+
+fn fields(line: &str) -> Option<Vec<&str>> {
+    let line = line.trim().strip_prefix('|')?;
+    let mut fields = Vec::new();
+    let (mut start, mut escaped) = (0, false);
+    for (index, byte) in line.bytes().enumerate() {
+        match byte {
+            b'|' if !escaped => {
+                fields.push(line[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+        escaped = byte == b'\\' && !escaped;
+    }
+    (!fields.is_empty() && start == line.len()).then_some(fields)
+}
+
+fn column(letters: &str) -> Option<u32> {
+    let mut result = 0u32;
+    for letter in letters.bytes().map(|b| b.to_ascii_uppercase()) {
+        if !letter.is_ascii_uppercase() {
+            return None;
+        }
+        result = result
+            .checked_mul(26)?
+            .checked_add(u32::from(letter - b'A' + 1))?;
+    }
+    (result != 0).then_some(result)
+}
+
+fn letters(mut column: u32) -> String {
+    let mut result = Vec::new();
+    while column > 0 {
+        column -= 1;
+        result.push(char::from(b'A' + (column % 26) as u8));
+        column /= 26;
+    }
+    result.into_iter().rev().collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Cell {
+    col: u32,
+    row: u32,
+}
+
+impl Cell {
+    fn parse(name: &str) -> Option<Self> {
+        let boundary = name.find(|c: char| !c.is_ascii_alphabetic())?;
+        let (col, row) = name.split_at(boundary);
+        Some(Self {
+            col: column(col)?,
+            row: row_number(row)?,
+        })
+    }
+}
+
+fn row_number(row: &str) -> Option<u32> {
+    if !row.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    row.parse().ok().filter(|row| *row > 0)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Range {
+    first: Cell,
+    last: Cell,
+}
+
+impl Range {
+    fn parse(input: &str) -> Option<Self> {
+        let input = input.trim();
+        let (first, last) = input.split_once(':').unwrap_or((input, input));
+        let (first, last) = (Cell::parse(first)?, Cell::parse(last)?);
+        (first.col <= last.col && first.row <= last.row).then_some(Self { first, last })
+    }
+}
+
+impl std::fmt::Display for Range {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{}{}", letters(self.first.col), self.first.row)?;
+        if self.first != self.last {
+            write!(out, ":{}{}", letters(self.last.col), self.last.row)?;
+        }
+        Ok(())
+    }
+}
+
+fn columns(line: &str) -> Option<Vec<u32>> {
+    let fields = fields(line)?;
+    let columns: Vec<_> = fields[1..]
+        .iter()
+        .map(|name| column(name))
+        .collect::<Option<_>>()?;
+    (!columns.is_empty()
+        && columns
+            .windows(2)
+            .all(|pair| pair[0].checked_add(1) == Some(pair[1])))
+    .then_some(columns)
+}
+
+pub(super) fn is_header(line: &str) -> bool {
+    columns(line).is_some()
+}
+
+struct Table<'a> {
+    columns: Vec<u32>,
+    header_line: usize,
+    data: &'a str,
+}
+
+impl<'a> Table<'a> {
+    fn parse(text: &'a str, first_line: usize) -> Option<Self> {
+        let mut lines = text.split_inclusive('\n').enumerate();
+        let mut offset = 0;
+        let (header_line, columns) = loop {
+            let (index, line) = lines.next()?;
+            offset += line.len();
+            if line.trim_start().starts_with('|') {
+                break (first_line + index, columns(line)?);
+            }
+        };
+        let (_, separator) = lines.next()?;
+        let rule = fields(separator)?;
+        if rule.len() != columns.len() + 1
+            || !rule.iter().all(|field| {
+                let dashes = field.trim_matches(':');
+                dashes.len() >= 3 && dashes.bytes().all(|byte| byte == b'-')
+            })
+        {
+            return None;
+        }
+        offset += separator.len();
+        Some(Self {
+            columns,
+            header_line,
+            data: &text[offset..],
+        })
+    }
+
+    fn select(&self, requested: Range) -> Option<Selection> {
+        let first = requested.first.col.max(*self.columns.first()?);
+        let last = requested.last.col.min(*self.columns.last()?);
+        let overlap = first <= last;
+        let mut output = String::new();
+        let mut full = false;
+        if overlap {
+            push_row(&mut output, "Row", (first..=last).map(letters));
+            push_row(&mut output, "---", (first..=last).map(|_| "---"));
+        }
+        let (mut table_first_row, mut table_last_row) = (None, 0);
+        let (mut shown_first, mut shown_last) = (None, 0);
+        let (mut first_line, mut last_line, mut shown_rows) = (0, 0, 0);
+        for (index, line) in self.data.lines().enumerate() {
+            if !line.trim_start().starts_with('|') {
+                break;
+            }
+            let body = fields(line)?;
+            if body.len() != self.columns.len() + 1 {
+                return None;
+            }
+            let row = row_number(body[0])?;
+            if table_last_row >= row {
+                return None;
+            }
+            table_first_row.get_or_insert(row);
+            table_last_row = row;
+            if full || !overlap || !(requested.first.row..=requested.last.row).contains(&row) {
+                continue;
+            }
+            let col_offset = self.columns[0];
+            let cells = &body[1 + (first - col_offset) as usize..=1 + (last - col_offset) as usize];
+            let mut display = String::new();
+            push_row(&mut display, body[0], cells.iter().copied());
+            if output.len() + display.len() > crate::tool_output::LIST_BODY_BYTES
+                || shown_rows == crate::tool_output::LIST_BODY_LINES
+            {
+                full = true;
+                continue;
+            }
+            shown_rows += 1;
+            let line = self.header_line + 2 + index;
+            if shown_first.get_or_insert(row) == &row {
+                first_line = line;
+            }
+            shown_last = row;
+            last_line = line;
+            output.push_str(&display);
+        }
+        let used = Range {
+            first: Cell {
+                col: self.columns[0],
+                row: table_first_row?,
+            },
+            last: Cell {
+                col: *self.columns.last()?,
+                row: table_last_row,
+            },
+        };
+        let shown = shown_first.map(|row| Range {
+            first: Cell { col: first, row },
+            last: Cell {
+                col: last,
+                row: shown_last,
+            },
+        });
+        Some(Selection {
+            used,
+            shown,
+            first_line,
+            last_line,
+            output,
+            full,
+        })
+    }
+}
+
+fn push_row(out: &mut String, row: &str, values: impl IntoIterator<Item = impl AsRef<str>>) {
+    let _ = write!(out, "| {row} |");
+    for value in values {
+        let _ = write!(out, " {} |", value.as_ref());
+    }
+    out.push('\n');
+}
+
+struct Selection {
+    used: Range,
+    shown: Option<Range>,
+    first_line: usize,
+    last_line: usize,
+    output: String,
+    full: bool,
+}
+
+pub(super) fn zoom(
+    id: &str,
+    doc: &DocumentText,
+    path: &Path,
+    sheet: &Part,
+    end: usize,
+    range: &str,
+) -> Response {
+    let Some(requested) = Range::parse(range) else {
+        return Response::error(
+            id,
+            "invalid_range",
+            format!("Invalid cell range '{range}'. Use A1 or A1:D20."),
+        );
+    };
+    let first = sheet.first_line as usize;
+    let mut lines = doc.text.split_inclusive('\n');
+    let offset = lines
+        .by_ref()
+        .take(first.saturating_sub(1))
+        .map(str::len)
+        .sum::<usize>();
+    let length = lines
+        .take(end.saturating_sub(first) + 1)
+        .map(str::len)
+        .sum::<usize>();
+    let selection = Table::parse(&doc.text[offset..offset + length], first)
+        .and_then(|table| table.select(requested));
+    let Some(selection) = selection else {
+        return Response::error(
+            id,
+            "symbol_not_found",
+            format!("No extracted cell table for sheet '{}'.", sheet.label),
+        );
+    };
+    let Some(shown) = selection.shown else {
+        let why = if selection.full {
+            "The requested row is too wide for this reply. Use fewer columns.".into()
+        } else {
+            format!(
+                "Cells {}!{range} not found. The sheet's extracted range is {}.",
+                sheet.label, selection.used
+            )
+        };
+        return Response::error(id, "symbol_not_found", why);
+    };
+    let mut response = Response::success(
+        id,
+        json!({
+            "kind":"document_cells", "name":format!("{}!{shown}",sheet.label), "content":selection.output,
+            "content_files":[path], "format":doc.format,
+            "range":{"start_line":selection.first_line,"end_line":selection.last_line},
+            "complete": shown == requested && !selection.full,
+        }),
+    );
+    if shown != requested || selection.full {
+        let left_out = doc.gaps.iter().find(|gap| {
+            gap.kind == GapKind::RowsLeftOut && gap.place.as_deref() == Some(sheet.label.as_str())
+        });
+        let why = if selection.full {
+            "The reply reached its limit. Use a smaller cell range.".into()
+        } else if let Some(gap) = left_out.filter(|_| requested.last.row > selection.used.last.row)
+        {
+            let kept = if selection.used.first.row == 1 {
+                format!("the first {} rows", selection.used.last.row)
+            } else {
+                format!(
+                    "rows {}–{}",
+                    selection.used.first.row, selection.used.last.row
+                )
+            };
+            format!(
+                "The sheet goes on to row {}, but AFT keeps {kept}.",
+                selection.used.last.row.saturating_add(gap.count)
+            )
+        } else if doc.gaps.iter().any(|gap| {
+            gap.kind == GapKind::TextCut && gap.place.as_deref() == Some(sheet.label.as_str())
+        }) {
+            "The extracted text reached its limit on this sheet.".into()
+        } else {
+            "The sheet has no cells beyond that.".into()
+        };
+        response.data["document_notice"] = format!("Shown: {shown}. {why}").into();
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn document_cell_table_preserves_escaped_pipes_and_backslashes() {
+        let text = "── sheet Budget: A11:C12 ──\n| Row | A | B | C |\n| --- | --- | --- | --- |\n| 11 | a | b | c |\n| 12 | ends\\\\ | pipes\\|stay | outside |\n";
+        let table = Table::parse(text, 4).unwrap();
+        let selected = table.select(Range::parse("A12:B12").unwrap()).unwrap();
+        assert_eq!(selected.shown.unwrap().to_string(), "A12:B12");
+        assert_eq!(
+            selected.output,
+            "| Row | A | B |\n| --- | --- | --- |\n| 12 | ends\\\\ | pipes\\|stay |\n"
+        );
+        assert_eq!(selected.first_line, 8);
+    }
+
+    #[test]
+    fn document_cell_table_rejects_bad_columns_rows_and_dangling_pipes() {
+        assert!(columns("| Row | A | C |").is_none());
+        assert!(fields("| A | B \\|").is_none());
+        let repeated = "| Row | AA |\n| --- | --- |\n| 1 | alpha |\n| 1 | beta |\n";
+        let table = Table::parse(repeated, 1).unwrap();
+        assert!(table.select(Range::parse("AA1").unwrap()).is_none());
+        assert!(Range::parse("AA20:AZ1").is_none());
+        assert!(Range::parse("A+1").is_none());
+    }
+}

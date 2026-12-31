@@ -26,6 +26,7 @@ pub(super) struct Reads {
     retained_bytes: usize,
     prepared: HashMap<PathBuf, (OutlineFileContentStats, bool)>,
     pub(super) cloud_only: HashSet<PathBuf>,
+    document_root: Option<PathBuf>,
     pub(super) omitted: usize,
     pub(super) stopped: bool,
     pub(super) sources: HashMap<PathBuf, SmallSource>,
@@ -37,6 +38,13 @@ pub(super) struct SmallSource {
 }
 
 impl Reads {
+    pub(super) fn new(document_root: PathBuf) -> Self {
+        Self {
+            document_root: Some(document_root),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn admit_leaves(
         &mut self,
         req: &RawRequest,
@@ -108,6 +116,7 @@ impl Reads {
             && detect_language(path).is_some()
             && downloaded_language(path).is_none();
         let leaf_request = leaf_request.map(str::to_owned);
+        let document_root = self.document_root.clone();
         #[cfg(test)]
         let timeout_during_read = TIMEOUT_DURING_READ_AFTER.get() == Some(self.examined);
         let result = crate::bounded_io::with_optional_read(|| {
@@ -125,7 +134,7 @@ impl Reads {
                     aft_base::cloud_files::note_omission(&path);
                     return Ok(Ok((unknown(), None, true)));
                 }
-                let result = match inspect(&path, at, retain_source) {
+                let result = match inspect(&path, at, retain_source, document_root.as_deref()) {
                     Ok(content) => Ok(content),
                     Err(error) => {
                         if let Some(id) = leaf_request.filter(|_| {
@@ -212,6 +221,47 @@ fn unknown() -> OutlineFileContentStats {
     OutlineFileContentStats {
         binary: false,
         lines: None,
+        document: None,
+    }
+}
+
+pub(super) fn outline_file_entry(
+    path: &Path,
+    display_root: &Path,
+    (content, unread_at_deadline): (OutlineFileContentStats, bool),
+) -> OutlineFileEntry {
+    let rel_path =
+        relative_path_from_root(path, display_root).unwrap_or_else(|| path_to_slash(path));
+    let ambiguous = crate::parser::downloaded::ambiguous_hdl_path(path);
+    let detected_language = if ambiguous {
+        None
+    } else {
+        crate::parser::detect_language_any(path, cfg!(feature = "wasm-grammars"))
+    };
+    let language = if let Some(summary) = &content.document {
+        summary.label()
+    } else if content.binary {
+        "binary".to_owned()
+    } else {
+        outline_file_language(path, detected_language).to_owned()
+    };
+    // Treat HDL candidates as potential code without claiming a language until
+    // the source of a rendered row has been checked.
+    let hdl_candidate = ambiguous && !content.binary && downloaded_language(path).is_some();
+    let data_doc = content.document.is_some()
+        || (!hdl_candidate && is_data_doc_outline_file(path, detected_language));
+    OutlineFileEntry {
+        path: rel_path,
+        language,
+        document: content.document,
+        symbols: None,
+        lines: content.lines,
+        absolute_path: path.to_path_buf(),
+        data_doc,
+        recovery: None,
+        parse_failed: false,
+        unread_at_deadline,
+        cloud_only: false,
     }
 }
 
@@ -219,6 +269,7 @@ pub(super) fn inspect(
     path: &Path,
     at: Option<Instant>,
     retain_source: bool,
+    document_root: Option<&Path>,
 ) -> std::io::Result<(OutlineFileContentStats, Option<SmallSource>)> {
     #[cfg(all(test, unix))]
     crate::bounded_io::tests::note_open(path);
@@ -239,11 +290,31 @@ pub(super) fn inspect(
         sample_len += read;
     }
     let sample = &sample[..sample_len];
+    if let Some(root) = document_root {
+        use crate::commands::document::{Input, Mode, Outcome, Summary};
+        if let Some(input) = Input::prepare(path, sample, &mut file, Some(size))? {
+            let format = input.format;
+            let outcome = input.resolve(root, Mode::Known);
+            let lines = match &outcome {
+                Outcome::Text(text) => Some(text.text.lines().count()),
+                _ => None,
+            };
+            return Ok((
+                OutlineFileContentStats {
+                    binary: false,
+                    lines,
+                    document: Some(Summary::from_outcome(format, outcome)),
+                },
+                None,
+            ));
+        }
+    }
     if !sample.is_empty() && content_inspector::inspect(sample).is_binary() {
         return Ok((
             OutlineFileContentStats {
                 binary: true,
                 lines: None,
+                document: None,
             },
             None,
         ));
@@ -278,6 +349,7 @@ pub(super) fn inspect(
         OutlineFileContentStats {
             binary: false,
             lines: Some(lines),
+            document: None,
         },
         source,
     ))

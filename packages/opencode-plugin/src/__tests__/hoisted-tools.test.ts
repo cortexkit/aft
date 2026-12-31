@@ -389,6 +389,22 @@ describe("Hoisted tool execute handlers", () => {
     expect(result.metadata?.isPdf).toBe(true);
   });
 
+  test("read returns extracted document text without an OpenCode attachment", async () => {
+    tmpDir = await makeTempDir();
+    sdkCtx = createMockSdkContext(tmpDir);
+    const body = "4: ── page 2 ──\n5: Drawing notes\n(PDF, 2 pages, 5 lines of text)";
+    const { tools } = createMockHoistedHarness(async () => ({
+      success: true,
+      kind: "document",
+      format: "pdf",
+      text: body,
+    }));
+    const result = await tools.read.execute({ filePath: "notes.pdf" }, sdkCtx);
+    expect(result).toHaveProperty("output", body);
+    expect(result).toHaveProperty("metadata.documentFormat", "pdf");
+    expect(result).not.toHaveProperty("attachments");
+  });
+
   test("write throws the Rust error response for invalid writes", async () => {
     tmpDir = await makeTempDir();
     sdkCtx = createMockSdkContext(tmpDir);

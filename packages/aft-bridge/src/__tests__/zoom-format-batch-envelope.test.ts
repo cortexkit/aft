@@ -70,3 +70,17 @@ describe("formatZoomText call annotations", () => {
     expect(text).toContain("orchestrate (line 20)");
   });
 });
+
+test("document cells keep their table gutter and explain an incomplete range", () => {
+  expect(
+    formatZoomText("costs.xlsx", {
+      name: "Budget!B12",
+      kind: "document_cells",
+      range: { start_line: 15, end_line: 15 },
+      content: "| Row | B |\n| --- | --- |\n| 12 | 42 |\n",
+      document_notice: "Shown: B12. The sheet has no cells beyond that.",
+    }),
+  ).toBe(
+    "costs.xlsx [Budget!B12]\n\n| Row | B |\n| --- | --- |\n| 12 | 42 |\nShown: B12. The sheet has no cells beyond that.",
+  );
+});

@@ -6,6 +6,7 @@
 //! chunks and keeps only the lines that the reply can show.
 
 use std::io::{self, Read};
+use std::path::Path;
 
 use aft_index::zero_gaps::{marker, Check, Part};
 
@@ -30,7 +31,7 @@ thread_local! {
 
 #[cfg(test)]
 pub(super) fn read(req: &RawRequest, file: impl Read) -> io::Result<Response> {
-    read_with_capture(req, file, None, &mut None)
+    read_with_capture(req, file, None, &mut None, None)
 }
 
 pub(super) fn read_with_capture(
@@ -38,9 +39,22 @@ pub(super) fn read_with_capture(
     mut file: impl Read,
     file_size: Option<u64>,
     captured_source: &mut Option<CapturedRead>,
+    document: Option<(&Path, &crate::context::AppContext)>,
 ) -> io::Result<Response> {
     let mut buffer = vec![0; CHUNK_BYTES];
     let mut filled = fill(&mut file, &mut buffer)?;
+    if let Some((path, ctx)) = document {
+        if let Some(input) = crate::commands::document::Input::prepare(
+            path,
+            &buffer[..filled],
+            &mut file,
+            file_size,
+        )? {
+            crate::run_tool_call::read_trace::note_file(input.size);
+            let root = crate::root_cache::cache_root(&ctx.config());
+            return Ok(super::document::read(req, &root, input));
+        }
+    }
     if let Some(media) = sniff_media(&buffer[..filled.min(MEDIA_MAGIC_BYTES)]) {
         return read_media(req, media, file, buffer, filled);
     }

@@ -126,6 +126,7 @@ export function outlineDescriptionParts(
 ): DescriptionParts {
   return [
     "Structural outline of source code, documentation files, or remote URLs. For code, returns symbols (functions, classes, types) with line ranges. For Markdown and HTML, returns heading hierarchy.",
+    " For documents (PDF, Word, Excel, PowerPoint, EPUB, email), returns pages, headings, sheets, slides, chapters or messages with their line ranges.",
     ...outlineReadingParts(catalog),
     "\n\nPass a single `target`:\n" +
       "  • file path → outline that file (with signatures)\n" +

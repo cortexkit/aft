@@ -129,7 +129,7 @@ export function formatReadFooter(
   options: ReadFooterOptions,
 ): string {
   // CASE B: agent picked the range. No footer at all. They have the math.
-  if (agentSpecifiedRange) return "";
+  if (agentSpecifiedRange || data.kind === "document") return "";
 
   if (!data.truncated) return "";
 
