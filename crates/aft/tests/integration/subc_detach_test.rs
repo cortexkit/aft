@@ -1519,12 +1519,18 @@ pub(super) async fn accept_module(listener: &ModuleListener) -> TcpStream {
         .expect("hello ack frame"),
     )
     .await;
-    aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
+    crate::test_helpers::service_peer::finish_startup(&mut stream, &hello, &[]).await;
     stream
 }
 
-pub(super) trait FixtureIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {}
-impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> FixtureIo for T {}
+pub(super) trait FixtureIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {
+    fn service_socket(&mut self) -> Option<&mut TcpStream>;
+}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'static> FixtureIo for T {
+    fn service_socket(&mut self) -> Option<&mut TcpStream> {
+        (self as &mut dyn std::any::Any).downcast_mut()
+    }
+}
 
 pub(super) async fn bind_route(stream: &mut impl FixtureIo, root: &Path) {
     bind_route_as(stream, root, ROUTE_CHANNEL, "opencode").await;
@@ -1591,6 +1597,13 @@ pub(super) async fn send_route_bind(
         })
         .unwrap();
         aft::subc::stamp_bind_workdir_for_test(&mut bind, root);
+        if root.join(".cortexkit/aft.jsonc").is_file()
+            && stream
+                .service_socket()
+                .is_some_and(|socket| crate::test_helpers::service_peer::is_registered(socket))
+        {
+            aft::subc::stamp_bind_project_for_test(&mut bind);
+        }
 
         bind
     };
@@ -1716,11 +1729,24 @@ async fn send_module_draining(stream: &mut TcpStream) {
 }
 
 pub(super) async fn send_frame(stream: &mut impl FixtureIo, frame: Frame) {
+    if let Some(socket) = stream.service_socket() {
+        crate::test_helpers::service_peer::observe_bind(socket, &frame);
+    }
     write_frame(stream, &frame).await.expect("write frame");
 }
 
+async fn read_fixture_frame(
+    stream: &mut impl FixtureIo,
+) -> Result<Option<Frame>, subc_transport::FrameIoError> {
+    if let Some(socket) = stream.service_socket() {
+        crate::test_helpers::service_peer::read_service_frame(socket).await
+    } else {
+        read_frame(stream).await
+    }
+}
+
 pub(super) async fn read_any_frame_timeout(stream: &mut impl FixtureIo, label: &str) -> Frame {
-    tokio::time::timeout(Duration::from_secs(30), read_frame(stream))
+    tokio::time::timeout(Duration::from_secs(30), read_fixture_frame(stream))
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
         .expect("read frame")
@@ -1733,7 +1759,7 @@ async fn read_frame_timeout(stream: &mut impl FixtureIo, label: &str) -> Frame {
         let now = Instant::now();
         assert!(now < deadline, "timed out waiting for {label}");
         let remaining = deadline.saturating_duration_since(now);
-        let frame = tokio::time::timeout(remaining, read_frame(stream))
+        let frame = tokio::time::timeout(remaining, read_fixture_frame(stream))
             .await
             .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
             .expect("read frame")

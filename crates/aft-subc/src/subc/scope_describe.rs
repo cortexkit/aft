@@ -1565,7 +1565,10 @@ mod tests {
         assert!(!ledger::begin_approved(&conn, &key).unwrap());
     }
 
-    fn fixture_describe(frame: Frame, pending: &readiness::PendingControlReplies) -> Option<Frame> {
+    fn fixture_describe(
+        frame: crate::subc::wire::WriterFrame,
+        pending: &readiness::PendingControlReplies,
+    ) -> Option<crate::subc::wire::WriterFrame> {
         // These tests drive polling after a route closes. A refused watch
         // leaves the scope uncovered without asking for an immediate describe.
         if frame.header.ty == FrameType::Request && frame.header.channel == 0 {
@@ -1593,9 +1596,9 @@ mod tests {
     }
 
     async fn next_fixture_describe(
-        frames: &mut mpsc::Receiver<Frame>,
+        frames: &mut mpsc::Receiver<crate::subc::wire::WriterFrame>,
         pending: &readiness::PendingControlReplies,
-    ) -> Frame {
+    ) -> crate::subc::wire::WriterFrame {
         loop {
             if let Some(frame) = fixture_describe(frames.recv().await.unwrap(), pending) {
                 return frame;
@@ -1604,9 +1607,9 @@ mod tests {
     }
 
     fn try_fixture_describe(
-        frames: &mut mpsc::Receiver<Frame>,
+        frames: &mut mpsc::Receiver<crate::subc::wire::WriterFrame>,
         pending: &readiness::PendingControlReplies,
-    ) -> Option<Frame> {
+    ) -> Option<crate::subc::wire::WriterFrame> {
         while let Ok(frame) = frames.try_recv() {
             if let Some(frame) = fixture_describe(frame, pending) {
                 return Some(frame);

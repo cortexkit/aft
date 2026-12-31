@@ -13,11 +13,18 @@ use subc_protocol::{Flags, Frame, FrameType, Principal, Priority};
 #[derive(Default)]
 pub struct ServiceResponder {
     user_file: Option<PathBuf>,
+    settings_approval: bool,
     project_files: HashMap<String, PathBuf>,
     scopes: Vec<ScopeStamp>,
 }
 
 impl ServiceResponder {
+    /// Set the approval state advertised on the settings watch stream.
+    pub fn with_settings_approval(mut self, enabled: bool) -> Self {
+        self.settings_approval = enabled;
+        self
+    }
+
     /// Remember the scope and project that the fixture, acting as the service,
     /// put on a route bind. Closing the route does not end its scope.
     pub fn observe_bind(&mut self, body: &Value) {
@@ -65,6 +72,10 @@ impl ServiceResponder {
                 (FrameType::Response, json!({"op": op}))
             }
             "config.get" => self.config_get(body),
+            "config.watch" => (
+                FrameType::StreamData,
+                json!({"op": op, "event": "resync", "stamped": self.settings_approval, "modules": []}),
+            ),
             "catalog.update" | "catalog.update_role_declarations" => {
                 (FrameType::Response, json!({"op": op}))
             }

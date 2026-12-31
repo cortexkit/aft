@@ -121,6 +121,9 @@ async fn bind_scoped(
     })
     .unwrap();
     aft::subc::stamp_bind_workdir_for_test(&mut bind, root);
+    if root.join(".cortexkit/aft.jsonc").is_file() {
+        aft::subc::stamp_bind_project_for_test(&mut bind);
+    }
     send_frame(
         stream,
         Frame::build(

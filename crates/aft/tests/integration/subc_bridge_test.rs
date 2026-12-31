@@ -34,6 +34,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
+use crate::test_helpers::service_peer::{self, read_service_frame};
 use crate::test_helpers::{hold_bash_until_release_command, shell_path, ReleaseOnDrop};
 
 mod disabled_tools;
@@ -41,8 +42,6 @@ mod disabled_tools;
 mod management_surface;
 mod readiness;
 mod repeat_breaker;
-mod service_peer;
-use service_peer::read_service_frame;
 mod worker_wait_limit;
 use readiness::personal;
 use readiness::{ack_catalog_update, read_ready_catalog_update, supported_hello_ack};
@@ -10693,7 +10692,7 @@ async fn send_registered_tool_call(
     edit_slot_survives: bool,
 ) {
     let body = json!({
-        "name": name,
+        "name": name, "preset": "head",
         "arguments": arguments,
         "edit_slot_survives": edit_slot_survives,
     });

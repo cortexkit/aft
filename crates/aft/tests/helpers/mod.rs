@@ -4,6 +4,8 @@
 pub mod executable_cache;
 pub mod fake_lsp;
 pub mod lsp_cache;
+#[cfg(feature = "test-hooks")]
+pub(crate) mod service_peer;
 // The seeding hook is exported by aft-base only with test-hooks.
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
 pub(crate) mod subc_pin;

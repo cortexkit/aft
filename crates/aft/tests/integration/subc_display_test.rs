@@ -291,7 +291,7 @@ async fn run_display_case(switch: Option<&str>, yielded: Option<(&str, bool)>) {
         .unwrap(),
     )
     .await;
-    aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
+    crate::test_helpers::service_peer::finish_startup(&mut stream, &hello, &[]).await;
     if let Some((reason, exit_immediately)) = yielded {
         assert_yielded_bash_display(
             &mut stream,
@@ -337,7 +337,7 @@ async fn run_display_case(switch: Option<&str>, yielded: Option<(&str, bool)>) {
             channel,
             20 + index as u64,
             json!({
-                "op":"tool.call", "name":"bash", "arguments":arguments,
+                "op":"tool.call", "name":"bash", "preset":"head", "arguments":arguments,
                 "call_key":call_key, "schema_pin":BASH_PIN,
             }),
         )

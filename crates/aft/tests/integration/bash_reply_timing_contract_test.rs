@@ -38,7 +38,7 @@ use subc_protocol::{
     PROTOCOL_VERSION,
 };
 use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VERSION};
-use subc_transport::{authenticate_server, read_frame, write_frame};
+use subc_transport::{authenticate_server, write_frame};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::helpers::{user_config, AftProcess};
@@ -1919,7 +1919,7 @@ async fn accept_module(listener: &TcpListener) -> TcpStream {
         .expect("hello ack frame"),
     )
     .await;
-    aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
+    crate::test_helpers::service_peer::finish_startup(&mut stream, &hello, &[]).await;
     stream
 }
 
@@ -1958,6 +1958,7 @@ async fn bind_route_on_channel(stream: &mut TcpStream, root: &Path, v1: bool, ch
         })
         .unwrap();
         aft::subc::stamp_bind_workdir_for_test(&mut bind, root.to_path_buf());
+        aft::subc::stamp_bind_project_for_test(&mut bind);
 
         bind
     };
@@ -2029,6 +2030,7 @@ fn tool_response_text(frame: &Frame) -> String {
 }
 
 async fn send_frame(stream: &mut TcpStream, frame: Frame) {
+    crate::test_helpers::service_peer::observe_bind(stream, &frame);
     write_frame(stream, &frame).await.expect("write frame");
 }
 
@@ -2039,11 +2041,14 @@ async fn read_non_push_frame(stream: &mut TcpStream, limit: Duration, label: &st
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         assert!(!remaining.is_zero(), "no {label} within {limit:?}");
-        let frame = tokio::time::timeout(remaining, read_frame(stream))
-            .await
-            .unwrap_or_else(|_| panic!("no {label} within {limit:?}"))
-            .expect("read frame")
-            .unwrap_or_else(|| panic!("EOF waiting for {label}"));
+        let frame = tokio::time::timeout(
+            remaining,
+            crate::test_helpers::service_peer::read_service_frame(stream),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("no {label} within {limit:?}"))
+        .expect("read frame")
+        .unwrap_or_else(|| panic!("EOF waiting for {label}"));
         if frame.header.ty != FrameType::Push {
             return frame;
         }

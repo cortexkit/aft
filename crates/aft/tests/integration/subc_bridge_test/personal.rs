@@ -142,7 +142,12 @@ fn personal_chat_asks_and_reads_from_its_stamped_workdir() {
             let bind = chat_bind_body(&root2, CH, "opencode", "head", "personal-workdir");
             send_control_request(&mut stream, 410, bind).await;
             expect_route_bind_ack(&mut stream, 410).await;
-            send(&mut stream, 411, "read", json!({"path":"story.txt"}), None).await;
+            send_envelope(
+                &mut stream,
+                411,
+                json!({"name":"read", "arguments":{"path":"story.txt"}}),
+            )
+            .await;
             let (ask, read) = question(&mut stream).await;
             assert_eq!(read["permission"], "read");
             assert_eq!(read["patterns"], json!(["story.txt"]));

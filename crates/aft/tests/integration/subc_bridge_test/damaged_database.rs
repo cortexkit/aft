@@ -182,16 +182,10 @@ async fn spawn_module(
     (Module(module), listener, key, daemon_id)
 }
 
-async fn reply(stream: &mut TcpStream, corr: u64, ready: &mut Option<bool>) -> Frame {
+async fn reply(stream: &mut TcpStream, corr: u64) -> Frame {
     loop {
         let frame = read_any_frame_timeout(stream, "damaged database reply").await;
-        if frame.header.ty == FrameType::Request && frame.header.channel == 0 {
-            let body: Value = serde_json::from_slice(&frame.body).unwrap();
-            if body["op"] == "catalog.update" {
-                *ready = body["ready"].as_bool();
-                ack_catalog_update(stream, frame.header.corr).await;
-            }
-        } else if frame.header.corr == corr
+        if frame.header.corr == corr
             && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
         {
             return frame;
@@ -199,9 +193,9 @@ async fn reply(stream: &mut TcpStream, corr: u64, ready: &mut Option<bool>) -> F
     }
 }
 
-async fn health(stream: &mut TcpStream, corr: u64, ready: &mut Option<bool>) -> Value {
+async fn health(stream: &mut TcpStream, corr: u64) -> Value {
     send_control_request(stream, corr, ModuleControlRequest::HealthCheck {}).await;
-    let frame = reply(stream, corr, ready).await;
+    let frame = reply(stream, corr).await;
     let mut body: Value = serde_json::from_slice(&frame.body).unwrap();
     body.as_object_mut().unwrap().remove("metrics");
     body
@@ -226,37 +220,28 @@ fn arguments(tool: &str, fixture: &Fixture) -> Value {
 struct Session {
     module: Module,
     stream: TcpStream,
-    ready: Option<bool>,
     corr: u64,
 }
 
 impl Session {
     async fn start(fixture: &Fixture) -> Self {
         let (module, listener, key, daemon_id) = spawn_module(fixture).await;
-        let (mut stream, hello) = tokio::time::timeout(
+        let (stream, _) = tokio::time::timeout(
             DEADLINE,
-            accept_fake_module(
-                &listener,
-                &key,
-                &daemon_id,
-                &["scope.describe", "catalog.update"],
-                true,
-            ),
+            accept_fake_module(&listener, &key, &daemon_id, &[], false),
         )
         .await
         .expect("the module registers");
-        aft_subc::testing::serve_initial_settings(&mut stream).await;
         Self {
             module,
             stream,
-            ready: hello.manifest.ready,
             corr: 10,
         }
     }
 
     async fn health(&mut self) -> Value {
         self.corr += 1;
-        health(&mut self.stream, self.corr, &mut self.ready).await
+        health(&mut self.stream, self.corr).await
     }
 
     /// Ask until the answer has this summary. Other threads open and maintain the
@@ -295,15 +280,20 @@ impl Session {
     async fn bind(&mut self, fixture: &Fixture) {
         self.corr += 1;
         send_route_bind(&mut self.stream, 1, self.corr, &fixture.root).await;
-        let frame = reply(&mut self.stream, self.corr, &mut self.ready).await;
-        assert_eq!(frame.header.ty, FrameType::Response);
+        let frame = reply(&mut self.stream, self.corr).await;
+        assert_eq!(
+            frame.header.ty,
+            FrameType::Response,
+            "{}",
+            String::from_utf8_lossy(&frame.body)
+        );
     }
 
     async fn call(&mut self, tool: &str, fixture: &Fixture) -> Value {
         self.corr += 1;
         let arguments = arguments(tool, fixture);
         send_registered_tool_call(&mut self.stream, 1, self.corr, tool, arguments, true).await;
-        let frame = reply(&mut self.stream, self.corr, &mut self.ready).await;
+        let frame = reply(&mut self.stream, self.corr).await;
         tool_result_body(&frame)["structuredContent"].clone()
     }
 }
@@ -336,7 +326,6 @@ async fn cannot_be_opened(damage: Damage) {
     let mut session = Session::start(&fixture).await;
     session.damage_in_health(&fixture, "failing", SUMMARY).await;
     session.bind(&fixture).await;
-    assert_eq!(session.ready, Some(true), "reading needs routes");
     for tool in ["read", "grep"] {
         session.works(tool, &fixture).await;
     }

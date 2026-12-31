@@ -1,0 +1,84 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+
+use aft_subc::testing::{finish_service_startup_with, ServiceResponder};
+use subc_protocol::{Frame, FrameType};
+use subc_transport::{read_frame, write_frame, FrameIoError};
+use tokio::net::TcpStream;
+
+pub(crate) struct Peer {
+    responder: ServiceResponder,
+    manual_ops: Vec<String>,
+}
+
+impl Peer {
+    pub(crate) fn observe_bind(&mut self, frame: &Frame) {
+        if frame.header.ty == FrameType::Request && frame.header.channel == 0 {
+            if let Ok(body) = serde_json::from_slice(&frame.body) {
+                self.responder.observe_bind(&body);
+            }
+        }
+    }
+
+    pub(crate) fn response(&mut self, frame: &Frame) -> Option<Frame> {
+        let manual: Vec<_> = self.manual_ops.iter().map(String::as_str).collect();
+        self.responder.response(frame, &manual)
+    }
+}
+
+// Socket fixtures run on their own current-thread runtimes. Key by the remote
+// address so a driver can open a replacement connection.
+thread_local! {
+    static PEERS: RefCell<HashMap<SocketAddr, Peer>> = RefCell::default();
+}
+
+pub(crate) async fn finish_startup(stream: &mut TcpStream, hello: &Frame, manual_ops: &[&str]) {
+    let mut responder = ServiceResponder::default();
+    finish_service_startup_with(stream, hello, &mut responder).await;
+    register(stream, responder, manual_ops);
+}
+
+pub(crate) fn register(stream: &TcpStream, responder: ServiceResponder, manual_ops: &[&str]) {
+    PEERS.with_borrow_mut(|peers| {
+        peers.insert(
+            stream.peer_addr().expect("fixture connection address"),
+            Peer {
+                responder,
+                manual_ops: manual_ops.iter().map(|op| (*op).into()).collect(),
+            },
+        );
+    });
+}
+
+pub(crate) fn is_registered(stream: &TcpStream) -> bool {
+    with_peer(stream, |_| ()).is_some()
+}
+
+pub(crate) fn observe_bind(stream: &TcpStream, frame: &Frame) {
+    with_peer(stream, |peer| peer.observe_bind(frame));
+}
+
+pub(crate) fn take(stream: &TcpStream) -> Peer {
+    let addr = stream.peer_addr().expect("fixture connection address");
+    PEERS.with_borrow_mut(|peers| peers.remove(&addr).expect("registered fixture connection"))
+}
+
+pub(crate) async fn read_service_frame(
+    stream: &mut TcpStream,
+) -> Result<Option<Frame>, FrameIoError> {
+    while let Some(frame) = read_frame(stream).await? {
+        let response = with_peer(stream, |peer| peer.response(&frame)).flatten();
+        if let Some(response) = response {
+            write_frame(stream, &response).await?;
+        } else {
+            return Ok(Some(frame));
+        }
+    }
+    Ok(None)
+}
+
+fn with_peer<T>(stream: &TcpStream, visit: impl FnOnce(&mut Peer) -> T) -> Option<T> {
+    let addr = stream.peer_addr().ok()?;
+    PEERS.with_borrow_mut(|peers| peers.get_mut(&addr).map(visit))
+}
