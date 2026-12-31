@@ -72,6 +72,19 @@ fn document_pdf_fallback_distinguishes_scans_text_and_broken_readers() {
 }
 
 #[test]
+fn document_pdf_fallback_ignores_markers_even_without_scan_gaps() {
+    let mut blank = pdf(&[false, false]);
+    blank.gaps.clear();
+    let decision = pdf_attachment(&Outcome::Text(Arc::new(blank)));
+    assert_eq!(decision, Some(Some(PDF_NO_TEXT.into())));
+
+    let mut mixed = pdf(&[false, false]);
+    mixed.gaps.pop();
+    let decision = pdf_attachment(&Outcome::Text(Arc::new(mixed)));
+    assert_eq!(decision, Some(Some(PDF_NO_TEXT.into())));
+}
+
+#[test]
 fn document_read_renders_only_selected_lines_and_their_markers() {
     let req = RawRequest {
         id: "pdf".into(),
