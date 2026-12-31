@@ -4,6 +4,7 @@ pub fn config(connection_file: std::path::PathBuf) -> SemanticBackendConfig {
     SemanticBackendConfig {
         local_cache_dir: None,
         backend: crate::config::SemanticBackend::Synapse,
+        synapse_builtin_fallback: false,
         model: "embedding".into(),
         base_url: None,
         base_url_template: None,
