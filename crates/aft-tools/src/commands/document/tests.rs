@@ -6,6 +6,33 @@ use serde_json::json;
 use crate::protocol::RawRequest;
 
 #[test]
+fn document_open_checks_access_before_content_and_leaves_the_handle_unread() {
+    use std::io::Seek;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("fake.pdf");
+    std::fs::write(&path, "ordinary text").unwrap();
+    let err = Opened::open(
+        &path,
+        false,
+        |_| Err(io::ErrorKind::PermissionDenied.into()),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    let opened = Opened::open(&path, false, |_| Ok(())).unwrap();
+    assert_eq!(opened.metadata().len(), 13);
+    let mut handle = opened.file();
+    assert_eq!(handle.stream_position().unwrap(), 0);
+    assert!(opened.prepare().unwrap().is_none());
+
+    let _mark = aft_base::cloud_files::test_support::mark_cloud_only(&path);
+    let err = Opened::open(&path, false, |_| Ok(())).err().unwrap();
+    assert!(aft_base::cloud_files::is_cloud_only_error(&err));
+    assert!(Opened::open(&path, true, |_| Ok(())).is_ok());
+}
+
+#[test]
 fn document_cache_does_not_authorize_a_denied_path() {
     let temp = tempfile::tempdir().unwrap();
     let allowed = temp.path().join("visible.docx");

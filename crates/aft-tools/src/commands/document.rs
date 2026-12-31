@@ -160,6 +160,8 @@ pub(crate) struct Opened {
 impl Opened {
     /// Apply the tool's access rules, then open a regular file. Run this and
     /// `prepare` inside a bounded I/O operation for network and provider paths.
+    /// With `allow_cloud: false`, a cloud-only file returns the shared error
+    /// recognized by `aft_base::cloud_files::is_cloud_only_error`.
     pub(crate) fn open(
         path: &Path,
         allow_cloud: bool,
@@ -188,6 +190,11 @@ impl Opened {
         &self.metadata
     }
 
+    /// The same open handle that supplies the metadata and the extraction.
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
+
     #[allow(dead_code, reason = "Used for stat-only checks by document search")]
     pub(crate) fn identity(&self) -> FileIdentity {
         #[cfg(unix)]
@@ -199,13 +206,20 @@ impl Opened {
             }
         }
         #[cfg(not(unix))]
-        FileIdentity::of_file(&self.file)
+        FileIdentity::of_file(self.file())
     }
 
+    /// Returns `Ok(None)` when the bytes and name don't identify a document,
+    /// for example a `.pdf` file with no PDF signature.
     pub(crate) fn prepare(mut self) -> io::Result<Option<Input>> {
-        let size = self.metadata().len();
-        let signature = head(&mut self.file)?;
-        Input::prepare(&self.path, &signature, &mut self.file, Some(size))
+        let mut file = self.file();
+        let signature = head(&mut file)?;
+        Input::prepare(
+            &self.path,
+            &signature,
+            &mut file,
+            Some(self.metadata().len()),
+        )
     }
 }
 
