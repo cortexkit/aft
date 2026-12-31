@@ -31,13 +31,13 @@ def text(reply):
     return "\n".join(part["text"] for part in reply["content"])
 
 
-def shipped(binary, work, env, read_only):
+def shipped(binary, work, env, read_only, *, personal=False):
     project = fixture(work)
     source = project / "fixture.py"
     original = f"def {NEEDLE}():\n    return 'original'\n".encode()
     source.write_bytes(original)
     with Broker(binary, work, env) as aft:
-        route = aft.bind(project, "shipped-aft")
+        route = aft.bind(project, "shipped-aft", personal=personal)
         reply = aft.tool(route, "read", {"path": source.name})
         require(NEEDLE in text(reply) and "return 'original'" in text(reply), f"wrong read result: {reply!r}")
         if not read_only:
@@ -53,17 +53,19 @@ def shipped(binary, work, env, read_only):
             reply = aft.tool(route, "search", {"query": NEEDLE, "pattern": NEEDLE})
             hits = reply.get("structuredContent", {}).get("results", [])
             require(any(Path(hit["file"]).name == source.name and hit["exact"] for hit in hits), f"missing exact search hit: {reply!r}")
-    checks = "hello, runner bind, read" if read_only else "hello, runner bind, read, edit/undo, command, search"
+    checks = "hello, personal bind, read" if personal else "hello, runner bind, read"
+    if not read_only:
+        checks += ", edit/undo, command, search"
     print(f"PASS AFT {aft.version}: {checks}, orderly shutdown")
 
 
-def grammar(binary, work, env):
+def grammar(binary, work, env, *, offline):
     project = work / "project"
     config = project / ".cortexkit"
     config.mkdir()
     (config / "aft.jsonc").write_text('{"storage":{"cache_dir":null},"indexes":{"semantic":false}}',
                                      encoding="utf-8")
-    with Broker(binary, work, env, offline=True) as aft:
+    with Broker(binary, work, env, offline=offline) as aft:
         route = aft.bind(project, "signed-outline")
         deadline = time.monotonic() + 40
         while True:
@@ -119,23 +121,26 @@ def onnx(binary, work, env, runtime):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("shipped", "read", "grammar", "onnx-install", "onnx"))
+    parser.add_argument("mode", choices=("shipped", "read", "personal", "grammar", "onnx-install", "onnx"))
     parser.add_argument("binary", type=Path)
     parser.add_argument("work", type=Path)
     parser.add_argument("--runtime", type=Path)
+    parser.add_argument("--offline", action="store_true", help="block network access in the grammar smoke (macOS)")
     args = parser.parse_args()
     work = args.work.resolve()
     try:
+        require(not args.offline or (args.mode == "grammar" and sys.platform == "darwin"),
+                "--offline requires the grammar smoke on macOS")
         if args.mode not in ("grammar", "onnx"):
             work.mkdir(mode=0o700, parents=True, exist_ok=False)
         env = isolated_env(work)
         if args.mode == "grammar":
-            grammar(args.binary, work, env)
+            grammar(args.binary, work, env, offline=args.offline)
         elif args.mode in ("onnx-install", "onnx"):
             require((args.runtime is None) == (args.mode == "onnx-install"), "only onnx requires --runtime")
             onnx(args.binary, work, env, args.runtime)
         else:
-            shipped(args.binary, work, env, args.mode == "read")
+            shipped(args.binary, work, env, args.mode != "shipped", personal=args.mode == "personal")
     except (BrokerError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(f"FAIL {args.mode}: {error}", file=sys.stderr)
         log = work / "subc-process.log"

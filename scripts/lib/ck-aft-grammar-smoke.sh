@@ -33,7 +33,7 @@ ck_aft_smoke_grammar() (
   echo "==> smoke: Luau outline under the signed binary (offline)"
   mkdir -p "$work/project" || return 1
   cp "$repo/crates/aft/tests/fixtures/grammars/smoke.luau" "$work/project/smoke.luau" || return 1
-  if ! PYTHONDONTWRITEBYTECODE=1 python3 "$repo/scripts/lib/shipped_aft_smoke.py" grammar "$binary" "$work"; then
+  if ! PYTHONDONTWRITEBYTECODE=1 python3 "$repo/scripts/lib/shipped_aft_smoke.py" grammar "$binary" "$work" --offline; then
     echo "$prefix: signed Luau outline failed" >&2
     return 1
   fi
