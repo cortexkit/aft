@@ -241,6 +241,10 @@ fn overtaken(file: &mut FileOutcome, reason: &str, before_format: bool) {
 }
 
 impl PostWrite {
+    pub(super) fn language_link(&self, index: usize) -> Option<&Path> {
+        self.details.get(&index)?.language_link.as_deref()
+    }
+
     pub(super) fn tag_context(&self, index: usize) -> Option<&str> {
         self.details.get(&index)?.tag_context.as_deref()
     }

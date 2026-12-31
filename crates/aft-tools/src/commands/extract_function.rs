@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use super::content_target::{language_link, validate_content_path};
-use crate::context::AppContext;
+use crate::context::{edit_diagnostics::PostWriteFile, AppContext};
 use crate::edit;
 use crate::extract::{
     detect_free_variables, detect_return_value, generate_call_site, generate_extracted_function,
@@ -376,7 +376,11 @@ pub fn handle_extract_function(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 
     if let Ok(final_content) = aft_base::call_places::read_to_string(&path) {
-        write_result.lsp_outcome = ctx.lsp_post_write(language_path, &final_content, &req.params);
+        write_result.lsp_outcome = ctx.lsp_post_write(
+            PostWriteFile::new(&path, link.as_deref(), Path::new(file)),
+            &final_content,
+            &req.params,
+        );
     }
 
     let param_count = free_vars.parameters.len();

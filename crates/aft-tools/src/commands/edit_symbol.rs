@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use super::content_target::{language_link, validate_content_path};
-use crate::context::AppContext;
+use crate::context::{edit_diagnostics::PostWriteFile, AppContext};
 use crate::edit;
 use crate::lsp_hints;
 use crate::protocol::{RawRequest, Response};
@@ -434,7 +434,11 @@ pub fn handle_edit_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 
     if let Some(final_content) = write_result.final_content(&path) {
-        write_result.lsp_outcome = ctx.lsp_post_write(language_path, final_content, &req.params);
+        write_result.lsp_outcome = ctx.lsp_post_write(
+            PostWriteFile::new(&path, link.as_deref(), Path::new(file)),
+            final_content,
+            &req.params,
+        );
     }
 
     log::debug!("edit_symbol: {} in {}", symbol_name, file);

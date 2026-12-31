@@ -115,10 +115,19 @@ impl LspManager {
         markers: &[String],
         stamps: &WatchedFileStamps,
     ) {
+        self.retire_mutation_link_documents(events);
         self.invalidate_typescript_project_membership(events.iter().filter_map(|(path, kind)| {
             (*kind != FileChangeType::CHANGED).then_some(path.as_path())
         }));
         self.forward_watcher_file_events_with_stamps(events, markers, stamps);
+    }
+
+    pub(crate) fn retire_mutation_link_documents(&mut self, events: &[(PathBuf, FileChangeType)]) {
+        for (path, kind) in events {
+            if *kind == FileChangeType::DELETED {
+                self.retire_removed_link_documents(path);
+            }
+        }
     }
 
     pub(crate) fn refresh_typescript_projects<'a>(

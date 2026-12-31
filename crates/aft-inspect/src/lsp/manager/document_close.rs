@@ -21,6 +21,16 @@ impl LspManager {
     }
 
     fn clear_diagnostics_for_path(&mut self, file: &Path, deleted: bool) -> bool {
+        let mut removed = deleted && self.retire_removed_link_documents(file);
+        // A replacement symlink at the removed name does not authorize
+        // closing the document for its new target.
+        if deleted && file.is_symlink() {
+            if let Some(entry) = super::document_path::document_entry_path(file) {
+                removed |= self.diagnostics.clear_for_file(&entry);
+                self.retire_open_or_replaying_path(&entry);
+            }
+            return removed;
+        }
         let mut candidates = diagnostic_path_candidates(file);
         if deleted {
             let resolved = resolve_for_lsp_uri(file);
@@ -28,7 +38,6 @@ impl LspManager {
                 candidates.push(resolved);
             }
         }
-        let mut removed = false;
         for path in candidates {
             removed |= self.diagnostics.clear_for_file(&path);
             if deleted {
@@ -36,6 +45,37 @@ impl LspManager {
             }
         }
         removed
+    }
+
+    /// Retire the document selected by a removed link, or under a link whose
+    /// target was removed. Use the removed entry's name, not where it leads now.
+    pub(crate) fn retire_removed_link_documents(&mut self, file: &Path) -> bool {
+        let entry = super::document_path::document_entry_path(file)
+            .unwrap_or_else(|| resolve_for_lsp_uri(file));
+        let Ok(uri) = uri_for_path(&entry) else {
+            return false;
+        };
+        for reservation in self.starting.values_mut() {
+            reservation.pending_notifications.retain(|target, link| {
+                !link
+                    .as_ref()
+                    .is_some_and(|link| link == &entry || target == &entry)
+            });
+        }
+        let owners: Vec<_> = self
+            .documents
+            .iter()
+            .filter_map(|(key, store)| {
+                let target = store
+                    .canonical_for_alias(&uri)
+                    .or_else(|| store.alias_uri(&entry).map(|_| entry.as_path()))?;
+                Some((target.to_path_buf(), key.clone()))
+            })
+            .collect();
+        for (target, key) in &owners {
+            self.close_removed_path(target, std::slice::from_ref(key));
+        }
+        !owners.is_empty()
     }
 
     fn retire_open_or_replaying_path(&mut self, path: &Path) {
@@ -112,7 +152,7 @@ impl LspManager {
         key: &ServerKey,
         documents: Vec<StartupReplayDocument>,
     ) {
-        let retired = self
+        let mut retired = self
             .starting
             .get_mut(key)
             .map(|reservation| std::mem::take(&mut reservation.removed_during_replay))
@@ -122,6 +162,11 @@ impl LspManager {
             store.sync_at_version(document.path.clone(), document.version, &document.disk);
             if let Some(alias) = &document.alias {
                 store.remember_alias(&document.path, alias);
+                if uri_to_path(alias).as_deref() != Some(&document.path) {
+                    // The writer may have sent didOpen while the link or its
+                    // target was being removed. Close it after that send.
+                    retired.insert(document.path.clone());
+                }
             }
             if !retired.contains(&document.path) {
                 if let Ok(uri) = self.document_uri(key, &document.path) {

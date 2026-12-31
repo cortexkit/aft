@@ -52,6 +52,27 @@ fn selection_pending() -> PostEditWaitOutcome {
     }
 }
 
+fn resolve_post_edit_servers(
+    manager: &parking_lot::Mutex<LspManager>,
+    file: &Path,
+    config: &Config,
+) -> PostEditWaitOutcome {
+    let mut matched = manager::expected_server_keys_for_file(file, config);
+    if let Some(lsp) = manager.try_lock() {
+        let open = lsp.open_document_alias_servers(file);
+        if !open.is_empty() {
+            matched = open;
+        }
+    } else if matched.is_empty() {
+        // The real name may have no server even though a link is open.
+        return selection_pending();
+    }
+    PostEditWaitOutcome {
+        pending_servers: matched,
+        ..Default::default()
+    }
+}
+
 impl AppContext {
     /// Send a multi-file patch's final texts before requesting diagnostics.
     /// A push-only server can analyze an importer as soon as it receives its
@@ -116,14 +137,11 @@ impl AppContext {
             // A running server hears about the edit as it does about any
             // other, but this caller gets no analysis from it.
             self.lsp_notify_file_changed(file_path, content);
-            return PostEditWaitOutcome {
-                not_for_this_caller: !manager::expected_server_keys_for_file(
-                    file_path,
-                    &self.config(),
-                )
-                .is_empty(),
-                ..Default::default()
-            };
+            let mut outcome =
+                resolve_post_edit_servers(&self.lsp_manager, file_path, &self.config());
+            outcome.not_for_this_caller = !outcome.pending_servers.is_empty();
+            outcome.pending_servers.clear();
+            return outcome;
         }
         // Text copying and thread creation consume the same budget as the
         // wait; neither starts a new timer before the reply is received.
@@ -136,11 +154,8 @@ impl AppContext {
                 .is_err()
         {
             let config = self.config();
-            let pending = PostEditWaitOutcome {
-                pending_servers: manager::expected_server_keys_for_file(file_path, &config),
-                ..Default::default()
-            };
-            if !pending.pending_servers.is_empty() {
+            let pending = resolve_post_edit_servers(&self.lsp_manager, file_path, &config);
+            if !pending.complete() {
                 queue_lsp_change(
                     &self.lsp_manager,
                     &self.lsp_pending_change_slot,
@@ -173,15 +188,12 @@ impl AppContext {
                 if let Some(before_selection) = before_selection {
                     before_selection();
                 }
-                let pending = PostEditWaitOutcome {
-                    pending_servers: manager::expected_server_keys_for_file(&file_path, &config),
-                    ..Default::default()
-                };
+                let pending = resolve_post_edit_servers(&manager, &file_path, &config);
                 if Instant::now() < deadline {
                     // A completed selection that found no servers is known too.
                     let _ = pending_tx.try_send(pending.clone());
                 }
-                let outcome = if pending.pending_servers.is_empty() {
+                let outcome = if pending.complete() {
                     pending
                 } else {
                     collect(
@@ -232,12 +244,12 @@ fn prime_patch_files(
         if Instant::now() >= deadline {
             return false;
         }
-        let expected = manager::expected_server_keys_for_file(path, config);
-        if !expected.is_empty() {
+        let expected = resolve_post_edit_servers(manager, path, config);
+        if !expected.complete() {
             // Start any cold servers before sending the batch. Otherwise a
             // server first started during collection misses the initial pass.
             manager::start_servers_for_file_unlocked(|| manager.lock(), path, config);
-            targets.push((path, content, expected));
+            targets.push((path, content, expected.pending_servers));
         }
     }
     if targets.is_empty() {
@@ -306,6 +318,8 @@ fn collect(
     // Drain queued publishes and capture epochs before sending the edit so
     // late pre-edit diagnostics cannot be mistaken for a fresh result.
     lsp.drain_events();
+    let open = lsp.open_document_alias_servers(file_path);
+    let expected = if open.is_empty() { expected } else { &open };
     let pre_snapshot = lsp.snapshot_pre_edit_state(file_path);
     let (notification, error) =
         match lsp.notify_post_edit_versioned(file_path, content, &config, captured_at) {

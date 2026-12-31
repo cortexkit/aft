@@ -1,10 +1,8 @@
-use std::collections::BTreeMap;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::context::AppContext;
+use crate::context::{edit_diagnostics::PostWriteFile, AppContext};
 use crate::edit::ports::PostWriteDiagnostics;
 use crate::lsp::manager::PostEditWaitOutcome;
 
@@ -24,10 +22,10 @@ impl PatchDiagnostics {
     }
 }
 
-pub(super) fn collect(
+pub(super) fn collect<'a>(
     ctx: &AppContext,
     params: &Value,
-    final_writes: BTreeMap<&Path, &str>,
+    final_writes: impl ExactSizeIterator<Item = (PostWriteFile<'a>, &'a str)> + Clone,
 ) -> Option<PatchDiagnostics> {
     let wait_ms = params
         .get("wait_ms")
@@ -35,11 +33,16 @@ pub(super) fn collect(
         .unwrap_or(3000)
         .min(10_000);
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
-    let final_writes: Vec<_> = final_writes.into_iter().collect();
     let file_count = final_writes.len();
-    let ready = file_count <= 1 || ctx.lsp_prime_patch_diagnostics(&final_writes, deadline);
+    let ready = file_count <= 1 || {
+        let documents: Vec<_> = final_writes
+            .clone()
+            .map(|(file, content)| (file.document_path(), content))
+            .collect();
+        ctx.lsp_prime_patch_diagnostics(&documents, deadline)
+    };
     let mut combined = None;
-    for (path, content) in final_writes {
+    for (file, content) in final_writes {
         // If the initial sync did not finish, keep using the existing
         // fire-and-forget path without returning diagnostics for half the patch.
         let remaining = if ready {
@@ -47,7 +50,7 @@ pub(super) fn collect(
         } else {
             Duration::ZERO
         };
-        let file = ctx.lsp_notify_and_collect_diagnostics(path, content, remaining);
+        let file = ctx.lsp_collect_post_write(file, content, remaining);
         let all: &mut PostEditWaitOutcome = combined.get_or_insert_with(Default::default);
         all.diagnostics.extend(file.diagnostics);
         all.server_selection_pending |= file.server_selection_pending;

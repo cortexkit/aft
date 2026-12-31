@@ -282,6 +282,7 @@ impl PendingLspChanges {
             .iter()
             .flat_map(|server| server.root_markers.iter().cloned())
             .collect::<Vec<_>>();
+        lsp.retire_mutation_link_documents(&mutations);
         lsp.forward_watcher_file_events_with_stamps(&mutations, &markers, &self.watched_stamps);
         if !watched.is_empty() {
             if let Err(error) =

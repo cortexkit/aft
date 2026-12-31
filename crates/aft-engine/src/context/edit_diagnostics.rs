@@ -1,5 +1,38 @@
 use super::AppContext;
-use std::{path::Path, sync::Arc, time::Instant};
+use crate::lsp::manager::PostEditWaitOutcome;
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+/// A completed write's disk identity and optional language-bearing name.
+#[derive(Clone, Copy)]
+pub struct PostWriteFile<'a> {
+    disk: &'a Path,
+    link: Option<&'a Path>,
+    requested: &'a Path,
+}
+
+impl<'a> PostWriteFile<'a> {
+    pub fn new(disk: &'a Path, link: Option<&'a Path>, requested: &'a Path) -> Self {
+        Self {
+            disk,
+            link,
+            requested,
+        }
+    }
+
+    pub fn document_path(self) -> &'a Path {
+        self.link
+            .filter(|link| {
+                // A link may have been moved or retargeted since the write.
+                std::fs::canonicalize(link)
+                    .is_ok_and(|target| crate::path_identity::normalize_path(&target) == self.disk)
+            })
+            .unwrap_or(self.disk)
+    }
+}
 
 impl AppContext {
     /// Notify LSP servers that a file was written.
@@ -40,7 +73,7 @@ impl AppContext {
     /// capped at 10000ms.
     pub fn lsp_post_write(
         &self,
-        file_path: &Path,
+        file: PostWriteFile<'_>,
         content: &str,
         params: &serde_json::Value,
     ) -> Option<Arc<dyn crate::edit::ports::PostWriteDiagnostics + Send + Sync>> {
@@ -54,7 +87,7 @@ impl AppContext {
         if let Some(file_paths) = Self::multi_file_write_paths(params) {
             self.add_pending_tier2_paths(file_paths);
         } else {
-            self.add_pending_tier2_paths([file_path.to_path_buf()]);
+            self.add_pending_tier2_paths([file.disk.to_path_buf()]);
         }
 
         if !wants_diagnostics {
@@ -65,7 +98,7 @@ impl AppContext {
             {
                 self.notify_watched_config_events(&config_events);
             }
-            self.lsp_notify_file_changed(file_path, content);
+            self.lsp_notify_file_changed(file.document_path(), content);
             return None;
         }
 
@@ -77,7 +110,7 @@ impl AppContext {
 
         if let Some(file_paths) = Self::multi_file_write_paths(params) {
             return self
-                .lsp_post_multi_file_write(file_path, content, &file_paths, params)
+                .lsp_post_multi_file_write(file, content, &file_paths, params)
                 .map(
                     |outcome| -> Arc<dyn crate::edit::ports::PostWriteDiagnostics + Send + Sync> {
                         Arc::new(outcome)
@@ -90,10 +123,30 @@ impl AppContext {
             self.notify_watched_config_events(&config_events);
         }
 
-        Some(Arc::new(self.lsp_notify_and_collect_diagnostics(
-            file_path,
+        Some(Arc::new(self.lsp_collect_post_write(
+            file,
             content,
-            std::time::Duration::from_millis(wait_ms),
+            Duration::from_millis(wait_ms),
         )))
+    }
+
+    pub fn lsp_collect_post_write(
+        &self,
+        file: PostWriteFile<'_>,
+        content: &str,
+        timeout: Duration,
+    ) -> PostEditWaitOutcome {
+        let mut outcome =
+            self.lsp_notify_and_collect_diagnostics(file.document_path(), content, timeout);
+        if file.link.is_some() {
+            // Keep the accepted snapshots keyed by disk identity. Only the
+            // flattened diagnostics shown to the caller use their spelling.
+            for diagnostic in &mut outcome.diagnostics {
+                if diagnostic.file == file.disk {
+                    diagnostic.file = file.requested.to_path_buf();
+                }
+            }
+        }
+        outcome
     }
 }

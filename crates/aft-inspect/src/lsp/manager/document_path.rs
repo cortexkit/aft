@@ -15,14 +15,7 @@ impl DocumentPath {
             && (language_id_for_path(file, None) != language_id_for_path(&canonical, None)
                 || servers_for_file(&canonical, config).is_empty())
         {
-            let parent = file
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty());
-            file.file_name().and_then(|name| {
-                canonicalize_for_lsp(parent.unwrap_or_else(|| Path::new(".")))
-                    .ok()
-                    .map(|parent| parent.join(name))
-            })
+            document_entry_path(file)
         } else {
             None
         };
@@ -43,6 +36,19 @@ impl DocumentPath {
     pub(super) fn selection_uri(&self) -> Result<lsp_types::Uri, LspError> {
         uri_for_path(self.selected())
     }
+}
+
+/// Canonicalize a document's directory but keep its entry name, even if the
+/// entry is a link or has already been removed.
+pub(super) fn document_entry_path(file: &Path) -> Option<PathBuf> {
+    let parent = file
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    Some(
+        canonicalize_for_lsp(parent.unwrap_or_else(|| Path::new(".")))
+            .ok()?
+            .join(file.file_name()?),
+    )
 }
 
 impl LspManager {
@@ -144,6 +150,12 @@ impl LspManager {
             .collect::<Vec<_>>();
         keys.sort_by(server_key_sort);
         keys
+    }
+
+    /// Servers already serving this file under a language-bearing link.
+    #[doc(hidden)]
+    pub fn open_document_alias_servers(&self, file: &Path) -> Vec<ServerKey> {
+        canonicalize_for_lsp(file).map_or_else(|_| Vec::new(), |path| self.open_alias_keys(&path))
     }
 
     pub(super) fn document_uri(

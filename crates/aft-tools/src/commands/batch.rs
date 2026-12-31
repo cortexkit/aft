@@ -8,7 +8,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::context::AppContext;
+use crate::context::{edit_diagnostics::PostWriteFile, AppContext};
 use crate::edit;
 use crate::protocol::{RawRequest, Response};
 
@@ -243,7 +243,11 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 
     if let Some(final_content) = write_result.final_content(&path) {
-        write_result.lsp_outcome = ctx.lsp_post_write(language_path, final_content, &req.params);
+        write_result.lsp_outcome = ctx.lsp_post_write(
+            PostWriteFile::new(&path, link.as_deref(), Path::new(file)),
+            final_content,
+            &req.params,
+        );
     }
 
     log::debug!("batch: {} edits in {}", edits.len(), file);

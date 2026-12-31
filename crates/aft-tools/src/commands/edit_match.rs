@@ -18,7 +18,7 @@ use crate::commands::multi_file::{
     report_skipped_files, save_rollback_checkpoint, SkipReason, SkippedFile, UnwrittenSteps,
 };
 use crate::commands::rollback_outcome::RollbackOutcome;
-use crate::context::AppContext;
+use crate::context::{edit_diagnostics::PostWriteFile, AppContext};
 use crate::edit::guarded::{ReplacedFiles, NOT_OURS};
 use crate::edit::{self, check_edited_file_syntax};
 use crate::format;
@@ -503,9 +503,13 @@ fn handle_append_with_open(
     // Honor `diagnostics: true` like other write-style handlers (write,
     // edit_match, edit_symbol). When false/absent, this still notifies the
     // LSP layer that the file changed but doesn't wait for diagnostics.
-    let lsp_outcome = final_content
-        .as_deref()
-        .and_then(|content| ctx.lsp_post_write(language_path, content, &req.params));
+    let lsp_outcome = final_content.as_deref().and_then(|content| {
+        ctx.lsp_post_write(
+            PostWriteFile::new(&path, link.as_deref(), Path::new(file)),
+            content,
+            &req.params,
+        )
+    });
     // Validate the observed post-format bytes, as the shared write pipeline does.
     // Path validation can cache a missing parent before append creates it; asking
     // the file parser to stat that parent again would reuse the stale failure.
@@ -2295,7 +2299,11 @@ fn handle_single_file_edit_match(
     }
 
     if let Some(final_content) = write_result.final_content(path.as_path()) {
-        write_result.lsp_outcome = ctx.lsp_post_write(language_path, final_content, &req.params);
+        write_result.lsp_outcome = ctx.lsp_post_write(
+            PostWriteFile::new(&path, link.as_deref(), Path::new(file)),
+            final_content,
+            &req.params,
+        );
     }
 
     log::debug!("edit_match: {} in {}", match_str, file);
