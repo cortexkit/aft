@@ -145,7 +145,7 @@ async fn settings_registry_peer() {
         send(&mut stream, FrameType::Response, frame.header.corr, json!({
             "op":"projects.enumerate", "result": {
                 "projects":[{"projectId":ID,"name":"Fixture project","roots":[project],"implicit":false,"refKind":"local","workspaceId":"settings-fixture-workspace","rootRecords":[root]}],
-                "workspaces":[{"workspaceId":"settings-fixture-workspace","name":"Fixture workspace","root":workspace,"fileId":file_id(&workspace)}],
+                "workspaces":[{"workspaceId":"settings-fixture-workspace","name":"Fixture workspace","root":workspace,"fileId":file_id(&workspace),"approval":{"state":"approved","journalSeq":1}}],
                 "generation":1, "incarnation":"settings-fixture-registry"
             }
         })).await;
