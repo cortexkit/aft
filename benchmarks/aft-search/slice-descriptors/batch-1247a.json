@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Index storage upkeep cleans more segments, bash output and card reports change, settings under older names count. Search routing, candidates, scoring and rendering do not change."
+}

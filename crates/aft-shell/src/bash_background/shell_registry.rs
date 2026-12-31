@@ -382,7 +382,7 @@ impl ShellReader {
         }
         if !metadata.is_terminal() {
             if let Some(marker) = read_exit_marker(&task.paths).ok().flatten() {
-                metadata = terminal_metadata_from_marker(metadata, marker, None);
+                metadata = terminal_metadata_from_found_marker(metadata, &task.paths, marker, None);
             } else if metadata.remote.is_none()
                 && !BgTaskRegistry::persisted_task_process_is_alive(&metadata)
             {

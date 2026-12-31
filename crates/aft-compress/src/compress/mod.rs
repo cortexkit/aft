@@ -703,7 +703,7 @@ pub fn compress_with_exit_code(
     registry: &FilterRegistry,
 ) -> CompressionResult {
     if !enabled {
-        let count = output.lines().count();
+        let count = countable_lines(&output);
         return CompressionResult::new(output).with_input_line_count(count);
     }
     compress_with_registry_exit_code(command, &output, exit_code, registry)
@@ -728,10 +728,15 @@ pub fn compress_with_registry_exit_code(
     exit_code: Option<i64>,
     registry: &FilterRegistry,
 ) -> CompressionResult {
-    let input_line_count = output.lines().count();
     let mut result = compress_with_registry_exit_code_inner(command, output, exit_code, registry);
-    result.input_line_count = input_line_count;
+    result.input_line_count = countable_lines(output);
     result
+}
+
+/// Empty lines at the end are trimmed from every result. Counting them would
+/// make a complete result say "shown 1 of 3 lines (cap)".
+fn countable_lines(output: &str) -> usize {
+    output.trim_end().lines().count()
 }
 
 fn compress_with_registry_exit_code_inner(

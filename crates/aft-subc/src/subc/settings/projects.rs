@@ -303,15 +303,16 @@ fn project_tier(
         &ValidationContext::new("aft", view.project_id.clone()),
     )
     .map_err(|_| "invalid_settings_view")?;
-    let mut effective = view.effective.clone();
-    prioritize_layers_over_harnesses(&mut effective, &view.sources);
+    let mut view = view.clone();
+    approved_names::apply(&mut view, schema);
+    prioritize_layers_over_harnesses(&mut view.effective, &view.sources);
     let project_bash = bash_settings::separate(
-        &mut effective,
+        &mut view.effective,
         &layers,
         view.status != ConfigStatus::Unstamped,
     );
     let tier =
-        validate_effective(&effective, &view.sources).map_err(|_| "invalid_settings_view")?;
+        validate_effective(&view.effective, &view.sources).map_err(|_| "invalid_settings_view")?;
     Ok((tier, project_bash))
 }
 

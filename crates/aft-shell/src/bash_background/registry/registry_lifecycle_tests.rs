@@ -891,6 +891,34 @@ fn killed_exit_marker_sets_nonzero_sentinel_exit_code() {
     assert_eq!(terminal.exit_code, Some(137));
 }
 
+/// The command took 18 seconds. AFT was down when it ended and finds the
+/// marker 16 seconds later.
+#[test]
+fn a_command_that_ended_while_aft_was_down_shows_its_own_duration() {
+    let registry = BgTaskRegistry::default();
+    let dir = tempfile::tempdir().unwrap();
+    let task = lifecycle_running_fixture(&registry, &dir);
+    let mut metadata = task.lock_state().unwrap().metadata.clone();
+    let now = unix_millis() / 1000;
+    metadata.started_at = (now - 34) * 1000;
+    fs::write(&task.paths.exit, "0").unwrap();
+    let replayed = |ended: u64| {
+        let time = filetime::FileTime::from_unix_time(ended as i64, 0);
+        filetime::set_file_mtime(&task.paths.exit, time).unwrap();
+        let marker = read_exit_marker(&task.paths).unwrap().unwrap();
+        scope_runtime::replay_terminal_metadata(metadata.clone(), &task.paths, marker, None, None)
+    };
+
+    let found = replayed(now - 16);
+    assert_eq!(found.exit_code, Some(0));
+    assert_eq!(found.finished_at, Some((now - 16) * 1000));
+    assert_eq!(found.duration_ms, Some(18_000));
+
+    // A changed clock never gives an end before the start or in the future.
+    assert_eq!(replayed(now - 60).duration_ms, Some(0));
+    assert!(replayed(now + 3600).finished_at.unwrap() <= unix_millis());
+}
+
 /// Spawn a child process that exits immediately and return it after
 /// it has terminated. Used by reap_child tests to simulate the
 /// "child exists and is dead" state when the watchdog has already

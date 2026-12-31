@@ -11,6 +11,7 @@ use crate::{
 use subc_client_rs::config::*;
 
 mod approval;
+mod approved_names;
 mod edit_notes;
 mod own_file;
 mod projects;
@@ -312,6 +313,7 @@ pub(super) struct Session {
     /// What the health report says while AFT runs on its own reading of a
     /// settings file that the service refuses.
     file_notice: parking_lot::Mutex<Option<own_file::FileNotice>>,
+    renamed_settings: parking_lot::Mutex<Vec<String>>,
     user_file: String,
     local_file: bool,
     schema: Arc<Schema>,
@@ -337,6 +339,7 @@ impl Session {
     ) -> Self {
         Self {
             file_notice: Default::default(),
+            renamed_settings: Default::default(),
             user_file: String::new(),
             local_file: false,
             schema,
@@ -460,7 +463,7 @@ impl Session {
         executor: &Arc<Executor>,
     ) -> Result<(), &'static str> {
         let notice;
-        let next = if self.local_file {
+        let mut next = if self.local_file {
             let approval = approval::is_on(control).await;
             let (view, own) =
                 own_file::recover_undeclared(approval, &self.user_file, &self.schema).await;
@@ -503,6 +506,7 @@ impl Session {
         if superseded(&next, &current) {
             return Ok(());
         }
+        let renamed = approved_names::apply(&mut next, &self.schema);
         let user = self.user.clone();
         let process_context = self.process_context.clone();
         let candidate = next.clone();
@@ -565,6 +569,7 @@ impl Session {
                 .store(next.declaration_pending.is_some(), Ordering::Release);
             *current = next.clone();
             *self.file_notice.lock() = notice;
+            *self.renamed_settings.lock() = renamed;
         }
         let result = result.and_then(|history| history);
         report(control, &next, result)
@@ -634,6 +639,15 @@ pub(super) fn note_health(
     ) {
         metrics.insert("settings".into(), json!({"user_file": name}));
     }
+    if let Some(session) = session {
+        let renamed = session.renamed_settings.lock();
+        if !renamed.is_empty() {
+            append_health_detail(report, &renamed.join("\n"));
+            if let Some(metrics) = report.metrics.as_mut().and_then(Value::as_object_mut) {
+                metrics.entry("settings").or_insert_with(|| json!({}))["renamed"] = json!(*renamed);
+            }
+        }
+    }
     let (detail, reason, metric, skipped) = if let Some(notice) = notice {
         (notice.detail, notice.reason, "file_refused", notice.skipped)
     } else if approval_pending {
@@ -646,17 +660,7 @@ pub(super) fn note_health(
     } else {
         return SettingsHealth::default();
     };
-    match &mut report.detail {
-        Some(existing) if !existing.is_empty() => {
-            if report.status == subc_protocol::session::HealthStatus::Ok {
-                *existing = format!("{detail}\n{existing}");
-            } else {
-                existing.push('\n');
-                existing.push_str(&detail);
-            }
-        }
-        existing => *existing = Some(detail),
-    }
+    append_health_detail(report, &detail);
     if let Some(metrics) = report.metrics.as_mut().and_then(Value::as_object_mut) {
         let settings = metrics.entry("settings").or_insert_with(|| json!({}));
         settings[metric] = json!(true);
@@ -665,6 +669,20 @@ pub(super) fn note_health(
         reason: Some(reason),
         skipped,
         approval_pending,
+    }
+}
+
+fn append_health_detail(report: &mut subc_protocol::session::HealthReport, detail: &str) {
+    match &mut report.detail {
+        Some(existing) if !existing.is_empty() => {
+            if report.status == subc_protocol::session::HealthStatus::Ok {
+                *existing = format!("{detail}\n{existing}");
+            } else {
+                existing.push('\n');
+                existing.push_str(detail);
+            }
+        }
+        existing => *existing = Some(detail.into()),
     }
 }
 

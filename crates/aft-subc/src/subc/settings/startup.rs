@@ -318,6 +318,7 @@ pub(super) async fn drive_first_view(
                     }
                 }
             };
+            let mut renamed = approved_names::apply(&mut view, schema);
             let candidate = view.clone();
             let provenance = own_file::history_provenance(file_notice.as_ref());
             let apply_ctx = ctx.clone();
@@ -339,7 +340,7 @@ pub(super) async fn drive_first_view(
             .await
             .unwrap_or(Err(Waiting::ApplyFailed));
             let tier = match applied {
-                Ok(applied) => applied,
+                Ok(tier) => tier,
                 Err(reason) => {
                     if !local {
                         report(control, &view, Err(reason.as_str())).await?;
@@ -347,6 +348,7 @@ pub(super) async fn drive_first_view(
                     view = recovery
                         .filter(|view| view.status == ConfigStatus::Active)
                         .ok_or(reason)?;
+                    renamed = approved_names::apply(&mut view, schema);
                     file_notice = None;
                     let candidate = view.clone();
                     let ctx = ctx.clone();
@@ -368,6 +370,7 @@ pub(super) async fn drive_first_view(
                     .with_user_file(input.user_file.clone(), file_notice)
                     .with_local_file(local),
             );
+            *session.renamed_settings.lock() = renamed;
             let startup_ctx = ctx.clone();
             let user = session.user().clone();
             let pending = history_view_pending(&view);

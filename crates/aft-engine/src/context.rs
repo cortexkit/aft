@@ -82,7 +82,7 @@ use crate::watcher_filter::{WatcherDispatchEvent, WatcherThreadHandle};
 
 use crate::data_layer::ignore_rules as gitignore_state;
 mod cache_recovery;
-mod edit_diagnostics;
+pub mod edit_diagnostics;
 #[path = "context_executor.rs"]
 mod executor_adapter;
 pub mod external_checkouts;
@@ -7348,7 +7348,7 @@ impl AppContext {
     /// didOpen/didChange for the current file.
     pub fn lsp_post_multi_file_write(
         &self,
-        file_path: &Path,
+        file: edit_diagnostics::PostWriteFile<'_>,
         content: &str,
         file_paths: &[PathBuf],
         params: &serde_json::Value,
@@ -7362,7 +7362,7 @@ impl AppContext {
             .unwrap_or(false);
 
         if !wants_diagnostics {
-            self.lsp_notify_file_changed(file_path, content);
+            self.lsp_notify_file_changed(file.document_path(), content);
             return None;
         }
 
@@ -7372,11 +7372,7 @@ impl AppContext {
             .unwrap_or(3000)
             .min(10_000);
 
-        Some(self.lsp_notify_and_collect_diagnostics(
-            file_path,
-            content,
-            std::time::Duration::from_millis(wait_ms),
-        ))
+        Some(self.lsp_collect_post_write(file, content, std::time::Duration::from_millis(wait_ms)))
     }
 
     fn resolved_path_restriction_root(&self, root: &Path) -> PathBuf {
@@ -10564,7 +10560,7 @@ mod post_edit_diagnostics_tests {
         for wait_ms in [0, 1000] {
             let outcome = ctx
                 .lsp_post_write(
-                    &file,
+                    edit_diagnostics::PostWriteFile::new(&file, None, &file),
                     "edited text",
                     &serde_json::json!({"diagnostics": true, "wait_ms": wait_ms}),
                 )

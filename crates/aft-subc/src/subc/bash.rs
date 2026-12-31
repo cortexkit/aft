@@ -2166,6 +2166,10 @@ fn submit_admitted_bash(
     let foreground_runon_timeout = raw_args.get("timeout").and_then(Value::as_u64);
     let startup_deadline =
         reply_budget.cap(startup_started_at + Duration::from_millis(startup_window));
+    let escape_report = permissions_granted
+        .as_ref()
+        .filter(|grants| grants.iter().any(|grant| grant.starts_with("esc_")))
+        .and_then(|_| super::consent::sandbox_escape::take_spawn_report(route, corr));
     let receipt = Arc::new(
         crate::bash_background::SpawnReceipt::new_with_start_time(
             startup_deadline,
@@ -2179,6 +2183,7 @@ fn submit_admitted_bash(
                 == Some(true)
         }))
         .with_log_route(route.channel, route.epoch, corr)
+        .with_start_observer(escape_report.as_ref().map(|report| report.observer()))
         .with_earlier_step_calls(metrics.step_order.overtaken_calls(route, corr)),
     );
     metrics.record_bash_startup_timing(route, corr, &receipt);
@@ -2850,6 +2855,17 @@ fn submit_admitted_bash(
         let spawn_request_id = request_id.clone();
         let spawn_future = async move {
             match spawn_submission.await {
+                Ok(rx) if escape_report.is_some() => match rx.await {
+                    Ok(response) => {
+                        if let Some(report) = escape_report {
+                            report.settle(&response);
+                        }
+                        response
+                    }
+                    Err(_) => {
+                        Response::error(spawn_request_id, "internal_error", "executor dropped")
+                    }
+                },
                 Ok(rx) => await_executor_response(rx, spawn_request_id.clone()).await,
                 Err(error) => Response::error(
                     &spawn_request_id,

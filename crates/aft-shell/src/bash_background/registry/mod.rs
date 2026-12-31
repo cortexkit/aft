@@ -40,6 +40,7 @@ mod watch_delivery;
 use artifact_access::canonical_artifact_root;
 use child_exit::reap_piped_child;
 pub(super) use child_exit::release_terminal_io_handles;
+pub(in crate::bash_background) use child_exit::terminal_metadata_from_found_marker;
 use child_exit::terminal_metadata_from_marker;
 use child_exit::ReleaseIoHandlesOnExit;
 #[cfg(test)]

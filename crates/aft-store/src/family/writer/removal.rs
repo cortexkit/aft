@@ -9,7 +9,8 @@ use super::{WriteSession, lease, numbered_desc, read_dir, try_checkout_lock};
 use crate::family::{AdvisoryLockGuard, FamilyError, HORIZON_PREFIX, MANIFEST_PREFIX};
 
 /// Folders of a family whose whole content goes with it.
-const DISPOSABLE: [&str; 4] = ["builds", "kept", "inspect-facts", "used"];
+/// A dead-code rollup keeps a checkout view leased while it reads or writes.
+const DISPOSABLE: [&str; 5] = ["builds", "kept", "inspect-facts", "dead-code", "used"];
 
 impl WriteSession<'_> {
     /// Removes the family's folder when its newest generation names no

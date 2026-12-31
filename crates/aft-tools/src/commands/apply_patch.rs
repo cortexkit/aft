@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use super::content_target::{language_link, validate_content_path};
 use super::patch_diagnostics;
-use crate::context::AppContext;
+use crate::context::{edit_diagnostics::PostWriteFile, AppContext};
 use crate::edit;
 use crate::edit::guarded::{remove_seen, ReplaceError, ReplacedFiles, NOT_OURS};
 use crate::error::AftError;
@@ -659,14 +659,15 @@ fn write_patched_file(
     // there, so leave that file out.
     if !deleted {
         ctx.lsp_notify_watched_config_file(path, change_type);
+        let edited = PostWriteFile::new(path, file.language_link.as_deref(), path);
         if !patch_diagnostics::wants_diagnostics(params) {
-            let _ = ctx.lsp_post_write(path, &final_content, params);
+            let _ = ctx.lsp_post_write(edited, &final_content, params);
         } else if admission.may_remove_later(path) {
             // A later hunk could delete or move this path. Send its write while
             // the file is still present, just as a patch without diagnostics does.
             let mut notify_params = params.clone();
             notify_params["diagnostics"] = Value::Bool(false);
-            let _ = ctx.lsp_post_write(path, &final_content, &notify_params);
+            let _ = ctx.lsp_post_write(edited, &final_content, &notify_params);
         } else {
             ctx.add_pending_tier2_paths([path.to_path_buf()]);
         }
@@ -1602,7 +1603,10 @@ fn metadata_files(
     (diff, files, budget)
 }
 
-fn final_writes(applied: &[AppliedHunkResult]) -> BTreeMap<&Path, &str> {
+fn final_writes<'a>(
+    applied: &'a [AppliedHunkResult],
+    resolved: &'a [ResolvedHunk],
+) -> BTreeMap<&'a Path, (PostWriteFile<'a>, &'a str)> {
     let mut final_writes = BTreeMap::new();
     for hunk in applied {
         if hunk.move_path.is_some() {
@@ -1611,7 +1615,19 @@ fn final_writes(applied: &[AppliedHunkResult]) -> BTreeMap<&Path, &str> {
         if hunk.kind == "delete" || hunk.format_skipped_reason.as_deref() == Some("file_deleted") {
             final_writes.remove(hunk.display_path.as_path());
         } else {
-            final_writes.insert(hunk.display_path.as_path(), hunk.after.as_str());
+            let path = hunk.display_path.as_path();
+            let source = &resolved[hunk.index];
+            let link = source.source.language_link.as_deref();
+            let name = match &source.hunk {
+                Hunk::Update { path, .. } | Hunk::Add { path, .. } | Hunk::Delete { path } => path,
+            };
+            final_writes.insert(
+                path,
+                (
+                    PostWriteFile::new(path, link, Path::new(name)),
+                    hunk.after.as_str(),
+                ),
+            );
         }
     }
     final_writes
@@ -1803,7 +1819,11 @@ fn apply_patch(
         // by the patch before the server analyzes the importer's new text.
         // Assigning None drops the mutation guard and releases it now.
         *mutation = None;
-        patch_diagnostics::collect(ctx, params, final_writes(&applied))
+        patch_diagnostics::collect(
+            ctx,
+            params,
+            final_writes(&applied, resolved).values().copied(),
+        )
     } else {
         None
     };

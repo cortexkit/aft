@@ -34,11 +34,16 @@ impl Fixture {
     /// The left and the right checkout keep a few files of these projects,
     /// which are gone. Each project left one large segment behind.
     fn from_projects(code_files: u32, projects: [&str; 2]) -> Self {
+        Self::with_live_text(code_files, projects, 0)
+    }
+
+    fn with_live_text(code_files: u32, projects: [&str; 2], live_text: u32) -> Self {
         let mut store = Store::new();
         store.upkeep.limits = clean::Limits {
             min_segment: 16 << 10,
             min_freed: 24 << 10,
             max_written: 128 << 10,
+            source_batch: u64::MAX,
             grace: Duration::ZERO,
         };
         let mut gone: Vec<PathBuf> = Vec::new();
@@ -96,7 +101,20 @@ impl Fixture {
             .iter()
             .zip(["left", "right"])
             .zip(&sources)
-            .map(|((root, side), source)| {
+            .enumerate()
+            .map(|(which, ((root, side), source))| {
+                let first = if projects[0] == projects[1] {
+                    0
+                } else {
+                    1_000 * which as u32
+                };
+                let text = (first..first + live_text)
+                    .map(|n| {
+                        let name = format!("unused/{n}.txt");
+                        write(root, &name, &distinct_text(n));
+                        name.into_bytes()
+                    })
+                    .collect::<BTreeSet<_>>();
                 let state = snapshot
                     .checkout_state(checkout_id(source))
                     .unwrap()
@@ -111,7 +129,8 @@ impl Fixture {
                     .iter()
                     .enumerate()
                     .filter(|(_, path)| {
-                        !path.path.starts_with(b"unused/") && path.path.as_slice() != other
+                        (!path.path.starts_with(b"unused/") && path.path.as_slice() != other)
+                            || text.contains(path.path.as_slice())
                     })
                     .map(|(i, path)| (path.clone(), state.fragment(i)))
                     .unzip();
@@ -149,6 +168,32 @@ impl Fixture {
 
     fn generation(&self) -> Generation {
         self.store.family().snapshot().unwrap().generation()
+    }
+
+    fn add_missing_checkout(&self, name: &str) {
+        let family = self.store.family();
+        let missing = self.store.dir.path().join(name);
+        let mut writer = family.try_write().unwrap().unwrap();
+        let state = family
+            .snapshot()
+            .unwrap()
+            .checkout_state(checkout_id(&self.roots[0]))
+            .unwrap()
+            .unwrap()
+            .with_root(&missing);
+        let state = writer
+            .write_state(checkout_id(&missing), &state.encode())
+            .unwrap();
+        assert_eq!(
+            writer
+                .publish(&Publication {
+                    states: vec![state],
+                    ..Publication::default()
+                })
+                .unwrap()
+                .sync,
+            aft_store::family::PublishSync::Synced
+        );
     }
 }
 
@@ -201,6 +246,340 @@ fn cleaning_preserves_different_units_read_by_two_checkouts_and_matches_cold_bui
     let generation = fixture.generation();
     assert!(!fixture.pass().changed());
     assert_eq!(fixture.generation(), generation);
+}
+
+/// Publishes one segment of which the checkout at `root` reads a quarter, and
+/// returns the segment's length.
+fn publish_quarter_live(family: &Family, root: &Path) -> u64 {
+    use aft_store::checkout::StatEvidence;
+
+    let mut writer = family.try_write().unwrap().unwrap();
+    let mut pending = writer.create_segment().unwrap();
+    let mut text = TextSectionsBuilder::new();
+    let mut paths = Vec::new();
+    // Fixed-size unindexed entries give a predictable live ratio, unlike
+    // a posting dictionary whose keys may be shared by many documents.
+    for n in 0..1024u32 {
+        let content = ContentKey::of(&n.to_le_bytes());
+        text.add_unindexed(content, 4, TextStatus::Binary);
+        if n < 256 {
+            let name = format!("{n:04}.bin");
+            std::fs::write(root.join(&name), n.to_le_bytes()).unwrap();
+            paths.push(PathRecord {
+                path: name.as_bytes().into(),
+                kind: PathKind::Binary,
+                content,
+                mode: 0,
+                link: Default::default(),
+                stat: StatEvidence {
+                    size: 4,
+                    ..StatEvidence::default()
+                }
+                .into(),
+                language: Default::default(),
+            });
+        }
+    }
+    text.write(pending.writer()).unwrap();
+    let segment = writer.finish_segment(pending).unwrap();
+    let state = CheckoutState::new(Vec::new(), Digest128::of(b""), paths)
+        .unwrap()
+        .with_root(root);
+    let state = writer
+        .write_state(checkout_id(root), &state.encode())
+        .unwrap();
+    let installed = writer
+        .publish(&Publication {
+            states: vec![state],
+            add_segments: vec![segment],
+            ..Publication::default()
+        })
+        .unwrap();
+    assert_eq!(installed.sync, aft_store::family::PublishSync::Synced);
+    drop(writer);
+    family
+        .snapshot()
+        .unwrap()
+        .manifest()
+        .segment(segment)
+        .unwrap()
+        .len
+}
+
+#[test]
+fn a_family_that_got_only_a_rest_of_the_write_budget_starts_the_next_pass() {
+    let mut store = Store::new();
+    let root = store.project("binary-files");
+    let storage = store.dir.path().join("budget-storage");
+    let mut names = Vec::new();
+    let mut bytes = 0;
+    for index in 0..3u8 {
+        let id = FamilyId::from_digest(Digest128::of(&[index]));
+        let family = Family::open(&storage.join("data").join(id.to_string()), id).unwrap();
+        bytes = publish_quarter_live(&family, &root);
+        names.push(id.to_string());
+    }
+    names.sort();
+    // One replacement fits, a second one doesn't: each is about a quarter of
+    // its source, and an attempt may use up to half of it.
+    store.upkeep.limits = clean::Limits {
+        min_segment: 1,
+        min_freed: 1,
+        max_written: bytes * 2 / 5,
+        source_batch: u64::MAX,
+        grace: Duration::ZERO,
+    };
+    store.upkeep.resume_at = Some(names[0].clone());
+    let request = UpkeepRequest {
+        storage: &storage,
+        in_use: &[root],
+        keep_for: KEEP_FOR,
+        project_keep_for: &|_| None,
+        now: SystemTime::now(),
+    };
+    // The last pass finds nothing else to do and comes round to its start.
+    for (pass, next) in [(0, 1), (1, 2), (2, 2)] {
+        let report = store.upkeep.run_on(
+            &store.layer,
+            &request,
+            Instant::now() + PASS_TIME,
+            true,
+            &mut None,
+        );
+        assert_eq!(report.cleanings, 1, "pass {pass}: {report:?}");
+        assert_eq!(
+            store.upkeep.resume_at.as_ref(),
+            Some(&names[next]),
+            "pass {pass}: {report:?}"
+        );
+    }
+}
+
+#[test]
+fn cleaning_rewrites_a_segment_with_more_than_ten_percent_live_and_settles() {
+    let mut store = Store::new();
+    store.upkeep.limits = clean::Limits {
+        min_segment: 1,
+        min_freed: 1,
+        grace: Duration::ZERO,
+        ..clean::Limits::default()
+    };
+    let root = store.project("binary-files");
+    let family = store.family();
+    let bytes = publish_quarter_live(&family, &root);
+
+    let in_use = std::slice::from_ref(&root);
+    let pass = store.pass(SystemTime::now(), in_use);
+    assert_eq!(pass.cleanings, 1, "{pass:?}");
+    assert!(pass.bytes_written * 10 > bytes, "{pass:?}");
+    assert!(pass.bytes_written * 2 < bytes, "{pass:?}");
+    let before = family.newest_generation().unwrap();
+    store.upkeep.no_cleaning.clear();
+    let pass = store.pass(SystemTime::now(), in_use);
+    assert_eq!(
+        (pass.bytes_written, pass.bytes_reserved),
+        (0, 0),
+        "{pass:?}"
+    );
+    assert_eq!(family.newest_generation().unwrap(), before);
+}
+
+#[test]
+fn cleaning_retires_and_rewrites_in_the_same_pass_even_when_it_retires_again_next_time() {
+    // Both source segments still provide indexed text. Retirement alone
+    // would drop a source that has no remaining reader, without rewriting it.
+    let two_sources = || Fixture::with_live_text(180, ["one", "two"], 1);
+    let mut sizing = two_sources();
+    sizing.store.upkeep.limits.source_batch = sizing.bytes;
+    let first_bytes = std::cell::Cell::new(0);
+    let family = sizing.store.family();
+    let before = sizing.generation();
+    let held = sizing.store.bind(&sizing.roots[0]).view().unwrap();
+    let answer = visible(&held);
+    let mut pass = CleaningPass::new(sizing.store.upkeep.limits);
+    let outcome = sizing
+        .store
+        .upkeep
+        .clean_steps(
+            &family,
+            family.snapshot().unwrap(),
+            &sizing.store.layer,
+            SystemTime::now(),
+            Instant::now() + PASS_TIME,
+            &|| first_bytes.get() != 0,
+            &mut pass,
+            |cleaned, _| first_bytes.set(cleaned.bytes_written),
+        )
+        .unwrap();
+    assert!(matches!(outcome, Visit::Stopped));
+    assert!(first_bytes.get() > 0);
+    assert_eq!(sizing.generation(), before.next());
+    assert_eq!(visible(&held), answer);
+    assert_eq!(sizing.pass().cleanings, 1);
+    assert_eq!(
+        visible(&sizing.store.bind(&sizing.roots[0]).view().unwrap()),
+        answer
+    );
+
+    let mut fixture = two_sources();
+    fixture.store.upkeep.limits.source_batch = fixture.bytes;
+    fixture.store.upkeep.limits.max_written = first_bytes.get();
+    for (index, ghost) in ["missing-one", "missing-two"].into_iter().enumerate() {
+        fixture.add_missing_checkout(ghost);
+        let before = fixture.generation();
+        let report = fixture.pass();
+        assert_eq!(
+            (report.gone, report.cleaned, report.cleanings),
+            (1, 1, 1),
+            "{ghost}: {report:?}"
+        );
+        assert_eq!(fixture.generation(), before.next().next());
+        assert!(
+            report.bytes_written + report.bytes_reserved <= fixture.store.upkeep.limits.max_written
+        );
+        if index == 0 {
+            assert!(report.write_limited, "{report:?}");
+        }
+        fixture.store.upkeep.limits.max_written = 128 << 10;
+    }
+    assert!(!fixture.pass().changed());
+}
+
+#[test]
+fn cleaning_commits_more_than_one_batch_in_a_pass() {
+    let mut fixture = Fixture::from_projects(180, ["one", "two"]);
+    fixture.store.upkeep.limits.source_batch = fixture.bytes;
+    let before = fixture.generation();
+    let report = fixture.pass();
+    assert_eq!(
+        (report.surveyed, report.cleaned, report.cleanings),
+        (1, 1, 2),
+        "{report:?}"
+    );
+    assert_eq!(fixture.generation(), before.next().next());
+    assert!(!fixture.pass().changed());
+}
+
+#[test]
+fn cleaning_does_not_spend_survey_slots_on_small_or_remembered_families() {
+    let mut fixture = Fixture::new();
+    fixture.store.upkeep.limits.grace = DAY;
+    let data = fixture.store.storage().join("data");
+    let mut names = Vec::new();
+    for i in 0..96u64 {
+        let name = format!("{i:032x}");
+        std::fs::create_dir(data.join(&name)).unwrap();
+        names.push(name);
+    }
+    fixture.store.upkeep.resume_at = Some(names[0].clone());
+    let first = fixture.pass();
+    assert_eq!(
+        (first.families, first.surveyed, first.cleaned),
+        (97, 1, 0),
+        "{first:?}"
+    );
+    let second = fixture.pass();
+    assert_eq!(
+        (second.families, second.surveyed, second.cleaned),
+        (97, 0, 0),
+        "{second:?}"
+    );
+}
+
+#[test]
+fn cleaning_caps_deep_surveys_and_resumes_with_the_unseen_families() {
+    let mut store = Store::new();
+    let root = store.indexed("sample");
+    let checkout = checkout_id(&root);
+    let sample = store
+        .family()
+        .snapshot()
+        .unwrap()
+        .checkout_state(checkout)
+        .unwrap()
+        .unwrap()
+        .encode();
+    // Keep only the test families in this pass's storage directory.
+    let storage = store.dir.path().join("survey-storage");
+    store.upkeep.limits.min_segment = 16 << 10;
+    store.upkeep.limits.min_freed = 24 << 10;
+    store.upkeep.limits.grace = DAY;
+    for index in 0..SURVEYS_PER_PASS + 3 {
+        let id = FamilyId::from_digest(Digest128::of(&index.to_le_bytes()));
+        let family = Family::open(&storage.join("data").join(id.to_string()), id).unwrap();
+        let mut writer = family.try_write().unwrap().unwrap();
+        let mut pending = writer.create_segment().unwrap();
+        let mut text = aft_store::text::TextSectionsBuilder::new();
+        for n in 0..1024u32 {
+            text.add_unindexed(
+                ContentKey::of(&n.to_le_bytes()),
+                7,
+                aft_store::text::TextStatus::Binary,
+            );
+        }
+        text.write(pending.writer()).unwrap();
+        let segment = writer.finish_segment(pending).unwrap();
+        let state = writer.write_state(checkout, &sample).unwrap();
+        assert_eq!(
+            writer
+                .publish(&Publication {
+                    states: vec![state],
+                    add_segments: vec![segment],
+                    ..Publication::default()
+                })
+                .unwrap()
+                .sync,
+            aft_store::family::PublishSync::Synced
+        );
+    }
+    let request = UpkeepRequest {
+        storage: &storage,
+        in_use: &[root],
+        keep_for: KEEP_FOR,
+        project_keep_for: &|_| None,
+        now: SystemTime::now(),
+    };
+    let mut run = || {
+        store.upkeep.run_on(
+            &store.layer,
+            &request,
+            Instant::now() + PASS_TIME,
+            true,
+            &mut None,
+        )
+    };
+    let first = run();
+    assert_eq!(
+        (first.families, first.surveyed),
+        (SURVEYS_PER_PASS, SURVEYS_PER_PASS),
+        "{first:?}"
+    );
+    let second = run();
+    assert_eq!(
+        (second.families, second.surveyed),
+        (SURVEYS_PER_PASS + 3, 3),
+        "{second:?}"
+    );
+}
+
+#[test]
+fn cleaning_stops_after_a_visible_publication_that_could_not_sync_on_a_full_disk() {
+    let mut fixture = Fixture::from_projects(180, ["one", "two"]);
+    fixture.store.upkeep.limits.source_batch = fixture.bytes;
+    let before = fixture.generation();
+    let held = fixture.store.bind(&fixture.roots[0]).view().unwrap();
+    let answer = visible(&held);
+    let report = aft_store::family::with_manifest_sync_error_for_test(
+        std::io::ErrorKind::StorageFull.into(),
+        || fixture.pass(),
+    );
+    assert_eq!(report.cleanings, 1, "{report:?}");
+    assert_eq!(fixture.generation(), before.next());
+    assert_eq!(visible(&held), answer);
+    assert_eq!(
+        visible(&fixture.store.bind(&fixture.roots[0]).view().unwrap()),
+        answer
+    );
 }
 
 /// Every record that some segment of the family still holds.
@@ -335,6 +714,7 @@ fn cleaning_stands_down_if_a_publication_wins_or_a_builder_holds_scratch() {
     let plan = |snapshot: &Snapshot| match clean::survey(
         snapshot,
         fixture.store.upkeep.limits,
+        fixture.store.upkeep.limits.max_written,
         SystemTime::now(),
         &|| false,
     )
@@ -366,6 +746,7 @@ fn cleaning_stands_down_if_a_publication_wins_or_a_builder_holds_scratch() {
                 &family,
                 snapshot,
                 &fixture.store.layer,
+                &mut clean::WriteBudget::new(fixture.store.upkeep.limits.max_written),
                 Instant::now() + PASS_TIME,
                 &|| false
             )
@@ -388,6 +769,7 @@ fn cleaning_stands_down_if_a_publication_wins_or_a_builder_holds_scratch() {
                 &family,
                 snapshot,
                 &fixture.store.layer,
+                &mut clean::WriteBudget::new(fixture.store.upkeep.limits.max_written),
                 Instant::now() + PASS_TIME,
                 &|| false
             )
@@ -456,16 +838,29 @@ fn cleaning_takes_fewer_segments_when_the_replacement_gets_too_large() {
         let family = fixture.store.family();
         let snapshot = family.snapshot().unwrap();
         let limits = fixture.store.upkeep.limits;
-        let clean::Survey::Ready(mut plan) =
-            clean::survey(&snapshot, limits, SystemTime::now(), &|| false).unwrap()
-        else {
+        let clean::Survey::Ready(mut plan) = clean::survey(
+            &snapshot,
+            limits,
+            limits.max_written,
+            SystemTime::now(),
+            &|| false,
+        )
+        .unwrap() else {
             panic!("expected a plan")
         };
         plan.max_written = max_written.unwrap_or(plan.max_written);
         let deadline = Instant::now() + PASS_TIME;
         let layer = DataLayer::new(1 << 20, 1);
-        match plan.publish(&family, snapshot, &layer, deadline, &|| false) {
-            Ok(clean::Written::Cleaned(cleaned)) => cleaned,
+        let mut budget = clean::WriteBudget::new(limits.max_written);
+        match plan.publish(&family, snapshot, &layer, &mut budget, deadline, &|| false) {
+            Ok(clean::Written::Cleaned(cleaned)) => {
+                assert_eq!(budget.written, cleaned.bytes_written);
+                assert!(budget.written + budget.reserved <= limits.max_written);
+                if let Some(cap) = max_written {
+                    assert!(budget.reserved >= cap);
+                }
+                cleaned
+            }
             _ => panic!("expected cleaned segments"),
         }
     };
@@ -494,17 +889,24 @@ fn cleaning_recovers_after_writer_exits_with_a_complete_staged_segment() {
             min_segment: 16 << 10,
             min_freed: 24 << 10,
             max_written: 128 << 10,
+            source_batch: u64::MAX,
             grace: Duration::ZERO,
         };
-        let clean::Survey::Ready(plan) =
-            clean::survey(&snapshot, limits, SystemTime::now(), &|| false).unwrap()
-        else {
+        let clean::Survey::Ready(plan) = clean::survey(
+            &snapshot,
+            limits,
+            limits.max_written,
+            SystemTime::now(),
+            &|| false,
+        )
+        .unwrap() else {
             panic!("expected a plan")
         };
         let _ = plan.publish(
             &family,
             snapshot,
             &DataLayer::new(1 << 20, 1),
+            &mut clean::WriteBudget::new(limits.max_written),
             Instant::now() + PASS_TIME,
             &|| false,
         );
@@ -603,6 +1005,7 @@ fn cleaning_leaves_a_damaged_victim_and_logs_once() {
         min_segment: 16 << 10,
         min_freed: 24 << 10,
         max_written: 128 << 10,
+        source_batch: u64::MAX,
         grace: Duration::ZERO,
     };
     let count = Arc::new(AtomicUsize::new(0));

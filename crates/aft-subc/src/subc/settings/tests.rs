@@ -1673,6 +1673,56 @@ impl LiveSession {
     }
 }
 
+#[tokio::test]
+async fn settings_refresh_tracks_changes_to_approved_names_and_their_removal() {
+    use super::approved_names::tests::{row, schema, view};
+
+    let mut live = LiveSession::start(None);
+    let schema = schema();
+    for (generation, old, expected) in [
+        (4, Some(false), false),
+        (5, Some(true), true),
+        (6, None, true),
+    ] {
+        live.announce(generation).await;
+        let corr = live.get().await;
+        let mut next = view(&schema, generation, json!({}));
+        next.status = ConfigStatus::Pending;
+        next.attempt = Some(generation);
+        if let Some(value) = old {
+            next.left_out = vec![row("/semantic_search", json!(value))];
+        }
+        live.reply(
+            corr,
+            FrameType::Response,
+            json!(ConfigGetReply::new(None, Some(next))),
+        );
+        let (corr, applied) = live.request().await.expect("application result");
+        assert_eq!(applied["op"], "config.applied");
+        assert_eq!(applied["result"], "ack", "{applied}");
+        live.reply(
+            corr,
+            FrameType::Response,
+            json_as(golden!("config_applied_reply")),
+        );
+        let user = live.session.user().user_snapshot();
+        assert_eq!(
+            resolve_daemon_user_tier(&user).config.indexes.semantic,
+            expected
+        );
+        let mut health = subc_protocol::session::HealthReport::ok();
+        note_health(&mut health, Some(&live.session));
+        assert_eq!(
+            health
+                .detail
+                .unwrap_or_default()
+                .contains("semantic_search"),
+            old.is_some()
+        );
+    }
+    live.stop().await;
+}
+
 async fn assert_lost_reply_is_fetched_again(project: Option<&str>) {
     use crate::config::SandboxMode;
     let mut live = LiveSession::start(project);

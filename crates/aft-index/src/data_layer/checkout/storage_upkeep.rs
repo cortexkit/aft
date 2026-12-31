@@ -247,10 +247,9 @@ fn local_vector_files(
     Ok(candidates)
 }
 
-/// How many families one pass looks at. A pass an hour goes over a hundred
-/// families in less than a day, against days until a checkout counts as
-/// unused.
-const FAMILIES_PER_PASS: usize = 16;
+/// How many families one pass reads segments from for cleaning. Manifest
+/// checks and retirement still visit small and already surveyed families.
+const SURVEYS_PER_PASS: usize = 16;
 
 /// How long one pass runs before it leaves the rest to the next.
 const PASS_TIME: Duration = Duration::from_secs(30);
@@ -260,9 +259,8 @@ const PASS_TIME: Duration = Duration::from_secs(30);
 /// about.
 const PASS_CACHE: usize = 16 << 20;
 
-/// How old a folder with no generation is before a pass removes it: a
-/// checkout's first build makes the folder long before it publishes.
-const NEVER_PUBLISHED_AGE: Duration = Duration::from_secs(60 * 60);
+/// Give a first build time to publish and a leftover kept slot time to settle.
+const LEFTOVER_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// What a pass must know from the daemon.
 pub struct UpkeepRequest<'a> {
@@ -293,16 +291,25 @@ pub struct UpkeepReport {
     /// Checkouts retired because nobody used them.
     pub unused: usize,
     pub removed_families: usize,
+    /// Old kept graph slots no checkout in the newest generation owns.
+    pub orphaned_kept: usize,
     pub freed_bytes: u64,
-    /// Families whose mostly unread segments were replaced with one segment.
+    /// Families where at least one cleaning published.
     pub cleaned: usize,
+    pub cleanings: usize,
+    pub surveyed: usize,
+    pub bytes_written: u64,
+    /// Upper bound charged to attempts that did not finish writing a segment.
+    pub bytes_reserved: u64,
+    pub write_limited: bool,
 }
 
 impl UpkeepReport {
     /// Whether the pass gave anything back.
     #[must_use]
     pub fn changed(&self) -> bool {
-        self.gone + self.unused + self.removed_families + self.cleaned > 0 || self.freed_bytes > 0
+        self.gone + self.unused + self.removed_families + self.orphaned_kept + self.cleaned > 0
+            || self.freed_bytes > 0
     }
 }
 
@@ -319,8 +326,24 @@ pub struct StorageUpkeep {
 enum Visit {
     Done,
     Busy,
+    Budget,
+    DiskFull,
     /// The pass ran out of time before it knew what to do.
     Stopped,
+}
+
+struct CleaningPass {
+    budget: clean::WriteBudget,
+    surveyed: usize,
+}
+
+impl CleaningPass {
+    fn new(limits: clean::Limits) -> Self {
+        Self {
+            budget: clean::WriteBudget::new(limits.max_written),
+            surveyed: 0,
+        }
+    }
 }
 
 /// Checkouts no pass may retire.
@@ -370,10 +393,13 @@ struct Retiring {
 }
 
 impl StorageUpkeep {
-    /// Runs just the cleaner, with its normal budget, on a standalone family
-    /// copy. The measurement tool must reject live storage before calling it.
+    /// Runs just the cleaner, with fresh budgets until it stops making
+    /// progress. The measurement tool must reject live storage first.
     #[doc(hidden)]
-    pub fn measure_cleaning_on_copy(dir: &Path) -> Result<String, DataError> {
+    pub fn measure_cleaning_on_copy(
+        dir: &Path,
+        mut print: impl FnMut(&str),
+    ) -> Result<String, DataError> {
         let id = dir
             .file_name()
             .and_then(|name| name.to_str())
@@ -384,43 +410,41 @@ impl StorageUpkeep {
             })?;
         let family = Family::open(dir, id).map_err(DataError::store)?;
         family.check_formats().map_err(DataError::store)?;
-        let snapshot = family.snapshot().map_err(DataError::store)?;
-        if snapshot.skipped_manifests() != 0 || snapshot.manifest().checkouts().is_empty() {
-            return Err(DataError::Store(
-                "the family copy has no usable named checkout".into(),
-            ));
-        }
-        if clean::could_free_enough(&snapshot, clean::Limits::default())
-            && family.has_live_build().map_err(DataError::store)?
-        {
-            return Ok("family busy".into());
-        }
-        let started = Instant::now();
-        let stop = || started.elapsed() >= PASS_TIME || checkpoint().is_err();
-        let plan = match clean::survey(
-            &snapshot,
-            clean::Limits::default(),
-            SystemTime::now(),
-            &stop,
-        )? {
-            clean::Survey::Ready(plan) => plan,
-            clean::Survey::Empty(_) => {
-                return Ok(format!("nothing to clean ({:.0}ms)", elapsed_ms(started)))
-            }
-            clean::Survey::Stopped => return Ok("survey stopped before finding victims".into()),
-        };
         let layer = DataLayer::new(PASS_CACHE, 1);
-        match plan.publish(&family, snapshot, &layer, started + PASS_TIME, &stop)? {
-            clean::Written::Cleaned(cleaned) => {
-                Ok(format!(
-                "victims={:?}; bytes before={}; after={}; written={}; reclaimed={}; time={:.0}ms",
-                cleaned.victims, cleaned.bytes_before, cleaned.bytes_after, cleaned.bytes_written,
-                cleaned.reclaimed, elapsed_ms(started)
-            ))
+        let mut upkeep = Self::default();
+        let now = SystemTime::now();
+        loop {
+            let snapshot = family.snapshot().map_err(DataError::store)?;
+            if snapshot.skipped_manifests() != 0 || snapshot.manifest().checkouts().is_empty() {
+                return Err(DataError::Store(
+                    "the family copy has no usable named checkout".into(),
+                ));
             }
-            clean::Written::Stopped => Ok("stopped before publishing".into()),
-            clean::Written::Busy => Ok("family busy or generation changed".into()),
-            clean::Written::TooLarge => Ok("replacement was too large to publish".into()),
+            let deadline = Instant::now() + PASS_TIME;
+            let stop = || Instant::now() >= deadline || checkpoint().is_err();
+            let mut pass = CleaningPass::new(upkeep.limits);
+            let mut steps = 0;
+            let outcome = upkeep.clean_steps(&family, snapshot, &layer, now, deadline, &stop, &mut pass, |cleaned, started| {
+                steps += 1;
+                print(&format!(
+                    "victims={:?}; bytes before={}; after={}; freed={}; written={}; reclaimed={}; time={:.0}ms",
+                    cleaned.victims, cleaned.bytes_before, cleaned.bytes_after,
+                    cleaned.bytes_before - cleaned.bytes_after,
+                    cleaned.bytes_written, cleaned.reclaimed, elapsed_ms(started)
+                ));
+            })?;
+            print(&format!(
+                "pass: written={}; reserved={}; limit={}",
+                pass.budget.written, pass.budget.reserved, upkeep.limits.max_written
+            ));
+            match outcome {
+                Visit::Budget | Visit::Stopped if steps > 0 && checkpoint().is_ok() => continue,
+                Visit::Done => return Ok("nothing else worth cleaning within the limits".into()),
+                Visit::Busy => return Ok("family busy or generation changed".into()),
+                Visit::Stopped => return Ok("stopped before the next publication".into()),
+                Visit::Budget => return Ok("write budget did not fit another cleaning".into()),
+                Visit::DiskFull => return Ok("stopped: disk full".into()),
+            }
         }
     }
 
@@ -429,18 +453,22 @@ impl StorageUpkeep {
     pub fn run(&mut self, request: &UpkeepRequest<'_>) -> UpkeepReport {
         let deadline = Instant::now() + PASS_TIME;
         let report = self.run_checked_on(&crate::data_layer::runtime::layer(), request, deadline);
-        if report.gone + report.unused + report.removed_families > 0
-            || (report.cleaned == 0 && report.freed_bytes > 0)
-        {
-            crate::slog_info!(
-                "index storage upkeep retired {} checkouts ({} with their folder gone, {} unused) and removed {} empty families, freeing {} bytes; looked at {} families, {} busy",
-                report.gone + report.unused,
-                report.gone,
-                report.unused,
-                report.removed_families,
-                report.freed_bytes,
-                report.families,
-                report.busy
+        if report.changed() || report.surveyed > 0 || report.write_limited {
+            tracing::info!(
+                gone = report.gone,
+                unused = report.unused,
+                removed_families = report.removed_families,
+                orphaned_kept = report.orphaned_kept,
+                families = report.families,
+                surveyed = report.surveyed,
+                busy = report.busy,
+                cleanings = report.cleanings,
+                bytes_reclaimed = report.freed_bytes,
+                bytes_written = report.bytes_written,
+                bytes_reserved = report.bytes_reserved,
+                write_limit = self.limits.max_written,
+                write_limited = report.write_limited,
+                "index storage upkeep pass"
             );
         }
         report
@@ -497,8 +525,14 @@ impl StorageUpkeep {
             // A daemon that is restarted often still comes to every family.
             None => hours_since_epoch(request.now),
         } % families.len();
-        while report.families < families.len().min(FAMILIES_PER_PASS) && !stop() {
+        let mut cleaning = CleaningPass::new(self.limits);
+        // The first family that came when others had used part of the budget
+        // and didn't get by with the rest. It starts the next pass with all of
+        // it. One that used up a whole budget itself waits for its next turn.
+        let mut short = None;
+        while report.families < families.len() && cleaning.surveyed < SURVEYS_PER_PASS && !stop() {
             let (name, id) = &families[place];
+            let untouched = cleaning.budget.room() == self.limits.max_written;
             let next = (place + 1) % families.len();
             let visit = visit(
                 self,
@@ -509,11 +543,22 @@ impl StorageUpkeep {
                 &in_use,
                 deadline,
                 &stop,
+                &mut cleaning,
                 &mut report,
             );
             match visit {
                 Ok(Visit::Done) => {}
                 Ok(Visit::Busy) => report.busy += 1,
+                Ok(Visit::Budget) => {
+                    report.write_limited = true;
+                    if !untouched {
+                        short.get_or_insert(place);
+                    }
+                }
+                Ok(Visit::DiskFull) | Err(DataError::DiskFull | DataError::DiskFullWaiting) => {
+                    self.resume_at = Some(families[next].0.clone());
+                    break;
+                }
                 Ok(Visit::Stopped) => {
                     // One that takes a whole pass by itself must not keep
                     // the passes from the others.
@@ -532,7 +577,17 @@ impl StorageUpkeep {
             report.families += 1;
             place = next;
             self.resume_at = Some(families[place].0.clone());
+            if cleaning.budget.exhausted() {
+                report.write_limited = true;
+                break;
+            }
         }
+        if let Some(place) = short {
+            self.resume_at = Some(families[place].0.clone());
+        }
+        report.surveyed = cleaning.surveyed;
+        report.bytes_written = cleaning.budget.written;
+        report.bytes_reserved = cleaning.budget.reserved;
         report
     }
 }
@@ -594,6 +649,7 @@ fn visit(
     in_use: &InUse,
     deadline: Instant,
     stop: &dyn Fn() -> bool,
+    cleaning: &mut CleaningPass,
     report: &mut UpkeepReport,
 ) -> Result<Visit, DataError> {
     let changed_at = std::fs::metadata(dir).and_then(|dir| dir.modified());
@@ -606,7 +662,7 @@ fn visit(
             request
                 .now
                 .duration_since(at)
-                .is_ok_and(|age| age >= NEVER_PUBLISHED_AGE)
+                .is_ok_and(|age| age >= LEFTOVER_AGE)
         });
         // With a manifest nobody can read, the family is damaged, not empty.
         if snapshot.skipped_manifests() != 0 || !settled {
@@ -622,137 +678,228 @@ fn visit(
     let older = family
         .holds_older_generations(newest)
         .map_err(DataError::store)?;
-    if !publishes && !empty {
-        let started = Instant::now();
-        let expected = snapshot.generation();
-        match upkeep.clean_plan(&family, &snapshot, layer, request.now, stop) {
-            Ok(clean::Survey::Ready(plan)) => {
-                match plan.publish(&family, snapshot, layer, deadline, stop) {
-                    Ok(clean::Written::Cleaned(cleaned)) => {
-                        report.cleaned += 1;
-                        report.freed_bytes += cleaned.reclaimed;
-                        log_cleaned(id, &cleaned, started);
-                    }
-                    Ok(clean::Written::Busy) => return Ok(Visit::Busy),
-                    Ok(clean::Written::Stopped) => return Ok(Visit::Stopped),
-                    Ok(clean::Written::TooLarge) => upkeep.remember_cleaning(dir, expected, None),
-                    Err(error) => {
-                        log_cleaning_skipped(id, "replacement could not be written or verified");
-                        if !matches!(error, DataError::DiskFull | DataError::DiskFullWaiting) {
-                            upkeep.remember_cleaning(dir, expected, None);
-                        }
-                    }
-                }
-                return Ok(Visit::Done);
-            }
-            Ok(clean::Survey::Stopped) => return Ok(Visit::Stopped),
-            Ok(clean::Survey::Empty(_)) => {}
-            Err(error) => {
-                log_cleaning_skipped(
-                    id,
-                    "source segments or checkout states could not be verified",
-                );
-                if !matches!(error, DataError::DiskFull | DataError::DiskFullWaiting) {
-                    upkeep.remember_cleaning(dir, expected, None);
-                }
-                return Ok(Visit::Done);
-            }
-        }
-        if !older {
-            return Ok(Visit::Done);
-        }
-    }
-    let remove_segments = if publishes {
-        unread_segments(layer, &snapshot, dir, &retiring)?
-    } else {
-        Vec::new()
-    };
-    checkpoint()?;
-
-    let Some(mut session) = family.try_write().map_err(DataError::store)? else {
-        return Ok(Visit::Busy);
-    };
-    let mut generation = session.base().generation();
-    if publishes {
-        // A checkout used since is marked, so ask again now that nothing
-        // else can publish.
-        if generation != snapshot.generation()
-            || !retiring
-                .iter()
-                .all(|checkout| still_retires(&family, checkout, request))
+    let cutoff = request.now.checked_sub(LEFTOVER_AGE);
+    let orphaned_candidates = cutoff
+        .filter(|_| !empty && snapshot.skipped_manifests() == 0)
+        .map_or_else(HashSet::new, |cutoff| {
+            kept_graph::orphan_candidates(&family, newest, cutoff, stop)
+        });
+    let snapshot = if publishes || empty || older || !orphaned_candidates.is_empty() {
+        if publishes
+            && (clean::build_running(layer, dir)
+                || family.has_live_build().map_err(DataError::store)?)
         {
             return Ok(Visit::Busy);
         }
-        if !retiring.is_empty() || !remove_segments.is_empty() {
-            let outcome = session
-                .publish(&Publication {
-                    remove_segments,
-                    retire_checkouts: retiring.iter().map(|gone| gone.state.checkout).collect(),
-                    ..Publication::default()
-                })
-                .map_err(DataError::store)?;
-            generation = outcome.generation;
+        let remove_segments = if publishes {
+            unread_segments(layer, &snapshot, dir, &retiring)?
+        } else {
+            Vec::new()
+        };
+        if stop() {
+            return Ok(Visit::Stopped);
         }
-        for checkout in &retiring {
-            kept_graph::remove_checkout(&family, checkout.state.checkout);
-            family.forget_used(checkout.state.checkout);
-            if checkout.gone {
-                report.gone += 1;
-            } else {
-                report.unused += 1;
+
+        let Some(mut session) = family.try_write().map_err(DataError::store)? else {
+            return Ok(Visit::Busy);
+        };
+        let mut generation = session.base().generation();
+        let mut sync = aft_store::family::PublishSync::Synced;
+        if publishes {
+            // A checkout used since is marked, so ask again now that nothing
+            // else can publish.
+            if session.has_live_build().map_err(DataError::store)?
+                || clean::build_running(layer, dir)
+                || generation != snapshot.generation()
+                || !retiring
+                    .iter()
+                    .all(|checkout| still_retires(&family, checkout, request))
+            {
+                return Ok(Visit::Busy);
+            }
+            if !retiring.is_empty() || !remove_segments.is_empty() {
+                let outcome = session
+                    .publish(&Publication {
+                        remove_segments,
+                        retire_checkouts: retiring.iter().map(|gone| gone.state.checkout).collect(),
+                        ..Publication::default()
+                    })
+                    .map_err(DataError::store)?;
+                generation = outcome.generation;
+                sync = outcome.sync;
+            }
+            for checkout in &retiring {
+                kept_graph::remove_checkout(&family, checkout.state.checkout);
+                family.forget_used(checkout.state.checkout);
+                if checkout.gone {
+                    report.gone += 1;
+                } else {
+                    report.unused += 1;
+                }
             }
         }
-    }
-    // This pass's lease and those of idle checkouts bound here would keep
-    // everything the older generations name.
-    drop(snapshot);
-    crate::data_layer::runtime::release_older_generations(dir, generation);
-    let reclaimed = session.reclaim().map_err(DataError::store)?;
-    report.freed_bytes += reclaimed.freed_bytes;
-    if session.base().checkouts().is_empty() && layer.bound_in(dir).is_empty() {
-        if let Some(bytes) = session
-            .remove_family(&[GROWTH_FILE])
-            .map_err(DataError::store)?
-        {
-            report.freed_bytes += bytes;
-            report.removed_families += 1;
-            upkeep.no_cleaning.remove(dir);
+        if sync != aft_store::family::PublishSync::Synced {
+            return Ok(if sync == aft_store::family::PublishSync::DiskFull {
+                Visit::DiskFull
+            } else {
+                Visit::Busy
+            });
         }
-    }
-    Ok(Visit::Done)
+        if let Some(cutoff) = cutoff.filter(|_| !orphaned_candidates.is_empty()) {
+            if !family
+                .has_manifest_above(generation)
+                .map_err(DataError::store)?
+            {
+                report.orphaned_kept +=
+                    kept_graph::prune_orphans(&family, &session, orphaned_candidates, cutoff, stop);
+            }
+        }
+        if !publishes && !empty && !older {
+            snapshot
+        } else {
+            // This pass's lease and those of idle checkouts bound here would keep
+            // everything the older generations name.
+            drop(snapshot);
+            crate::data_layer::runtime::release_older_generations(dir, generation);
+            let reclaimed = session.reclaim().map_err(DataError::store)?;
+            report.freed_bytes += reclaimed.freed_bytes;
+            if reclaimed.outcome == aft_store::family::ReclaimOutcome::WaitingForSpace {
+                return Ok(Visit::DiskFull);
+            }
+            if session.base().checkouts().is_empty() && layer.bound_in(dir).is_empty() {
+                if let Some(bytes) = session
+                    .remove_family(&[GROWTH_FILE])
+                    .map_err(DataError::store)?
+                {
+                    report.freed_bytes += bytes;
+                    report.removed_families += 1;
+                    upkeep.no_cleaning.remove(dir);
+                }
+                return Ok(Visit::Done);
+            }
+            if session.base().checkouts().is_empty() {
+                return Ok(Visit::Done);
+            }
+            // Retirement does not need the cleaner to succeed. Let go of the
+            // writer before surveying the new generation so builds can proceed.
+            drop(session);
+            family.snapshot().map_err(DataError::store)?
+        }
+    } else {
+        snapshot
+    };
+    let mut cleaned_family = false;
+    let result = upkeep.clean_steps(
+        &family,
+        snapshot,
+        layer,
+        request.now,
+        deadline,
+        stop,
+        cleaning,
+        |cleaned, started| {
+            cleaned_family = true;
+            report.cleanings += 1;
+            report.freed_bytes += cleaned.reclaimed;
+            log_cleaned(id, cleaned, started);
+        },
+    );
+    report.cleaned += usize::from(cleaned_family);
+    result
 }
 
 impl StorageUpkeep {
-    fn clean_plan(
+    fn clean_steps(
         &mut self,
         family: &Family,
-        snapshot: &Snapshot,
+        mut snapshot: Snapshot,
         layer: &DataLayer,
         now: SystemTime,
+        deadline: Instant,
         stop: &dyn Fn() -> bool,
-    ) -> Result<clean::Survey, DataError> {
+        pass: &mut CleaningPass,
+        mut published: impl FnMut(&clean::Cleaned, Instant),
+    ) -> Result<Visit, DataError> {
         let dir = family.dir();
-        let generation = snapshot.generation();
-        if clean::build_running(layer, dir)
-            || self
-                .no_cleaning
-                .get(dir)
-                .is_some_and(|memo| memo.holds(generation, now))
-            || snapshot.skipped_manifests() != 0
-        {
-            return Ok(clean::Survey::Empty(None));
-        }
-        if clean::could_free_enough(snapshot, self.limits)
-            && family.has_live_build().map_err(DataError::store)?
-        {
-            return Ok(clean::Survey::Empty(None));
-        }
-        let survey = clean::survey(snapshot, self.limits, now, stop)?;
-        if let clean::Survey::Empty(retry_at) = survey {
-            self.remember_cleaning(dir, generation, retry_at);
-            Ok(clean::Survey::Empty(retry_at))
-        } else {
-            Ok(survey)
+        let id = family.id();
+        let mut surveyed = false;
+        loop {
+            let started = Instant::now();
+            let generation = snapshot.generation();
+            if stop() {
+                return Ok(Visit::Stopped);
+            }
+            if snapshot.manifest().checkouts().is_empty()
+                || snapshot.skipped_manifests() != 0
+                || !clean::could_free_enough(&snapshot, self.limits)
+                || self
+                    .no_cleaning
+                    .get(dir)
+                    .is_some_and(|memo| memo.holds(generation, now))
+            {
+                return Ok(Visit::Done);
+            }
+            if pass.budget.exhausted() {
+                return Ok(Visit::Budget);
+            }
+            if clean::build_running(layer, dir)
+                || family.has_live_build().map_err(DataError::store)?
+            {
+                return Ok(Visit::Busy);
+            }
+            if !surveyed {
+                pass.surveyed += 1;
+                surveyed = true;
+            }
+            let room = pass.budget.room();
+            let plan = match clean::survey(&snapshot, self.limits, room, now, stop) {
+                Ok(clean::Survey::Ready(plan)) => plan,
+                Ok(clean::Survey::Empty(retry_at)) => {
+                    self.remember_cleaning(dir, generation, retry_at);
+                    return Ok(Visit::Done);
+                }
+                Ok(clean::Survey::Budget) => return Ok(Visit::Budget),
+                Ok(clean::Survey::Stopped) => return Ok(Visit::Stopped),
+                Err(error) => {
+                    log_cleaning_skipped(
+                        id,
+                        "source segments or checkout states could not be verified",
+                    );
+                    if !matches!(error, DataError::DiskFull | DataError::DiskFullWaiting) {
+                        self.remember_cleaning(dir, generation, None);
+                    }
+                    return Err(error);
+                }
+            };
+            match plan.publish(family, snapshot, layer, &mut pass.budget, deadline, stop) {
+                Ok(clean::Written::Cleaned(cleaned)) => {
+                    published(&cleaned, started);
+                    if !cleaned.may_continue {
+                        return Ok(Visit::DiskFull);
+                    }
+                    snapshot = family.snapshot().map_err(DataError::store)?;
+                    if snapshot.generation() != cleaned.generation {
+                        return Ok(Visit::Busy);
+                    }
+                }
+                Ok(clean::Written::Busy) => return Ok(Visit::Busy),
+                Ok(clean::Written::Stopped) => return Ok(Visit::Stopped),
+                Ok(clean::Written::Budget) => return Ok(Visit::Budget),
+                Ok(clean::Written::TooLarge) => {
+                    if room < self.limits.max_written {
+                        return Ok(Visit::Budget);
+                    }
+                    self.remember_cleaning(dir, generation, None);
+                    return Ok(Visit::Done);
+                }
+                Err(error) => {
+                    log_cleaning_skipped(id, "replacement could not be written or verified");
+                    if !matches!(error, DataError::DiskFull | DataError::DiskFullWaiting) {
+                        self.remember_cleaning(dir, generation, None);
+                    }
+                    return Err(error);
+                }
+            }
         }
     }
 

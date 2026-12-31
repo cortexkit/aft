@@ -1669,7 +1669,13 @@ fn refreshed_grant(
 // The post-wait execution/report step needs the call key that preparation may
 // have recovered from an earlier detached call. Route and correlation identify
 // this in-flight call without putting that mutable detail into the request row.
-static ACTIVE: std::sync::LazyLock<StdMutex<HashMap<(RouteChannel, u64), String>>> =
+struct ActiveEscape {
+    call_key: String,
+    report: Option<PendingReport>,
+    report_owned_by_spawn: bool,
+}
+
+static ACTIVE: std::sync::LazyLock<StdMutex<HashMap<(RouteChannel, u64), ActiveEscape>>> =
     std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
 
 pub(super) fn track(call: &HeldCall, prep: &Prepared) {
@@ -1679,10 +1685,17 @@ pub(super) fn track(call: &HeldCall, prep: &Prepared) {
     ACTIVE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert((call.route, call.corr), prep.call_key.clone());
+        .insert(
+            (call.route, call.corr),
+            ActiveEscape {
+                call_key: prep.call_key.clone(),
+                report: None,
+                report_owned_by_spawn: false,
+            },
+        );
 }
 
-fn take_call_key(call: &HeldCall) -> Option<String> {
+fn take_active(call: &HeldCall) -> Option<ActiveEscape> {
     ACTIVE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1708,7 +1721,7 @@ pub(super) async fn note_settlement(
     call: &HeldCall,
     prep: &Prepared,
     settled: &Settlement,
-    _elicitation: &str,
+    elicitation: &str,
 ) {
     if !is_escape(&prep.grant) {
         return;
@@ -1736,7 +1749,48 @@ pub(super) async fn note_settlement(
     .await
     {
         log::warn!("sandbox escape decision record failed: {error}");
+    } else if decision == RUN_ONCE {
+        let Permission::SandboxEscape { cwd, .. } = &prep.grant else {
+            return;
+        };
+        let report = ExecutionReport::new(call, elicitation.to_owned()).map(|report| {
+            let identity = call.identity.clone();
+            let cwd = cwd.clone();
+            PendingReport {
+                report: Arc::new(report),
+                refused_reason: Box::new(move || {
+                    refused_reason(
+                        identity
+                            .run_scope
+                            .get()
+                            .is_some_and(|scope| scope.revoked()),
+                        Path::new(&cwd),
+                    )
+                }),
+            }
+        });
+        if let Some(active) = ACTIVE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&(call.route, call.corr))
+            .filter(|active| active.call_key == prep.call_key)
+        {
+            active.report = report;
+        }
     }
+}
+
+pub(in crate::subc) fn take_spawn_report(
+    route: RouteChannel,
+    corr: u64,
+) -> Option<SpawnExecutionReport> {
+    let mut active = ACTIVE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let active = active.get_mut(&(route, corr))?;
+    let report = active.report.take()?;
+    active.report_owned_by_spawn = true;
+    Some(SpawnExecutionReport(report))
 }
 
 pub(super) fn warn_declined_approval(prep: &Prepared, record: &Value, id: &str) {
@@ -1823,11 +1877,14 @@ struct Completion {
     reason: Option<&'static str>,
 }
 
-/// Settle the sandbox escape record and, only for an answered run_once card, report
-/// whether the approved command launched. Refusals and expired cards have no
-/// answered grant and therefore receive no execution report.
+/// Settle the command's own record and report the launch if it wasn't already observed.
 pub async fn complete(call: &HeldCall, result: Option<&(Response, Option<String>)>) {
-    let Some(call_key) = take_call_key(call) else {
+    let Some(ActiveEscape {
+        call_key,
+        report,
+        report_owned_by_spawn,
+    }) = take_active(call)
+    else {
         return;
     };
     if result.is_some_and(|result| result.0.data["code"] == head_route::HEAD_PENDING) {
@@ -1889,12 +1946,10 @@ pub async fn complete(call: &HeldCall, result: Option<&(Response, Option<String>
             }
         };
         let terminal_status = response.as_ref().and_then(|response| {
-            response.status.as_deref().filter(|status| {
-                matches!(
-                    *status,
-                    "completed" | "failed" | "killed" | "timed_out" | "fate_unknown"
-                )
-            })
+            response
+                .status
+                .as_deref()
+                .filter(|status| terminal_launch_status(status))
         });
         let exit_status = approved.then(|| {
             response.as_ref().map_or("outcome_unknown", |response| {
@@ -1921,15 +1976,8 @@ pub async fn complete(call: &HeldCall, result: Option<&(Response, Option<String>
                 "approved_not_executed"
             }
         });
-        let reason = (execution == Some("approved_not_executed")).then(|| {
-            if scope_ended {
-                "session_ended"
-            } else if !Path::new(&row.cwd).is_dir() {
-                "target_gone"
-            } else {
-                "refused_at_dispatch"
-            }
-        });
+        let reason = (execution == Some("approved_not_executed"))
+            .then(|| refused_reason(scope_ended, Path::new(&row.cwd)));
         Ok(Some(Completion {
             decision: decision.to_owned(),
             elicitation_id: row.elicitation_id,
@@ -1953,31 +2001,121 @@ pub async fn complete(call: &HeldCall, result: Option<&(Response, Option<String>
     else {
         return;
     };
-    let Some(transport) = card_transport() else {
-        log::warn!("sandbox escape execution report has no consent transport");
-        return;
-    };
-    let Some(stamp) = consent_stamp(&call.identity) else {
-        return;
-    };
-    let mut params = json!({"elicitation_id": elicitation_id, "execution": execution});
-    if let Some(reason) = completed.reason {
-        params["reason"] = json!(reason);
+    if !report_owned_by_spawn {
+        if let Some(report) = report {
+            report.report.send(execution, completed.reason);
+        } else if let Some(report) = ExecutionReport::new(call, elicitation_id) {
+            report.send(execution, completed.reason);
+        }
     }
-    let report = ConsentCall {
-        scope: selector(stamp),
-        project_root: call.identity.project_root.clone(),
-        session: call.identity.session.clone(),
-        method: "consent.report_execution",
-        params,
-        timeout: UNARY_TIMEOUT,
-    };
-    if let Err(error) = transport.call(report).await {
-        // Once an answered card has been acknowledged, Cingulate may delete its
-        // retained record (prune it). No card is then left to attach an execution
-        // report to, so reporting is too late. Other failures are also not
-        // retried here: a duplicate execution report is never a reason to rerun
-        // the approved command.
-        log::warn!("sandbox escape execution report failed: {error:?}");
+}
+
+fn terminal_launch_status(status: &str) -> bool {
+    matches!(
+        status,
+        "completed" | "failed" | "killed" | "timed_out" | "fate_unknown"
+    )
+}
+
+fn refused_reason(scope_ended: bool, cwd: &Path) -> &'static str {
+    if scope_ended {
+        "session_ended"
+    } else if !cwd.is_dir() {
+        "target_gone"
+    } else {
+        "refused_at_dispatch"
+    }
+}
+
+struct PendingReport {
+    report: Arc<ExecutionReport>,
+    refused_reason: Box<dyn Fn() -> &'static str + Send + Sync>,
+}
+
+/// A deadline reply can contain a committed task ID before process creation.
+/// If start wasn't observed, the actual spawn result settles the pending report.
+pub(in crate::subc) struct SpawnExecutionReport(PendingReport);
+
+impl SpawnExecutionReport {
+    pub(in crate::subc) fn observer(&self) -> Box<dyn Fn() + Send + Sync> {
+        let report = self.0.report.clone();
+        Box::new(move || report.send("executed", None))
+    }
+
+    pub(in crate::subc) fn settle(self, response: &Response) {
+        let report = &self.0.report;
+        if report.sent.load(Ordering::Acquire) {
+            return;
+        }
+        if response.success
+            || response.data["status"]
+                .as_str()
+                .is_some_and(terminal_launch_status)
+            || response.data["task_id"].is_string()
+        {
+            report.send("executed", None);
+        } else {
+            report.send("approved_not_executed", Some((self.0.refused_reason)()));
+        }
+    }
+}
+
+impl Drop for SpawnExecutionReport {
+    fn drop(&mut self) {
+        self.0.report.send("outcome_unknown", None);
+    }
+}
+
+struct ExecutionReport {
+    sent: AtomicBool,
+    elicitation_id: String,
+    scope: ScopeSelector,
+    project_root: PathBuf,
+    session: String,
+    transport: Arc<dyn ConsentTransport>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl ExecutionReport {
+    fn new(call: &HeldCall, elicitation_id: String) -> Option<Self> {
+        let Some(transport) = card_transport() else {
+            log::warn!("sandbox escape execution report has no consent transport");
+            return None;
+        };
+        Some(Self {
+            sent: AtomicBool::new(false),
+            elicitation_id,
+            scope: selector(consent_stamp(&call.identity)?),
+            project_root: call.identity.project_root.clone(),
+            session: call.identity.session.clone(),
+            transport,
+            runtime: tokio::runtime::Handle::current(),
+        })
+    }
+
+    fn send(&self, execution: &'static str, reason: Option<&'static str>) {
+        if self.sent.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let transport = self.transport.clone();
+        let mut params = json!({"elicitation_id": self.elicitation_id, "execution": execution});
+        if let Some(reason) = reason {
+            params["reason"] = json!(reason);
+        }
+        let report = ConsentCall {
+            scope: self.scope.clone(),
+            project_root: self.project_root.clone(),
+            session: self.session.clone(),
+            method: "consent.report_execution",
+            params,
+            timeout: UNARY_TIMEOUT,
+        };
+        // The card may already be pruned. Neither that nor another transport
+        // failure is a reason to retry a report or to affect the command.
+        self.runtime.spawn(async move {
+            if let Err(error) = transport.call(report).await {
+                log::warn!("sandbox escape execution report failed: {error:?}");
+            }
+        });
     }
 }

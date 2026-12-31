@@ -678,6 +678,17 @@ async fn settings_real_daemon_refused_file_counts_while_protection_is_off() {
     settings_protection::refused_file_counts_while_protection_is_off().await;
 }
 
+#[cfg(all(
+    target_os = "linux",
+    feature = "test-scope-owner",
+    feature = "test-settings-protection"
+))]
+#[tokio::test]
+#[ignore = "opt-in real-daemon settings test; run scripts/ci-real-daemon-tests.sh"]
+async fn settings_real_daemon_approved_old_names_count_without_rewriting() {
+    settings_protection::approved_old_names_count_without_rewriting().await;
+}
+
 #[cfg(all(target_os = "linux", feature = "test-scope-owner"))]
 #[tokio::test]
 #[ignore = "opt-in real-daemon index test; needs test-scope-owner"]
