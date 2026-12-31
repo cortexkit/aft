@@ -582,7 +582,8 @@ impl BgTaskRegistry {
                 .flatten()
                 .filter(|_| drained)
             {
-                metadata = terminal_metadata_from_marker(metadata, marker, None);
+                metadata =
+                    terminal_metadata_from_found_marker(metadata, &resolved.paths, marker, None);
             }
         }
         let elapsed_ms =
@@ -746,7 +747,8 @@ impl BgTaskRegistry {
             let remote_proof = remote::terminal_metadata_from_proof(&mut metadata).is_some();
             if !remote_proof {
                 let marker = read_exit_marker(&resolved.paths).ok()??;
-                metadata = terminal_metadata_from_marker(metadata, marker, None);
+                metadata =
+                    terminal_metadata_from_found_marker(metadata, &resolved.paths, marker, None);
                 let buffer = BgBuffer::registered(&resolved.paths, metadata.mode.clone());
                 crate::bash_background::sandbox_refusal::record(
                     &mut metadata,

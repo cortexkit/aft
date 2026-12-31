@@ -35,7 +35,7 @@ pub(super) fn replay_terminal_metadata(
         super::super::persistence::persist_terminal_exit(paths, &mut metadata);
         metadata
     } else {
-        let mut metadata = terminal_metadata_from_marker(metadata, marker, reason);
+        let mut metadata = terminal_metadata_from_found_marker(metadata, paths, marker, reason);
         let buffer = BgBuffer::registered(paths, metadata.mode.clone());
         sandbox_refusal::record(&mut metadata, &buffer, &Default::default());
         metadata

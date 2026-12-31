@@ -81,6 +81,29 @@ pub(super) fn reap_piped_child(child_slot: &mut Option<Child>) -> bool {
     }
 }
 
+/// [`terminal_metadata_from_marker`] for a task that nobody watched when it
+/// ended, for example while AFT was down. The marker's own time tells when that
+/// was; the time at which AFT finds it would make the command look longer.
+pub(in crate::bash_background) fn terminal_metadata_from_found_marker(
+    metadata: PersistedTask,
+    paths: &TaskPaths,
+    marker: ExitMarker,
+    reason: Option<String>,
+) -> PersistedTask {
+    let now = unix_millis();
+    let finished_at = open_task_artifact(paths, TaskArtifact::Exit)
+        .and_then(|artifact| artifact.try_clone_file())
+        .and_then(|file| file.metadata()?.modified())
+        .ok()
+        .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+        .map_or(now, |age| age.as_millis().min(u128::from(now)) as u64)
+        .max(metadata.started_at);
+    let mut terminal = terminal_metadata_from_marker(metadata, marker, reason);
+    terminal.finished_at = Some(finished_at);
+    terminal.duration_ms = Some(finished_at.saturating_sub(terminal.started_at));
+    terminal
+}
+
 pub(super) fn terminal_metadata_from_marker(
     mut metadata: PersistedTask,
     marker: ExitMarker,
