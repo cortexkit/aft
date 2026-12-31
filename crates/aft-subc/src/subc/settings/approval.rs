@@ -177,7 +177,7 @@ async fn watch(control: &readiness::DaemonControl, mut tell: impl FnMut(bool) ->
         return;
     };
     while let Ok(Some(event)) = stream.next().await {
-        if !tell_state(event.event, &mut tell) {
+        if !tell_state(event, &mut tell) {
             return;
         }
     }
