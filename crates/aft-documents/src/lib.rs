@@ -8,6 +8,7 @@
 mod cache;
 mod error;
 mod format;
+mod package;
 pub mod process;
 pub mod readers;
 mod text;

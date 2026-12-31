@@ -153,9 +153,11 @@ dependencies = [
  "aft-store",
  "flate2",
  "libc",
+ "quick-xml 0.39.4",
  "serde",
  "serde_json",
  "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]
