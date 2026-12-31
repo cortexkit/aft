@@ -526,8 +526,13 @@ impl StorageUpkeep {
             None => hours_since_epoch(request.now),
         } % families.len();
         let mut cleaning = CleaningPass::new(self.limits);
+        // The first family that came when others had used part of the budget
+        // and didn't get by with the rest. It starts the next pass with all of
+        // it. One that used up a whole budget itself waits for its next turn.
+        let mut short = None;
         while report.families < families.len() && cleaning.surveyed < SURVEYS_PER_PASS && !stop() {
             let (name, id) = &families[place];
+            let untouched = cleaning.budget.room() == self.limits.max_written;
             let next = (place + 1) % families.len();
             let visit = visit(
                 self,
@@ -544,7 +549,12 @@ impl StorageUpkeep {
             match visit {
                 Ok(Visit::Done) => {}
                 Ok(Visit::Busy) => report.busy += 1,
-                Ok(Visit::Budget) => report.write_limited = true,
+                Ok(Visit::Budget) => {
+                    report.write_limited = true;
+                    if !untouched {
+                        short.get_or_insert(place);
+                    }
+                }
                 Ok(Visit::DiskFull) | Err(DataError::DiskFull | DataError::DiskFullWaiting) => {
                     self.resume_at = Some(families[next].0.clone());
                     break;
@@ -571,6 +581,9 @@ impl StorageUpkeep {
                 report.write_limited = true;
                 break;
             }
+        }
+        if let Some(place) = short {
+            self.resume_at = Some(families[place].0.clone());
         }
         report.surveyed = cleaning.surveyed;
         report.bytes_written = cleaning.budget.written;

@@ -248,19 +248,11 @@ fn cleaning_preserves_different_units_read_by_two_checkouts_and_matches_cold_bui
     assert_eq!(fixture.generation(), generation);
 }
 
-#[test]
-fn cleaning_rewrites_a_segment_with_more_than_ten_percent_live_and_settles() {
+/// Publishes one segment of which the checkout at `root` reads a quarter, and
+/// returns the segment's length.
+fn publish_quarter_live(family: &Family, root: &Path) -> u64 {
     use aft_store::checkout::StatEvidence;
 
-    let mut store = Store::new();
-    store.upkeep.limits = clean::Limits {
-        min_segment: 1,
-        min_freed: 1,
-        grace: Duration::ZERO,
-        ..clean::Limits::default()
-    };
-    let root = store.project("binary-files");
-    let family = store.family();
     let mut writer = family.try_write().unwrap().unwrap();
     let mut pending = writer.create_segment().unwrap();
     let mut text = TextSectionsBuilder::new();
@@ -292,9 +284,9 @@ fn cleaning_rewrites_a_segment_with_more_than_ten_percent_live_and_settles() {
     let segment = writer.finish_segment(pending).unwrap();
     let state = CheckoutState::new(Vec::new(), Digest128::of(b""), paths)
         .unwrap()
-        .with_root(&root);
+        .with_root(root);
     let state = writer
-        .write_state(checkout_id(&root), &state.encode())
+        .write_state(checkout_id(root), &state.encode())
         .unwrap();
     let installed = writer
         .publish(&Publication {
@@ -305,13 +297,76 @@ fn cleaning_rewrites_a_segment_with_more_than_ten_percent_live_and_settles() {
         .unwrap();
     assert_eq!(installed.sync, aft_store::family::PublishSync::Synced);
     drop(writer);
-    let bytes = family
+    family
         .snapshot()
         .unwrap()
         .manifest()
         .segment(segment)
         .unwrap()
-        .len;
+        .len
+}
+
+#[test]
+fn a_family_that_got_only_a_rest_of_the_write_budget_starts_the_next_pass() {
+    let mut store = Store::new();
+    let root = store.project("binary-files");
+    let storage = store.dir.path().join("budget-storage");
+    let mut names = Vec::new();
+    let mut bytes = 0;
+    for index in 0..3u8 {
+        let id = FamilyId::from_digest(Digest128::of(&[index]));
+        let family = Family::open(&storage.join("data").join(id.to_string()), id).unwrap();
+        bytes = publish_quarter_live(&family, &root);
+        names.push(id.to_string());
+    }
+    names.sort();
+    // One replacement fits, a second one doesn't: each is about a quarter of
+    // its source, and an attempt may use up to half of it.
+    store.upkeep.limits = clean::Limits {
+        min_segment: 1,
+        min_freed: 1,
+        max_written: bytes * 2 / 5,
+        source_batch: u64::MAX,
+        grace: Duration::ZERO,
+    };
+    store.upkeep.resume_at = Some(names[0].clone());
+    let request = UpkeepRequest {
+        storage: &storage,
+        in_use: &[root],
+        keep_for: KEEP_FOR,
+        project_keep_for: &|_| None,
+        now: SystemTime::now(),
+    };
+    // The last pass finds nothing else to do and comes round to its start.
+    for (pass, next) in [(0, 1), (1, 2), (2, 2)] {
+        let report = store.upkeep.run_on(
+            &store.layer,
+            &request,
+            Instant::now() + PASS_TIME,
+            true,
+            &mut None,
+        );
+        assert_eq!(report.cleanings, 1, "pass {pass}: {report:?}");
+        assert_eq!(
+            store.upkeep.resume_at.as_ref(),
+            Some(&names[next]),
+            "pass {pass}: {report:?}"
+        );
+    }
+}
+
+#[test]
+fn cleaning_rewrites_a_segment_with_more_than_ten_percent_live_and_settles() {
+    let mut store = Store::new();
+    store.upkeep.limits = clean::Limits {
+        min_segment: 1,
+        min_freed: 1,
+        grace: Duration::ZERO,
+        ..clean::Limits::default()
+    };
+    let root = store.project("binary-files");
+    let family = store.family();
+    let bytes = publish_quarter_live(&family, &root);
 
     let in_use = std::slice::from_ref(&root);
     let pass = store.pass(SystemTime::now(), in_use);
