@@ -5,7 +5,9 @@ use super::*;
 /// Waits for the status that `subc_test_emit_status` sent as call `corr`.
 ///
 /// AFT keeps only the newest status of a project. A real one can therefore take
-/// the place of the test's before it goes out, so the test sends its own again.
+/// the place of the test's before it goes out, so the test sends its own again,
+/// under a name of its own. Statuses arrive in the order they were sent: once the
+/// newest attempt is there, no earlier one can follow it.
 pub(super) async fn expect_status_pushes_for_tool(
     stream: &mut tokio::net::TcpStream,
     corr: u64,
@@ -14,6 +16,8 @@ pub(super) async fn expect_status_pushes_for_tool(
     expected_channels: HashSet<u16>,
 ) -> Vec<Value> {
     let deadline = Instant::now() + Duration::from_secs(30);
+    let mut attempt = 0;
+    let mut newest = marker.to_owned();
     let mut waiting_for = Some(corr);
     let mut other_status = false;
     let mut pushes = Vec::new();
@@ -22,28 +26,31 @@ pub(super) async fn expect_status_pushes_for_tool(
     while waiting_for.is_some() || channels != expected_channels {
         if waiting_for.is_none() && other_status {
             other_status = false;
-            let again = corr + 100_000;
-            let status = json!({ "marker": marker, "seq": seq });
+            attempt += 1;
+            newest = format!("{marker}, attempt {attempt}");
+            pushes.clear();
+            channels.clear();
+            let again = corr + 100_000 * attempt;
+            let status = json!({ "marker": newest, "seq": seq });
             send_tool_call(stream, 1, again, "subc_test_emit_status", status).await;
             waiting_for = Some(again);
         }
         let now = Instant::now();
-        assert!(now < deadline, "timed out waiting for push marker {marker}");
+        assert!(now < deadline, "timed out waiting for push marker {newest}");
         let remaining = deadline.saturating_duration_since(now);
         let frame = tokio::time::timeout(remaining, read_subc_frame(stream))
             .await
-            .unwrap_or_else(|_| panic!("timed out waiting for push marker {marker}"))
+            .unwrap_or_else(|_| panic!("timed out waiting for push marker {newest}"))
             .expect("read frame")
-            .unwrap_or_else(|| panic!("EOF waiting for push marker {marker}"));
+            .unwrap_or_else(|| panic!("EOF waiting for push marker {newest}"));
         match frame.header.ty {
             FrameType::Push => {
                 assert_eq!(frame.header.corr, 0, "Push frames are server-initiated");
                 let body: Value = serde_json::from_slice(&frame.body).expect("push body");
-                if push_marker(&body) == Some(marker) {
-                    if channels.insert(frame.header.channel) {
-                        pushes.push(body);
-                    }
-                } else if body["type"] == "status_changed" {
+                if push_marker(&body) == Some(newest.as_str()) {
+                    channels.insert(frame.header.channel);
+                    pushes.push(body);
+                } else if push_marker(&body).is_none() && body["type"] == "status_changed" {
                     other_status = true;
                 }
             }
@@ -55,7 +62,7 @@ pub(super) async fn expect_status_pushes_for_tool(
                 );
                 waiting_for = None;
             }
-            other => panic!("unexpected frame while waiting for push marker {marker}: {other:?}"),
+            other => panic!("unexpected frame while waiting for push marker {newest}: {other:?}"),
         }
     }
 
