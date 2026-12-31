@@ -276,8 +276,18 @@ fn handle_append_with_open(
     if let Err(response) = super::edit_approval::versions(&req.id, [(path.as_path(), &version)]) {
         return response;
     }
-    if let Err(error) = version.check(path.as_path()) {
-        return Response::error(&req.id, error.code(), error.to_string());
+    if let Err(error) = version.check(path.as_path()).and_then(|()| {
+        // Nobody can look into a file that may only be written, such as some logs.
+        // An append leaves its bytes as they are.
+        let write_only = edit::mutation::read_regular(path.as_path())
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
+        if write_only {
+            Ok(())
+        } else {
+            version.require_text(path.as_path())
+        }
+    }) {
+        return Response::from_error(&req.id, &error);
     }
 
     let _mutation = crate::runtime_drain::record_leaf_file_mutation(ctx, [path.as_path()]);
