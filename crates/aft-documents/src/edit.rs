@@ -186,6 +186,22 @@ pub(crate) fn check_text(text: &DocumentText) -> Result<(), EditRefusal> {
     Ok(())
 }
 
+pub(crate) fn readback(
+    result: Result<DocumentText, DocumentError>,
+) -> Result<DocumentText, EditRefusal> {
+    let text = result.map_err(|_| EditRefusal::ProofRead)?;
+    check_text(&text).map_err(|_| EditRefusal::ProofRead)?;
+    Ok(text)
+}
+
+pub(crate) fn prove_exact(requested: &str, actual: &str) -> Result<(), EditRefusal> {
+    if requested == actual {
+        Ok(())
+    } else {
+        Err(EditRefusal::ProofText)
+    }
+}
+
 pub(crate) fn run(
     format: Format,
     bytes: Vec<u8>,

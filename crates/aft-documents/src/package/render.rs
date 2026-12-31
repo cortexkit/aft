@@ -90,17 +90,14 @@ impl Line {
         let Some(pieces) = self.pieces else {
             return Vec::new();
         };
-        let normalized = crate::normalize::text(&self.text);
-        if normalized.as_ref() == self.text && !self.text.contains(['\n', '\r']) {
-            pieces
-        } else {
-            // Until normalized characters can be traced through a composition
-            // spanning runs, never guess which original byte should be changed.
-            vec![Piece {
-                display: 0..normalized.len(),
-                origin: Origin::Mark(EditRefusal::UnsupportedStructure),
-            }]
+        let mut normalized = crate::normalize::text(&self.text);
+        if normalized.contains(['\n', '\r']) {
+            normalized = normalized.replace(['\n', '\r'], " ").into();
         }
+        if normalized == self.text {
+            return pieces;
+        }
+        remap(&self.text, &normalized, &pieces)
     }
 
     pub(crate) fn push(&mut self, text: &str) {
@@ -234,6 +231,48 @@ impl Line {
             out.line(text)
         }
     }
+}
+
+fn remap(raw: &str, shown: &str, pieces: &[Piece]) -> Vec<Piece> {
+    let restricted = Origin::Mark(EditRefusal::UnsupportedStructure);
+    let Ok(changes) = crate::edit::diff::words(raw, shown) else {
+        return vec![Piece {
+            display: 0..shown.len(),
+            origin: restricted,
+        }];
+    };
+    let mut mapped = Vec::new();
+    let (mut original, mut display) = (0, 0);
+    for edit in changes
+        .into_iter()
+        .chain(std::iter::once(crate::edit::diff::Hunk {
+            old: raw.len()..raw.len(),
+            new: shown.len()..shown.len(),
+        }))
+    {
+        let first = pieces.partition_point(|piece| piece.display.end <= original);
+        for piece in &pieces[first..] {
+            if piece.display.start >= edit.old.start {
+                break;
+            }
+            let range = piece.display.start.max(original)..piece.display.end.min(edit.old.start);
+            let origin = piece.clipped(range.clone());
+            mapped.push(Piece {
+                display: display + range.start - original..display + range.end - original,
+                origin,
+            });
+        }
+        // A composed character can cover more than one original run. Preserve
+        // that cluster rather than guessing which of the runs should change.
+        if !edit.new.is_empty() {
+            mapped.push(Piece {
+                display: edit.new.clone(),
+                origin: restricted.clone(),
+            });
+        }
+        (original, display) = (edit.old.end, edit.new.end);
+    }
+    mapped
 }
 
 impl Piece {

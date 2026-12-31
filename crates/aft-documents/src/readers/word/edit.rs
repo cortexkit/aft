@@ -1,14 +1,20 @@
+mod alternate;
 mod content;
+mod proof;
+mod structure;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
-use super::{read_inner, Places, W, WORD_TYPES};
+use super::{read_inner, read_related, styles::Styles, Block, PlacedLine, Places, W, WORD_TYPES};
 use crate::edit::{check_text, diff, xml::Patches, zip};
 use crate::package::{Origin, Package, RunKind, Span, UnreadParts};
-use crate::{EditRefusal, EditRequest, EditedDocument, Format, Limits};
+use crate::{EditRefusal, EditRequest, EditedDocument, Limits};
+
+use proof::Expected;
+use structure::{Action, BlockEdit};
 
 type Result<T> = std::result::Result<T, EditRefusal>;
 
@@ -33,27 +39,18 @@ pub(crate) fn edit(
     }
     let old_lines: Vec<_> = request.old.split_terminator('\n').collect();
     let new_lines: Vec<_> = request.new.split_terminator('\n').collect();
-    let mut plan = Plan::default();
-    for hunk in diff::lines(&old_lines, &new_lines)? {
-        if hunk.old.len() != hunk.new.len() {
-            return Err(EditRefusal::UnsupportedStructure);
-        }
-        for (old, new) in hunk.old.zip(hunk.new) {
-            let line = places.lines.get(&old).ok_or(EditRefusal::GeneratedText)?;
-            plan.line(line, old_lines[old], new_lines[new])?;
-        }
-    }
+    let (plan, expected) = Plan::build(&old_lines, &new_lines, &places)?;
     let bytes = zip::replace(&bytes, plan.parts(&bytes, limits)?, limits.file_bytes)?;
-    let text = crate::read(Format::Word, &bytes, limits).map_err(|_| EditRefusal::ProofRead)?;
-    check_text(&text).map_err(|_| EditRefusal::ProofRead)?;
-    if text.text != request.new {
+    let mut actual = Places::default();
+    let text = crate::edit::readback(read_inner(&bytes, limits, Some(&mut actual)))?;
+    let rendered: Vec<_> = text.text.split_terminator('\n').collect();
+    if request.new.ends_with('\n') != text.text.ends_with('\n') {
         return Err(EditRefusal::ProofText);
     }
-    Ok(EditedDocument {
-        bytes,
-        text,
-        notes: Vec::new(),
-    })
+    let notes = proof::compare(
+        &new_lines, &rendered, &expected, &old_lines, &places, &actual,
+    )?;
+    Ok(EditedDocument { bytes, text, notes })
 }
 
 fn guard(bytes: &[u8], limits: &Limits) -> Result<()> {
@@ -92,7 +89,14 @@ fn on(value: Option<&str>, default: bool) -> bool {
 }
 
 #[derive(Default)]
-struct Plan<'a>(BTreeMap<&'a str, HashMap<Span, RunEdit>>);
+struct Plan<'a>(BTreeMap<&'a str, PartPlan<'a>>);
+
+#[derive(Default)]
+struct PartPlan<'a> {
+    runs: HashMap<Span, RunEdit>,
+    blocks: Vec<BlockEdit<'a>>,
+    paragraphs: HashMap<Span, alternate::Target<'a>>,
+}
 
 #[derive(Debug)]
 struct RunEdit {
@@ -101,23 +105,169 @@ struct RunEdit {
 }
 
 impl<'a> Plan<'a> {
-    fn line(&mut self, line: &'a super::PlacedLine, old: &str, new: &str) -> Result<()> {
-        for change in diff::words(old, new)? {
+    fn build(
+        old: &[&'a str],
+        new: &[&'a str],
+        places: &'a Places,
+    ) -> Result<(Self, Vec<Expected<'a>>)> {
+        let mut plan = Self::default();
+        let edits = proof::alignment(old, new, places)?;
+        let structural = edits.iter().any(|hunk| hunk.old.len() != hunk.new.len());
+        let mut expected = Vec::with_capacity(new.len());
+        let (mut a, mut b) = (0, 0);
+        for edit in edits.into_iter().chain(std::iter::once(diff::Hunk {
+            old: old.len()..old.len(),
+            new: new.len()..new.len(),
+        })) {
+            let paired = edit.old.len().min(edit.new.len());
+            for (i, j) in (a..edit.old.start + paired).zip(b..edit.new.start + paired) {
+                plan.pair(places.lines.get(&i), old[i], new[j], structural)?;
+                expected.push(Expected::Existing(i));
+            }
+            let first_removed = edit.old.start + paired;
+            for (relative, text) in old[first_removed..edit.old.end].iter().enumerate() {
+                let line = places
+                    .lines
+                    .get(&(first_removed + relative))
+                    .ok_or_else(|| unplaced(text))?;
+                plan.block(line, Action::Remove)?;
+            }
+            for &display in &new[edit.new.start + paired..edit.new.end] {
+                let (index, line, after) = anchor(places, old, edit.old.end, display)?;
+                let mut list = None;
+                if let Some((range, origin @ Origin::List { numbered, .. })) =
+                    proof::list_mark(line)
+                {
+                    if let Some(mark) =
+                        proof::matching_prefix(display, &old[index][range], *numbered)
+                    {
+                        list = Some((mark, origin));
+                    } else if proof::number_prefix(display).is_some() {
+                        return Err(EditRefusal::ListMark);
+                    }
+                }
+                plan.block(
+                    line,
+                    Action::Insert {
+                        after,
+                        display,
+                        list: list.map(|(mark, _)| mark),
+                    },
+                )?;
+                expected.push(Expected::Inserted {
+                    list: list.map(|(_, origin)| origin),
+                });
+            }
+            (a, b) = (edit.old.end, edit.new.end);
+        }
+        Ok((plan, expected))
+    }
+
+    fn block(&mut self, line: &'a PlacedLine, action: Action<'a>) -> Result<()> {
+        let span = line.span.ok_or(EditRefusal::UnsupportedStructure)?;
+        self.0
+            .entry(&line.entry)
+            .or_default()
+            .blocks
+            .push(BlockEdit {
+                span,
+                block: line.block,
+                action,
+            });
+        Ok(())
+    }
+
+    fn pair(
+        &mut self,
+        line: Option<&'a PlacedLine>,
+        old: &'a str,
+        new: &'a str,
+        structural: bool,
+    ) -> Result<()> {
+        if old == new {
+            return Ok(());
+        }
+        let line = line.ok_or_else(|| unplaced(old))?;
+        if line.block == Block::Row {
+            let before = structure::cell_ranges(old)?;
+            let after = structure::cell_ranges(new)?;
+            if before.len() != after.len() {
+                return Err(EditRefusal::TableColumns);
+            }
+            for (column, (a, b)) in before.into_iter().zip(after).enumerate() {
+                if old[a.clone()] == new[b.clone()] {
+                    continue;
+                }
+                if a.is_empty() {
+                    self.block(
+                        line,
+                        Action::FillCell {
+                            column,
+                            value: &new[b],
+                        },
+                    )?;
+                } else {
+                    self.line(line, old, a, &new[b], true)?;
+                }
+            }
+            return Ok(());
+        }
+        if let Some((range, Origin::List { numbered, .. })) = proof::list_mark(line) {
+            let (_, heading) = structure::heading(new);
+            let at = heading.map_or(0, |h| h as usize + 2);
+            if new[..at] != old[..range.start] {
+                return Err(EditRefusal::HeadingMark);
+            }
+            let mark = proof::matching_prefix(new, &old[range.clone()], *numbered)
+                .ok_or(EditRefusal::ListMark)?;
+            let tail = &new[at + mark.len()..];
+            if tail == &old[range.end..] && !structural {
+                return Err(EditRefusal::ListMark);
+            }
+            return self.line(line, old, range.end..old.len(), tail, false);
+        }
+        if line.block == Block::Paragraph {
+            if let Some(span) = line.span {
+                self.0
+                    .entry(&line.entry)
+                    .or_default()
+                    .paragraphs
+                    .insert(span, alternate::Target { old, new });
+            }
+        }
+        self.line(line, old, 0..old.len(), new, false)
+    }
+
+    fn line(
+        &mut self,
+        line: &'a PlacedLine,
+        old: &str,
+        range: Range<usize>,
+        new: &str,
+        cell: bool,
+    ) -> Result<()> {
+        for change in diff::words(&old[range.clone()], new)? {
+            let change_at = range.start + change.old.start..range.start + change.old.end;
             let replacement = &new[change.new];
+            let replacement = if cell && replacement.contains("\\|") {
+                std::borrow::Cow::Owned(replacement.replace("\\|", "|"))
+            } else {
+                std::borrow::Cow::Borrowed(replacement)
+            };
             let mut first = true;
-            if change.old.is_empty() {
-                self.insert(line, change.old.start, replacement)?;
+            if change_at.is_empty() {
+                self.insert(line, change_at.start, &replacement)?;
                 continue;
             }
             let index = line
                 .pieces
-                .partition_point(|piece| piece.display.end <= change.old.start);
+                .partition_point(|piece| piece.display.end <= change_at.start);
             for piece in &line.pieces[index..] {
-                if piece.display.start >= change.old.end {
+                if piece.display.start >= change_at.end {
                     break;
                 }
-                let clip = change.old.start.max(piece.display.start)
-                    ..change.old.end.min(piece.display.end);
+                let clip =
+                    change_at.start.max(piece.display.start)..change_at.end.min(piece.display.end);
                 let origin = piece.clipped(clip.clone());
                 // A Markdown escape or a displayed break is one source
                 // character, not independently editable display bytes.
@@ -128,7 +278,7 @@ impl<'a> Plan<'a> {
                         return Err(EditRefusal::GeneratedText);
                     }
                 }
-                self.in_run(&line.entry, origin, if first { replacement } else { "" })?;
+                self.in_run(&line.entry, origin, if first { &replacement } else { "" })?;
                 first = false;
             }
             if first {
@@ -216,6 +366,7 @@ impl<'a> Plan<'a> {
         self.0
             .entry(entry)
             .or_default()
+            .runs
             .entry(span)
             .or_insert_with(|| RunEdit {
                 kind,
@@ -228,21 +379,124 @@ impl<'a> Plan<'a> {
 
     fn parts(self, bytes: &[u8], limits: &Limits) -> Result<BTreeMap<String, Vec<u8>>> {
         let mut package = Package::open(bytes, limits)?;
+        let mut unread = UnreadParts::default();
+        let (main, _) = package.office_main(WORD_TYPES, &mut unread)?;
+        let rels = package.relationships(&main)?;
+        let styles = read_related(&mut package, &rels, &mut unread, "styles", Styles::read)?
+            .unwrap_or_default();
         self.0
             .into_iter()
-            .map(|(entry, runs)| {
+            .map(|(entry, part)| {
                 let xml = package.part_bytes(entry)?;
+                let source = std::str::from_utf8(&xml).map_err(|_| EditRefusal::Damaged)?;
+                let tree = package.position_part(&xml)?;
+                let positions = tree.positions().ok_or(EditRefusal::ProofStructure)?;
+                let wanted = part
+                    .runs
+                    .keys()
+                    .copied()
+                    .chain(part.blocks.iter().map(|edit| edit.span))
+                    .collect();
+                let locations = structure::locations(&tree, positions, &wanted);
                 let mut patches = Patches::default();
-                for (span, run) in runs {
+                let mut mirrors: BTreeMap<_, HashMap<_, _>> = BTreeMap::new();
+                let mut area_ids = None;
+                for (span, run) in part.runs {
+                    let location = locations.get(&span).ok_or(EditRefusal::ProofStructure)?;
+                    match location.restriction {
+                        Some(EditRefusal::AlternateContent) => {
+                            let area = location.alternate.ok_or(EditRefusal::AlternateContent)?;
+                            let par = location.paragraph.ok_or(EditRefusal::AlternateContent)?;
+                            let target = part
+                                .paragraphs
+                                .get(&par)
+                                .ok_or(EditRefusal::AlternateContent)?;
+                            let ids = area_ids.get_or_insert_with(|| {
+                                alternate::areas(&tree)
+                                    .enumerate()
+                                    .filter_map(|(id, area)| {
+                                        positions.get(area).map(|span| (span, id))
+                                    })
+                                    .collect::<HashMap<_, _>>()
+                            });
+                            let id = ids.get(&area).ok_or(EditRefusal::ProofStructure)?;
+                            mirrors.entry(*id).or_default().insert(par, target);
+                        }
+                        Some(reason) => return Err(reason),
+                        None => {}
+                    }
                     content::patch_run(&xml, span, run, &mut patches)?;
                 }
-                Ok((
-                    entry.to_owned(),
-                    patches.apply(&xml, limits.unpacked_bytes)?,
-                ))
+                for edit in part.blocks {
+                    let location = locations
+                        .get(&edit.span)
+                        .ok_or(EditRefusal::ProofStructure)?;
+                    structure::patch(source, positions, location, edit, &styles, &mut patches)?;
+                }
+                let proofs = if mirrors.is_empty() {
+                    Vec::new()
+                } else {
+                    alternate::mirror(
+                        &tree,
+                        positions,
+                        &xml,
+                        &mirrors,
+                        limits.text_bytes,
+                        &mut patches,
+                    )?
+                };
+                drop(tree);
+                let output = patches.apply(&xml, limits.unpacked_bytes)?;
+                if !proofs.is_empty() {
+                    let proof = package
+                        .position_part(&output)
+                        .map_err(|_| EditRefusal::ProofRead)?;
+                    let positions = proof.positions().ok_or(EditRefusal::ProofStructure)?;
+                    alternate::verify(&proof, positions, &proofs, limits.text_bytes)?;
+                }
+                Ok((entry.to_owned(), output))
             })
             .collect()
     }
+}
+
+fn unplaced(line: &str) -> EditRefusal {
+    if line.starts_with('|') {
+        EditRefusal::TableColumns
+    } else {
+        EditRefusal::GeneratedText
+    }
+}
+
+fn anchor<'a>(
+    places: &'a Places,
+    old: &[&str],
+    at: usize,
+    display: &str,
+) -> Result<(usize, &'a PlacedLine, bool)> {
+    let previous = at
+        .checked_sub(1)
+        .and_then(|i| places.lines.get(&i).map(|p| (i, p, true)));
+    let next = places.lines.get(&at).map(|p| (at, p, false));
+    if display.starts_with('|') {
+        let preceding_row = previous.or_else(|| {
+            // The first row is followed by a separator made by the reader.
+            if at > 1 && old[at - 1].starts_with("| --- |") {
+                places.lines.get(&(at - 2)).map(|p| (at - 2, p, true))
+            } else {
+                None
+            }
+        });
+        if let Some(location @ (_, line, _)) = preceding_row {
+            if line.block == Block::Row {
+                return Ok(location);
+            }
+        }
+    }
+    previous
+        .filter(|(_, line, _)| line.block == Block::Paragraph)
+        .or_else(|| next.filter(|(_, line, _)| line.block == Block::Paragraph))
+        .ok_or(EditRefusal::UnsupportedStructure)
 }
 
 fn reason(origin: &Origin) -> EditRefusal {

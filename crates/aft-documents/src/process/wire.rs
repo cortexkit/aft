@@ -255,4 +255,36 @@ mod tests {
         frame[0] += 1;
         assert!(read_answer(&frame[..]).is_err());
     }
+
+    #[test]
+    fn document_edit_wire_carries_utf8_text_and_raw_zip_in_separate_fields() {
+        let request = Request {
+            format: Format::Word,
+            limits: Limits::default(),
+        };
+        let text = EditText {
+            old: "one\0\n".into(),
+            new: "iki\n".into(),
+        };
+        let bytes = b"PK\0\xff";
+        let mut frame = Vec::new();
+        write_request(&mut frame, request, bytes, Some(&text)).unwrap();
+        let frame = read_request(frame.as_slice()).unwrap().unwrap();
+        let edit = frame.edit.unwrap();
+        assert_eq!((edit.old, edit.new), (text.old, text.new));
+        assert_eq!(frame.bytes, bytes);
+
+        let answer = EditedDocument {
+            bytes: bytes.to_vec(),
+            text: crate::TextBuilder::new(0).finish(Format::Word, None),
+            notes: vec![EditNote::ListNumbersChanged { count: 2 }],
+        };
+        let mut frame = Vec::new();
+        write_edit_answer(&mut frame, &Ok(answer)).unwrap();
+        assert_eq!(
+            read_edit_answer(frame.as_slice()).unwrap().unwrap().bytes,
+            bytes
+        );
+        assert!(read_edit_answer(&frame[..frame.len() - 1]).is_err());
+    }
 }

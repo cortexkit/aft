@@ -181,6 +181,37 @@ fn document_process_crash_and_hang_end_reader_and_are_cached() {
 }
 
 #[test]
+fn document_edit_worker_crash_and_hang_refuse_without_preventing_the_next_read() {
+    let reader = DocumentReader::new(IDLE_TIMEOUT, Duration::from_secs(2));
+    let directory =
+        aft_base::private_storage::create_temp_dir_in(&std::env::temp_dir(), "aft-doc-edit")
+            .unwrap();
+    let mut before = submit(&reader, directory.path(), b"made-up:warm", deadline())
+        .unwrap()
+        .unwrap();
+    for (marker, control) in [
+        ("made-up:crash", "made-up:after-crash"),
+        ("made-up:hang", "made-up:after-hang"),
+    ] {
+        let result = reader.edit(
+            Format::Word,
+            marker.as_bytes().to_vec(),
+            EditRequest {
+                old: "old",
+                new: "new",
+            },
+            deadline(),
+        );
+        assert_eq!(result.unwrap_err(), EditRefusal::ReaderEnded);
+        let after = submit(&reader, directory.path(), control.as_bytes(), deadline())
+            .unwrap()
+            .unwrap();
+        assert_ne!(child_pid(&before), child_pid(&after));
+        before = after;
+    }
+}
+
+#[test]
 fn document_process_stops_allocating_at_the_memory_limit() {
     let mut reader = Reader::start(deadline()).unwrap();
     let request = || Request {

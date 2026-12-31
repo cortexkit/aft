@@ -204,14 +204,17 @@ fn element(item: &Content) -> Option<&Node> {
 }
 
 pub(super) fn parse(input: impl BufRead, remaining: &Rc<Cell<usize>>) -> Result<Tree> {
-    parse_inner(input, remaining, false)
+    parse_inner::<false>(input, remaining)
 }
 
 pub(super) fn parse_positioned(input: impl BufRead, remaining: &Rc<Cell<usize>>) -> Result<Tree> {
-    parse_inner(input, remaining, true)
+    parse_inner::<true>(input, remaining)
 }
 
-fn parse_inner(input: impl BufRead, remaining: &Rc<Cell<usize>>, positioned: bool) -> Result<Tree> {
+fn parse_inner<const POSITIONED: bool>(
+    input: impl BufRead,
+    remaining: &Rc<Cell<usize>>,
+) -> Result<Tree> {
     let mut reader = NsReader::from_reader(TokenInput {
         input,
         remaining: MAX_TOKEN,
@@ -227,13 +230,13 @@ fn parse_inner(input: impl BufRead, remaining: &Rc<Cell<usize>>, positioned: boo
     loop {
         buf.clear();
         reader.get_mut().remaining = MAX_TOKEN;
-        let before = if positioned {
+        let before = if POSITIONED {
             reader.buffer_position() as u32
         } else {
             0
         };
         let event = reader.read_event_into(&mut buf);
-        let after = if positioned {
+        let after = if POSITIONED {
             reader.buffer_position() as u32
         } else {
             0
@@ -247,7 +250,7 @@ fn parse_inner(input: impl BufRead, remaining: &Rc<Cell<usize>>, positioned: boo
                     return Err(xml_limit("XML nesting"));
                 }
                 let node = node(&reader, &start, &mut budget, MAX_BINDINGS - bindings)?;
-                if positioned {
+                if POSITIONED {
                     charge(&mut budget, 6 * std::mem::size_of::<Span>())?;
                     active.push(spans.len());
                     spans.push(Span {
@@ -265,7 +268,7 @@ fn parse_inner(input: impl BufRead, remaining: &Rc<Cell<usize>>, positioned: boo
                     return Err(xml_limit("XML nesting"));
                 }
                 let node = node(&reader, &start, &mut budget, MAX_BINDINGS - bindings)?;
-                if positioned {
+                if POSITIONED {
                     charge(&mut budget, 6 * std::mem::size_of::<Span>())?;
                     spans.push(Span {
                         start: before,
@@ -281,7 +284,7 @@ fn parse_inner(input: impl BufRead, remaining: &Rc<Cell<usize>>, positioned: boo
                     .pop()
                     .ok_or_else(|| damaged("unexpected XML end tag"))?;
                 bindings -= node.bindings;
-                if positioned {
+                if POSITIONED {
                     let span = &mut spans[active
                         .pop()
                         .ok_or_else(|| damaged("unexpected XML end tag"))?];
@@ -326,7 +329,7 @@ fn parse_inner(input: impl BufRead, remaining: &Rc<Cell<usize>>, positioned: boo
                 let root = root.ok_or_else(|| damaged("XML has no root element"))?;
                 // Child elements live in heap allocations and don't move when
                 // the tree is returned. Its root, which is not edited, does.
-                let positions = positioned.then(|| {
+                let positions = POSITIONED.then(|| {
                     Positions(
                         root.descendants()
                             .map(std::ptr::from_ref)
@@ -343,7 +346,7 @@ fn parse_inner(input: impl BufRead, remaining: &Rc<Cell<usize>>, positioned: boo
                 });
             }
             Event::Eof => return Err(damaged("incomplete XML")),
-            Event::DocType(_) if !positioned && stack.is_empty() && root.is_none() && !doctype => {
+            Event::DocType(_) if !POSITIONED && stack.is_empty() && root.is_none() && !doctype => {
                 doctype = true
             }
             Event::DocType(_) => return Err(damaged("misplaced XML doctype")),

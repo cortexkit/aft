@@ -105,6 +105,10 @@ impl<'a> Package<'a> {
         self.xml_inner(name, true)
     }
 
+    pub(crate) fn position_part(&self, bytes: &[u8]) -> Result<Tree> {
+        xml::parse_positioned(bytes, &self.xml_remaining)
+    }
+
     fn xml_inner(&mut self, name: &str, positioned: bool) -> Result<Tree> {
         let file = self.zip.by_name(name).map_err(zip_error)?;
         let declared = file.size();

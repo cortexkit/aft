@@ -2,6 +2,8 @@
 //! can move even for an untouched part, but its local record does not change.
 
 mod directory;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Cursor, Write};
@@ -50,8 +52,9 @@ pub(crate) fn replace(
         let original = bytes.get(*offset..end).ok_or(DAMAGED)?;
         let record = &mut directory.records[*index];
         record.set_offset(out.len())?;
+        let local = Local::read(original, record)?;
         if let Some(part) = parts.remove(name.as_str()) {
-            let changed = Local::read(original, record)?.rewrite(record, &part)?;
+            let changed = local.rewrite(record, &part)?;
             append(&mut out, &changed, limit)?;
         } else {
             append(&mut out, original, limit)?;

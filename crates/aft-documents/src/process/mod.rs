@@ -138,6 +138,7 @@ impl DocumentReader {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(answer) => answer.map(Some),
             Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) if Instant::now() >= deadline => Ok(None),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(EditRefusal::ReaderEnded),
         }
     }
