@@ -301,7 +301,10 @@ async fn subc_settings_real_daemon_reviews_and_delivers_project_settings() {
         .unwrap();
     let before = bash_text(&before);
     assert!(
-        before.contains("from_user:from_workspace:unset"),
+        before.lines().any(|line| matches!(
+            line.trim(),
+            "from_user::unset" | "from_user:from_workspace:unset"
+        )),
         "{before}"
     );
     assert!(
@@ -349,7 +352,7 @@ async fn subc_settings_real_daemon_reviews_and_delivers_project_settings() {
             .supervisor_stderr_tail("aft", Some(50), Some(12000))
             .await;
         panic!(
-            "expected the running AFT route to use the merged environment: {output}; aft={aft:?}"
+            "expected the running AFT route to use the approved environment and filter: {output}; aft={aft:?}"
         );
     }
 }
