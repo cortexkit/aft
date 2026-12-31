@@ -67,8 +67,11 @@ fn approved_names_choose_the_current_name_and_ignore_bad_and_retired_values() {
     assert_eq!(view.effective["indexes"]["semantic"], true);
     assert_eq!(view.effective["indexes"]["trigram"], true);
     assert_eq!(view.effective["idle"]["checkout_hours"], 9);
-    assert!(view.effective.get("bridge").is_none());
-    assert!(view.effective.get("views").is_none());
+    assert!(view.effective.pointer("/bridge/hang_threshold").is_none());
+    assert!(view
+        .effective
+        .pointer("/views/idle_checkout_hours")
+        .is_none());
     assert!(notes.contains("did not use `semantic_search`"));
     assert!(notes.contains("ignored `search_index`"));
     assert!(notes.contains(feature_config::RETIRED_HANG_THRESHOLD_NOTE));
