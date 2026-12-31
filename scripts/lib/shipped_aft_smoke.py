@@ -47,7 +47,7 @@ def shipped(binary, work, env, read_only):
             require(source.read_bytes() == original, "undo did not restore the original bytes")
             windows = os.name == "nt"
             command = "Write-Output shipped-command-ok" if windows else "printf 'shipped-command-ok\\n'"
-            reply = aft.tool(route, "powershell" if windows else "bash", {"command": command, "timeout": 15000})
+            reply = aft.tool(route, "bash", {"command": command, "timeout": 15000})
             result = reply.get("structuredContent", {})
             require(result.get("exit_code") == 0 and "shipped-command-ok" in text(reply), f"wrong command result: {reply!r}")
             reply = aft.tool(route, "search", {"query": NEEDLE, "pattern": NEEDLE})
@@ -57,13 +57,28 @@ def shipped(binary, work, env, read_only):
     print(f"PASS AFT {aft.version}: {checks}, orderly shutdown")
 
 
-def grammar(binary, work, env):
+def personal(binary, work, env):
+    project = fixture(work)
+    source = project / "fixture.py"
+    source.write_text(f"def {NEEDLE}():\n    return 'original'\n", encoding="utf-8")
+    with Broker(binary, work, env) as aft:
+        runner = aft.bind(project, "shipped-aft", opencode=True)
+        aft.tool(runner, "edit", {"path": source.name, "edits": [{"oldString": "original", "newString": "changed"}]})
+        history = aft.tool(runner, "safety", {"op": "history", "path": str(source)})["structuredContent"]["entries"]
+        require(len(history) == 1, f"runner edit did not leave one undo entry: {history!r}")
+        chat = aft.bind(project, "shipped-aft", personal=True)
+        reply = aft.tool(chat, "safety", {"op": "history", "path": str(source)})
+        require(history[0]["backup_id"] in text(reply), f"personal chat could not see its undo history: {reply!r}")
+    print(f"PASS AFT {aft.version}: hello, personal bind, rendered undo history, orderly shutdown")
+
+
+def grammar(binary, work, env, *, offline):
     project = work / "project"
     config = project / ".cortexkit"
     config.mkdir()
     (config / "aft.jsonc").write_text('{"storage":{"cache_dir":null},"indexes":{"semantic":false}}',
                                      encoding="utf-8")
-    with Broker(binary, work, env, offline=True) as aft:
+    with Broker(binary, work, env, offline=offline) as aft:
         route = aft.bind(project, "signed-outline")
         deadline = time.monotonic() + 40
         while True:
@@ -119,21 +134,26 @@ def onnx(binary, work, env, runtime):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("shipped", "read", "grammar", "onnx-install", "onnx"))
+    parser.add_argument("mode", choices=("shipped", "read", "personal", "grammar", "onnx-install", "onnx"))
     parser.add_argument("binary", type=Path)
     parser.add_argument("work", type=Path)
     parser.add_argument("--runtime", type=Path)
+    parser.add_argument("--offline", action="store_true", help="block network access in the grammar smoke (macOS)")
     args = parser.parse_args()
     work = args.work.resolve()
     try:
+        require(not args.offline or (args.mode == "grammar" and sys.platform == "darwin"),
+                "--offline requires the grammar smoke on macOS")
         if args.mode not in ("grammar", "onnx"):
             work.mkdir(mode=0o700, parents=True, exist_ok=False)
         env = isolated_env(work)
         if args.mode == "grammar":
-            grammar(args.binary, work, env)
+            grammar(args.binary, work, env, offline=args.offline)
         elif args.mode in ("onnx-install", "onnx"):
             require((args.runtime is None) == (args.mode == "onnx-install"), "only onnx requires --runtime")
             onnx(args.binary, work, env, args.runtime)
+        elif args.mode == "personal":
+            personal(args.binary, work, env)
         else:
             shipped(args.binary, work, env, args.mode == "read")
     except (BrokerError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
