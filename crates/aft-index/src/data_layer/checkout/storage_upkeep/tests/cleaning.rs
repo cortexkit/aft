@@ -250,20 +250,83 @@ fn cleaning_preserves_different_units_read_by_two_checkouts_and_matches_cold_bui
 
 #[test]
 fn cleaning_rewrites_a_segment_with_more_than_ten_percent_live_and_settles() {
-    let mut fixture = Fixture::with_live_text(0, ["one", "one"], 30);
-    fixture.store.upkeep.limits.max_written = 1 << 20;
-    let pass = fixture.pass();
+    use aft_store::checkout::StatEvidence;
+
+    let mut store = Store::new();
+    store.upkeep.limits = clean::Limits {
+        min_segment: 1,
+        min_freed: 1,
+        grace: Duration::ZERO,
+        ..clean::Limits::default()
+    };
+    let root = store.project("binary-files");
+    let family = store.family();
+    let mut writer = family.try_write().unwrap().unwrap();
+    let mut pending = writer.create_segment().unwrap();
+    let mut text = TextSectionsBuilder::new();
+    let mut paths = Vec::new();
+    // Fixed-size unindexed entries give a predictable live ratio, unlike
+    // a posting dictionary whose keys may be shared by many documents.
+    for n in 0..1024u32 {
+        let content = ContentKey::of(&n.to_le_bytes());
+        text.add_unindexed(content, 4, TextStatus::Binary);
+        if n < 256 {
+            let name = format!("{n:04}.bin");
+            std::fs::write(root.join(&name), n.to_le_bytes()).unwrap();
+            paths.push(PathRecord {
+                path: name.as_bytes().into(),
+                kind: PathKind::Binary,
+                content,
+                mode: 0,
+                link: Default::default(),
+                stat: StatEvidence {
+                    size: 4,
+                    ..StatEvidence::default()
+                }
+                .into(),
+                language: Default::default(),
+            });
+        }
+    }
+    text.write(pending.writer()).unwrap();
+    let segment = writer.finish_segment(pending).unwrap();
+    let state = CheckoutState::new(Vec::new(), Digest128::of(b""), paths)
+        .unwrap()
+        .with_root(&root);
+    let state = writer
+        .write_state(checkout_id(&root), &state.encode())
+        .unwrap();
+    let installed = writer
+        .publish(&Publication {
+            states: vec![state],
+            add_segments: vec![segment],
+            ..Publication::default()
+        })
+        .unwrap();
+    assert_eq!(installed.sync, aft_store::family::PublishSync::Synced);
+    drop(writer);
+    let bytes = family
+        .snapshot()
+        .unwrap()
+        .manifest()
+        .segment(segment)
+        .unwrap()
+        .len;
+
+    let in_use = std::slice::from_ref(&root);
+    let pass = store.pass(SystemTime::now(), in_use);
     assert_eq!(pass.cleanings, 1, "{pass:?}");
-    assert!(pass.bytes_written * 10 > fixture.bytes, "{pass:?}");
-    assert!(pass.bytes_written * 2 < fixture.bytes, "{pass:?}");
-    let before = fixture.generation();
-    let pass = fixture.pass();
+    assert!(pass.bytes_written * 10 > bytes, "{pass:?}");
+    assert!(pass.bytes_written * 2 < bytes, "{pass:?}");
+    let before = family.newest_generation().unwrap();
+    store.upkeep.no_cleaning.clear();
+    let pass = store.pass(SystemTime::now(), in_use);
     assert_eq!(
         (pass.bytes_written, pass.bytes_reserved),
         (0, 0),
         "{pass:?}"
     );
-    assert_eq!(fixture.generation(), before);
+    assert_eq!(family.newest_generation().unwrap(), before);
 }
 
 #[test]
