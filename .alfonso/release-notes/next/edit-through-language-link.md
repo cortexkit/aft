@@ -1,1 +1,0 @@
-- Editing through a symlink now checks the file under the link’s name when only that name identifies the language, and reports errors using that name.

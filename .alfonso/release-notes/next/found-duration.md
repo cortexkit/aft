@@ -1,1 +1,0 @@
-- A command that ended while AFT was down shows how long it really took.
