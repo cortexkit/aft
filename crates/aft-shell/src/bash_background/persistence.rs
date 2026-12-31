@@ -463,6 +463,12 @@ pub struct PersistedTask {
     #[cfg(unix)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program_door_results: Option<Vec<crate::local_secret::program_door::results::StartResult>>,
+    /// False until the door is about to ask for a password. Password starts use
+    /// a separate output relay, so a clean end to the reader does not prove all
+    /// output was masked. Older door records cannot rule out a password start.
+    #[cfg(unix)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) program_door_may_have_password: Option<bool>,
     /// The AFT process that receives supervisor outcomes. The shell's launch
     /// owner clears when the shell starts, but AFT still owns these receipts.
     #[cfg(unix)]
@@ -861,6 +867,8 @@ impl PersistedTask {
             #[cfg(unix)]
             program_door_results: None,
             #[cfg(unix)]
+            program_door_may_have_password: None,
+            #[cfg(unix)]
             program_door_result_owner: None,
             shell_call,
             shell_revision: 0,
@@ -1117,6 +1125,8 @@ impl From<BashTaskRow> for PersistedTask {
             schema_version: SCHEMA_VERSION,
             #[cfg(unix)]
             program_door_results: None,
+            #[cfg(unix)]
+            program_door_may_have_password: None,
             #[cfg(unix)]
             program_door_result_owner: None,
             harness: Some(row.harness.clone()),

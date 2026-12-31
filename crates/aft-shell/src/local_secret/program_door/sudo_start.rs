@@ -239,6 +239,15 @@ pub(super) async fn adjudicate(
             Ok(())
         }
         Next::Password => {
+            let recorded = {
+                let registry = registry.clone();
+                let task = task.clone();
+                tokio::task::spawn_blocking(move || registry.mark_door_password_request(&task))
+                    .await
+            };
+            if !matches!(recorded, Ok(Ok(()))) {
+                return unavailable(&mut connection, &shown).await;
+            }
             let input_not_passed = input_not_passed_line(&command.command_words[0]);
             let unread_input = InputWarning::for_sudo(&command.command_words[0]);
             let approved =

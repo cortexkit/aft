@@ -241,6 +241,7 @@ fn native_restart_preview_balanced_withholds_after_reader_death() {
     let pid = aft::local_secret::scrub::last_reader_pid_for_test();
     assert!(pid > 1);
     f.ctx.bash_background().detach();
+    // The test shell still holds the reader's pipe open while it waits for release.
     assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
     let replacement = replay(&f, SESSION);
     fs::write(f.project.join("release"), "").unwrap();
