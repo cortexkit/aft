@@ -221,7 +221,8 @@ fn restart_capture_preview_is_not_checkpointed_again_by_recovery() {
 fn restart_capture_preview_stays_for_a_command_that_ended_before_the_restart() {
     for (command, stop) in [
         ("printf 'ended-before\\n'", false),
-        ("printf 'ended-before\\n'; sleep 60", true),
+        // The reader holds the end of the output back until more follows.
+        ("printf 'ended-before%512s\\n' ' '; sleep 60", true),
     ] {
         let root = tempfile::tempdir().unwrap();
         let original = BgTaskRegistry::default();
