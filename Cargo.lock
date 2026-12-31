@@ -149,8 +149,13 @@ dependencies = [
 name = "aft-documents"
 version = "0.86.0"
 dependencies = [
+ "aft-base",
+ "aft-store",
+ "flate2",
+ "libc",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -909,6 +914,7 @@ dependencies = [
  "aft-base",
  "aft-compress",
  "aft-db",
+ "aft-documents",
  "aft-engine",
  "aft-github",
  "aft-index",

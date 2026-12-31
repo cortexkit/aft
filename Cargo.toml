@@ -54,7 +54,7 @@ warm-commands = [
   "cargo test --no-run -p aft-subc --lib",
   "cargo test --no-run -p aft-index --lib",
   "cargo test --no-run -p aft-inspect --lib",
-  "cargo check --target x86_64-pc-windows-gnu -p agent-file-tools -p aft-base -p aft-compress -p aft-db -p aft-edit -p aft-engine -p aft-github -p aft-index -p aft-inspect -p aft-net -p aft-shell -p aft-tools -p aft-subc --tests --features test-hooks",
+  "cargo check --target x86_64-pc-windows-gnu -p agent-file-tools -p aft-base -p aft-compress -p aft-db -p aft-documents -p aft-edit -p aft-engine -p aft-github -p aft-index -p aft-inspect -p aft-net -p aft-shell -p aft-tools -p aft-subc --tests --features test-hooks",
 ]
 
 [profile.release]
