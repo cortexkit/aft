@@ -5,10 +5,10 @@ use aft::protocol::{RawRequest, Response};
 use serde_json::json;
 use tokio::time::Instant;
 
-use crate::call_yield_test::{bind_personal, hand_back_personal_bash, held_command};
 use crate::test_helpers::ReleaseOnDrop;
 
 use super::super::repeat_breaker_test as fixture;
+use super::call_yield_test::{bind_personal, hand_back_personal_bash, held_command};
 use super::personal::{approved_tool, CH};
 use super::{
     bridge_executor_config, open_fake_daemon_session, remove_test_env, run_subc_bridge_test_inner,
