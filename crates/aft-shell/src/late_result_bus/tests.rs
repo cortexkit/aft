@@ -575,10 +575,16 @@ async fn late_result_bus_retry_set_uses_backoff_without_ledger_rescans() {
         .all(|attempt| attempt == &publisher.attempts[0]));
     // Idle waits do not request a scan, including beyond a minute.
     for _ in 0..61 {
-        assert!(!wait_for_work(&settled, None).await);
+        assert!(!wait_for_work(&settled, None, false).await);
     }
     settled.notify_one();
-    assert!(wait_for_work(&settled, None).await);
+    assert!(wait_for_work(&settled, None, false).await);
+    // Waiting records end the wait at once, but don't hide a settled result.
+    let started = tokio::time::Instant::now();
+    assert!(!wait_for_work(&settled, None, true).await);
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    settled.notify_one();
+    assert!(wait_for_work(&settled, None, true).await);
 }
 
 #[tokio::test(start_paused = true)]
@@ -644,7 +650,7 @@ async fn late_result_bus_hint_visits_only_new_rows_after_fifty_thousand_settleme
     ledger::settle(&conn, &new, &frame(), "ok", None, 40_000).unwrap();
     let hint = Notify::new();
     hint.notify_one();
-    assert!(wait_for_work(&hint, None).await);
+    assert!(wait_for_work(&hint, None, false).await);
     state.hint();
     let visited = drain(&conn, &mut state, &mut publisher).await;
     assert_eq!(visited, 1, "a hint must not walk the retained ledger");
