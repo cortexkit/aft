@@ -130,7 +130,7 @@ impl Fixture {
                     .enumerate()
                     .filter(|(_, path)| {
                         (!path.path.starts_with(b"unused/") && path.path.as_slice() != other)
-                            || text.contains(&path.path)
+                            || text.contains(path.path.as_slice())
                     })
                     .map(|(i, path)| (path.clone(), state.fragment(i)))
                     .unzip();
