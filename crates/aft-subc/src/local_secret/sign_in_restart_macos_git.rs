@@ -29,7 +29,8 @@ fn local_sign_in_restart_git_xcode() {
         .unwrap()
         .flatten()
         .filter(|entry| entry.file_name().to_string_lossy().starts_with("Xcode"))
-        .map(|entry| entry.path().join("Contents/Developer"))
+        // Several names can link to one Xcode, and Git answers with its real folder.
+        .filter_map(|entry| entry.path().join("Contents/Developer").canonicalize().ok())
         .filter(|path| path.join("usr/bin/git").is_file())
         .collect();
     developers.sort();

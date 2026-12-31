@@ -1266,8 +1266,8 @@ mod local_launch_tests {
     }
 
     #[test]
-    fn local_proxy_git_exec_path_hanging_probe_is_bounded_and_its_failure_is_cached() {
-        let (directory, env, _, marker) = fake_git(true);
+    fn local_proxy_git_exec_path_hanging_probe_is_bounded_and_asked_again_later() {
+        let (directory, env, exec, marker) = fake_git(true);
         let plan = probe_plan(directory.path());
         let path = PathBuf::from(env.get("PATH").unwrap()).join("git");
         let binary = crate::local_secret::trusted_binary::verify_path_for_plan(
@@ -1277,14 +1277,29 @@ mod local_launch_tests {
             crate::local_secret::refusal::Program::Git,
         )
         .unwrap();
-        let start = std::time::Instant::now();
-        assert!(crate::secret_proxy::git_exec::exec_path(&binary, &plan, None).is_none());
+        use crate::secret_proxy::git_exec::{exec_path_within, Limits};
+        use std::time::{Duration, Instant};
+        let limits = |retry_failure_after| Limits {
+            probe: Duration::from_secs(2),
+            retry_failure_after,
+        };
+        let later = limits(Duration::from_secs(3600));
+        let start = Instant::now();
+        assert!(exec_path_within(&binary, &plan, None, &later).is_none());
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(6),
+            start.elapsed() < Duration::from_secs(6),
             "the 2s probe bound was not enforced"
         );
-        assert!(crate::secret_proxy::git_exec::exec_path(&binary, &plan, None).is_none());
-        assert_eq!(std::fs::read_to_string(marker).unwrap(), "call\n");
+        assert!(exec_path_within(&binary, &plan, None, &later).is_none());
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "call\n");
+
+        // The same file answers now, as after a slow first start.
+        let script = std::fs::read_to_string(&path).unwrap();
+        let answer = format!("printf '%s\\n' '{}'", exec.display());
+        std::fs::write(&path, script.replace("exec /bin/sleep 30", &answer)).unwrap();
+        let now = limits(Duration::ZERO);
+        assert_eq!(exec_path_within(&binary, &plan, None, &now), Some(exec));
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "call\ncall\n");
         drop(directory);
     }
 

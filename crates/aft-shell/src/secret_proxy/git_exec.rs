@@ -9,19 +9,42 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 type Identity = (PathBuf, u64, u128, Option<String>, Option<OsString>);
-type Cache = Mutex<HashMap<Identity, Option<PathBuf>>>;
+type Cache = Mutex<HashMap<Identity, (Option<PathBuf>, Instant)>>;
+
+pub(crate) struct Limits {
+    /// The first start of a program inside the sandbox can take seconds on a
+    /// busy Mac, and without an answer every sign-in through this Git is refused.
+    pub probe: Duration,
+    /// A Git that hangs must not delay each command, but a slow start must not
+    /// close sign-ins until AFT restarts either.
+    pub retry_failure_after: Duration,
+}
+
+const LIMITS: Limits = Limits {
+    probe: Duration::from_secs(10),
+    retry_failure_after: Duration::from_secs(60),
+};
 
 pub(crate) fn exec_path(
     git: &TrustedBinary,
     plan: &crate::sandbox_spawn::SpawnPlan,
     developer_dir: Option<&OsStr>,
 ) -> Option<PathBuf> {
+    exec_path_within(git, plan, developer_dir, &LIMITS)
+}
+
+pub(crate) fn exec_path_within(
+    git: &TrustedBinary,
+    plan: &crate::sandbox_spawn::SpawnPlan,
+    developer_dir: Option<&OsStr>,
+    limits: &Limits,
+) -> Option<PathBuf> {
     let mut selected = developer_dir.map(OsStr::to_owned);
     if cfg!(target_os = "macos") && git.path() == Path::new("/usr/bin/git") && selected.is_none() {
         // This stub starts the Git of the tools folder that `xcode-select` chose,
         // which can change without replacing the stub.
         let Ok(folder) = std::fs::read_link("/var/db/xcode_select_link") else {
-            return probe(git, plan, None);
+            return probe(git, plan, None, limits.probe);
         };
         selected = Some(folder.into_os_string());
     }
@@ -38,16 +61,21 @@ pub(crate) fn exec_path(
         selected,
     );
     let mut cache = CACHE.get_or_init(Mutex::default).lock();
-    cache
-        .entry(key)
-        .or_insert_with(|| probe(git, plan, developer_dir))
-        .clone()
+    if let Some((path, asked)) = cache.get(&key) {
+        if path.is_some() || asked.elapsed() < limits.retry_failure_after {
+            return path.clone();
+        }
+    }
+    let path = probe(git, plan, developer_dir, limits.probe);
+    cache.insert(key, (path.clone(), Instant::now()));
+    path
 }
 
 fn probe(
     git: &TrustedBinary,
     plan: &crate::sandbox_spawn::SpawnPlan,
     developer_dir: Option<&OsStr>,
+    limit: Duration,
 ) -> Option<PathBuf> {
     use crate::process_spawn::CommandExt as _;
     use std::process::Stdio;
@@ -85,7 +113,7 @@ fn probe(
     let output = crate::format::wait_with_deadline(
         command.spawn_locked().ok()?,
         "git --exec-path",
-        Instant::now() + Duration::from_secs(2),
+        Instant::now() + limit,
         || false,
     )
     .ok()?;
