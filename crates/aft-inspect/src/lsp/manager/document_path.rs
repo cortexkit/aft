@@ -152,7 +152,7 @@ impl LspManager {
         keys
     }
 
-    /// Servers already serving this file under a language-bearing link.
+    /// Servers already serving this file under a link whose name identifies the language.
     #[doc(hidden)]
     pub fn open_document_alias_servers(&self, file: &Path) -> Vec<ServerKey> {
         canonicalize_for_lsp(file).map_or_else(|_| Vec::new(), |path| self.open_alias_keys(&path))

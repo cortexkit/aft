@@ -18,8 +18,8 @@ use crate::hashline::syntax::{
     HashlineRejection, Operation, Patch, PatchSection,
 };
 use crate::hashline::transaction::{
-    execute_with_deferred_tags, plan_transaction, preview_transaction, ExecuteContext, FileRole,
-    MvDestinationInput, TransactionEnvelope, TransactionSectionInput,
+    execute_with_deferred_tags, plan_transaction, preview_transaction, ExecuteContext, FileOutcome,
+    FileRole, MvDestinationInput, TransactionEnvelope, TransactionSectionInput,
 };
 use crate::protocol::{RawRequest, Response};
 
@@ -289,7 +289,7 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
                 project_root: Some(&root),
                 transport: transport_kind(ctx),
             };
-            let mut payload = if let Some(post_write) = &post_write {
+            let mut payload = if let Some(post_write) = post_write {
                 render_mutation_response_with(
                     input,
                     &|index| post_write.tag_context(index),
@@ -310,9 +310,7 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
             }
             // A slow server must not hold the binding, file or backup-store locks.
             if !envelope.preview {
-                if let Some(lsp) =
-                    notify_language_servers(ctx, &req.params, &envelope, post_write.as_ref())
-                {
+                if let Some(lsp) = notify_language_servers(ctx, &req.params, &envelope, &root) {
                     lsp.append_to(&mut payload);
                 }
             }
@@ -323,15 +321,23 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 }
 
+fn language_link_for_file(ctx: &AppContext, root: &Path, file: &FileOutcome) -> Option<PathBuf> {
+    if file.role == FileRole::MvDestination {
+        return None;
+    }
+    let named = crate::subc_translate::resolve_path_from_project_root(root, &file.requested_path);
+    super::content_target::language_link(ctx, &named, &file.canonical_path)
+}
+
 fn notify_language_servers(
     ctx: &AppContext,
     params: &Value,
     envelope: &TransactionEnvelope,
-    post_write: Option<&post_write::PostWrite>,
+    root: &Path,
 ) -> Option<patch_diagnostics::PatchDiagnostics> {
     let wants_diagnostics = patch_diagnostics::wants_diagnostics(params);
     let mut final_writes = BTreeMap::new();
-    for (index, file) in envelope.files.iter().enumerate() {
+    for file in &envelope.files {
         if file.mutation_state != MutationState::Applied
             || (!file.remove_file && file.final_bytes.is_none())
         {
@@ -354,16 +360,24 @@ fn notify_language_servers(
             .as_deref()
             .and_then(|b| std::str::from_utf8(b).ok())
         {
-            let link = post_write.and_then(|post| post.language_link(index));
-            let edited = PostWriteFile::new(path, link, Path::new(&file.requested_path));
-            final_writes.insert(path, (edited, content));
+            final_writes.insert(
+                path,
+                (
+                    language_link_for_file(ctx, root, file),
+                    Path::new(&file.requested_path),
+                    content,
+                ),
+            );
         }
     }
+    let documents = final_writes.iter().map(|(path, (link, named, content))| {
+        (PostWriteFile::new(path, link.as_deref(), named), *content)
+    });
     if wants_diagnostics {
         ctx.add_pending_tier2_paths(final_writes.keys().map(|path| path.to_path_buf()));
-        patch_diagnostics::collect(ctx, params, final_writes.values().copied())
+        patch_diagnostics::collect(ctx, params, documents)
     } else {
-        for (file, content) in final_writes.into_values() {
+        for (file, content) in documents {
             let _ = ctx.lsp_post_write(file, content, params);
         }
         None

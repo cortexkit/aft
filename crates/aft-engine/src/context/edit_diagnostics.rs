@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// A completed write's disk identity and optional language-bearing name.
+/// A completed write's disk identity and optional link path used to identify the language.
 #[derive(Clone, Copy)]
 pub struct PostWriteFile<'a> {
     disk: &'a Path,
