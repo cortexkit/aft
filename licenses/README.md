@@ -28,17 +28,13 @@ shared library and embedding/reranking model and tokenizer snapshots are
 installed separately; none are included in these ZIPs. The repository's
 [`grammars/`](../grammars/README.md) pins, test fixtures and grammar release
 pipeline do not supply packaged binaries here; AFT embeds its own download
-manifest and fetches actual WASM grammars separately. The JavaScript packages
-and their built web assets are not embedded. AFT-authored configuration, tool
-schemas and templates are not third-party components.
+manifest and fetches actual WASM grammars separately. AFT-authored
+configuration, tool schemas and templates are not third-party components.
 
 In particular, `aft-subc/src/subc/rich_ui/notices/` contains AFT's notification
 UI, not licensing notices. Its empty component list records that distinction.
 
-## npm packages
+## Published notices
 
-The six platform packages hold the same binaries as the ZIPs. Before publishing,
-[`stage-npm-notices.py`](../scripts/stage-npm-notices.py) copies the notices out of
-the ZIPs and adds AFT's license, and `validate-packages.mjs --check-platform-packs`
-refuses a package without either. The GitHub release has the same notices beside its
-bare binaries, as `THIRD-PARTY-NOTICES-<platform>.md`.
+Each installer ZIP includes `THIRD-PARTY-NOTICES.md`. The GitHub release also
+publishes the notices separately as `THIRD-PARTY-NOTICES-<platform>.md`.

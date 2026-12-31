@@ -16,9 +16,9 @@ with `dev_build_refused_production_migration` and a reason naming the unresolved
 lookup, rather than panicking or permitting the write. Symlink aliases and
 not-yet-created descendants are checked against every protected root.
 
-Debug assertions identify the builds that tests and development rigs normally
-run: `cargo test --features test-hooks` and the `target/debug/aft` children spawned
-by Bun tests.
+Debug assertions identify the builds that tests and developers normally run.
+For example, `cargo test --features test-hooks -p agent-file-tools` runs debug
+builds. Its subprocess tests use `aft` or, for stdin tests, `aft-pipe`.
 Those builds cannot write the account's production store by default. The fence
 uses `cfg!(debug_assertions)` directly; it does not require a release-card
 feature, a compile-time environment marker, or a packaging-specific build path.
@@ -53,29 +53,10 @@ authorizes the debug writer. This bypasses the development write fence, not
 the newer-reader/downgrade refusal. Do not export it in a shell profile, test
 runner, CI job or harness. Prefer placing a reviewed release card instead.
 
-## JavaScript test isolation
+## Test isolation
 
-The root and package `bunfig.toml` files preload a shared suite setup before any
-test code runs. It creates a throwaway HOME, all XDG directories, Windows profile
-and LocalAppData directories, and explicit AFT storage/cache directories under
-`target/`. The shared child-process wrappers preserve isolated fixture overrides
-but replace operator directories, create all directory paths before spawning,
-and strip the production-migration opt-in. E2E bridge helpers also provide their
-own created per-harness directories; daemon module launches receive these keys
-explicitly. Thus direct bridges/pools and direct subprocess tests cannot fall
-back to the real HOME simply by omitting `childEnv`.
-
-The suite canary records the account's live `aft.db` schema version and the
-sorted table/index catalog (names, types and SQL definitions) before the suite,
-and asserts them unchanged afterward, including absence if no DB existed.
-SQLite inspection runs read-only in a separate short-lived Bun process, never
-as a second fd in a process that may hold a live connection. An unreadable
-database fails the canary rather than silently disabling it. Ordinary daemon
-record writes and checkpoints change file mtime and size, so those are not
-asserted: the canary detects migrations, not normal concurrent production use.
-Do not run the suite during a deliberate production schema upgrade, and never
-bless a changed schema/catalog snapshot.
-
-When running tests manually, still create and supply a throwaway HOME and
-`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` before Bun
-starts, and unset `AFT_STORAGE_DIR`. Do not bypass the suite preloads.
+Use the Rust test helpers to launch AFT with explicit, disposable storage.
+When launching a development program manually, point `AFT_STORAGE_DIR` at a
+disposable directory. Use a throwaway `HOME` and XDG directories, or a throwaway
+profile and `LOCALAPPDATA` on Windows. Do not reuse the production service's
+settings or storage. Leave `AFT_ALLOW_PRODUCTION_MIGRATION` unset.

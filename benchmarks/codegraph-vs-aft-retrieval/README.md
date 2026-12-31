@@ -7,12 +7,12 @@ that checkout. The recorded results are unchanged.
 
 No LLM is involved. The harness runs the same retrieval cases against two tool surfaces and scores ranked results against shared ground truth:
 
-- AFT image: builds `target/release/aft` from this checkout and queries `semantic_search` through `BinaryBridge`.
+- AFT image: builds `target/release/aft` from the archived checkout and queries `semantic_search` through `BinaryBridge`.
 - CodeGraph image: installs `@colbymchenry/codegraph@0.9.6`, indexes the target, and queries `codegraph query` / `codegraph context`.
 
 Metrics: Recall, MRR, P@1/P@5/P@10, result count, and wall-clock latency around each dispatch.
 
-## Run
+## Run from the archived checkout
 
 ```bash
 # Docker, both arms

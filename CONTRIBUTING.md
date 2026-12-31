@@ -1,5 +1,11 @@
 # Contributing
 
+To try AFT in CortexKit, run `ck setup --with aft`. AFT 1.0 requires CortexKit
+service 0.25.68 or later.
+
+For a bug report, run `ck doctor --issue`. Review the output before posting it.
+Report vulnerabilities [privately](SECURITY.md).
+
 ## Design first
 
 Open an issue describing the change you want to make and why. A maintainer
@@ -29,15 +35,29 @@ Typo-class fixes do not need an issue. Open the PR; a maintainer applies the
 
 ## Before you push
 
-Run `bun run format` and `cargo fmt`. CI rejects unformatted code.
+Run `cargo fmt --all` and `python3 scripts/check-file-sizes.py`.
 
 ## Rust test hooks
 
-Pass `--features test-hooks` when building or running integration tests, including
-`cargo test --features test-hooks -p agent-file-tools`. The integration and rest
-harnesses fail at compile time without it rather than silently skipping tests.
-Lib-only tests (`cargo test -p agent-file-tools --lib`) do not need the feature.
-Never enable `test-hooks` for a production or release build.
+Run the package's tests with `cargo test --features test-hooks -p agent-file-tools`.
+The `integration` and `rest` targets fail to compile without `test-hooks`.
+Cargo also needs `test-hooks` to select `sandbox_acceptance`. Lib-only tests
+(`cargo test -p agent-file-tools --lib`) do not need it.
+
+Tests that talk to AFT over stdin launch `aft-pipe`, not `aft`. Targets that use
+the shared stdin test helper, including `watcher_integration`, fail to compile
+without `stdin-loop`. The `test-hooks` feature enables it, so there is no need
+to pass both. Tests of the shipped entry point use `aft`. Do not enable either
+feature in a production build.
+
+To test two custom binaries, set `AFT_TEST_AFT_BINARY` for `aft` and
+`AFT_TEST_AFT_PIPE_BINARY` for `aft-pipe`. Without an override, the helpers use
+nextest's executable path if available, then Cargo's. The stdin tests never
+fall back to `aft`.
+
+There is no root JavaScript install. To run tests that use real TypeScript
+servers, run `scripts/install-typescript-test-servers.sh target/typescript-test-servers`.
+Export the paths it prints. Without those paths, the real-server tests report skips.
 
 ## Tests that read AFT's own source
 

@@ -1,9 +1,10 @@
 # AFT search eval harness
 
-Manual retrieval benchmarks for `aft_search`. The original in-tree fixture suite
-still measures AFT on this repository. The external suite adds Vera's published
-21-task corpus so we can report Recall@1/5/10, MRR@10, and nDCG@10 against the
-same pinned repos Vera uses.
+Manual retrieval benchmarks for `aft_search`. The in-tree suite uses frozen
+fixtures from this repository. The external suite uses 21 tasks from
+[Vera](https://github.com/VeraTools/vera) on the same pinned repositories.
+It reports recall at 1, 5 and 10; mean reciprocal rank at 10 (MRR@10); and
+normalized discounted cumulative gain at 10 (nDCG@10).
 
 ## Setup
 
@@ -50,11 +51,13 @@ do not reset file timestamps after extraction.
 
 ## In-tree benchmark
 
-The existing AFT fixtures are unchanged in `fixtures.json` and still use
-file-path expected results (`expected_top_files`). From `benchmarks/aft-search`:
+The AFT fixtures in `fixtures.json` expect paths from the source revision named
+by `project.git_rev` in `baseline.json`. Some paths are absent from this checkout.
+To compare scores with that baseline, check out the recorded revision separately
+and pass its path to `--project-root`. From `benchmarks/aft-search`:
 
 ```bash
-uv run python run.py
+uv run python run.py --project-root /path/to/recorded-checkout
 ```
 
 Equivalent explicit invocation:
@@ -62,7 +65,7 @@ Equivalent explicit invocation:
 ```bash
 uv run python run.py \
   --binary ../../target/release/aft-pipe \
-  --project-root ../.. \
+  --project-root /path/to/recorded-checkout \
   --out baseline.json
 ```
 
@@ -121,10 +124,10 @@ and passes that score to the predicate:
 scripts/telemetry/cost-gate.sh --search-quality --mode record-reference --dry-run
 ```
 
-The real-query replay verifies and consumes the provisioned pinned tree, starts
-the loopback-only embedding fixture server with empty temporary caches, and calls the
-public `search` tool through standalone AFT's `tool_call` NDJSON command. The
-`single_page` profile sends one request at the product's maximum `topK` without
+The real-query replay verifies and uses the provisioned tree. It starts the
+loopback-only embedding fixture server with empty temporary caches. It calls
+the public `search` tool through `aft-pipe`'s newline-delimited JSON `tool_call`
+command. The `single_page` profile sends one request at the maximum `topK` without
 an offset. The `paged` profile requires a declared, working offset, sends enough
 maximum-size pages to cover the frozen 400-result scoring depth, and separately
 executes page-size invariance plans that retrieve the same 100 rows. The harness
@@ -1063,7 +1066,7 @@ uv run python run_external.py --out results/aft-vera-suite-baseline.json
 The external runner:
 
 1. Reads `corpus/corpus.toml` and `external-fixtures.json`.
-2. Starts one `aft` process per corpus repo with `project_root` set to that clone.
+2. Starts one `aft-pipe` process per corpus repo with `project_root` set to that clone.
 3. Configures `search_index`, `semantic_search`, `experimental_search_index`, and
    `experimental_semantic_search` with a per-run temporary `storage_dir`.
 4. Waits up to 600 seconds for the search and semantic indexes to report `ready`.
@@ -1120,18 +1123,18 @@ independently here rather than copied wholesale.
 
 ## Docker
 
-Run the existing in-tree benchmark without host AFT/Bun/Rust installs:
+From the repository root, run the in-tree benchmark with Docker Compose. This
+uses the current checkout as the corpus, not the recorded baseline revision:
 
 ```bash
-bun run bench:aft-search
-# or
 make run-aft-search
 ```
 
-The Docker image builds AFT from this checkout and writes `results/aft-search-docker.json` by default. For the external Vera-compatible corpus:
+The Docker image builds `aft-pipe` and writes `results/aft-search-docker.json`
+by default. For the external Vera-compatible corpus:
 
 ```bash
-AFT_SEARCH_MODE=external AFT_SEARCH_OUT=results/aft-vera-docker.json bun run bench:aft-search
+AFT_SEARCH_MODE=external AFT_SEARCH_OUT=results/aft-vera-docker.json make run-aft-search
 ```
 
 The compose file mounts `results/` and `.bench/` so reports and cloned corpora persist outside the container.

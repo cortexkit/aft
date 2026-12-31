@@ -1,12 +1,12 @@
 name: Feature Request
-description: Suggest a new feature or improvement
+description: Suggest an improvement to AFT in CortexKit
 labels: ["enhancement"]
 body:
   - type: textarea
     id: description
     attributes:
       label: Description
-      description: What would you like AFT to do?
+      description: What would you like AFT to do in CortexKit?
     validations:
       required: true
 
