@@ -188,11 +188,12 @@ impl<'a> Package<'a> {
             }
             if root.children(Ns::PackageRels, "Relationship").any(|rel| {
                 rel.attr(Ns::None, "Type").is_some_and(|kind| {
-                    kind.split('/')
-                        .any(|token| {
-                            token.eq_ignore_ascii_case("digital-signature")
-                                || token.to_ascii_lowercase().starts_with("vbaprojectsignature")
-                        })
+                    kind.split('/').any(|token| {
+                        token.eq_ignore_ascii_case("digital-signature")
+                            || token
+                                .to_ascii_lowercase()
+                                .starts_with("vbaprojectsignature")
+                    })
                 })
             }) {
                 return Err(EditRefusal::Signed);

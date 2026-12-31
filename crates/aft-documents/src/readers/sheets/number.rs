@@ -3,6 +3,8 @@ use std::fmt::Write;
 
 use calamine::{DataRef, ExcelDateTime, ExcelDateTimeType};
 
+pub(super) mod input;
+
 pub(super) fn display<'a>(
     value: &'a DataRef<'_>,
     style: Option<&str>,
@@ -122,7 +124,7 @@ fn locale(code: &str) -> Option<(String, bool)> {
     Some((pattern, german))
 }
 
-fn number(n: f64, code: &str, german: bool) -> Option<String> {
+fn digit_pattern(code: &str) -> Option<(&str, &str, &str)> {
     let mut literal = false;
     let mut escaped = false;
     let mut places = code.char_indices().filter_map(|(i, ch)| {
@@ -138,11 +140,15 @@ fn number(n: f64, code: &str, german: bool) -> Option<String> {
         }
         None
     });
-    let Some(first) = places.next() else {
+    let first = places.next()?;
+    let last = places.last().unwrap_or(first);
+    Some((&code[..first], &code[first..=last], &code[last + 1..]))
+}
+
+fn number(n: f64, code: &str, german: bool) -> Option<String> {
+    let Some((prefix, digits, suffix)) = digit_pattern(code) else {
         return affix(code);
     };
-    let last = places.last().unwrap_or(first);
-    let (prefix, digits, suffix) = (&code[..first], &code[first..=last], &code[last + 1..]);
     if !digits
         .bytes()
         .all(|b| matches!(b, b'0' | b'#' | b'.' | b','))
@@ -250,6 +256,11 @@ fn date_format(n: f64, pattern: &str, epoch: bool, german: bool) -> Option<Strin
     }
     let (year, month, day, hour, minute, second, millis) =
         ExcelDateTime::new(n, ExcelDateTimeType::DateTime, epoch).to_ymd_hms_milli();
+    let (year, month, day) = if !epoch && n.trunc() == 60.0 {
+        (1900, 2, 29)
+    } else {
+        (year, month, day)
+    };
     let meridiem = pattern.to_ascii_lowercase().contains("am/pm");
     let mut out = String::new();
     let mut chars = pattern.chars().peekable();

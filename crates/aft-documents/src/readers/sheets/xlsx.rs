@@ -10,6 +10,7 @@ use super::{
     TextBuilder,
 };
 
+pub(crate) mod edit;
 mod metadata;
 
 pub(super) fn read(

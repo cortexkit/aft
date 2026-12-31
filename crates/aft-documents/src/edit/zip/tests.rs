@@ -132,6 +132,30 @@ fn fixture(wide: bool, signed_descriptor: bool) -> (Vec<u8>, Vec<u8>) {
 }
 
 #[test]
+fn removal_preserves_other_records_and_updates_entry_counts() {
+    for wide in [false, true] {
+        let (original, untouched) = fixture(wide, true);
+        let output = replace_and_remove(
+            &original,
+            BTreeMap::new(),
+            BTreeSet::from(["edit.xml".into()]),
+            original.len() as u64,
+        )
+        .unwrap();
+        assert!(output.starts_with(&untouched));
+        let mut archive = ::zip::ZipArchive::new(Cursor::new(&output)).unwrap();
+        assert_eq!(archive.len(), 1);
+        let mut text = String::new();
+        archive
+            .by_name("keep.xml")
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "keep");
+    }
+}
+
+#[test]
 fn replacements_keep_descriptors_zip64_offsets_flags_names_and_times() {
     for wide in [false, true] {
         for signature in [false, true] {
