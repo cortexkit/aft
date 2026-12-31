@@ -337,6 +337,23 @@ fn bash_rows_keep_both_ends_and_prefer_the_description() {
 }
 
 fn notice_samples(pin: &str) -> Vec<Value> {
+    let example = match pin {
+        "nv1:aft:hint:1" => Some((
+            "Use search for the next lookup.",
+            "It can match related names, too.",
+        )),
+        "nv1:aft:warning:1" => Some((
+            "Project settings were ignored.",
+            "Review aft.jsonc before retrying.",
+        )),
+        _ => None,
+    };
+    if let Some((summary, detail)) = example {
+        return vec![
+            json!({"input":{"summary":summary,"text":format!("{summary}\n\n{detail}"),"output_cut":false}}),
+            json!({"input":{"summary":summary,"text":format!("{summary}\n\n…"),"output_cut":true}}),
+        ];
+    }
     let wake: Value = fixture_json(
         "notice-records/phone-reader-notice-records-aft-v2/02-wake-records-with-notices.json",
     );
@@ -355,6 +372,39 @@ fn notice_samples(pin: &str) -> Vec<Value> {
     }
     samples.extend(outcomes::notice_samples(pin));
     samples
+}
+
+#[test]
+fn notice_message_views_render_the_summary_and_full_text() {
+    for (pin, title) in [
+        ("nv1:aft:hint:1", "Hint from AFT"),
+        ("nv1:aft:warning:1", "Warning from AFT"),
+    ] {
+        let view = notices::view(pin).unwrap();
+        let manifest = notice_manifest(&view);
+        let schema = serde_json::from_value(manifest["record_schema"].clone()).unwrap();
+        for sample in notice_samples(pin) {
+            for (slot, profile, field) in [
+                ("row", Profile::ToolRow, "summary"),
+                ("page", Profile::ToolPage, "text"),
+            ] {
+                let tree = evaluate(
+                    pin,
+                    &manifest["template"][slot],
+                    &schema,
+                    &view.notice.data_schema,
+                    &sample,
+                    profile,
+                );
+                let tree = format!("{tree:?}");
+                assert!(tree.contains(title), "{pin} {slot}: {tree}");
+                assert!(
+                    tree.contains(&format!("{:?}", sample["input"][field].as_str().unwrap())),
+                    "{pin} {slot}: {tree}"
+                );
+            }
+        }
+    }
 }
 
 fn finished_notice_samples() -> impl Iterator<Item = Value> {

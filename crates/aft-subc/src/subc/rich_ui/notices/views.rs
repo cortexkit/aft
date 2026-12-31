@@ -5,7 +5,7 @@ use cortexkit_role_tool_provider::views::{NoticeView, NoticeViewDefinition, Noti
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::Kind;
+use super::{Kind, MessageKind};
 use crate::subc::tool_views::current::{
     redeclare, with_bash_title, CATALOG_DIGEST, PREVIOUS_CATALOG_DIGEST,
 };
@@ -51,6 +51,25 @@ static VIEWS: LazyLock<BTreeMap<String, NoticeView>> = LazyLock::new(|| {
             view.check_pin("aft", &pin).expect("shipped notice view");
             (pin, view)
         })
+        .chain(MessageKind::ALL.into_iter().map(|kind| {
+            let pin = notice_view_key("aft", kind.name(), 1).expect("message notice pin");
+            let mut template = published.template.clone();
+            redeclare(&mut template.row, CATALOG_DIGEST);
+            redeclare(&mut template.page, CATALOG_DIGEST);
+            template.row["source"] =
+                serde_json::json!(include_str!("message.row.ui").replace("$TITLE", kind.title()));
+            template.page["source"] =
+                serde_json::json!(include_str!("message.page.ui").replace("$TITLE", kind.title()));
+            let schema = serde_json::from_str(include_str!("message.schema.json"))
+                .expect("message notice schema");
+            let view = NoticeView::new(
+                NoticeViewDefinition::new(kind.name(), 1, schema),
+                template,
+                1,
+            );
+            view.check_pin("aft", &pin).expect("message notice view");
+            (pin, view)
+        }))
         .collect()
 });
 

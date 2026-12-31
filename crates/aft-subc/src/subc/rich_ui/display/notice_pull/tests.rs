@@ -10,6 +10,169 @@ use subc_protocol::Principal;
 
 use super::super::{announce_retained, read_for_reader, tests::test_writer};
 
+pub(super) struct TestNoticeWriter {
+    pub(super) writer: Writer,
+    pub(super) views: NoticeViewsReady,
+    pub(super) queued: tokio::sync::Notify,
+}
+
+tokio::task_local! {
+    pub(super) static NOTICE_WRITER: std::sync::Arc<TestNoticeWriter>;
+}
+
+#[tokio::test]
+async fn notice_announcement_is_published_before_the_runner_receives_the_hint() {
+    use crate::subc::runner_notices::{send_hint_for_test, test_endpoint};
+    use aft_engine::test_bridge::display_data::late_result_bus::display::{
+        publish_one, ReadyPublisher,
+    };
+
+    struct Bus {
+        entered: tokio::sync::Notify,
+        publish: tokio::sync::Notify,
+        ready: parking_lot::Mutex<Vec<String>>,
+    }
+    impl ReadyPublisher for Bus {
+        async fn ready(&self, id: &str, _body: Vec<u8>) -> Result<(), &'static str> {
+            self.entered.notify_one();
+            self.publish.notified().await;
+            self.ready.lock().push(id.to_owned());
+            Ok(())
+        }
+    }
+
+    let hooks = crate::late_result_bus::Hooks {
+        take_due_read: || {
+            NOTICE_WRITER.with(|test| {
+                let mut outbox = test.writer.outbox.lock();
+                let now = Instant::now();
+                let id = outbox.reads.due(now)?;
+                let bytes = outbox.reads.read(&id, now)?;
+                Some((id, bytes))
+            })
+        },
+        mark_read_published: |id, ok| {
+            NOTICE_WRITER.with(|test| {
+                test.writer
+                    .outbox
+                    .lock()
+                    .reads
+                    .published(id, ok, Instant::now());
+            })
+        },
+        announce: |id, bytes, publish| {
+            Box::pin(async move {
+                let test = NOTICE_WRITER.with(std::sync::Arc::clone);
+                announce_retained(&test.writer, id, bytes, publish).await
+            })
+        },
+        publish_awaited: |_| Box::pin(async { Ok(None) }),
+        bus_snapshot: || &[],
+        observe_catalog: |_| None,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let writer = std::sync::Arc::new(TestNoticeWriter {
+        writer: test_writer(dir.path().join("aft.db")),
+        views: NoticeViewsReady::default(),
+        queued: Default::default(),
+    });
+    confirm_notice_views(&writer.views);
+    let bus = Bus {
+        entered: Default::default(),
+        publish: Default::default(),
+        ready: Default::default(),
+    };
+    let session = "notice-card-order";
+    let runner = test_endpoint::capture(session, false);
+    let text = "Use search for the next lookup. Here is why.";
+    let publish = async {
+        writer.queued.notified().await;
+        publish_one(&bus, Some(&hooks)).await;
+    };
+    let acknowledge = async {
+        bus.entered.notified().await;
+        assert!(
+            runner.receiver.try_recv().is_err(),
+            "runner received the hint before bus publication"
+        );
+        bus.publish.notify_one();
+    };
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        NOTICE_WRITER.scope(writer.clone(), async {
+            tokio::join!(send_hint_for_test(session, text), publish, acknowledge);
+        }),
+    )
+    .await
+    .unwrap();
+    let send = runner
+        .receiver
+        .try_recv()
+        .expect("runner received the hint");
+    assert_eq!(send.request["params"]["text"], text);
+    let ids = bus.ready.lock().clone();
+    assert_eq!(ids.len(), 1);
+    let bytes = writer
+        .writer
+        .store
+        .read(ids[0].clone(), crate::db::display_records::now_ms())
+        .await
+        .unwrap();
+    let notice: NoticeWrite = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        notice.send_id,
+        send.request["params"]["send_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        notice.body.data["summary"],
+        "Use search for the next lookup."
+    );
+    assert_eq!(notice.body.data["text"], text);
+}
+
+fn queue_for_wait(writer: &Writer, id: &str) {
+    writer
+        .outbox
+        .lock()
+        .reads
+        .insert(id.into(), vec![], 0, Instant::now());
+}
+
+#[tokio::test(start_paused = true)]
+async fn notice_announcement_wait_bypasses_a_down_bus() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = test_writer(dir.path().join("aft.db"));
+    let id = "notice:down";
+    queue_for_wait(&writer, id);
+    assert!(
+        wait_for_announcement(&writer, id, || false, std::future::pending)
+            .now_or_never()
+            .is_some()
+    );
+    assert!(writer.outbox.lock().reads.notice_pending(id));
+}
+
+#[tokio::test(start_paused = true)]
+async fn notice_announcement_wait_shares_one_second_across_a_stalled_backlog() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = test_writer(dir.path().join("aft.db"));
+    let started = tokio::time::Instant::now();
+    queue_for_wait(&writer, "notice:first");
+    let first = wait_for_announcement(&writer, "notice:first", || true, std::future::pending);
+    let mut first = std::pin::pin!(first);
+    assert!(futures_util::poll!(&mut first).is_pending());
+    tokio::time::advance(Duration::from_millis(999)).await;
+    assert!(futures_util::poll!(&mut first).is_pending());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    first.await;
+    for i in 0..30 {
+        let id = format!("notice:late-{i}");
+        queue_for_wait(&writer, &id);
+        wait_for_announcement(&writer, &id, || true, std::future::pending).await;
+    }
+    assert_eq!(started.elapsed(), Duration::from_secs(1));
+}
+
 // These tests cover publication after storage succeeds, not the caller's
 // preparation budget. Wait for each SQLite operation, including a cold open.
 async fn stage_for_display(writer: &Writer, PullRecord { id, bytes }: PullRecord) {

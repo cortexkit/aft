@@ -1747,6 +1747,7 @@ pub fn fan_out_reliable_push_frame(
     lifecycle_probe: Option<&SubcTestLifecycleProbe>,
 ) -> FanOutResult {
     if let PushFrame::ConfigureWarnings(warning) = frame {
+        let registry = metrics.completion_delivery.registry(root);
         for route in routes.values().filter(|route| {
             &route.root == root
                 && super::runner_notices::runner_route(route)
@@ -1755,7 +1756,7 @@ pub fn fan_out_reliable_push_frame(
                     .as_ref()
                     .is_none_or(|session| &route.session == session)
         }) {
-            super::runner_notices::warning(route, root, warning);
+            super::runner_notices::warning(route, root, warning, registry.as_ref());
         }
     }
     let matching_channels = matching_route_channels(routes, root_channels, root, frame);
