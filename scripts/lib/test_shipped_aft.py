@@ -48,6 +48,23 @@ class ShippedAftTests(unittest.TestCase):
                              (RESPONSE, {"op": "catalog.update"}))
         self.assertEqual(self.broker.startup_steps, [])
 
+    def test_startup_waits_for_the_regular_health_handler(self):
+        peer = self.broker.peer = Mock()
+        peer.receive.side_effect = [
+            (REQUEST, 0, 40, dict(op="config.declare", user_file=str(self.work / "aft.jsonc"))),
+            (REQUEST, 0, 41, dict(op="config.get")),
+            (REQUEST, 0, 42, dict(op="catalog.update", ready=False)),
+            (REQUEST, 0, 43, dict(op="catalog.update", ready=True)),
+            (RESPONSE, 0, 1, dict(op="health.check", status="degraded", metrics={})),
+            (RESPONSE, 0, 2, dict(op="health.check", status="ok", metrics={"root_count": 0})),
+        ]
+        self.broker.finish_startup(managed=True)
+        self.assertEqual(peer.receive.call_count, 6)
+        self.assertEqual([call.args[:3] for call in peer.send.call_args_list], [
+            (RESPONSE, 0, 40), (RESPONSE, 0, 41), (RESPONSE, 0, 42), (RESPONSE, 0, 43),
+            (REQUEST, 0, 1), (REQUEST, 0, 2),
+        ])
+
     def test_calls_are_served_while_waiting_for_a_bind_reply(self):
         user = self.work / "aft.jsonc"
         user.write_text('{"validate_on_edit": "full", "format_on_edit": false}', encoding="utf-8")

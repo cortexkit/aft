@@ -281,14 +281,17 @@ class Broker:
                 and any(isinstance(role, dict) and role.get("role") == "tool_provider" for role in manifest["provides"]),
                 "AFT did not register a tool provider")
         self.version = manifest["module_version"]
-        managed = "config.review" in hello["control_ops"]
-        self.startup_steps = (["config.declare", "config.get", "catalog.update (not ready)"] if managed else [])
-        self.startup_steps.append("catalog.update (ready)")
         self.peer.send(HELLO_ACK, 0, corr, deadline,
                        dict(negotiated_ver=WIRE_VERSION, subc_ops=SUBC_OPS, subc_capabilities=SUBC_CAPABILITIES))
+        self.finish_startup(managed="config.review" in hello["control_ops"])
+
+    def finish_startup(self, *, managed):
+        self.startup_steps = (["config.declare", "config.get", "catalog.update (not ready)"] if managed else [])
+        self.startup_steps.append("catalog.update (ready)")
         deadline = time.monotonic() + 40
         while self.startup_steps:
-            require(self.dispatch(self.peer.receive(deadline), deadline), f"expected {self.startup_steps[0]}")
+            if not self.dispatch(self.peer.receive(deadline), deadline):
+                raise BrokerError(f"expected {self.startup_steps[0]}")
         # AFT opens its tool gate on a separate task after it receives the ACK.
         while "root_count" not in self.health(deadline - time.monotonic()):
             time.sleep(0.05)
