@@ -3,6 +3,9 @@
 
 use super::*;
 
+#[path = "../helpers/service_fixture_binary.rs"]
+mod fixture_binary;
+
 struct Case {
     /// The person's settings file before AFT starts.
     file: &'static str,
@@ -31,35 +34,6 @@ const CASES: [Case; 2] = [
     },
 ];
 
-/// The largest program of a module that the service takes.
-const PROGRAM_LIMIT: u64 = 512 * 1024 * 1024;
-
-/// The debug build is over [`PROGRAM_LIMIT`], so this one leaves out its debug
-/// information and its symbols.
-fn small_binary() -> PathBuf {
-    let scratch = tempfile::tempdir().unwrap();
-    let stripped = scratch.path().join("aft");
-    let output = Command::new("objcopy")
-        .arg("--strip-all")
-        .arg(aft_binary::source_binary())
-        .arg(&stripped)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "objcopy: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let bytes = std::fs::read(stripped).unwrap();
-    let mib = bytes.len() / (1024 * 1024);
-    println!("AFT without debug information and symbols: {mib} MiB");
-    assert!(
-        bytes.len() as u64 <= PROGRAM_LIMIT,
-        "the service refuses a program of {mib} MiB"
-    );
-    crate::test_helpers::executable_cache::cached_executable_named(&bytes, "aft").unwrap()
-}
-
 /// Set in the process that runs one case.
 const CASE: &str = "AFT_TEST_SETTINGS_PROTECTION_CASE";
 
@@ -69,7 +43,7 @@ pub(super) async fn refused_file_counts_while_protection_is_off() {
             serde_json::from_str(&case).unwrap();
         return starts(&CASES[case], registration_channel, &home, &program).await;
     }
-    let program = small_binary();
+    let program = fixture_binary::small_aft_binary(&aft_binary::source_binary());
     // With a registration channel, AFT inherits its connection to the service.
     // Without one, it connects to the service's TCP port.
     for registration_channel in [true, false] {

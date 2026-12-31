@@ -157,17 +157,7 @@ fn configure_fixture(fixture: &Path) {
         fs::create_dir_all(fixture.join(root).join(".cortexkit")).unwrap();
     }
     let registry_bin = fixture.join("registry-fixture");
-    let strip = Command::new("objcopy")
-        .arg("--strip-debug")
-        .arg(std::env::current_exe().unwrap())
-        .arg(&registry_bin)
-        .output()
-        .unwrap();
-    assert!(
-        strip.status.success(),
-        "{}",
-        String::from_utf8_lossy(&strip.stderr)
-    );
+    fixture_binary::strip_fixture_binary(&std::env::current_exe().unwrap(), &registry_bin);
     let daemon_config = fixture.join("config/cortexkit/subc.jsonc");
     let mut config: Value = serde_json::from_slice(&fs::read(&daemon_config).unwrap()).unwrap();
     config["modules"]["entorhinal"] = json!({

@@ -18,32 +18,14 @@ use std::{
 use subc_client_rs::{ConsumerOptions, SubcConsumer};
 use subc_protocol::manifest::ProviderRole;
 
+#[path = "../helpers/service_fixture_binary.rs"]
+mod fixture_binary;
 mod project;
 
 fn fixture_aft_binary() -> &'static Path {
     static BINARY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     BINARY.get_or_init(|| {
-        let source = crate::test_helpers::aft_binary::source_binary();
-        let scratch = tempfile::tempdir().unwrap();
-        let stripped = scratch.path().join("aft");
-        // To approve a settings stamp, the daemon hashes the entire executable
-        // and limits it to 512 MiB. Keep the debug binary's test hooks, not its DWARF.
-        let output = Command::new("objcopy")
-            .arg("--strip-debug")
-            .arg(source)
-            .arg(&stripped)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "objcopy: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        crate::test_helpers::executable_cache::cached_executable_named(
-            &fs::read(stripped).unwrap(),
-            "aft",
-        )
-        .unwrap()
+        fixture_binary::small_aft_binary(&crate::test_helpers::aft_binary::source_binary())
     })
 }
 
