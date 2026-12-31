@@ -346,8 +346,9 @@ Omit an optional setting instead of using `null`.
    // Optional machine-local profile; user base only. Omit for automatic choice.
    // "memory": "balanced",
 
-  // Auto-format files after edits. Default: false. When enabled, formatting is
-  // queued and runs after ~90s without further edits to the file.
+  // Auto-format files after edits. Default: false. Line-tag edits format before
+  // returning new tags and use the same formatter and full-checker settings as
+  // patch.
   "format_on_edit": false,
 
   // Let read, aft_outline and aft_zoom take a `ref` argument that reads a file

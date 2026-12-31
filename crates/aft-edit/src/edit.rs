@@ -2675,7 +2675,8 @@ fn notify_full_validation_start() {
     }
 }
 
-pub(crate) fn full_validation_requested(config: &Config, params: &serde_json::Value) -> bool {
+#[doc(hidden)]
+pub fn full_validation_requested(config: &Config, params: &serde_json::Value) -> bool {
     params
         .get("validate")
         .and_then(|value| value.as_str())

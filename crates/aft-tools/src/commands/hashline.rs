@@ -10,21 +10,25 @@ use crate::harness::Harness;
 use crate::hashline::apply::{plan_apply, MutationState, SectionPlanInput};
 use crate::hashline::integration::{
     display_files_from_envelope, effective_for_capture, hashline_preflight_from_args,
-    render_mutation_response, render_rejection_response, BindingGuard, DisplayFileBytes,
-    MutationRenderInput, TransportKind,
+    render_mutation_response, render_mutation_response_with, render_rejection_response,
+    BindingGuard, DisplayFileBytes, MutationRenderInput, TransportKind,
 };
 use crate::hashline::syntax::{
     parse_hashline_patch, resolve_patch_sections_with_error as resolve_patch_sections, Baseline,
     HashlineRejection, Operation, Patch, PatchSection,
 };
 use crate::hashline::transaction::{
-    run_transaction, ExecuteContext, FileRole, MvDestinationInput, TransactionEnvelope,
-    TransactionSectionInput,
+    execute_with_deferred_tags, plan_transaction, preview_transaction, ExecuteContext, FileRole,
+    MvDestinationInput, TransactionEnvelope, TransactionSectionInput,
 };
 use crate::protocol::{RawRequest, Response};
 
 use super::github_comments::{is_github_resource_path, load_comment_edit_target};
 use super::patch_diagnostics;
+
+mod post_write;
+#[cfg(all(test, unix))]
+mod post_write_tests;
 
 const COMMENT_PATCH_SCOPE: &str = "edit: A patch on a GitHub comment can change only that one comment, and only with PUT and CUT. Put other files in a separate edit.";
 
@@ -52,6 +56,7 @@ fn strip_envelope_fields(arguments: &mut serde_json::Map<String, Value>) {
     arguments.remove(crate::protocol::WORKER_SESSION_FIELD);
     arguments.remove("diagnostics");
     arguments.remove("wait_ms");
+    arguments.remove("validate");
 }
 
 pub fn handle_preflight(req: &RawRequest, ctx: &AppContext) -> Response {
@@ -112,6 +117,11 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
         return handle_comment_patch(req, ctx, &guard, &patch, address);
     }
 
+    let config = ctx.config();
+    let defer_tag = |path: &Path| {
+        crate::format::format_on_write_target(path, &config)
+            || crate::edit::full_validation_requested(&config, &req.params)
+    };
     let result = guard.with_binding_mut(|binding| -> Result<_, EditFailure> {
         let resolved = resolve_patch_sections(binding.snapshots_mut(), &patch, |requested| {
             // Deleting a file or moving it away always needs the usual permission.
@@ -241,24 +251,55 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
             registers,
             fault: None,
         };
-        let _mutation =
+        let mutation =
             (!preview).then(|| crate::runtime_drain::record_leaf_file_mutation(ctx, paths));
-        let envelope = run_transaction(&inputs, &register_snapshot, &mut execute, preview)?;
-        let display_files = display_files_from_envelope(&envelope, &display_baselines);
-        Ok((envelope, display_files))
+        let plan = plan_transaction(&inputs, &register_snapshot)?;
+        let envelope = if preview {
+            preview_transaction(plan)
+        } else {
+            execute_with_deferred_tags(plan, &mut execute, &defer_tag)
+        };
+        // Keep the file-mutation record open until formatting finishes, so the
+        // index sees the final text. Do not retain it while a checker or LSP runs.
+        let mutation = mutation.filter(|_| envelope.files.iter().any(post_write::pending));
+        Ok((envelope, display_baselines, mutation))
     });
 
     match result {
-        Ok((envelope, display_files)) => {
+        Ok((mut envelope, baselines, mutation)) => {
+            let post_write = mutation.map(|mutation| {
+                post_write::finish(
+                    ctx,
+                    &guard,
+                    &root,
+                    &req.params,
+                    &config,
+                    &mut envelope,
+                    &baselines,
+                    mutation,
+                )
+            });
+            let display_files = display_files_from_envelope(&envelope, &baselines);
             if !envelope.preview {
                 report_display_files(&envelope, &display_files);
             }
-            let mut payload = render_mutation_response(MutationRenderInput {
+            let input = MutationRenderInput {
                 envelope: &envelope,
                 display_files: &display_files,
                 project_root: Some(&root),
                 transport: transport_kind(ctx),
-            });
+            };
+            let mut payload = if let Some(post_write) = post_write {
+                render_mutation_response_with(
+                    input,
+                    &|index| post_write.tag_context(index),
+                    |payload| {
+                        post_write.append_to(payload, &envelope, &display_files);
+                    },
+                )
+            } else {
+                render_mutation_response(input)
+            };
             if let (Some(object), Some(reason)) =
                 (payload.as_object_mut(), envelope.backup_skipped_reason())
             {
@@ -288,7 +329,9 @@ fn notify_language_servers(
     let wants_diagnostics = patch_diagnostics::wants_diagnostics(params);
     let mut final_writes = BTreeMap::new();
     for file in &envelope.files {
-        if file.mutation_state != MutationState::Applied {
+        if file.mutation_state != MutationState::Applied
+            || (!file.remove_file && file.final_bytes.is_none())
+        {
             continue;
         }
         let path = file.canonical_path.as_path();
