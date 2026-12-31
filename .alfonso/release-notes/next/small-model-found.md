@@ -1,0 +1,1 @@
+- Moving from AFT's plugin to CortexKit no longer downloads the small search model a second time.

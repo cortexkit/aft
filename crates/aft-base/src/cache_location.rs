@@ -1457,8 +1457,7 @@ fn prepare_cache_root_with_floor_hooks(
                 0
             };
             mirror_status(configured_root.as_deref(), &root);
-            config.semantic.local_cache_dir =
-                requested.as_ref().map(|_| root.join("semantic/models"));
+            config.semantic.local_cache_dir = local_models_dir(requested.is_some(), &root);
             crate::project_content::register_storage_root(&root);
             (floor_hooks
                 .get()
@@ -1478,8 +1477,7 @@ fn prepare_cache_root_with_floor_hooks(
                 }) =>
         {
             config.cache_epoch = requested.as_ref().map_or(0, |_| status(&root).1);
-            config.semantic.local_cache_dir =
-                requested.as_ref().map(|_| root.join("semantic/models"));
+            config.semantic.local_cache_dir = local_models_dir(requested.is_some(), &root);
             None
         }
         Err(error) => {
@@ -3006,3 +3004,39 @@ pub mod tests;
 #[path = "gh_shim_speech/serving_tests.rs"]
 #[cfg_attr(not(test), allow(dead_code, unused_imports))]
 pub mod speech_serving_tests;
+
+/// Where the small search model lies, or `None` for the model cache that
+/// `FASTEMBED_CACHE_DIR` or the home folder names. AFT's plugins keep it beside
+/// the index; without a look there it would be downloaded once more.
+fn local_models_dir(requested: bool, root: &Path) -> Option<PathBuf> {
+    let named = crate::environment::non_empty_os_var("FASTEMBED_CACHE_DIR").is_some();
+    local_models_dir_with(requested, named, root)
+}
+
+fn local_models_dir_with(requested: bool, named: bool, root: &Path) -> Option<PathBuf> {
+    let models = root.join("semantic/models");
+    (requested || (!named && models.is_dir())).then_some(models)
+}
+
+#[cfg(test)]
+mod local_models_dir_tests {
+    #[test]
+    fn a_model_from_the_plugin_is_used_where_it_lies() {
+        let root = tempfile::tempdir().unwrap();
+        let models = root.path().join("semantic/models");
+        assert_eq!(
+            super::local_models_dir_with(false, false, root.path()),
+            None
+        );
+        assert_eq!(
+            super::local_models_dir_with(true, false, root.path()),
+            Some(models.clone())
+        );
+        std::fs::create_dir_all(&models).unwrap();
+        assert_eq!(
+            super::local_models_dir_with(false, false, root.path()),
+            Some(models)
+        );
+        assert_eq!(super::local_models_dir_with(false, true, root.path()), None);
+    }
+}
