@@ -618,22 +618,25 @@ fn package_reader_refuses_encryption_external_parts_and_custom_entities() {
         read(Format::Word, &encrypted, &limits),
         Err(DocumentError::Protected)
     );
-    let mut compound = [0; 768];
-    compound[..8].copy_from_slice(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1");
+    // Word before 2007 wrote compound files, too, so only the stream that
+    // Office encrypts into tells a password apart from a wrong ending.
+    let compound = |streams: &[&str]| {
+        let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        for name in streams {
+            file.create_stream(name).unwrap().write_all(b"x").unwrap();
+        }
+        file.into_inner().into_inner()
+    };
     assert!(matches!(
-        read(Format::Word, &compound, &limits),
+        read(Format::Word, &compound(&["/WordDocument"]), &limits),
         Err(DocumentError::Damaged { .. })
     ));
-    for (offset, name) in [(512, "EncryptedPackage"), (640, "EncryptionInfo")] {
-        for (index, ch) in name.encode_utf16().enumerate() {
-            compound[offset + index * 2..offset + index * 2 + 2].copy_from_slice(&ch.to_le_bytes());
-        }
-        compound[offset + 64..offset + 66]
-            .copy_from_slice(&((2 * (name.len() + 1)) as u16).to_le_bytes());
-        compound[offset + 66] = 2;
-    }
     assert_eq!(
-        read(Format::Word, &compound, &limits),
+        read(
+            Format::Word,
+            &compound(&["/EncryptedPackage", "/EncryptionInfo"]),
+            &limits
+        ),
         Err(DocumentError::Protected)
     );
     let malicious = format!(
