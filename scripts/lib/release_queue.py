@@ -27,7 +27,7 @@ FETCH_MAIN = ("fetch", "--quiet", "--no-tags", "origin", "+refs/heads/main:refs/
 
 
 def state_path(version: str) -> Path:
-    if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.]+)?(?:\+[a-zA-Z0-9.]+)?", version) is None:
+    if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.-]+)?(?:\+[a-zA-Z0-9.-]+)?", version) is None:
         raise ValueError("invalid release version")
     return Path(git("rev-parse", "--git-common-dir")) / "aft-release" / f"v{version}.json"
 
@@ -38,9 +38,6 @@ def versions_at(oid: str, version: str) -> None:
         actual = tomllib.loads(git("show", f"{oid}:{path}")).get("package", {}).get("version")
         if actual != version:
             raise ValueError(f"{oid}: {path} version {actual!r} does not match release {version}")
-    for package in ("aft-bridge", "opencode-plugin", "pi-plugin"):
-        if json.loads(git("show", f"{oid}:packages/{package}/package.json"))["version"] != version:
-            raise ValueError(f"{oid}: {package} version does not match release {version}")
 
 
 # Paths a later commit may change and still carry an earlier release's tag:
@@ -371,11 +368,6 @@ def run_isolated(arguments: list[str]) -> int:
     elif git("branch", "--show-current") != "main":
         raise ValueError("a new release must start on main")
     with retry.worktree("HEAD") as directory:
-        # Linked worktrees do not inherit ignored dependencies or bridge dist.
-        # The package typecheck needs both.
-        for command in (["bun", "install", "--frozen-lockfile"],
-                        ["bun", "run", "--cwd", "packages/aft-bridge", "build"]):
-            subprocess.run(command, cwd=directory, stdout=sys.stderr, check=True)
         process = subprocess.Popen(["bash", str(ROOT / "scripts/release.sh"), *arguments], cwd=directory,
                                    env={**os.environ, "AFT_RELEASE_WORKTREE": "1"}, start_new_session=True)
         try:

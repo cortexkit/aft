@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 from collections import Counter
-import gzip
 import hashlib
 import importlib.util
 import itertools
@@ -500,14 +499,14 @@ class ReleaseDebugArtifactWorkflowTests(unittest.TestCase):
                 pdb = next(config for _, config in uploads if config["name"] == f"windows-{arch}-pdb")
                 self.assertEqual(pdb["if-no-files-found"], "error")
 
-    def test_debug_archives_go_only_to_github_release_not_npm(self):
+    def test_debug_archives_go_to_github_release(self):
         steps = self.jobs["github-release"]["steps"]
         downloads = [step["with"] for step in steps if step.get("uses") == "actions/download-artifact@v4"]
         for pattern in ("linux-*-debug", "windows-*-pdb"):
             config = next(config for config in downloads if config.get("pattern") == pattern)
             self.assertEqual(config["path"], "release-assets")
             self.assertTrue(config["merge-multiple"])
-        for job in ("publish-npm", "rehearse-publish"):
+        for job in ("installer-assets", "rehearse-publish"):
             for step in self.jobs[job]["steps"]:
                 config = step.get("with", {})
                 if step.get("uses") == "actions/download-artifact@v4":
@@ -576,6 +575,9 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         self.assertLess(names.index("Download installer assets"), check)
         self.assertLess(check, names.index("Create GitHub Release"))
         self.assertNotIn("if", steps[check])
+        program = self.workdir / "artifacts/linux-x64/aft"
+        program.parent.mkdir(parents=True)
+        binary.rename(program)
         def check_for(tag: str) -> subprocess.CompletedProcess:
             return subprocess.run(["bash", "-e", "-c", steps[check]["run"]], cwd=self.workdir,
                                   env={**os.environ, "RELEASE_TAG": tag}, capture_output=True, text=True)
@@ -699,7 +701,8 @@ class InstallerReleaseAssetTests(unittest.TestCase):
             if name == "installer-assets":
                 continue
             with self.subTest(job=name):
-                text = json.dumps(other)
+                # The publisher names the page in its read-only inventory check.
+                text = json.dumps(other).replace("module-aft.md{,.sha256}", "")
                 for maker in ("release-installer-assets.py assemble", "ck-aft-$target.zip", "module-aft.md"):
                     self.assertNotIn(maker, text)
                 # The macOS app is signed together with its notices, so the jobs
@@ -767,59 +770,8 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         for key in ("manifest-paths", "target", "features", "program-name"):
             self.assertEqual(pr_step["with"][key], linux["with"][key])
 
-    def test_direct_downloads_ship_only_after_the_installer_checks_the_tested_bytes(self) -> None:
-        jobs = workflow_gates.parse_workflow(str(self.root / ".github/workflows/release.yml"))["jobs"]
-        build = jobs["installer-assets"]["steps"]
-        publish = jobs["github-release"]["steps"]
-        pack, save, fetch, check = (
-            "Pack and verify direct downloads", "Save tested direct downloads",
-            "Download tested direct downloads", "Verify direct downloads against tested programs",
-        )
-        steps = {step.get("name"): step for step in build + publish}
-        for job, names in ((build, ["Prepare installer binaries", pack, save]),
-                           (publish, ["Prepare release assets", fetch, check, "Generate checksums", "Create GitHub Release"])):
-            positions = [job.index(steps[name]) for name in names]
-            self.assertEqual(positions, sorted(positions))
-        for name in (pack, save, fetch, check):
-            self.assertNotIn("if", steps[name])
-            self.assertNotIn("continue-on-error", steps[name])
-        self.assertEqual(steps[save]["with"]["name"], "direct-downloads")
-        self.assertEqual(steps[save]["with"]["path"], "direct-downloads/*.gz")
-        self.assertEqual(steps[fetch]["with"], {
-            "run-id": "${{ needs.tested-run.outputs.run_id }}", "github-token": "${{ github.token }}",
-            "name": "direct-downloads", "path": "release-assets",
-        })
-
-        def run(name):
-            command = steps[name]["run"].replace("scripts/direct-downloads.mjs", shlex.quote(str(self.root / "scripts/direct-downloads.mjs")))
-            return subprocess.run(["bash", "-ec", command], cwd=self.workdir, capture_output=True, text=True)
-
-        binaries = [f"aft-{os_name}-{arch}" for os_name in ("darwin", "linux") for arch in ("arm64", "x64")]
-        binaries += [f"{name}-win32-{arch}.exe" for name in ("aft", "aft-mxc-launch") for arch in ("arm64", "x64")]
-        for name in binaries:
-            (self.output / name).write_bytes(name.encode())
-        result = run(pack)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        packed = self.workdir / "direct-downloads"
-        self.assertEqual({p.name for p in packed.iterdir()}, {name + ".gz" for name in binaries})
-        for name in binaries:
-            archive = packed / (name + ".gz")
-            self.assertEqual(gzip.decompress(archive.read_bytes()), name.encode())
-            archive.rename(self.output / archive.name)
-        for step in (check, "Generate checksums"):
-            result = run(step)
-            self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(set((self.output / "checksums.sha256").read_text().splitlines()), {
-            f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}" for path in self.output.glob("aft-*")
-        })
-        (self.output / "aft-win32-x64.exe.gz").write_bytes(gzip.compress(b"different program"))
-        self.assertNotEqual(run(check).returncode, 0)
-        with (self.output / "aft-win32-x64.exe").open("wb") as program:
-            program.truncate(256 * 1024 * 1024 + 1)
-        self.assertIn("268435457", run(check).stderr)
-
     @unittest.skipUnless(all(shutil.which(tool) for tool in ("zip", "shasum", "sha256sum")), "requires release host ZIP and checksum tools")
-    def test_release_workflow_publishes_each_windows_launcher_and_checksum(self) -> None:
+    def test_release_dry_run_assembles_all_six_zips_and_rejects_legacy_assets(self) -> None:
         jobs = workflow_gates.parse_workflow(str(self.root / ".github/workflows/release.yml"))["jobs"]
         scripts = {step.get("name"): step.get("run") for job in ("installer-assets", "github-release") for step in jobs[job]["steps"]}
         for target in self.TARGETS:
@@ -839,13 +791,28 @@ class InstallerReleaseAssetTests(unittest.TestCase):
             else:
                 (self.output / f"aft-{target}").write_bytes(b"fixture binary")
 
-        for step in ("Prepare installer binaries", "Package alpha distribution zips", "Prepare release assets", "Generate checksums"):
-            result = subprocess.run(["bash", "-e", "-c", scripts[step]], cwd=self.workdir, capture_output=True, text=True)
+        binary = self.output / "aft-linux-x64"
+        self.write_program(binary, {"aft.db": 41, "backup_meta": 6, "bash_task": 7, "search": 4})
+        (self.workdir / "scripts").mkdir()
+        shutil.copy(self.script, self.workdir / "scripts")
+        shutil.copy(self.root / "causes-aft.json", self.workdir)
+        (self.workdir / "docs/module").mkdir(parents=True)
+        shutil.copy(self.root / "docs/module/aft.md", self.workdir / "docs/module")
+
+        def run(step):
+            return subprocess.run(["bash", "-e", "-c", scripts[step]], cwd=self.workdir, capture_output=True,
+                                  text=True, env={**os.environ, "AFT_MACOS_APP": "false"})
+
+        for step in ("Prepare installer binaries", "Package alpha distribution zips", "Assemble and verify installer release assets"):
+            result = run(step)
             self.assertEqual(result.returncode, 0, result.stderr)
 
-        checksums = set((self.output / "checksums.sha256").read_text().splitlines())
+        manifest = json.loads((self.output / "release-manifest.json").read_text())
+        self.assertEqual(manifest["binaries"]["ck-aft"]["reports"], f"aft {self.TAG[1:]}")
         for target in self.TARGETS:
-            with self.subTest(target=target), zipfile.ZipFile(self.stage / f"ck-aft-{target}.zip") as archive:
+            archive_path = self.output / f"ck-aft-{target}.zip"
+            self.assertEqual(archive_path.read_bytes(), (self.stage / archive_path.name).read_bytes())
+            with self.subTest(target=target), zipfile.ZipFile(archive_path) as archive:
                 names = ["ck-aft.exe", "aft-mxc-launch.exe"] if target.startswith("windows-") else ["ck-aft"]
                 self.assertCountEqual(archive.namelist(), [*names, self.NOTICE])
                 self.assertEqual(archive.read(self.NOTICE), f"{target} notices\n".encode())
@@ -855,9 +822,33 @@ class InstallerReleaseAssetTests(unittest.TestCase):
                 self.assertEqual(archive.read("ck-aft.exe"), f"{target} binary".encode())
                 launcher = f"{target} launcher".encode()
                 self.assertEqual(archive.read("aft-mxc-launch.exe"), launcher)
-                name = f"aft-mxc-launch-win32-{arch}.exe"
-                self.assertEqual((self.output / name).read_bytes(), launcher)
-                self.assertIn(f"{hashlib.sha256(launcher).hexdigest()}  {name}", checksums)
+
+        # A separate job receives only the explicitly uploaded installer files.
+        installer = jobs["installer-assets"]["steps"]
+        upload = next(step for step in installer if step.get("with", {}).get("name") == "installer-assets")
+        staged = self.workdir / "built-assets"
+        self.output.rename(staged)
+        self.output.mkdir()
+        for pattern in upload["with"]["path"].splitlines():
+            for path in staged.glob(Path(pattern).name):
+                shutil.copyfile(path, self.output / path.name)
+        for platform, symbol in (("darwin", "dsym"), ("linux", "debug"), ("windows", "pdb")):
+            for arch in ("arm64", "x64"):
+                (self.output / f"aft-{platform}-{arch}-{symbol}.zip").write_bytes(b"debug symbols")
+        step = "Verify the tested release assets"
+        result = run(step)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for name in ("aft-linux-x64", "aft-linux-x64.gz", "checksums.sha256"):
+            old_asset = self.output / name
+            old_asset.write_bytes(b"retired asset")
+            self.assertNotEqual(run(step).returncode, 0, name)
+            old_asset.unlink()
+        sidecar = self.output / "ck-aft-windows-arm64.zip.sha256"
+        sidecar.unlink()
+        self.assertNotEqual(run(step).returncode, 0)
+        self.write_sidecar(self.output / "ck-aft-windows-arm64.zip")
+        (self.output / "ck-aft-windows-arm64.zip").write_bytes(b"different ZIP")
+        self.assertNotEqual(run(step).returncode, 0)
 
     def write_sidecar(self, path: Path) -> None:
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -1115,9 +1106,7 @@ class ReleaseMacSigningWorkflowTests(unittest.TestCase):
         self.assertEqual(consumers, {
             "e2e-darwin-arm64": {f"signed-darwin-arm64-{sha}", f"signed-app-darwin-arm64-{sha}"},
             "e2e-darwin-x64": {f"signed-darwin-x64-{sha}", f"signed-app-darwin-x64-{sha}"},
-            "rehearse-publish": published,
-            **{name: {artifact.replace(sha, "${{ needs.tested-run.outputs.commit }}") for artifact in published}
-               for name in ("publish-npm", "github-release")},
+            "github-release": {artifact.replace(sha, "${{ needs.tested-run.outputs.commit }}") for artifact in published},
             "installer-assets": published | {f"tested-app-darwin-{arch}-{sha}" for arch in ("arm64", "x64")},
         })
         for name in (*consumers, "publish-crates"):

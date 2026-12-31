@@ -19,11 +19,9 @@ from land_pr import gh, log, operator_gh, save
 from landing_policy import ROOT, git
 
 VERSION = re.compile(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
-# version-sync rewrites the version in every published crate and package
-# manifest and in both lockfiles. Matching by file name instead of listing paths
-# keeps a newly added crate or package from failing every retry; verify_lineage
-# still proves that each such file changed only its version string.
-VERSION_FILE_NAMES = {"Cargo.toml", "package.json", "Cargo.lock", "bun.lock"}
+# Match by file name so new workspace crates need no special case. When checking
+# the retry commit, verify_lineage permits only version changes in these files.
+VERSION_FILE_NAMES = {"Cargo.toml", "Cargo.lock"}
 
 
 @contextmanager
@@ -121,9 +119,8 @@ def verify_lineage(oid: str, line: str, seen: set[str] | None = None) -> None:
         fixes.append(trailer[0])
     if not fixes or len(git("rev-list", "--parents", "-n", "1", oid).split()) != 2:
         raise ValueError("retry requires fixes followed by one non-merge version/notes bump")
-    for package in ("aft-bridge", "opencode-plugin", "pi-plugin"):
-        if json.loads(git("show", f"{oid}:packages/{package}/package.json"))["version"] != version:
-            raise ValueError(f"retry head has not bumped {package} to {version}")
+    from release_queue import versions_at
+    versions_at(oid, version)
     notes_path = f".alfonso/release-notes/v{version}.md"
     changed = set(git("diff-tree", "--no-commit-id", "--name-only", "-r", oid).splitlines())
     if notes_path not in changed or any(
@@ -238,7 +235,6 @@ def run(arguments: list[str]) -> int:
                 notes.write_text(notes_text if notes_text is not None else fix_notes(tag, version, fixes))
                 for command in (["node", "scripts/version-sync.mjs", version],
                                 ["node", "scripts/check-release-notes.mjs", str(notes)],
-                                ["bun", "install", "--silent"],
                                 ["cargo", "update", "-w", "--offline", "--quiet"]):
                     subprocess.run(command, stdout=sys.stderr, check=True)
                 git("add", "--update")

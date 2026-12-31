@@ -16,11 +16,6 @@ runs:
       with:
         python-version: "3.14"
 
-    - uses: oven-sh/setup-bun@v2
-      with:
-        bun-version-file: .bun-version
-        token: ${{ github.token }}
-
     - uses: dtolnay/rust-toolchain@1.100.1
       with:
         targets: x86_64-apple-darwin

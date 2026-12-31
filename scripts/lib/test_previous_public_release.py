@@ -1,6 +1,7 @@
 """Offline tests for selecting and unpacking the previous installer."""
 
 import hashlib
+from io import BytesIO
 from pathlib import Path
 import stat
 import tempfile
@@ -47,6 +48,32 @@ class PreviousPublicReleaseTests(unittest.TestCase):
                 patch("sys.stderr") as stderr:
             self.assertEqual(releases.main(), 1)
             self.assertIn("v0.82.0 is the last public release", stderr.write.call_args_list[0].args[0])
+
+    def test_downloads_the_checked_installer_with_or_without_legacy_raw_assets(self):
+        filename = "ck-aft-linux-x64.zip"
+        archive = BytesIO()
+        with ZipFile(archive, "w") as zipped:
+            zipped.writestr("ck-aft", b"public program")
+        zipped = archive.getvalue()
+        files = {filename: zipped,
+                 filename + ".sha256": f"{hashlib.sha256(zipped).hexdigest()}  {filename}\n".encode()}
+        for tag, legacy in (("v0.82.0", ["aft-linux-x64", "checksums.sha256"]), ("v1.0.0", [])):
+            with self.subTest(tag=tag):
+                release = {"tag_name": tag, "id": 82, "published_at": "2026-01-03",
+                           "draft": False, "prerelease": False,
+                           "assets": [{"name": name} for name in [*files, *legacy]]}
+                base = f"https://github.com/cortexkit/aft/releases/download/{tag}"
+
+                def fetch(url, consume):
+                    return consume(BytesIO(files[url.removeprefix(base + "/")]))
+
+                with patch.object(releases, "list_releases", return_value=[release]), \
+                        patch.object(releases, "fetch", side_effect=fetch) as requested:
+                    actual_tag, program = releases.download("v1.1.0-rc.1", "linux-x64", self.root / tag)
+                self.assertEqual(actual_tag, tag)
+                self.assertEqual(program.read_bytes(), b"public program")
+                self.assertEqual([call.args[0] for call in requested.call_args_list],
+                                 [f"{base}/{filename}.sha256", f"{base}/{filename}"])
 
     def test_checksum_is_bound_to_both_archive_name_and_bytes(self):
         archive = self.root / "ck-aft-linux-x64.zip"

@@ -27,15 +27,14 @@ class CratesPublicationTests(unittest.TestCase):
     def workflow(self, name):
         return parser.parse_workflow(str(ROOT / ".github/workflows" / name))
 
-    def test_github_and_npm_keep_all_gates_without_waiting_on_crates(self):
+    def test_github_keeps_both_gates_without_waiting_on_crates(self):
         jobs = self.workflow("release.yml")["jobs"]
         # The builds, signatures and shipped tests are those of the tested run.
-        prerequisites = {"gate", "tested-run", "build-js-packages"}
-        for name in ("publish-crates", "github-release", "publish-npm"):
+        prerequisites = {"gate", "tested-run"}
+        for name in ("publish-crates", "github-release"):
             with self.subTest(job=name):
-                expected = prerequisites | ({"github-release"} if name == "publish-npm" else set())
-                self.assertEqual(set(jobs[name]["needs"]), expected)
-                for need in expected - {"gate"}:
+                self.assertEqual(set(jobs[name]["needs"]), prerequisites)
+                for need in prerequisites - {"gate"}:
                     self.assertIn(f"needs.{need}.result == 'success' && ", jobs[name]["if"])
                 self.assertIn("(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && "
                               "needs.gate.result == 'success')", jobs[name]["if"])
@@ -62,7 +61,7 @@ class CratesPublicationTests(unittest.TestCase):
         self.assertEqual(publish["working-directory"], "release-source")
         self.assertEqual(publish["run"], 'bash ../automation/scripts/publish-crates.sh "$RETRY_TAG"')
         self.assertEqual(publish["env"]["CARGO_REGISTRY_TOKEN"], "${{ secrets.CARGO_REGISTRY_TOKEN }}")
-        for action in ("./automation/.github/actions/setup-bun", "dtolnay/rust-toolchain@1.100.1"):
+        for action in ("actions/setup-node@v5", "dtolnay/rust-toolchain@1.100.1"):
             self.assertTrue(any(step.get("uses") == action for step in steps))
 
     def fixture(self):
@@ -362,48 +361,62 @@ counter.write_text(str(index + 1))
             )
             return result, (root / "cancelled").exists(), int((root / "views").read_text())
 
-    def release_view(self, *, completed=True, crates="failure", github: str | None = "success",
-                     npm: str | None = "success", build="success"):
+    def release_view(self, *, completed=True, crates="failure", github: str | None = "success", gate="success"):
         def job(name, conclusion):
             return {"name": name, "status": "completed" if conclusion else "in_progress", "conclusion": conclusion}
-        failed = any(value != "success" for value in (crates, github, npm, build))
+        failed = any(value != "success" for value in (crates, github, gate))
         return {"status": "completed" if completed else "in_progress",
                 "conclusion": ("failure" if failed else "success") if completed else None,
-                "jobs": [job("Build Linux x64", build), job("Publish to crates.io", crates),
-                         job("Create GitHub Release", github), job("Publish to npm", npm)]}
+                "jobs": [job("CI gate (tests.yml green on this commit)", gate), job("Find the tested build", "success"),
+                         job("Publish to crates.io", crates), job("Create GitHub Release", github)]}
 
-    def test_waiter_allows_github_and_npm_to_finish_after_crates_failure(self):
+    def test_waiter_allows_github_to_finish_after_crates_failure(self):
         for conclusion in ("failure", "timed_out", "cancelled", "action_required"):
             with self.subTest(conclusion=conclusion):
                 result, cancelled, views = self.run_waiter([
-                    self.release_view(completed=False, crates=conclusion, github=None, npm=None),
+                    self.release_view(completed=False, crates=conclusion, github=None),
                     self.release_view(crates=conclusion),
                 ])
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertFalse(cancelled)
                 self.assertEqual(views, 2)
-                self.assertIn("crates.io publication failed; GitHub release and npm published successfully", result.stdout)
+                self.assertIn("crates.io publication failed; GitHub release published successfully", result.stdout)
                 self.assertIn("gh workflow run crates-retry.yml --ref main -f tag=v1.2.3", result.stdout)
 
     def test_waiter_still_cancels_other_failures_even_if_crates_failed_first(self):
         result, cancelled, _ = self.run_waiter([
-            self.release_view(completed=False, build="failure", github=None, npm=None),
-            self.release_view(build="failure", github="cancelled", npm="cancelled"),
+            self.release_view(completed=False, gate="failure", github=None),
+            self.release_view(gate="failure", github="cancelled"),
         ])
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertTrue(cancelled)
-        self.assertIn("Job failed: Build Linux x64", result.stdout)
+        self.assertIn("Job failed: CI gate", result.stdout)
         self.assertNotIn("published successfully", result.stdout)
 
-    def test_waiter_does_not_claim_partial_success_without_both_publications(self):
-        for github, npm in (("failure", "skipped"), ("success", "failure"), ("skipped", "skipped")):
-            with self.subTest(github=github, npm=npm):
-                result, cancelled, _ = self.run_waiter([self.release_view(github=github, npm=npm)])
+    def test_waiter_does_not_claim_partial_success_without_a_github_release(self):
+        for github in ("failure", "skipped"):
+            with self.subTest(github=github):
+                result, cancelled, _ = self.run_waiter([self.release_view(github=github)])
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertFalse(cancelled)
                 self.assertIn("Release workflow failed", result.stdout)
                 self.assertIn("Publish to crates.io", result.stdout)
                 self.assertNotIn("published successfully", result.stdout)
+
+    def test_a_green_workflow_without_each_required_job_is_not_a_release(self):
+        for state in ("skipped", "missing"):
+            for index in range(4):
+                view = self.release_view(crates="success")
+                name = view["jobs"][index]["name"]
+                with self.subTest(state=state, job=name):
+                    if state == "missing":
+                        view["jobs"].pop(index)
+                    else:
+                        view["jobs"][index]["conclusion"] = state
+                    result, cancelled, _ = self.run_waiter([view])
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertFalse(cancelled)
+                    self.assertIn(f"{name}: {state}", result.stdout)
 
     def test_waiter_still_accepts_a_successful_release(self):
         result, cancelled, _ = self.run_waiter([self.release_view(crates="success")])

@@ -100,7 +100,7 @@ class TestedRunTests(unittest.TestCase):
             "run_attempt": 1, "html_url": f"https://github.com/{REPO}/actions/runs/{number}",
             "repository": {"full_name": REPO}, "head_repository": {"full_name": REPO}, **changes,
         }
-        names = ["installer-assets", "direct-downloads", "linux-arm64", "win32-arm64", "linux-arm64-debug", "linux-x64-debug",
+        names = ["installer-assets", "linux-arm64-debug", "linux-x64-debug",
                  "windows-arm64-pdb", "windows-x64-pdb", f"shipped-linux-x64-{commit}"]
         names += [f"{name}-{commit}" for name in
                   ("tested-darwin-arm64", "signed-darwin-x64", "tested-win32-x64", "tested-linux-x64")]
@@ -119,6 +119,11 @@ class TestedRunTests(unittest.TestCase):
                 "Verify signature and warm tested binary", "Verify hardened ONNX and Pulley loads"],
             **{f"Step from public release ({platform})": upgrade
                for platform in ("linux-x64", "darwin-arm64", "windows-x64")},
+            "Build installer assets": ["Package alpha distribution zips", "Assemble and verify installer release assets",
+                                       "Upload installer assets"],
+            "Rehearse release packaging": ["Set an unpublished rehearsal version", "Rehearse crates.io publishing",
+                                           "Materialize crate archives for inspection", "Check packaged crate sizes",
+                                           "Audit Linux glibc floor"],
         }
         self.state["jobs"][str(number)] = [
             {"id": index, "name": name, "status": "completed", "conclusion": "success", "steps": [
@@ -170,12 +175,12 @@ class TestedRunTests(unittest.TestCase):
 
     def test_a_fix_in_a_file_that_only_checks_publishing_needs_no_new_build(self) -> None:
         self.add_run(1)
-        self.commit("scripts/validate-packages.mjs")
+        self.commit("scripts/lib/test_native_release_workflow.py")
         self.commit("benchmarks/aft-search/slice-descriptors/fix.json")
         fixed = self.commit("docs/governed-publication.md")
         self.assert_found(self.ask(fixed), 1, self.tested)
         # One other file beside them, or a renamed one, and the build is another.
-        for name in ("scripts/publish-crates.sh", "scripts/validate-packages.mjs.bak", "benchmarks/aft-search/slice-descriptors.json"):
+        for name in ("scripts/publish-crates.sh", "scripts/lib/test_native_release_workflow.py.bak", "benchmarks/aft-search/slice-descriptors.json"):
             with self.subTest(name=name):
                 self.git("checkout", "-q", "--detach", fixed)
                 self.assert_refused(self.ask(self.commit(name)), "no manual run of release.yml was made")
@@ -223,7 +228,7 @@ class TestedRunTests(unittest.TestCase):
         self.add_run(1)
         artifacts = self.state["artifacts"]["1"]
         needed = [artifact for artifact in artifacts if not artifact["name"].startswith("shipped-")]
-        self.assertEqual(len(needed), 12)
+        self.assertEqual(len(needed), 9)
         for artifact in needed:
             with self.subTest(artifact=artifact["name"]):
                 artifact["expired"] = True
@@ -253,7 +258,8 @@ class TestedRunTests(unittest.TestCase):
     def test_requires_a_green_compatibility_job_for_each_shipped_platform(self) -> None:
         run = self.add_run(1)
         jobs = self.state["jobs"]["1"]
-        windows = jobs.pop()
+        windows = next(job for job in jobs if job["name"] == "Step from public release (windows-x64)")
+        jobs.remove(windows)
         self.assert_refused(self.ask(), "Step from public release (windows-x64): missing")
         jobs.append(windows)
         run["conclusion"] = "failure"
@@ -273,6 +279,8 @@ class TestedRunTests(unittest.TestCase):
             ("Step from public release (linux-x64)", "Check upgrade and rollback over the previous installation"),
             ("Step from public release (darwin-arm64)", "Verify and unpack the publishing binary"),
             ("Step from public release (windows-x64)", "Download the previous public installer"),
+            ("Build installer assets", "Assemble and verify installer release assets"),
+            ("Rehearse release packaging", "Rehearse crates.io publishing"),
         ):
             job = next(job for job in jobs if job["name"] == job_name)
             original = job["steps"].copy()

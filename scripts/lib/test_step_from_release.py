@@ -34,7 +34,7 @@ class StepFromReleaseTests(unittest.TestCase):
                          set(selector["COMPATIBILITY_JOBS"]))
         self.assertEqual(set(matrix["needs"]), {"e2e-darwin-arm64", "e2e-linux-x64", "e2e-win32-x64"})
         self.assertIn("step-from-release", jobs["rehearse-publish"]["needs"])
-        for job in ("publish-crates", "publish-npm", "github-release"):
+        for job in ("publish-crates", "github-release"):
             self.assertIn("tested-run", jobs[job]["needs"])
             self.assertIn("needs.tested-run.result == 'success'", jobs[job]["if"])
 

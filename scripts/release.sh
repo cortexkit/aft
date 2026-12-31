@@ -19,7 +19,7 @@ fi
 # What it does:
 #   1. Validates the version is semver
 #   2. Checks for clean working tree (no uncommitted changes)
-#   3. Syncs version across all 7 package files
+#   3. Syncs Cargo workspace versions
 #   4. Commits the version bump
 #   5. Opens the release PR and waits for queue integration
 #   6. Checks the merge-queue or main push run for the exact final merge commit, then tags it
@@ -28,7 +28,7 @@ fi
 #      exactly this source: gh workflow run release.yml --ref <branch>. If there is
 #      none yet, make it, then run the same release command again.
 #   7. CI takes over: gate on that green tests.yml run → publish the files of that
-#      manual run to crates.io, GitHub and npm (release.yml builds nothing on a tag)
+#      manual run to crates.io and GitHub (release.yml builds nothing on a tag)
 
 VERSION="${1:-}"
 DRY=""
@@ -53,7 +53,7 @@ if [[ -z "$VERSION" ]]; then
   exit 1
 fi
 
-if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?(\+[a-zA-Z0-9.]+)?$ ]]; then
+if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?(\+[a-zA-Z0-9.-]+)?$ ]]; then
   echo "Error: '$VERSION' is not valid semver (expected X.Y.Z)"
   exit 1
 fi
@@ -130,17 +130,6 @@ fi
 
 # ─── Static release-content checks ───
 #
-# Run BEFORE the dry-run early-exit so `release.sh <ver> --dry` also catches
-# missing release notes and stale announcement text. These checks don't
-# mutate anything; they're pure read-only validation.
-#
-# We keep forgetting to update the in-plugin "what's new" dialog for new
-# minor releases. The dialog text lives in `ANNOUNCEMENT_VERSION` and
-# `ANNOUNCEMENT_FEATURES` constants in both plugin entry files, and it
-# only re-fires when `ANNOUNCEMENT_VERSION` is bumped (PLUGIN_VERSION
-# alone doesn't trigger it — that's by design so patch releases don't
-# spam dismissed dialogs).
-#
 # Release notes drafts live at `.alfonso/release-notes/v$VERSION.md` per
 # the standing workflow rule; CI uses this exact path as the GitHub
 # release body. Missing notes mean we'd ship blank GitHub + Discord
@@ -167,56 +156,13 @@ if ! node scripts/check-release-notes.mjs "$NOTES_FILE"; then
   exit 1
 fi
 
-ANN_OC=$(grep -oE 'ANNOUNCEMENT_VERSION = "[^"]*"' packages/opencode-plugin/src/index.ts 2>/dev/null | head -1 | sed -E 's/.*"([^"]*)"/\1/')
-ANN_PI=$(grep -oE 'ANNOUNCEMENT_VERSION = "[^"]*"' packages/pi-plugin/src/index.ts 2>/dev/null | head -1 | sed -E 's/.*"([^"]*)"/\1/')
-
-if [[ -z "$ANN_OC" ]] || [[ -z "$ANN_PI" ]]; then
-  echo "Error: could not find ANNOUNCEMENT_VERSION constant in one of:"
-  echo "  packages/opencode-plugin/src/index.ts -> '$ANN_OC'"
-  echo "  packages/pi-plugin/src/index.ts        -> '$ANN_PI'"
-  echo "  → Either the constant was renamed or the file moved. Update this check."
-  exit 1
-fi
-
-# Drift detection — both plugins must always agree, regardless of patch vs minor.
-if [[ "$ANN_OC" != "$ANN_PI" ]]; then
-  echo "Error: ANNOUNCEMENT_VERSION drift between plugins:"
-  echo "  opencode-plugin: '$ANN_OC'"
-  echo "  pi-plugin:       '$ANN_PI'"
-  echo "  → Both plugins must show the same release announcement. Fix and retry."
-  exit 1
-fi
-
-# For X.Y.0 minor (or major) releases, require ANNOUNCEMENT_VERSION == $VERSION.
-# Patch releases keep the prior announcement so previously-dismissed dialogs
-# don't re-fire — that's intentional.
-PATCH_LEVEL="${VERSION##*.}"
-if [[ "$PATCH_LEVEL" == "0" ]] && [[ "$ANN_OC" != "$VERSION" ]]; then
-  echo "Error: cutting minor release v$VERSION but ANNOUNCEMENT_VERSION is still '$ANN_OC'"
-  echo ""
-  echo "  Update BOTH plugins to surface a fresh 'what's new' dialog for v$VERSION:"
-  echo "    packages/opencode-plugin/src/index.ts  (ANNOUNCEMENT_VERSION + ANNOUNCEMENT_FEATURES)"
-  echo "    packages/pi-plugin/src/index.ts        (ANNOUNCEMENT_VERSION + ANNOUNCEMENT_FEATURES)"
-  echo ""
-  echo "  ANNOUNCEMENT_FEATURES is a string[] of user-facing bullet points — short, no internal noise."
-  echo "  ANNOUNCEMENT_FOOTER already carries the Discord invite, so no need to repeat it in features."
-  echo ""
-  echo "  To skip this check (e.g. emergency patch tagged as a minor by mistake):"
-  echo "    SKIP_ANNOUNCEMENT_CHECK=1 ./scripts/release.sh $VERSION"
-  if [[ "${SKIP_ANNOUNCEMENT_CHECK:-}" != "1" ]]; then
-    exit 1
-  fi
-  echo "  (skipping because SKIP_ANNOUNCEMENT_CHECK=1)"
-fi
-
 echo "    ✓ release notes draft present ($NOTES_FILE)"
-echo "    ✓ announcement version: $ANN_OC (both plugins)"
 echo ""
 
 # Step 1: Sync versions
 if [[ "$DRY" == "--dry" ]]; then
   echo "→ Version sync (dry run):"
-  bun scripts/version-sync.mjs "$VERSION" --dry-run
+  node scripts/version-sync.mjs "$VERSION" --dry-run
   echo ""
   echo "[DRY RUN] Would open the release PR, wait for its final main push CI, and tag that merge OID."
   exit 0
@@ -231,14 +177,6 @@ fi
 RELEASE_COAUTHOR=$(python3 scripts/landing-policy.py --coauthor)
 echo "→ Running pre-release checks..."
 echo ""
-
-# Fast static checks first: lint, format and types fail in seconds, before
-# any packaging work.
-echo "  bun lint..."
-bun run lint 2>&1 || { echo "Error: Lint failed"; exit 1; }
-
-echo "  bun typecheck..."
-bun run typecheck 2>&1 || { echo "Error: Typecheck failed"; exit 1; }
 
 echo "  cargo fmt --check..."
 cargo fmt --check 2>&1 || { echo "Error: cargo fmt --check failed (run 'cargo fmt')"; exit 1; }
@@ -293,17 +231,10 @@ echo "  ✓ All checks passed"
 echo ""
 
 echo "→ Syncing versions to $VERSION..."
-bun scripts/version-sync.mjs "$VERSION"
+node scripts/version-sync.mjs "$VERSION"
 echo ""
 
-# Refresh bun.lock so workspace package versions match the bumped
-# package.json files. Without this, CI's `bun install --frozen-lockfile`
-# fails because the lockfile still pins the old versions.
-echo "→ Refreshing bun.lock..."
-bun install --silent 2>&1 || { echo "Error: bun install failed after version sync"; exit 1; }
-echo ""
-
-# Refresh Cargo.lock the same way: version-sync bumps workspace Cargo.toml
+# Refresh Cargo.lock: version-sync bumps workspace Cargo.toml
 # versions, and without a lock refresh every later cargo invocation re-dirties
 # the tree with two-line version drift (which also blocks mason dispatch on a
 # dirty parent). --offline: the bump only renames workspace members.
@@ -317,14 +248,6 @@ echo ""
 # still names the previous workspace versions.
 echo "→ Rebuilding aft.schema.json..."
 cargo run --locked --quiet -p agent-file-tools --example aft-settings-schema > assets/aft.schema.json
-echo ""
-
-# Recapture the TypeScript loader's input tiers and check its results against
-# the pinned policy outcomes, leaving those outcomes unchanged. The capture
-# needs the bridge's built output to resolve `@cortexkit/aft-bridge`.
-echo "→ Recapturing config parity fixtures..."
-(cd packages/aft-bridge && bun run build >/dev/null) || { echo "Error: aft-bridge build failed before parity capture"; exit 1; }
-bun scripts/capture-config-parity.ts >/dev/null || { echo "Error: config parity capture failed after version sync"; exit 1; }
 echo ""
 
 # Step 2: Commit (skip if versions were already at target)
