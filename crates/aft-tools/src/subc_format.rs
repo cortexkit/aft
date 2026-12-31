@@ -10,6 +10,7 @@ use serde_json::Value;
 mod argument_notes;
 mod bash_reply;
 mod denied_note;
+mod grep_rows;
 pub(crate) use argument_notes::prepend_argument_notes;
 pub use argument_notes::ArgumentNotes;
 use argument_notes::*;
@@ -2210,19 +2211,7 @@ fn format_grep(data: &Value) -> String {
         } else {
             let body = matches
                 .iter()
-                .map(|m| {
-                    let file = m.get("file").and_then(Value::as_str).unwrap_or("unknown");
-                    let line = m.get("line").and_then(Value::as_u64).unwrap_or(0);
-                    let text = m
-                        .get("line_text")
-                        .or_else(|| m.get("text"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    match m["place"].as_str() {
-                        Some(place) => format!("{file}:{line}: {text} [{place}]"),
-                        None => format!("{file}:{line}: {text}"),
-                    }
-                })
+                .map(grep_rows::render)
                 .collect::<Vec<_>>()
                 .join("\n");
             format!(
