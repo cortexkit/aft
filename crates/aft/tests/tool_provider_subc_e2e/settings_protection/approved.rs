@@ -18,6 +18,7 @@ pub(in crate::tool_provider_subc_e2e) async fn approved_old_names_count_without_
         .args(["--ignored", "--nocapture", "--exact"])
         .arg("tool_provider_subc_e2e::settings_real_daemon_approved_old_names_count_without_rewriting")
         .env(RUN, json!([home, program]).to_string())
+        .env("SUBC_TEST_CONFIG_GATE", "1")
         .env("HOME", home.join("home"))
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_DATA_HOME", home.join("data"))

@@ -2,7 +2,7 @@
 
 use super::*;
 use aft_base::{config_fix::migrate_user_config_text, feature_config};
-use subc_config::Layer;
+use subc_config::{Layer, RefusalCode};
 use subc_protocol::config::left_out_codes;
 
 #[cfg(test)]
@@ -189,6 +189,45 @@ fn approved_layers(view: &ConfigView) -> Result<Vec<LayerValue>, startup::Waitin
     Ok(layers)
 }
 
+fn remove_member(value: &mut Value, path: &str) -> bool {
+    let Some((parent, key)) = path.rsplit_once('/') else {
+        return false;
+    };
+    value
+        .pointer_mut(parent)
+        .and_then(Value::as_object_mut)
+        .and_then(|object| object.remove(&key.replace("~1", "/").replace("~0", "~")))
+        .is_some()
+}
+
+fn keep_within_bounds(
+    schema: &Schema,
+    layers: &mut [LayerValue],
+    context: &ValidationContext,
+) -> Result<(), startup::Waiting> {
+    let invalid = startup::Waiting::InvalidSettingsView;
+    loop {
+        let upper = layers.last().ok_or(invalid)?.layer;
+        let path = match schema.review_tuple_attributed(layers, context) {
+            Ok(_) => match review::validate_harness_bounds(schema, layers, context) {
+                Ok(()) => return Ok(()),
+                Err(path) => path,
+            },
+            Err(error)
+                if error.layer == Some(upper)
+                    && error.refusal.code == RefusalCode::BoundViolated =>
+            {
+                error.refusal.path
+            }
+            Err(_) => return Err(invalid),
+        };
+        // Keep the rest of the approved layer, including unrelated limits.
+        if !remove_member(&mut layers.last_mut().ok_or(invalid)?.value, &path) {
+            return Err(invalid);
+        }
+    }
+}
+
 /// A project setting fitted against the daemon's default may be too loose for
 /// the translated user setting. Fit the approved upper layers against the new
 /// lower layers before using them again.
@@ -208,15 +247,9 @@ fn rebuild(
                 continue;
             }
         };
-        let Ok(value) = value else { continue };
+        let value = value.map_err(|_| startup::Waiting::InvalidSettingsView)?;
         fitted.push(LayerValue::new(layer.layer, value.document));
-        // A harness override can inherit its lower bound from the root block.
-        // The ordinary schema fitting compares identical paths only.
-        if review::validate_harness_bounds(schema, &fitted, context).is_err()
-            || schema.review_tuple(&fitted, context).is_err()
-        {
-            fitted.pop();
-        }
+        keep_within_bounds(schema, &mut fitted, context)?;
     }
     let tuple = schema
         .review_tuple(&fitted, context)
@@ -245,7 +278,7 @@ pub(super) fn apply(
     };
     let mut draft = user.value.clone();
     let mut notes = Vec::new();
-    let found = collect(view, &mut draft, &mut notes);
+    let mut found = collect(view, &mut draft, &mut notes);
     if found.is_empty() {
         return Ok(notes);
     }
@@ -254,6 +287,9 @@ pub(super) fn apply(
         .ok()
         .and_then(|migration| review::parse_snapshot(migration.text.as_bytes()))
         .ok_or(startup::Waiting::InvalidSettingsView)?;
+    // When two old index names set the same field, give credit to the newer
+    // spelling, as the file migration does, regardless of the daemon's order.
+    found.sort_by_key(|rename| renames().position(|(old, _)| old == rename.old));
     let mut changed = false;
     for rename in found {
         let Renamed { old, new, .. } = rename;

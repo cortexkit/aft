@@ -118,26 +118,29 @@ fn approved_names_ignore_unapproved_and_non_user_rows_and_rows_without_values() 
 }
 
 #[test]
-fn approved_names_do_not_let_a_project_lift_the_users_index_limit() {
+fn approved_names_do_not_let_workspace_or_project_lift_the_users_index_limit() {
     let schema = schema();
-    let mut view = view(&schema, 3, json!({}));
-    view.project_id = Some("project".into());
-    view.layers.push(ConfigLayerSnapshot::file(
-        "aft",
-        ConfigLayer::Project,
-        "/project/aft.jsonc",
-        Some(br#"{"indexes":{"semantic":true,"callgraph":false}}"#.to_vec()),
-    ));
-    view.effective["indexes"]["callgraph"] = json!(false);
-    view.sources
-        .insert("/indexes/semantic".into(), Layer::Project);
-    view.sources
-        .insert("/indexes/callgraph".into(), Layer::Project);
-    view.left_out = vec![row("/semantic_search", json!(false))];
+    for (wire, layer) in [
+        (ConfigLayer::Project, Layer::Project),
+        (ConfigLayer::Workspace, Layer::Workspace),
+    ] {
+        let mut view = view(&schema, 3, json!({}));
+        view.project_id = Some("project".into());
+        view.layers.push(ConfigLayerSnapshot::file(
+            "aft",
+            wire,
+            "/project/aft.jsonc",
+            Some(br#"{"indexes":{"semantic":true,"callgraph":false}}"#.to_vec()),
+        ));
+        view.effective["indexes"]["callgraph"] = json!(false);
+        view.sources.insert("/indexes/semantic".into(), layer);
+        view.sources.insert("/indexes/callgraph".into(), layer);
+        view.left_out = vec![row("/semantic_search", json!(false))];
 
-    apply(&mut view, &schema).unwrap();
-    assert_eq!(view.effective["indexes"]["semantic"], false);
-    assert_eq!(view.sources["/indexes/semantic"], Layer::User);
-    assert_eq!(view.effective["indexes"]["callgraph"], false);
-    assert_eq!(view.sources["/indexes/callgraph"], Layer::Project);
+        apply(&mut view, &schema).unwrap();
+        assert_eq!(view.effective["indexes"]["semantic"], false);
+        assert_eq!(view.sources["/indexes/semantic"], Layer::User);
+        assert_eq!(view.effective["indexes"]["callgraph"], false);
+        assert_eq!(view.sources["/indexes/callgraph"], layer);
+    }
 }
