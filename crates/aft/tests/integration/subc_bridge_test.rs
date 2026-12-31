@@ -4475,7 +4475,7 @@ async fn drive_bash_background_daemon(input: FakeDaemonInput) {
     assert!(!tool_result_is_error(&frame));
     let text = tool_result_text(&frame);
     let task_id = extract_bash_task_id(&text);
-    let status = wait_for_bash_completion(&mut stream, 1, 105, "session-1", &task_id).await;
+    let status = wait_for_bash_completion(&mut stream, 1, 105, &task_id).await;
     assert_eq!(status["status"], "completed", "{status:?}");
     assert!(
         text.contains("Background task started"),
@@ -6635,8 +6635,7 @@ async fn send_module_draining(stream: &mut tokio::net::TcpStream, deadline_in: D
     .await;
 }
 
-/// Ignores wake nudges on the test-only background-event streams and pushes
-/// for `duration`; a stream end or response during that window is a failure.
+/// A drain ends held permission asks without cutting short an in-flight call.
 async fn drive_module_draining_answers_held_asks_daemon(input: FakeDaemonInput) {
     let FakeDaemonSession {
         mut stream,
@@ -7067,7 +7066,7 @@ async fn drive_module_draining_releases_every_held_request_daemon(input: FakeDae
         (WAIT_CHANNEL, 1000, &task_ids[0]),
         (BLOCK_CHANNEL, 1400, &task_ids[1]),
     ] {
-        let status = wait_for_bash_completion(&mut stream, channel, corr, "", task).await;
+        let status = wait_for_bash_completion(&mut stream, channel, corr, task).await;
         assert_eq!(status["task_id"], task.as_str());
         assert_eq!(status["exit_code"], 0);
     }
@@ -7647,7 +7646,7 @@ async fn drive_module_draining_answers_stuck_bash_wait_daemon(input: FakeDaemonI
     assert!(!done.exists(), "the command should still be running");
     std::fs::write(&release, b"release").expect("release stuck wait command");
     wait_for_file(&done, "detached bash completion sentinel").await;
-    let status = wait_for_bash_completion(&mut stream, WAIT_CHANNEL, 1200, "", &task_id).await;
+    let status = wait_for_bash_completion(&mut stream, WAIT_CHANNEL, 1200, &task_id).await;
     assert_eq!(status["task_id"], task_id);
     assert_eq!(status["exit_code"], 0);
 
@@ -7749,7 +7748,7 @@ async fn drive_client_cancel_answers_held_bash_wait_daemon(input: FakeDaemonInpu
     std::fs::write(&release, b"release").expect("release cancelled wait command");
     wait_for_file(&done, "cancelled wait's command completion sentinel").await;
     let status =
-        wait_for_bash_completion(&mut stream, WAIT_CHANNEL, 1400, "", &task.info.task_id).await;
+        wait_for_bash_completion(&mut stream, WAIT_CHANNEL, 1400, &task.info.task_id).await;
     assert_eq!(status["task_id"], task.info.task_id);
     assert_eq!(status["exit_code"], 0, "completion: {status}");
     send_connection_goodbye(&mut stream).await;
@@ -8990,8 +8989,7 @@ async fn drive_cross_bind_trust_isolation_daemon(input: FakeDaemonInput) {
         .as_str()
         .expect("trusted background task id")
         .to_string();
-    let trusted_status =
-        wait_for_bash_completion(&mut stream, 1, 308, "shared-session", &task_id).await;
+    let trusted_status = wait_for_bash_completion(&mut stream, 1, 308, &task_id).await;
     assert_tool_success(&trusted_status, "trusted bash artifact status");
     let output_path = trusted_status["output_path"]
         .as_str()
@@ -10519,7 +10517,7 @@ async fn collect_tool_responses_and_route_bind_ack(
 
 fn tool_response_json(frame: &Frame) -> Value {
     let body: Value = serde_json::from_slice(&frame.body).expect("tool result body");
-    // Read the flat envelope the first-party plugin consumes. The `content`
+    // Read the structured result for a trusted bind. The `content`
     // text block is the MCP-facing render (prose for formatted tools), so
     // parsing it as JSON only works for tools without a server-side formatter.
     let structured = &body["structuredContent"];
@@ -10564,7 +10562,6 @@ async fn wait_for_bash_completion(
     stream: &mut tokio::net::TcpStream,
     channel: u16,
     first_corr: u64,
-    _session_id: &str,
     task_id: &str,
 ) -> Value {
     let hang_deadline = Instant::now() + Duration::from_secs(30);
