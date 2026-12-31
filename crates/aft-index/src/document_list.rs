@@ -3,6 +3,7 @@
 
 mod disk;
 pub mod source;
+pub(crate) mod trigrams;
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -35,6 +36,8 @@ pub enum DocumentIdentity {
         version: u32,
         content: Option<[u8; Digest128::LEN]>,
         failure: Option<DocumentError>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigrams: Option<String>,
     },
 }
 
@@ -49,6 +52,7 @@ impl DocumentIdentity {
             version: format.version(),
             content: Some(*content.digest().as_bytes()),
             failure,
+            trigrams: None,
         }
     }
 
@@ -58,11 +62,41 @@ impl DocumentIdentity {
             version: format.version(),
             content: None,
             failure: Some(reason),
+            trigrams: None,
         }
     }
 
     pub fn content_key(bytes: [u8; Digest128::LEN]) -> ContentKey {
         ContentKey::from_digest(Digest128::from_bytes(bytes))
+    }
+
+    fn with_trigrams(mut self, text: &str) -> Self {
+        if let Self::Document { trigrams, .. } = &mut self {
+            *trigrams = Some(trigrams::of_text(text));
+        }
+        self
+    }
+
+    pub(crate) fn lacks_trigrams(&self) -> bool {
+        matches!(
+            self,
+            Self::Document {
+                content: Some(_),
+                failure: None,
+                trigrams: None,
+                ..
+            }
+        )
+    }
+
+    pub(crate) fn may_match(&self, required: &[usize]) -> bool {
+        match self {
+            Self::Document {
+                trigrams: Some(saved),
+                ..
+            } => trigrams::may_match(saved, required),
+            _ => true,
+        }
     }
 }
 

@@ -164,7 +164,8 @@ impl Work {
             }
             if NativeStat::read(&path)
                 .ok()
-                .is_some_and(|stamp| round.list.known(relative, &stamp).is_some())
+                .and_then(|stamp| round.list.known(relative, &stamp))
+                .is_some_and(|identity| !identity.lacks_trigrams())
             {
                 continue;
             }

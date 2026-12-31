@@ -121,11 +121,15 @@ impl Prepared {
                         Err(error) => Err(error),
                     },
                 };
-                // Reader exits expire with their saved text result, not with the file stamp.
-                let failure = answer
-                    .err()
-                    .filter(|error| !matches!(error, DocumentError::ReaderEnded { .. }));
-                Some(DocumentIdentity::from_content(format, content, failure))
+                Some(match answer {
+                    Ok(text) => DocumentIdentity::from_content(format, content, None)
+                        .with_trigrams(&text.text),
+                    // Reader exits expire with their saved result, not with the file stamp.
+                    Err(DocumentError::ReaderEnded { .. }) => {
+                        DocumentIdentity::from_content(format, content, None)
+                    }
+                    Err(error) => DocumentIdentity::from_content(format, content, Some(error)),
+                })
             }
         }
     }

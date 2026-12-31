@@ -37,7 +37,9 @@ fn document_grep_measure() {
         let started = Instant::now();
         configure_grep(&mut aft, &root, true, &[]);
         let cache = aft.cache_dir().join("aft");
+        let mut reader_peak = 0;
         loop {
+            reader_peak = reader_peak.max(reader_rss(aft.pid()));
             let ready = aft_documents::list_storage::load(&cache, &root)
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
                 .is_some_and(|list| {
@@ -56,7 +58,7 @@ fn document_grep_measure() {
             std::thread::sleep(Duration::from_millis(100));
         }
         eprintln!("document grep background count={count} wall_ms={:.1} parent_peak_rss_kib={} reader_peak_rss_kib={}",
-            started.elapsed().as_secs_f64() * 1_000.0, rss(aft.pid()), reader_rss(aft.pid()));
+            started.elapsed().as_secs_f64() * 1_000.0, rss(aft.pid()), reader_peak);
         measured(&mut aft, count, "warm miss", "missing-token", 3);
         measured(&mut aft, count, "warm hit", "indexed-marker", 3);
     }

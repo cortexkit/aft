@@ -84,6 +84,7 @@ pub fn search(
     let cache = ctx.cache_dir();
     let list = DocumentList::load(&cache, &canonical_root);
     let pattern = scope::nfc_pattern(pattern);
+    let required = crate::document_list::trigrams::for_pattern(&pattern);
     let io = crate::bounded_io::capture();
     let fence = crate::data_layer::read_fence::capture();
     let matches = Mutex::new(Accumulator::default());
@@ -106,12 +107,16 @@ pub fn search(
                     Ok(stamp) => stamp,
                     Err(error) => return Lookup::Error(error),
                 };
-                let known = path
+                let identity = path
                     .strip_prefix(&canonical_root)
                     .ok()
                     .zip(stamp.as_ref())
-                    .and_then(|(relative, stamp)| list.known(relative, stamp))
-                    .and_then(|identity| source::known(&cache, identity));
+                    .and_then(|(relative, stamp)| list.known(relative, stamp));
+                if identity.is_some_and(|identity| !identity.may_match(&required)) {
+                    matches.lock().files_searched += 1;
+                    return Lookup::Searched;
+                }
+                let known = identity.and_then(|identity| source::known(&cache, identity));
                 match known {
                     Some(answer) => looked_up(
                         answer,
