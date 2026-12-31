@@ -79,10 +79,15 @@ impl DocumentList {
     pub fn known(&self, relative: &Path, current: &NativeStat) -> Option<&DocumentIdentity> {
         let entry = self.entries.get(relative)?;
         if let DocumentIdentity::Document {
-            format, version, ..
+            format,
+            version,
+            ref failure,
+            ..
         } = entry.identity
         {
-            if version != format.version() {
+            if version != format.version()
+                || (format.has_reader() && matches!(failure, Some(DocumentError::NotSupported)))
+            {
                 return None;
             }
         }

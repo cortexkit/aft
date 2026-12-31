@@ -180,8 +180,8 @@ impl Work {
             if self.documents_stopped() {
                 return false;
             }
-            let (identity, _) = input.extract(&settings.cache, deadline);
-            if let Some(stamp) = stamp {
+            let identity = input.extract(&settings.cache, deadline);
+            if let Some((stamp, identity)) = stamp.zip(identity) {
                 round.list.insert(relative.to_path_buf(), stamp, identity);
                 round.changed = true;
                 round.since_write += 1;

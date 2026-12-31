@@ -5,8 +5,8 @@ use std::time::{Instant, SystemTime};
 use aft_documents::Format;
 
 use super::super::{
-    explicit_file_matches, fallback_walk_limit, for_each_bounded_fallback_walk_file_with_limits,
-    GrepParams, GrepScope, PathFilters,
+    explicit_file_matches, fallback_walk_budget, fallback_walk_limit,
+    for_each_bounded_fallback_walk_file_with_limits, GrepParams, GrepScope, PathFilters,
 };
 use crate::data_layer::host::{IndexHost, TextSource, TextView};
 use crate::data_layer::text_scope::{self, ViewScope};
@@ -125,7 +125,9 @@ pub(super) fn candidates(
             project,
             params.path_exclusion,
             fallback_walk_limit(),
-            deadline.saturating_duration_since(Instant::now()),
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(fallback_walk_budget()),
             &mut |path, single_name| consider(path, None, single_name),
             root.ignored_target,
             check.is_some(),

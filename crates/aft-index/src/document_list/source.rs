@@ -53,6 +53,9 @@ impl OpenDocument {
             let Some(format) = Format::detect(&path, &bytes) else {
                 return Ok(Prepared::NotDocument);
             };
+            if !format.has_reader() {
+                return Ok(Prepared::Refused(format, DocumentError::NotSupported));
+            }
             let limit = Limits::default().file_bytes;
             if self.size > limit {
                 return Ok(Prepared::Refused(
@@ -96,34 +99,33 @@ pub enum Prepared {
 impl Prepared {
     /// Run at most one extraction at a time in each caller. At the deadline the
     /// reader may finish the one in progress and publish its text to the cache.
-    pub fn extract(self, cache: &Path, deadline: Instant) -> (DocumentIdentity, Outcome) {
+    pub fn extract(self, cache: &Path, deadline: Instant) -> Option<DocumentIdentity> {
         match self {
-            Self::NotDocument => (DocumentIdentity::NotDocument, Outcome::NotDocument),
-            Self::Refused(format, reason) => (
-                DocumentIdentity::refuse(format, reason.clone()),
-                Outcome::Failed(reason),
-            ),
+            Self::NotDocument => Some(DocumentIdentity::NotDocument),
+            Self::Refused(format, reason) => Some(DocumentIdentity::refuse(format, reason)),
             Self::Document {
                 format,
                 content,
                 bytes,
                 known,
             } => {
-                let result = if let Some(known) = known {
-                    known.map(Some)
-                } else if Instant::now() >= deadline {
-                    Ok(None)
-                } else {
-                    DocumentReader::global().read(cache, format, content, bytes, deadline)
-                };
-                (
-                    DocumentIdentity::from_content(format, content, result.as_ref().err().cloned()),
-                    match result {
-                        Ok(Some(text)) => Outcome::Text(text),
-                        Ok(None) => Outcome::Pending,
-                        Err(error) => Outcome::Failed(error),
+                let reader = DocumentReader::global();
+                let answer = match known {
+                    Some(known) => known,
+                    None if Instant::now() >= deadline => return None,
+                    None => match reader.read(cache, format, content, bytes, deadline) {
+                        Ok(Some(text)) => Ok(text),
+                        Ok(None) => return None,
+                        // A reader launch failure says nothing about the document.
+                        // Do not turn it into a refusal for all future calls.
+                        Err(_) => reader.known(cache, format, &content)?,
                     },
-                )
+                };
+                Some(DocumentIdentity::from_content(
+                    format,
+                    content,
+                    answer.err(),
+                ))
             }
         }
     }
@@ -158,5 +160,22 @@ pub fn known(cache: &Path, identity: &DocumentIdentity) -> Option<Outcome> {
                     Err(error) => Outcome::Failed(error),
                 })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn document_fill_does_not_save_unfinished_extraction_as_a_failure() {
+        let cache = tempfile::tempdir().unwrap();
+        let input = Prepared::Document {
+            format: Format::Word,
+            content: ContentKey::of(b"synthetic"),
+            bytes: b"synthetic".to_vec(),
+            known: None,
+        };
+        assert!(input.extract(cache.path(), Instant::now()).is_none());
     }
 }
