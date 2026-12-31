@@ -406,6 +406,39 @@ mod tests {
             view.effective,
             json!({"indexes":{"callgraph":false,"semantic":false}})
         );
+        assert_eq!(
+            view.sources["/indexes/callgraph"],
+            subc_config::Layer::Project
+        );
+        assert_eq!(view.sources["/indexes/semantic"], subc_config::Layer::User);
+        assert_eq!(view.layers.len(), 2);
+        assert_eq!(view.layers[1].project_id.as_deref(), Some("project"));
+
+        std::fs::write(&config, r#"{"indexes":{"callgraph":true}}"#).unwrap();
+        let changed = service.settings_changed(Some("project".into()));
+        let changed: ConfigChanged = serde_json::from_slice(&changed.body).unwrap();
+        let get = service
+            .response(
+                &request(json!({"op":"config.get","project_id":"project"})),
+                &[],
+            )
+            .unwrap();
+        let pending = serde_json::from_slice::<ConfigGetReply>(&get.body)
+            .unwrap()
+            .pending
+            .unwrap();
+        assert_eq!(pending.generation, changed.generation);
+        assert_eq!(pending.effective["indexes"]["callgraph"], true);
+        let mut applied = ConfigAppliedRequest::new(
+            pending.generation,
+            pending.attempt.unwrap(),
+            subc_protocol::config::ConfigApplyResult::Ack,
+            vec![],
+        );
+        applied.project_id = changed.project_id;
+        let ack = service.response(&request(json!(applied)), &[]).unwrap();
+        assert_eq!(ack.header.ty, FrameType::Response);
+        assert!(!service.settings_pending());
 
         let watch = request(json!({"op":"scope.watch","scopes":[{
             "scope_ref":{"owner":owner,"ref":"chat"},"epoch":3,
