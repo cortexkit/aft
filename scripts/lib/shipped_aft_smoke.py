@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Run tool calls against an exact AFT program, with no plugin or service installation."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+from shipped_aft import Broker, BrokerError, Refused, isolated_env, require
+
+
+NEEDLE = "shipped_aft_unique_fixture"
+
+
+def fixture(work, *, semantic=False):
+    project = work / "project"
+    project.mkdir()
+    config = project / ".cortexkit"
+    config.mkdir()
+    (config / "aft.jsonc").write_text(json.dumps({
+        "indexes": {"semantic": semantic}, "lsp": {"diagnostics_on_edit": False},
+        "sandbox": {"profile": {"head": "off"}}, "format_on_edit": False,
+    }), encoding="utf-8")
+    return project
+
+
+def text(reply):
+    return "\n".join(part["text"] for part in reply["content"])
+
+
+def shipped(binary, work, env, read_only):
+    project = fixture(work)
+    source = project / "fixture.py"
+    original = f"def {NEEDLE}():\n    return 'original'\n".encode()
+    source.write_bytes(original)
+    with Broker(binary, work, env) as aft:
+        route = aft.bind(project, "shipped-aft")
+        reply = aft.tool(route, "read", {"path": source.name})
+        require(NEEDLE in text(reply) and "return 'original'" in text(reply), f"wrong read result: {reply!r}")
+        if not read_only:
+            aft.tool(route, "edit", {"path": source.name, "edits": [{"oldString": "original", "newString": "changed"}]})
+            require(source.read_bytes() == original.replace(b"original", b"changed"), "edit did not write the expected bytes")
+            aft.tool(route, "safety", {"op": "undo"})
+            require(source.read_bytes() == original, "undo did not restore the original bytes")
+            windows = os.name == "nt"
+            command = "Write-Output shipped-command-ok" if windows else "printf 'shipped-command-ok\\n'"
+            reply = aft.tool(route, "powershell" if windows else "bash", {"command": command, "timeout": 15000})
+            result = reply.get("structuredContent", {})
+            require(result.get("exit_code") == 0 and "shipped-command-ok" in text(reply), f"wrong command result: {reply!r}")
+            reply = aft.tool(route, "search", {"query": NEEDLE, "pattern": NEEDLE})
+            hits = reply.get("structuredContent", {}).get("results", [])
+            require(any(Path(hit["file"]).name == source.name and hit["exact"] for hit in hits), f"missing exact search hit: {reply!r}")
+    checks = "hello, runner bind, read" if read_only else "hello, runner bind, read, edit/undo, command, search"
+    print(f"PASS AFT {aft.version}: {checks}, orderly shutdown")
+
+
+def grammar(binary, work, env):
+    project = work / "project"
+    config = project / ".cortexkit"
+    config.mkdir()
+    (config / "aft.jsonc").write_text('{"storage":{"cache_dir":null},"indexes":{"semantic":false}}',
+                                     encoding="utf-8")
+    with Broker(binary, work, env, offline=True) as aft:
+        route = aft.bind(project, "signed-outline")
+        deadline = time.monotonic() + 40
+        while True:
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, "stored Luau grammar never became ready")
+            try:
+                reply = aft.tool(route, "outline", {"path": "smoke.luau"}, timeout=remaining)
+                break
+            except Refused as error:
+                # The first Luau outline starts the stored grammar's background load.
+                if error.code != "grammar_unavailable":
+                    raise
+                time.sleep(0.5)
+        require("signed_outline_fixture" in text(reply), f"signed Luau outline missing fixture: {reply!r}")
+    print("PASS Luau outline contains signed_outline_fixture")
+
+
+def onnx(binary, work, env, runtime):
+    project = fixture(work, semantic=True)
+    (project / "app.ts").write_bytes(b"export function greetUser(name: string) {\n  return `hello ${name}`;\n}\n")
+    user = Path(env["XDG_CONFIG_HOME"]) / "cortexkit"
+    user.mkdir()
+    (user / "aft.jsonc").write_text(json.dumps({
+        "semantic": {"backend": "fastembed", "model": "all-MiniLM-L6-v2"},
+        "search": {"rerank": {"backend": "off"}},
+    }), encoding="utf-8")
+    env["FASTEMBED_CACHE_DIR"] = str(Path(env["AFT_STORAGE_DIR"]) / "semantic/models")
+    if runtime is not None:
+        env["ORT_DYLIB_PATH"] = str(runtime.resolve(strict=True))
+    # With no override, only AFT can populate this previously empty runtime directory.
+    managed = Path(env["AFT_STORAGE_DIR"]) / "onnxruntime"
+    with Broker(binary, work, env) as aft:
+        aft.bind(project, "signed-onnx")
+        deadline = time.monotonic() + (180 if runtime is None else 120)
+        roots = []
+        while True:
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, f"semantic index did not become ready: {roots!r}")
+            health = aft.health(remaining)
+            roots = health["roots"] or []
+            require(len(roots) <= 1, f"unexpected semantic smoke roots: {roots!r}")
+            if roots and roots[0].get("semantic_index", {}).get("status") == "ready":
+                break
+            time.sleep(0.5)
+    if runtime is None:
+        libraries = list(managed.glob("*/libonnxruntime.dylib"))
+        require(len(libraries) == 1 and libraries[0].is_file(), f"expected one AFT-installed ONNX library in {managed}")
+        print(libraries[0])
+    else:
+        print("aft subc: semantic_index ready")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("shipped", "read", "grammar", "onnx-install", "onnx"))
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("work", type=Path)
+    parser.add_argument("--runtime", type=Path)
+    args = parser.parse_args()
+    work = args.work.resolve()
+    try:
+        if args.mode not in ("grammar", "onnx"):
+            work.mkdir(mode=0o700, parents=True, exist_ok=False)
+        env = isolated_env(work)
+        if args.mode == "grammar":
+            grammar(args.binary, work, env)
+        elif args.mode in ("onnx-install", "onnx"):
+            require((args.runtime is None) == (args.mode == "onnx-install"), "only onnx requires --runtime")
+            onnx(args.binary, work, env, args.runtime)
+        else:
+            shipped(args.binary, work, env, args.mode == "read")
+    except (BrokerError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        print(f"FAIL {args.mode}: {error}", file=sys.stderr)
+        log = work / "subc-process.log"
+        if log.is_file():
+            print(log.read_text(encoding="utf-8", errors="replace"), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

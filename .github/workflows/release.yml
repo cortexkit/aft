@@ -953,21 +953,15 @@ jobs:
     # bundle at about 160 KB/s (14 minutes), while the suite itself takes a
     # few minutes here.
     runs-on: macos-26
-    # Existing E2E takes about 3 min; allow the isolated ONNX/model downloads too.
+    # Allow for downloading both the signed bundle and the isolated ONNX model.
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ needs.build-macos.outputs.rust_version }}
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-      - name: Sync versions from tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: node scripts/version-sync.mjs --from-tag
-      - uses: actions/download-artifact@v4
+      - name: Download shipped program
+        uses: actions/download-artifact@v4
         with:
           name: signed-darwin-arm64-${{ github.sha }}
           path: ${{ runner.temp }}/signed-darwin-arm64
@@ -979,51 +973,28 @@ jobs:
           source scripts/lib/ck-aft-signature.sh
           ck_aft_check_release_signature target/release/aft release-e2e
           target/release/aft --version
-      - name: Install dependencies and build local plugin
-        run: |
-          bun install --frozen-lockfile
-          bun run --cwd packages/aft-bridge build
-          bun run --cwd packages/opencode-plugin build
       - name: Verify hardened ONNX and Pulley loads
         shell: bash
         timeout-minutes: 6
         run: |
           source scripts/lib/ck-aft-signature.sh
           source scripts/lib/ck-aft-grammar-smoke.sh
-          smoke="$RUNNER_TEMP/npm-hardened-smoke"
-          mkdir -p "$smoke/home" "$smoke/storage" "$smoke/project" "$smoke/tmp"
+          smoke="$RUNNER_TEMP/hardened-smoke"
+          mkdir -p "$smoke/tmp"
           export TMPDIR="$smoke/tmp"
-          # Use the user's installer and require its downloaded copy, not a
-          # system library that could hide a library-validation regression.
-          export CK_SMOKE_DOWNLOADS="$smoke/downloads"
-          ort_dir="$(node --input-type=module - <<'JS'
-          import { ensureOnnxRuntime } from './packages/aft-bridge/dist/index.js';
-          const root = process.env.CK_SMOKE_DOWNLOADS;
-          const dir = await ensureOnnxRuntime(root);
-          if (!dir || !dir.startsWith(`${root}/onnxruntime/`)) {
-            throw new Error(`Smoke requires a downloaded ONNX Runtime, got ${dir}`);
-          }
-          console.log(dir);
-          JS
-          )"
-          export CK_SMOKE_ORT_DYLIB="$ort_dir/libonnxruntime.dylib"
-          export CK_SMOKE_MODEL_CACHE="$smoke/storage/semantic/models"
-          printf 'export function greetUser() { return "hello"; }\n' > "$smoke/project/app.ts"
-          # Prime only the isolated model cache; the shared card smoke then
-          # performs its own real semantic-index build with the signed binary.
-          env -i PATH=/usr/bin:/bin HOME="$smoke/home" AFT_STORAGE_DIR="$smoke/storage" \
-            ORT_DYLIB_PATH="$CK_SMOKE_ORT_DYLIB" target/release/aft warmup \
-            --root "$smoke/project" --only semantic --timeout 180000
+          # Install into an empty store and require the downloaded library.
+          CK_SMOKE_ORT_DYLIB="$(python3 scripts/lib/shipped_aft_smoke.py onnx-install target/release/aft "$smoke/download")"
+          export CK_SMOKE_ORT_DYLIB CK_SMOKE_MODEL_CACHE="$smoke/download/storage/semantic/models"
           ck_aft_smoke_onnx "$PWD/target/release/aft" release-e2e
           ck_aft_smoke_grammar "$PWD/target/release/aft" release-e2e
       - name: Run shipped E2E suite
-        run: bash tests/macos-e2e/run.sh
+        run: python3 scripts/lib/shipped_aft_smoke.py shipped "$AFT_BINARY_PATH" target/shipped-aft-smoke
         env:
           AFT_BINARY_PATH: ${{ github.workspace }}/target/release/aft
-          AFT_PLUGIN_DIST: ${{ github.workspace }}/packages/opencode-plugin/dist
       - name: Verify tested bytes are unchanged
         run: python3 scripts/native-release-artifact.py verify-binary --archive "$RUNNER_TEMP/signed-darwin-arm64/release.tar"
-      - uses: actions/upload-artifact@v4
+      - name: Upload tested program
+        uses: actions/upload-artifact@v4
         with:
           name: tested-darwin-arm64-${{ github.sha }}
           retention-days: ${{ github.event_name == 'schedule' && 2 || 90 }}
@@ -1046,9 +1017,9 @@ jobs:
           bash scripts/release-macos-app.sh check aarch64-apple-darwin "$RUNNER_TEMP/signed-app/ck-aft-darwin-arm64.zip" \
             "$RUNNER_TEMP/signed-darwin-arm64/release.tar" release
           # The runtime and the models that the smoke above has downloaded.
-          smoke="$RUNNER_TEMP/npm-hardened-smoke"
-          ort=("$smoke"/downloads/onnxruntime/*/libonnxruntime.dylib)
-          export TMPDIR="$smoke/tmp" CK_SMOKE_ORT_DYLIB="${ort[0]}" CK_SMOKE_MODEL_CACHE="$smoke/storage/semantic/models"
+          smoke="$RUNNER_TEMP/hardened-smoke"
+          ort=("$smoke"/download/storage/onnxruntime/*/libonnxruntime.dylib)
+          export TMPDIR="$smoke/tmp" CK_SMOKE_ORT_DYLIB="${ort[0]}" CK_SMOKE_MODEL_CACHE="$smoke/download/storage/semantic/models"
           ditto -x -k "$RUNNER_TEMP/signed-app/ck-aft-darwin-arm64.zip" "$smoke/app"
           app=("$smoke/app"/*.app)
           ck_aft_smoke_onnx "${app[0]}" release-e2e
@@ -1061,13 +1032,13 @@ jobs:
           path: ${{ runner.temp }}/signed-app
           compression-level: 0
           if-no-files-found: error
-      - name: Upload macOS plugin log on failure
+      - name: Upload macOS broker log on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: shipped-e2e-macos-log-${{ github.run_attempt }}
           retention-days: ${{ github.event_name == 'schedule' && 2 || 90 }}
-          path: ${{ runner.temp }}/aft-e2e-data/cortexkit/aft/logs/aft-plugin.log
+          path: target/shipped-aft-smoke/subc-process.log
           if-no-files-found: warn
 
   e2e-darwin-x64:
@@ -1128,69 +1099,42 @@ jobs:
         with:
           rust-target: x86_64-pc-windows-msvc
           rust-version: ${{ needs.build-win32-x64.outputs.rust_version }}
-      - uses: actions/setup-node@v5
-        with:
-          node-version: "24"
-          package-manager-cache: false
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-          no-cache: true
       - uses: ./.github/actions/windows-ci-defender
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ needs.build-win32-x64.outputs.rust_version }}
           targets: x86_64-pc-windows-msvc
-      - name: Sync versions from tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: node scripts/version-sync.mjs --from-tag
-      - uses: actions/download-artifact@v4
+      - name: Download shipped program
+        uses: actions/download-artifact@v4
         with:
           name: shipped-win32-x64-${{ github.sha }}
           path: ${{ runner.temp }}/shipped-win32-x64
       - name: Verify shipped binary provenance
         run: python scripts/native-release-artifact.py unpack-binary --target x86_64-pc-windows-msvc --archive "$env:RUNNER_TEMP/shipped-win32-x64/release.tar"
         shell: pwsh
-      - name: Install dependencies and build local plugin
-        run: |
-          bun install --frozen-lockfile
-          bun run --cwd packages/aft-bridge build
-          bun run --cwd packages/opencode-plugin build
-        shell: pwsh
       - name: Run shipped E2E suite
-        run: |
-          Remove-Item Env:CARGO_TARGET_DIR, Env:CARGO_BUILD_TARGET_DIR -ErrorAction SilentlyContinue
-          pwsh -NoProfile -ExecutionPolicy Bypass -File tests/windows-e2e/run.ps1
+        run: python scripts/lib/shipped_aft_smoke.py shipped "$env:AFT_BINARY_PATH" target/shipped-aft-smoke
         shell: pwsh
         env:
           AFT_BINARY_PATH: ${{ github.workspace }}\target\x86_64-pc-windows-msvc\release\aft.exe
-          AFT_PLUGIN_DIST: ${{ github.workspace }}\packages\opencode-plugin\dist
       - name: Verify tested bytes are unchanged
         run: python scripts/native-release-artifact.py verify-binary --target x86_64-pc-windows-msvc --archive "$env:RUNNER_TEMP/shipped-win32-x64/release.tar"
         shell: pwsh
-      - uses: actions/upload-artifact@v4
+      - name: Upload tested program
+        uses: actions/upload-artifact@v4
         with:
           name: tested-win32-x64-${{ github.sha }}
           retention-days: ${{ github.event_name == 'schedule' && 2 || 90 }}
           path: ${{ runner.temp }}/shipped-win32-x64/release.tar
           compression-level: 1
           if-no-files-found: error
-      - name: Collect Windows plugin log on failure
-        if: failure()
-        shell: pwsh
-        run: |
-          $source = Join-Path $env:LOCALAPPDATA "cortexkit\aft\logs\aft-plugin.log"
-          if (Test-Path $source) {
-            Copy-Item $source "$env:RUNNER_TEMP/aft-plugin.log" -Force
-          }
-      - name: Upload Windows plugin log on failure
+      - name: Upload Windows broker log on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: shipped-e2e-windows-log-${{ github.run_attempt }}
           retention-days: ${{ github.event_name == 'schedule' && 2 || 90 }}
-          path: ${{ runner.temp }}/aft-plugin.log
+          path: target/shipped-aft-smoke/subc-process.log
           if-no-files-found: warn
 
       - uses: ./.github/actions/native-ci-state
@@ -1199,67 +1143,43 @@ jobs:
           phase: cleanup
 
   e2e-linux-x64:
-    name: Shipped E2E (Linux x64 Docker)
+    name: Shipped E2E (Linux x64)
     needs: build-linux-x64
     runs-on: ubuntu-latest
-    # v0.62.0/v0.63.3/v0.63.4: 2.5/2.7/2.6 min; 10 min covers cold Docker.
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ needs.build-linux-x64.outputs.rust_version }}
-      - uses: ./.github/actions/setup-bun
-        with:
-          bun-version-file: .bun-version
-          token: ${{ github.token }}
-      - name: Sync versions from tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: node scripts/version-sync.mjs --from-tag
-      - uses: actions/download-artifact@v4
+      - name: Download shipped program
+        uses: actions/download-artifact@v4
         with:
           name: shipped-linux-x64-${{ github.sha }}
           path: ${{ runner.temp }}/shipped-linux-x64
       - name: Verify shipped binary provenance
         run: python3 scripts/native-release-artifact.py unpack-binary --target x86_64-unknown-linux-gnu --archive "$RUNNER_TEMP/shipped-linux-x64/release.tar"
-      - name: Install dependencies and build local plugin
-        run: |
-          bun install --frozen-lockfile
-          bun run --cwd packages/aft-bridge build
-          bun run --cwd packages/opencode-plugin build
-          mkdir -p tests/docker/fixtures/npm-packs
-          npm pack ./packages/aft-bridge --pack-destination tests/docker/fixtures/npm-packs
-          npm pack ./packages/opencode-plugin --pack-destination tests/docker/fixtures/npm-packs
       - name: Run shipped E2E suite
         env:
           AFT_BINARY_PATH: ${{ github.workspace }}/target/x86_64-unknown-linux-gnu/release/aft
-        run: |
-          cp "$AFT_BINARY_PATH" tests/docker/fixtures/aft-linux-x64
-          chmod +x tests/docker/fixtures/aft-linux-x64
-          docker build --platform linux/amd64 -t aft-shipped-e2e -f tests/docker/Dockerfile.linux-x64 .
-          container=$(docker create aft-shipped-e2e)
-          version=$(node -p "require('./packages/opencode-plugin/package.json').version")
-          docker cp "$container:/root/.cache/aft/bin/v$version/aft" "$RUNNER_TEMP/image-aft"
-          docker rm "$container"
-          python3 scripts/native-release-artifact.py verify-binary --target x86_64-unknown-linux-gnu --archive "$RUNNER_TEMP/shipped-linux-x64/release.tar" --binary "$RUNNER_TEMP/image-aft"
-          mkdir -p e2e-artifacts/linux
-          docker run --rm --platform linux/amd64 --volume "$PWD/e2e-artifacts/linux:/root/.local/share/cortexkit/aft/logs" aft-shipped-e2e
+        run: python3 scripts/lib/shipped_aft_smoke.py shipped "$AFT_BINARY_PATH" target/shipped-aft-smoke
       - name: Verify tested bytes are unchanged
         run: python3 scripts/native-release-artifact.py verify-binary --target x86_64-unknown-linux-gnu --archive "$RUNNER_TEMP/shipped-linux-x64/release.tar"
-      - uses: actions/upload-artifact@v4
+      - name: Upload tested program
+        uses: actions/upload-artifact@v4
         with:
           name: tested-linux-x64-${{ github.sha }}
           retention-days: ${{ github.event_name == 'schedule' && 2 || 90 }}
           path: ${{ runner.temp }}/shipped-linux-x64/release.tar
           compression-level: 1
           if-no-files-found: error
-      - name: Upload Linux plugin log on failure
+      - name: Upload Linux broker log on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: shipped-e2e-linux-log-${{ github.run_attempt }}
           retention-days: ${{ github.event_name == 'schedule' && 2 || 90 }}
-          path: e2e-artifacts/linux/aft-plugin.log
+          path: target/shipped-aft-smoke/subc-process.log
           if-no-files-found: warn
 
   # Test the archives that publishing uses, after the native E2E jobs have
@@ -1293,7 +1213,11 @@ jobs:
             program: aft.exe
     steps:
       - uses: actions/checkout@v5
-      - uses: ./.github/actions/download-artifact-retry
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Download tested program
+        uses: ./.github/actions/download-artifact-retry
         with:
           name: ${{ matrix.artifact }}-${{ github.sha }}
           path: ${{ runner.temp }}/aft-candidate
@@ -1309,7 +1233,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          tag="v$(node -p 'require("./packages/aft-bridge/package.json").version')"
+          case "$GITHUB_REF" in
+            refs/tags/v*) tag="${GITHUB_REF#refs/tags/}" ;;
+            *) tag="v$(python -c 'import tomllib; print(tomllib.load(open("crates/aft/Cargo.toml", "rb"))["package"]["version"])')" ;;
+          esac
           python scripts/lib/previous_public_release.py --candidate "$tag" --target '${{ matrix.platform }}' "$RUNNER_TEMP/aft-previous"
       - name: Check upgrade and rollback over the previous installation
         shell: bash

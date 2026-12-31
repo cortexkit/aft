@@ -39,6 +39,15 @@ class PreviousPublicReleaseTests(unittest.TestCase):
                 releases.download("v0.76.0", "linux-x64", Path("unused"))
             fetch.assert_not_called()
 
+    def test_prerelease_candidate_uses_the_previous_stable_installer(self):
+        published = {"tag_name": "v0.82.0", "id": 82, "published_at": "2026-01-03",
+                     "draft": False, "prerelease": False, "assets": []}
+        argv = ["previous_public_release.py", "--candidate", "v1.0.0-rc.1", "--target", "linux-x64", str(self.root)]
+        with patch("sys.argv", argv), patch.object(releases, "list_releases", return_value=[published]), \
+                patch("sys.stderr") as stderr:
+            self.assertEqual(releases.main(), 1)
+            self.assertIn("v0.82.0 is the last public release", stderr.write.call_args_list[0].args[0])
+
     def test_checksum_is_bound_to_both_archive_name_and_bytes(self):
         archive = self.root / "ck-aft-linux-x64.zip"
         archive.write_bytes(b"public installer bytes")

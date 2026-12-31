@@ -1869,6 +1869,47 @@ class CISpeedWorkflowTests(unittest.TestCase):
         evaluate = next(step for step in gate["steps"] if step.get("name") == "Evaluate committed search-quality reference")
         self.assertEqual(evaluate["env"]["AFT_BINARY_PATH"], "${{ github.workspace }}/target/ci-storm/aft-pipe")
 
+    def test_release_upgrade_tests_the_verified_product_on_each_platform(self) -> None:
+        path = REPO_ROOT / ".github/workflows/release.yml"
+        workflow = workflow_gates.parse_workflow(str(path))
+        upgrade = workflow["jobs"]["step-from-release"]
+        self.assertEqual(upgrade["needs"], ["e2e-darwin-arm64", "e2e-win32-x64", "e2e-linux-x64"])
+        self.assertNotIn("if", upgrade)
+        self.assertNotIn("continue-on-error", upgrade)
+        self.assertEqual(
+            {(row["platform"], row["artifact"], row["program"]) for row in upgrade["strategy"]["matrix"]["include"]},
+            {("darwin-arm64", "tested-darwin-arm64", "aft"), ("linux-x64", "tested-linux-x64", "aft"),
+             ("windows-x64", "tested-win32-x64", "aft.exe")},
+        )
+        checkout, python, *steps = upgrade["steps"]
+        self.assertEqual(checkout["uses"], "actions/checkout@v5")
+        self.assertEqual(python, {"uses": "actions/setup-python@v6", "with": {"python-version": "3.14"}})
+        self.assertEqual([step.get("name") for step in steps], [
+            "Download tested program", "Verify and unpack the publishing binary", "Download the previous public installer",
+            "Check upgrade and rollback over the previous installation",
+        ])
+        for step in steps:
+            self.assertNotIn("if", step)
+            self.assertNotIn("continue-on-error", step)
+        self.assertEqual(steps[0]["with"]["name"], "${{ matrix.artifact }}-${{ github.sha }}")
+        candidate = '"$RUNNER_TEMP/aft-candidate/${{ matrix.program }}"'
+        self.assertIn(f"--binary {candidate}", steps[1]["run"])
+        self.assertIn("scripts/lib/previous_public_release.py", steps[2]["run"])
+        self.assertIn("crates/aft/Cargo.toml", steps[2]["run"])
+        self.assertIn(f'scripts/step-from-release.py "$OLD_PROGRAM" {candidate}', steps[3]["run"])
+        self.assertEqual(steps[3]["env"]["OLD_PROGRAM"], "${{ steps.previous.outputs.program }}")
+
+    def test_linux_ci_upgrade_uses_the_product_not_the_search_measurement_binary(self) -> None:
+        workflow = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/tests.yml"))
+        steps = workflow["jobs"]["search-quality-binary"]["steps"]
+        previous = next(step for step in steps if step.get("id") == "step-from-release")
+        upgrade = next(step for step in steps if step.get("name") == "Verify compatibility with the product binary")
+        self.assertLess(steps.index(previous), steps.index(upgrade))
+        self.assertIn("crates/aft/Cargo.toml", previous["run"])
+        self.assertIn("--bin aft\n", upgrade["run"])
+        self.assertIn('scripts/step-from-release.py "$OLD_PROGRAM" target/ci-storm/aft ', upgrade["run"])
+        self.assertNotIn("aft-pipe", upgrade["run"])
+
     def test_direct_ci_storm_nextest_run_keeps_all_failures(self) -> None:
         root = Path(__file__).resolve().parents[2]
         action = workflow_gates.parse_workflow(str(root / ".github/actions/storm-suite/action.yml"))

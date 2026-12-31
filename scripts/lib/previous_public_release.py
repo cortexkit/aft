@@ -22,6 +22,7 @@ from zipfile import BadZipFile, ZipFile
 API = "https://api.github.com/repos/cortexkit/aft/releases"
 TARGETS = ("linux-x64", "darwin-arm64", "windows-x64")
 TAG = re.compile(r"v\d+\.\d+\.\d+\Z")
+CANDIDATE_TAG = re.compile(r"v\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\Z")
 APP_FILES = {"Contents/Info.plist", "Contents/MacOS/ck-aft", "Contents/Resources/CortexKit.icns",
              "Contents/Resources/THIRD-PARTY-NOTICES.md", "Contents/_CodeSignature/CodeResources",
              "Contents/CodeResources"}
@@ -143,8 +144,8 @@ def main() -> int:
     parser.add_argument("--target", choices=TARGETS, required=True)
     parser.add_argument("destination", type=Path, help="fresh directory for the verified archive and program")
     args = parser.parse_args()
-    if not TAG.fullmatch(args.candidate):
-        parser.error("--candidate must be a vMAJOR.MINOR.PATCH tag")
+    if not CANDIDATE_TAG.fullmatch(args.candidate):
+        parser.error("--candidate must be vMAJOR.MINOR.PATCH with an optional prerelease suffix")
     try:
         tag, program = download(args.candidate, args.target, args.destination.resolve())
         if output := os.environ.get("GITHUB_OUTPUT"):

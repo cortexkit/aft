@@ -12,7 +12,8 @@ says what is missing:
   - its commit is the release's commit or an ancestor, with an equal Git tree
     except for the files in PUBLISHING_ONLY and the notes for the search gate;
   - it still has every file that publishing needs;
-  - the programs passed the upgrade from the previous public release on all three platforms;
+  - the shipped programs passed their service smoke and the upgrade from the
+    previous public release on all three platforms;
   - no second run meets all of this: nobody could say which one was tested;
   - its program reports the release's version.
 
@@ -34,6 +35,17 @@ WORKFLOW = "release.yml"
 INSTALLER_ASSETS = Path(__file__).with_name("release-installer-assets.py")
 COMPATIBILITY_JOBS = tuple(f"Step from public release ({platform})" for platform in
                            ("linux-x64", "darwin-arm64", "windows-x64"))
+COMPATIBILITY_STEPS = ("Download tested program", "Verify and unpack the publishing binary",
+                       "Download the previous public installer", "Check upgrade and rollback over the previous installation")
+SHIPPED_STEPS = ("Download shipped program", "Run shipped E2E suite", "Verify tested bytes are unchanged",
+                 "Upload tested program")
+REQUIRED_TEST_STEPS = {
+    **dict.fromkeys(COMPATIBILITY_JOBS, COMPATIBILITY_STEPS),
+    "Shipped E2E (Linux x64)": ("Verify shipped binary provenance", *SHIPPED_STEPS),
+    "Shipped E2E (Windows x64)": ("Verify shipped binary provenance", *SHIPPED_STEPS),
+    "Shipped E2E (macOS ARM64)": ("Verify signed binary provenance", "Verify signature and warm tested binary",
+                                 "Verify hardened ONNX and Pulley loads", *SHIPPED_STEPS),
+}
 # Files that only check or describe publishing, or fetch files between the jobs of
 # a test run. They aren't part of any program or package, so a fix in them doesn't
 # need a new build and new tests by people. Never add a file that a build reads, or
@@ -112,14 +124,22 @@ def unusable(run: dict, repo: str) -> str | None:
     jobs = github_list(f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=all&per_page=100", "jobs")
     latest = {job["name"]: job for job in sorted(jobs, key=lambda job: job["id"])}
     problems = []
-    for name in COMPATIBILITY_JOBS:
+    for name, required in REQUIRED_TEST_STEPS.items():
         job = latest.get(name)
         if job is None:
             problems.append(f"{name}: missing")
         elif job["status"] != "completed" or job["conclusion"] != "success":
             problems.append(f"{name}: {job['conclusion'] or job['status']}")
+        else:
+            steps = job.get("steps", [])
+            for step_name in required:
+                matches = [step for step in steps if step["name"] == step_name]
+                if len(matches) != 1:
+                    problems.append(f"{name} / {step_name}: {'missing' if not matches else 'ambiguous'}")
+                elif matches[0]["status"] != "completed" or matches[0]["conclusion"] != "success":
+                    problems.append(f"{name} / {step_name}: {matches[0]['conclusion'] or matches[0]['status']}")
     if problems:
-        return f"release compatibility not green ({'; '.join(problems)})"
+        return f"release tests not green ({'; '.join(problems)})"
     if run["conclusion"] != "success":
         return f"it ended with {run['conclusion']}"
     kept = {}

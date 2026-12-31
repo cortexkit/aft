@@ -6,8 +6,10 @@ A release tag builds nothing. It publishes the files of a manual run of
 `release.yml` that built, signed and tested the same source. The job
 `Find the tested build` (`scripts/release-tested-run.py`) finds that run: its
 commit is the tagged one or an ancestor with an equal Git tree, all its jobs
-succeeded, its files haven't expired, and no other run qualifies. The files
-listed in `PUBLISHING_ONLY` and the notes in
+succeeded, its files haven't expired, and no other run qualifies. On Linux x64,
+macOS ARM64 and Windows x64, the shipped program must pass its service smoke and
+the upgrade from the previous public installer. A skipped step is not a pass.
+The files listed in `PUBLISHING_ONLY` and the notes in
 `benchmarks/aft-search/slice-descriptors/` may differ. They do not change the
 files to publish, so a fix in them needs no new build.
 `scripts/release.sh` asks the same script before it creates the tag. Start such a
