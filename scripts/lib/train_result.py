@@ -125,10 +125,10 @@ def green_trains(repo: str, api, max_age: timedelta | None, now: datetime | None
     now = now or datetime.now(timezone.utc)
     for page in count(1):
         runs = api(f"repos/{repo}/actions/workflows/{Path(WORKFLOW).name}/runs"
-                   f"?event=push&status=success&per_page={RUNS_PER_PAGE}&page={page}")["workflow_runs"]
+                   f"?event=push&per_page={RUNS_PER_PAGE}&page={page}")["workflow_runs"]
         for run in sorted(runs, key=lambda run: run["id"], reverse=True):
-            # The filters of the request are repeated here, so an answer that
-            # ignores them can't let another run through.
+            # The request doesn't filter by status: after only the failed jobs of a
+            # run were repeated, GitHub's `status=success` list can miss it for minutes.
             if not (run["event"] == "push" and run["status"] == "completed" and run["conclusion"] == "success"
                     and run["path"].split("@")[0] == WORKFLOW and run["head_branch"].startswith("train/")
                     and run["head_repository"]["full_name"] == repo):

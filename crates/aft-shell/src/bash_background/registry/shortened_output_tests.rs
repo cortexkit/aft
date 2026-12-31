@@ -62,6 +62,16 @@ fn git_diff_marks_the_cut_between_two_files() {
 }
 
 #[test]
+fn empty_lines_at_the_end_do_not_count_as_cut_output() {
+    assert_eq!(reply_text("./report.sh", "a\n\n\n", "", 0).0, "a\n");
+    assert_eq!(reply_text("./report.sh", "\n\n", "", 0).0, "");
+    // Output that really is cut still says so, with the lines a reader misses.
+    let long = "same line\n".repeat(4_000) + "\n\n";
+    let (text, _) = reply_text("./report.sh", &long, "", 0);
+    assert!(text.ends_with(" of 4000 lines (cap)"), "{text}");
+}
+
+#[test]
 fn every_byte_cut_inside_a_compressor_is_marked_and_reported() {
     let lines = |line: &dyn Fn(usize) -> String| (0..180).map(line).collect::<String>();
     let mypy = lines(&|n| format!("src/a.py:{n}: error: {} [x]\n", "word ".repeat(60)))

@@ -52,6 +52,7 @@ fn start_edit(handler: Handler, request: &RawRequest, ctx: &AppContext) -> Respo
             format!("{message}; command was not started"),
         );
     }
+    crate::bash_background::note_command_started();
     handler(request, ctx)
 }
 
@@ -284,6 +285,9 @@ pub(crate) fn dispatch_for_request_with_handlers(
                             format!("{message}; command was not started"),
                         ));
                     }
+                }
+                if request.rule_id != "cat_append" {
+                    crate::bash_background::note_command_started();
                 }
                 return Some(rule.execute(&request, ctx));
             }

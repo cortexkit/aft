@@ -257,10 +257,12 @@ async fn folder_choice_survives_reopening_aft_db_before_the_answer() {
     install_test_transport(Some(Arc::new(SharedFake(Arc::clone(&f.fake)))));
     let reply = f.settled_read(&f.head, &first, 822).await;
     assert!(text(&reply).contains("first.txt"), "{reply}");
-    assert_eq!(f.fake.calls("consent.request"), [request.clone(), request]);
+    let asked = [request.clone(), request];
+    assert_eq!(f.fake.calls("consent.request"), asked);
     let second = f.read(&f.head, &inside_wider_only, 823).await;
+    assert_ne!(second["isError"], true, "{second}");
     assert!(text(&second).contains("wider.txt"), "{second}");
-    assert_eq!(f.fake.calls("consent.request").len(), 2);
+    assert_eq!(f.fake.calls("consent.request"), asked, "{second}");
 }
 
 #[tokio::test]

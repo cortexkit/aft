@@ -21,6 +21,8 @@ mod desktop;
 #[cfg(unix)]
 #[path = "sandbox_escape_tests/everyday.rs"]
 mod everyday;
+#[path = "sandbox_escape_tests/execution.rs"]
+mod execution;
 
 #[cfg(unix)]
 #[path = "sandbox_escape_tests/head_route.rs"]
@@ -1022,7 +1024,7 @@ async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals
         done.text_for_test().unwrap().matches("first-card").count(),
         1
     );
-    assert_eq!(f.fake.calls("consent.report_execution").len(), 1);
+    assert_eq!(execution::wait_for_report(&f.fake).await.len(), 1);
     let launched = sandbox_spawn_test_observations(&root);
     assert_eq!(launched.len(), 1);
     assert_eq!(launched[0].requested_tier, RequestedSandboxTier::Host);
@@ -2989,7 +2991,7 @@ async fn sandbox_escape_run_once_executes_once_and_reports_without_output() {
         fields["cwd"],
         json!(f.ctx.config().project_root.as_ref().unwrap())
     );
-    let reports = fake.calls("consent.report_execution");
+    let reports = execution::wait_for_report(&fake).await;
     assert_eq!(
         reports,
         [json!({"elicitation_id":"el_1", "execution":"executed"})]
@@ -3106,7 +3108,7 @@ async fn sandbox_escape_approved_dispatch_outcomes_use_execution_report_contract
         .await;
         assert!(!response.unwrap().success);
         assert_eq!(
-            fake.calls("consent.report_execution"),
+            execution::wait_for_report(&fake).await,
             [
                 json!({"elicitation_id":"el_1", "execution":"approved_not_executed", "reason":reason})
             ]
@@ -3120,7 +3122,7 @@ async fn sandbox_escape_approved_dispatch_outcomes_use_execution_report_contract
     .await;
     assert!(response.is_none());
     assert_eq!(
-        fake.calls("consent.report_execution"),
+        execution::wait_for_report(&fake).await,
         [json!({"elicitation_id":"el_1", "execution":"outcome_unknown"})]
     );
 
@@ -3134,7 +3136,7 @@ async fn sandbox_escape_approved_dispatch_outcomes_use_execution_report_contract
         .await;
         assert!(!response.unwrap().success);
         assert_eq!(
-            fake.calls("consent.report_execution"),
+            execution::wait_for_report(&fake).await,
             [
                 json!({"elicitation_id":"el_1", "execution":"approved_not_executed", "reason":"session_ended"})
             ]
@@ -3151,7 +3153,7 @@ async fn sandbox_escape_pruned_execution_report_is_not_retried() {
     })
     .await;
     assert!(response.unwrap().success);
-    assert_eq!(fake.calls("consent.report_execution").len(), 1);
+    assert_eq!(execution::wait_for_report(&fake).await.len(), 1);
 }
 
 #[tokio::test]

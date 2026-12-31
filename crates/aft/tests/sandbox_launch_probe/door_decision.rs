@@ -312,7 +312,7 @@ fn native_program_door_queue_always_starts_eight_clients_with_one_card() {
 }
 
 #[test]
-fn native_program_door_queue_reports_each_run_once_not_the_shell_exit() {
+fn native_program_door_queue_reports_each_run_once_before_the_program_exits() {
     skip_if_landlock_absent!();
     let f = fixture();
     f.executable("added-cli", "printf 'outside:%s\\n' \"$1\"; exit 23");
@@ -354,8 +354,8 @@ fn native_program_door_queue_reports_each_run_once_not_the_shell_exit() {
         );
         std::thread::sleep(Duration::from_millis(10));
     };
-    // The supervisor hasn't exited, so AFT has not yet sent its report. An
-    // altered disk result still cannot change what the supervisor tells AFT.
+    // The last program is still gated. An altered disk result cannot change
+    // the launch receipt that AFT reads from the supervisor's private socket.
     third.outcome = StartOutcome::ApprovedNotExecuted;
     fs::write(
         f.storage
@@ -365,13 +365,6 @@ fn native_program_door_queue_reports_each_run_once_not_the_shell_exit() {
         serde_json::to_vec(&third).unwrap(),
     )
     .unwrap();
-    fs::write(f.project.join("go"), "").unwrap();
-    let output = f.finish(&id);
-    assert!(
-        output.contains("outside:one") && output.contains("new-outside:three"),
-        "{output}"
-    );
-    assert!(!output.contains("outside:two"), "{output}");
     let mut seen: Vec<_> = (0..3)
         .map(|_| outcomes.recv_timeout(Duration::from_secs(5)).unwrap())
         .collect();
@@ -384,6 +377,13 @@ fn native_program_door_queue_reports_each_run_once_not_the_shell_exit() {
             ("two", StartOutcome::ApprovedNotExecuted),
         ]
     );
+    fs::write(f.project.join("go"), "").unwrap();
+    let output = f.finish(&id);
+    assert!(
+        output.contains("outside:one") && output.contains("new-outside:three"),
+        "{output}"
+    );
+    assert!(!output.contains("outside:two"), "{output}");
     assert!(matches!(
         outcomes.recv_timeout(Duration::from_secs(1)),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected)

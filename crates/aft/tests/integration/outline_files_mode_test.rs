@@ -33,6 +33,16 @@ fn outline_files(aft: &mut AftProcess, directory: &Path) -> Value {
     )
 }
 
+/// For tests that check the rows of hundreds of files, not the time limit. A
+/// debug build on a slow hosted Windows runner needs more than the default 5 s
+/// for them, and then the list is partial. Each file access keeps its own limit.
+fn spawn_without_request_deadline() -> AftProcess {
+    AftProcess::spawn_with_env(&[(
+        "AFT_TEST_OUTLINE_IGNORE_REQUEST_DEADLINE",
+        std::ffi::OsStr::new("1"),
+    )])
+}
+
 fn files(resp: &Value) -> &Vec<Value> {
     resp["files"].as_array().expect("files array")
 }
@@ -333,7 +343,7 @@ fn outline_files_mode_collapses_data_heavy_directory_without_marking_it_incomple
         );
     }
 
-    let mut aft = AftProcess::spawn();
+    let mut aft = spawn_without_request_deadline();
     assert_eq!(aft.configure(dir.path())["success"], true);
 
     let resp = outline_files(&mut aft, dir.path());
@@ -454,7 +464,7 @@ fn files_mode_retires_the_200_file_render_cap() {
         .map(|index| format!("files/file-{index:03}.txt"))
         .collect::<Vec<_>>();
 
-    let mut aft = AftProcess::spawn();
+    let mut aft = spawn_without_request_deadline();
     assert_eq!(aft.configure(dir.path())["success"], true);
 
     for _ in 0..3 {
@@ -571,15 +581,7 @@ fn files_mode_breadth_first_rollups_keep_code_visible_past_large_json_tree() {
     }
     write_file(dir.path(), "docs/guide.md", "# Guide\n");
 
-    // This test checks which rows the table shows, not the time limit. Reading
-    // these 561 files took a debug build on a slow hosted Windows runner past
-    // the default 5 s request deadline, which failed the whole call as
-    // read_blocked. Lift the request deadline; each file access keeps its own
-    // time limit.
-    let mut aft = AftProcess::spawn_with_env(&[(
-        "AFT_TEST_OUTLINE_IGNORE_REQUEST_DEADLINE",
-        std::ffi::OsStr::new("1"),
-    )]);
+    let mut aft = spawn_without_request_deadline();
     assert_eq!(aft.configure(dir.path())["success"], true);
 
     let resp = outline_files(&mut aft, dir.path());

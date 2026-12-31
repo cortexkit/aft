@@ -74,13 +74,8 @@ pub(super) fn finish(
         let baseline = baselines
             .get(baseline_path)
             .and_then(|bytes| std::str::from_utf8(bytes).ok());
-        let named = root.join(&file.requested_path);
         let mut info = FileDetails {
-            language_link: (!moved)
-                .then(|| {
-                    super::super::content_target::language_link(ctx, &named, &file.canonical_path)
-                })
-                .flatten(),
+            language_link: super::language_link_for_file(ctx, root, file),
             ..FileDetails::default()
         };
         let file = &mut envelope.files[index];

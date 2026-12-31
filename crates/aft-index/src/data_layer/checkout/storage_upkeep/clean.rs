@@ -14,6 +14,7 @@ pub(super) struct Limits {
     pub min_segment: u64,
     pub min_freed: u64,
     pub max_written: u64,
+    pub source_batch: u64,
     pub grace: Duration,
 }
 
@@ -22,9 +23,45 @@ impl Default for Limits {
         Self {
             min_segment: 16 << 20,
             min_freed: 64 << 20,
-            max_written: 64 << 20,
+            max_written: 256 << 20,
+            // Verify and commit in batches rather than making a family finish
+            // checking every victim before any space can be returned.
+            source_batch: 1 << 30,
             grace: Duration::from_secs(600),
         }
+    }
+}
+
+// Below this there is too little space for the header and section tables.
+const MIN_REPLACEMENT_ROOM: u64 = 512;
+
+#[derive(Debug)]
+pub(super) struct WriteBudget {
+    limit: u64,
+    pub written: u64,
+    pub reserved: u64,
+}
+
+impl WriteBudget {
+    pub(super) fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            written: 0,
+            reserved: 0,
+        }
+    }
+
+    pub(super) fn room(&self) -> u64 {
+        self.limit - self.written - self.reserved
+    }
+
+    pub(super) fn exhausted(&self) -> bool {
+        self.room() < MIN_REPLACEMENT_ROOM
+    }
+
+    fn finished(&mut self, allowance: u64, len: u64) {
+        self.reserved -= allowance;
+        self.written += len;
     }
 }
 
@@ -44,6 +81,7 @@ impl NoCleaning {
 pub(super) enum Survey {
     Ready(Plan),
     Empty(Option<u64>),
+    Budget,
     Stopped,
 }
 
@@ -71,18 +109,44 @@ impl Victim {
     }
 }
 
-/// The victims that free the most, as long as what is still read of them fits
-/// into `room` bytes. One that is too large doesn't stop the smaller ones.
-fn fitting(mut victims: Vec<Victim>, mut room: u64) -> Vec<Victim> {
-    victims.sort_unstable_by_key(|victim| (std::cmp::Reverse(victim.freed()), victim.place));
+/// Prefer the most space freed per byte written. Compare ratios exactly;
+/// a segment with no live units has only the replacement's fixed overhead.
+fn fitting(mut victims: Vec<Victim>, mut room: u64, mut source_room: u64) -> Vec<Victim> {
+    victims.sort_unstable_by(|a, b| {
+        let score = |a: &Victim, b: &Victim| u128::from(a.freed()) * u128::from(b.live.max(1));
+        score(b, a)
+            .cmp(&score(a, b))
+            .then_with(|| b.freed().cmp(&a.freed()))
+            .then_with(|| a.place.cmp(&b.place))
+    });
+    let mut first = true;
     victims.retain(|victim| {
-        let fits = victim.live <= room;
+        // A large segment can still be cleaned on its own.
+        let fits = victim.live <= room && (first || victim.len <= source_room);
         if fits {
             room -= victim.live;
+            source_room = source_room.saturating_sub(victim.len);
+            first = false;
         }
         fits
     });
     victims
+}
+
+/// Keep the first `most` victims, and more only until they free enough to be
+/// worth a cleaning. New segments may rank before the ones `most` was found with.
+fn keep_at_most(victims: &mut Vec<Victim>, most: usize, min_freed: u64) {
+    let mut freed = 0;
+    let kept = victims
+        .iter()
+        .enumerate()
+        .take_while(|(index, victim)| {
+            let keep = *index < most || freed < min_freed;
+            freed += victim.freed();
+            keep
+        })
+        .count();
+    victims.truncate(kept);
 }
 
 #[derive(Debug)]
@@ -93,6 +157,7 @@ pub(super) struct Cleaned {
     pub bytes_after: u64,
     pub reclaimed: u64,
     pub generation: Generation,
+    pub may_continue: bool,
 }
 
 pub(super) enum Written {
@@ -100,6 +165,10 @@ pub(super) enum Written {
     Busy,
     Stopped,
     TooLarge,
+    Budget,
+    /// The whole budget of a pass went into a replacement that got too large.
+    /// This many victims are left to try with the next pass's budget.
+    TooMany(usize),
 }
 
 fn unix_ms(at: SystemTime) -> u64 {
@@ -123,6 +192,8 @@ pub(super) fn could_free_enough(snapshot: &Snapshot, limits: Limits) -> bool {
 pub(super) fn survey(
     snapshot: &Snapshot,
     limits: Limits,
+    room: u64,
+    most_victims: usize,
     now: SystemTime,
     stop: &dyn Fn() -> bool,
 ) -> Result<Survey, DataError> {
@@ -175,24 +246,36 @@ pub(super) fn survey(
             None => open(entry.id)?,
         });
     }
-    let sections = opened
-        .iter()
-        .map(|segment| Sections::open(segment))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut sections = Vec::with_capacity(opened.len());
+    for segment in &opened {
+        if stop() {
+            return Ok(Survey::Stopped);
+        }
+        sections.push(Sections::open(segment)?);
+    }
     let Some(needed) = Needed::read(snapshot, &sections, stop)? else {
         return Ok(Survey::Stopped);
     };
     let mut victims = Vec::new();
     for (place, len) in candidates {
         let live = sections[place].estimate(needed.counts(place));
-        if u128::from(live) * 10 < u128::from(len) {
+        if live < len.saturating_sub(live) {
             victims.push(Victim { place, len, live });
         }
     }
-    // The estimate can be too low, so half of the limit stays free for that.
-    let selected = fitting(victims, limits.max_written / 2);
-    if selected.iter().map(Victim::freed).sum::<u64>() < limits.min_freed {
+    if victims.iter().map(Victim::freed).sum::<u64>() < limits.min_freed {
         return Ok(Survey::Empty(retry_at));
+    }
+    // Size estimates rank candidates; the writer checks the real costs.
+    let mut selected = fitting(victims, room, limits.source_batch);
+    keep_at_most(&mut selected, most_victims, limits.min_freed);
+    if selected.iter().map(Victim::freed).sum::<u64>() < limits.min_freed {
+        return Ok(if room < limits.max_written {
+            // A fresh pass might fit the candidates. Do not memoize this result.
+            Survey::Budget
+        } else {
+            Survey::Empty(retry_at)
+        });
     }
     // Check even the unread blocks of a victim. Do not repair corruption by
     // guessing which of its bytes are safe to remove. The snapshot pins the
@@ -230,11 +313,17 @@ enum Replacement {
 }
 
 impl Plan {
+    #[cfg(test)]
+    pub(super) fn victims(&self) -> usize {
+        self.victims.len()
+    }
+
     /// Write what is still read from the segments at `places` into a new one.
     fn write_replacement(
         &self,
         writer: &mut aft_store::family::WriteSession<'_>,
         places: &HashSet<usize>,
+        allowance: u64,
         deadline: Instant,
         stop: &dyn Fn() -> bool,
     ) -> Result<Replacement, DataError> {
@@ -244,7 +333,7 @@ impl Plan {
             _ => None,
         };
         let mut pending = writer.create_segment().map_err(DataError::store)?;
-        pending.writer().limit_len(self.max_written);
+        pending.writer().limit_len(allowance);
         pending
             .writer()
             .stop_when(move || Instant::now() >= deadline || checkpoint().is_err());
@@ -269,6 +358,7 @@ impl Plan {
         family: &Family,
         snapshot: Snapshot,
         layer: &DataLayer,
+        budget: &mut WriteBudget,
         deadline: Instant,
         stop: &dyn Fn() -> bool,
     ) -> Result<Written, DataError> {
@@ -292,13 +382,36 @@ impl Plan {
             if stop() {
                 return Ok(Written::Stopped);
             }
-            // When the replacement gets too large after all, clean fewer
-            // segments now. The next pass takes the others.
+            let whole_budget = budget.room() == self.max_written;
             let mut chosen = &self.victims[..];
-            let (id, victims) = loop {
+            let (id, victims, removed, allowance) = loop {
+                let removed: u64 = chosen.iter().map(|victim| victim.len).sum();
+                // Postings and graph tables don't shrink in proportion to the
+                // number of live units. Cap the real output by the space it
+                // must give back and the pass's remaining write allowance.
+                let worthwhile =
+                    (removed.saturating_sub(1) / 2).min(removed.saturating_sub(self.min_freed));
+                let allowance = worthwhile.min(self.max_written).min(budget.room());
+                if allowance < MIN_REPLACEMENT_ROOM {
+                    return Ok(if !budget.exhausted() {
+                        Written::TooLarge
+                    } else if whole_budget {
+                        let freed: u64 = chosen.iter().map(Victim::freed).sum();
+                        if freed < self.min_freed {
+                            // Nothing smaller is worth a cleaning.
+                            Written::TooLarge
+                        } else {
+                            Written::TooMany(chosen.len())
+                        }
+                    } else {
+                        Written::Budget
+                    });
+                }
                 let places: HashSet<_> = chosen.iter().map(|victim| victim.place).collect();
-                match self.write_replacement(&mut writer, &places, deadline, stop)? {
-                    Replacement::Finished(id) => break (id, places),
+                // An unfinished write may already have reached its allowance.
+                budget.reserved += allowance;
+                match self.write_replacement(&mut writer, &places, allowance, deadline, stop)? {
+                    Replacement::Finished(id) => break (id, places, removed, allowance),
                     Replacement::Stopped => return Ok(Written::Stopped),
                     Replacement::TooLarge if chosen.len() > 1 => {
                         chosen = &chosen[..chosen.len() / 2];
@@ -309,10 +422,7 @@ impl Plan {
             let (staged, bytes_written) = writer
                 .open_staged_segment(id, &known_sections(), Arc::clone(&self.cache))
                 .map_err(DataError::store)?;
-            let removed: u64 = chosen.iter().map(|victim| victim.len).sum();
-            if removed.saturating_sub(bytes_written) < self.min_freed {
-                return Ok(Written::TooLarge);
-            }
+            budget.finished(allowance, bytes_written);
             if !self
                 .needed
                 .verify_replacement(&staged, &self.segments, &victims, stop)?
@@ -347,10 +457,16 @@ impl Plan {
             drop(self.segments);
             drop(snapshot);
             crate::data_layer::runtime::release_older_generations(family.dir(), generation);
-            let reclaimed = if attempt.next_phase().is_ok() {
-                writer.reclaim().map_or(0, |report| report.freed_bytes)
+            let (reclaimed, may_continue) = if attempt.next_phase().is_ok() {
+                match writer.reclaim() {
+                    Ok(report) => (
+                        report.freed_bytes,
+                        report.outcome != aft_store::family::ReclaimOutcome::WaitingForSpace,
+                    ),
+                    Err(error) => (0, !matches!(DataError::store(error), DataError::DiskFull)),
+                }
             } else {
-                0
+                (0, false)
             };
             Ok(Written::Cleaned(Cleaned {
                 victims,
@@ -359,6 +475,7 @@ impl Plan {
                 bytes_after: self.bytes_before - removed + bytes_written,
                 reclaimed,
                 generation,
+                may_continue,
             }))
         });
         match result {
@@ -373,10 +490,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_limit_on_victims_still_leaves_enough_to_free() {
+        let kept = |most| {
+            let mut victims = vec![
+                Victim {
+                    place: 0,
+                    len: 20,
+                    live: 0,
+                },
+                Victim {
+                    place: 1,
+                    len: 900,
+                    live: 100,
+                },
+                Victim {
+                    place: 2,
+                    len: 900,
+                    live: 200,
+                },
+            ];
+            keep_at_most(&mut victims, most, 64);
+            victims.len()
+        };
+        assert_eq!(kept(1), 2, "the first one alone frees too little");
+        assert_eq!(kept(2), 2);
+        assert_eq!(kept(usize::MAX), 3);
+    }
+
+    #[test]
     fn a_segment_that_does_not_fit_leaves_room_for_smaller_ones() {
         let segment = |place, len, live| Victim { place, len, live };
         let places = |victims: Vec<Victim>, room| {
-            let chosen = fitting(victims, room);
+            let chosen = fitting(victims, room, u64::MAX);
             chosen.iter().map(|victim| victim.place).collect::<Vec<_>>()
         };
         let segments = || {
@@ -387,7 +532,7 @@ mod tests {
             ]
         };
         assert_eq!(places(segments(), 32 << 20), [2, 0]);
-        assert_eq!(places(segments(), 52 << 20), [1, 2]);
-        assert_eq!(places(segments(), 1 << 30), [1, 2, 0]);
+        assert_eq!(places(segments(), 52 << 20), [2, 0]);
+        assert_eq!(places(segments(), 1 << 30), [2, 0, 1]);
     }
 }

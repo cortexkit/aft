@@ -298,9 +298,10 @@ fn project_tier(schema: &Schema, view: &ConfigView) -> Result<ConfigTier, &'stat
         &ValidationContext::new("aft", view.project_id.clone()),
     )
     .map_err(|_| "invalid_settings_view")?;
-    let mut effective = view.effective.clone();
-    prioritize_layers_over_harnesses(&mut effective, &view.sources);
-    validate_effective(&effective, &view.sources).map_err(|_| "invalid_settings_view")
+    let mut view = view.clone();
+    approved_names::apply(&mut view, schema);
+    prioritize_layers_over_harnesses(&mut view.effective, &view.sources);
+    validate_effective(&view.effective, &view.sources).map_err(|_| "invalid_settings_view")
 }
 
 fn prioritize_layers_over_harnesses(

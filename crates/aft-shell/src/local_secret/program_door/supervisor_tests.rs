@@ -108,10 +108,13 @@ fn detached_supervisor_keeps_the_streams_and_exit_code() {
     assert!(!fixture.root.path().join("did-run").exists());
     staged.release(vec![]).unwrap();
     let (tx, rx) = mpsc::channel();
-    staged.reap(move |status| {
-        tx.send(status.is_some_and(|status| status.success()))
-            .unwrap()
-    });
+    staged.reap(
+        || {},
+        move |status| {
+            tx.send(status.is_some_and(|status| status.success()))
+                .unwrap()
+        },
+    );
     assert_eq!(
         super::super::read_reply(&client).unwrap(),
         Reply::Started {
@@ -138,15 +141,71 @@ fn detached_supervisor_keeps_the_streams_and_exit_code() {
 }
 
 #[test]
+fn start_receipt_is_observed_before_the_supervisor_is_reaped() {
+    let fixture = Fixture::new("exec /bin/sleep 30");
+    let (mut staged, mut client) = fixture.stage();
+    let receipt = std::sync::Arc::new(staged.receipt().unwrap());
+    let reader = receipt.clone();
+    let (started, start) = mpsc::channel();
+    let (ended, end) = mpsc::channel();
+    assert_eq!(receipt.outcome(), None);
+    staged.release(vec![]).unwrap();
+    staged.reap(
+        move || started.send(reader.wait_for_outcome()).unwrap(),
+        move |status| ended.send(status).unwrap(),
+    );
+    assert_eq!(
+        start.recv_timeout(Duration::from_secs(3)).unwrap(),
+        StartOutcome::Executed
+    );
+    assert_eq!(receipt.outcome(), Some(StartOutcome::Executed));
+    assert!(matches!(end.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert!(matches!(
+        super::super::read_reply(&client).unwrap(),
+        Reply::Started { .. }
+    ));
+    client.write_all(&[libc::SIGTERM as u8]).unwrap();
+    assert!(end.recv_timeout(Duration::from_secs(3)).unwrap().is_some());
+}
+
+#[test]
+fn start_receipt_distinguishes_refusal_from_a_lost_supervisor() {
+    for (byte, expected) in [
+        (Some(2), StartOutcome::ApprovedNotExecuted),
+        (None, StartOutcome::OutcomeUnknown),
+    ] {
+        let (socket, mut supervisor) = UnixStream::pair().unwrap();
+        let receipt = Receipt {
+            socket,
+            outcome: Mutex::new(None),
+        };
+        assert_eq!(receipt.outcome(), None);
+        if let Some(byte) = byte {
+            supervisor.write_all(&[byte]).unwrap();
+            assert_eq!(
+                receipt.outcome(),
+                Some(expected),
+                "status can read the byte first"
+            );
+        }
+        drop(supervisor);
+        assert_eq!(receipt.wait_for_outcome(), expected);
+    }
+}
+
+#[test]
 fn closed_gate_and_replaced_executable_do_not_start() {
     let fixture = Fixture::new(": > did-run");
     let (staged, mut client) = fixture.stage();
     let (tx, rx) = mpsc::channel();
     // Drop the gate without using Staged::drop's child.kill path.
-    staged.reap(move |status| {
-        tx.send(status.is_some_and(|status| status.success()))
-            .unwrap()
-    });
+    staged.reap(
+        || {},
+        move |status| {
+            tx.send(status.is_some_and(|status| status.success()))
+                .unwrap()
+        },
+    );
     assert_eq!(client.read(&mut [0]).unwrap(), 0);
     assert!(!rx.recv_timeout(Duration::from_secs(3)).unwrap());
     assert!(!fixture.root.path().join("did-run").exists());
@@ -158,7 +217,7 @@ fn closed_gate_and_replaced_executable_do_not_start() {
     }});
     assert!(!fixture.root.path().join("did-run").exists());
     assert!(!fixture.root.path().join("replacement-ran").exists());
-    staged.reap(|_| {});
+    staged.reap(|| {}, |_| {});
 }
 
 #[test]
@@ -179,7 +238,7 @@ fn forwarded_signal_and_disconnect_end_the_program() {
             }
         }
     );
-    staged.reap(|_| {});
+    staged.reap(|| {}, |_| {});
 
     let fixture = Fixture::new("trap '' TERM; echo $$ > pid; exec /bin/sleep 30");
     let (mut staged, client) = fixture.stage();
@@ -196,10 +255,13 @@ fn forwarded_signal_and_disconnect_end_the_program() {
     }
     assert!(pid_path.exists());
     let (tx, rx) = mpsc::channel();
-    staged.reap(move |status| {
-        tx.send(status.is_some_and(|status| status.success()))
-            .unwrap()
-    });
+    staged.reap(
+        || {},
+        move |status| {
+            tx.send(status.is_some_and(|status| status.success()))
+                .unwrap()
+        },
+    );
     let started = Instant::now();
     drop(client);
     assert!(!rx.recv_timeout(Duration::from_secs(5)).unwrap());

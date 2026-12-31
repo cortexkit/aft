@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use lsp_types::FileChangeType;
 use serde_json::Value;
 
-use crate::context::AppContext;
+use crate::context::{edit_diagnostics::PostWriteFile, AppContext};
 use crate::harness::Harness;
 use crate::hashline::apply::{plan_apply, MutationState, SectionPlanInput};
 use crate::hashline::integration::{
@@ -18,8 +18,8 @@ use crate::hashline::syntax::{
     HashlineRejection, Operation, Patch, PatchSection,
 };
 use crate::hashline::transaction::{
-    execute_with_deferred_tags, plan_transaction, preview_transaction, ExecuteContext, FileRole,
-    MvDestinationInput, TransactionEnvelope, TransactionSectionInput,
+    execute_with_deferred_tags, plan_transaction, preview_transaction, ExecuteContext, FileOutcome,
+    FileRole, MvDestinationInput, TransactionEnvelope, TransactionSectionInput,
 };
 use crate::protocol::{RawRequest, Response};
 
@@ -310,7 +310,7 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
             }
             // A slow server must not hold the binding, file or backup-store locks.
             if !envelope.preview {
-                if let Some(lsp) = notify_language_servers(ctx, &req.params, &envelope) {
+                if let Some(lsp) = notify_language_servers(ctx, &req.params, &envelope, &root) {
                     lsp.append_to(&mut payload);
                 }
             }
@@ -321,10 +321,19 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 }
 
+fn language_link_for_file(ctx: &AppContext, root: &Path, file: &FileOutcome) -> Option<PathBuf> {
+    if file.role == FileRole::MvDestination {
+        return None;
+    }
+    let named = crate::subc_translate::resolve_path_from_project_root(root, &file.requested_path);
+    super::content_target::language_link(ctx, &named, &file.canonical_path)
+}
+
 fn notify_language_servers(
     ctx: &AppContext,
     params: &Value,
     envelope: &TransactionEnvelope,
+    root: &Path,
 ) -> Option<patch_diagnostics::PatchDiagnostics> {
     let wants_diagnostics = patch_diagnostics::wants_diagnostics(params);
     let mut final_writes = BTreeMap::new();
@@ -351,15 +360,25 @@ fn notify_language_servers(
             .as_deref()
             .and_then(|b| std::str::from_utf8(b).ok())
         {
-            final_writes.insert(path, content);
+            final_writes.insert(
+                path,
+                (
+                    language_link_for_file(ctx, root, file),
+                    Path::new(&file.requested_path),
+                    content,
+                ),
+            );
         }
     }
+    let documents = final_writes.iter().map(|(path, (link, named, content))| {
+        (PostWriteFile::new(path, link.as_deref(), named), *content)
+    });
     if wants_diagnostics {
         ctx.add_pending_tier2_paths(final_writes.keys().map(|path| path.to_path_buf()));
-        patch_diagnostics::collect(ctx, params, final_writes)
+        patch_diagnostics::collect(ctx, params, documents)
     } else {
-        for (path, content) in final_writes {
-            let _ = ctx.lsp_post_write(path, content, params);
+        for (file, content) in documents {
+            let _ = ctx.lsp_post_write(file, content, params);
         }
         None
     }

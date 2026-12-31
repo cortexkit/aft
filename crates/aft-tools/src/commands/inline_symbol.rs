@@ -10,7 +10,7 @@ use std::path::Path;
 
 use super::content_target::{language_link, validate_content_path};
 use super::edit_symbol::{defined_in_another_file, display_from_root};
-use crate::context::AppContext;
+use crate::context::{edit_diagnostics::PostWriteFile, AppContext};
 use crate::edit;
 use crate::extract::{detect_scope_conflicts, substitute_params, validate_single_return};
 use crate::lsp_hints;
@@ -542,7 +542,11 @@ pub fn handle_inline_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 
     if let Ok(final_content) = aft_base::call_places::read_to_string(&path) {
-        write_result.lsp_outcome = ctx.lsp_post_write(language_path, &final_content, &req.params);
+        write_result.lsp_outcome = ctx.lsp_post_write(
+            PostWriteFile::new(&path, link.as_deref(), Path::new(file)),
+            &final_content,
+            &req.params,
+        );
     }
 
     log::debug!("inline_symbol: {} at {}:{}", symbol, file, call_site_line);

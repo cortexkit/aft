@@ -179,6 +179,29 @@ fn hashline_diagnostics_report_the_error_for_the_written_tag() {
     assert!(text(&reply).contains(&format!("[src/a.ts#{returned_tag}]")));
 }
 
+#[cfg(unix)]
+#[test]
+fn hashline_diagnostics_use_the_language_link_and_keep_its_requested_name() {
+    let fixture = Fixture::new(&[]);
+    let target = fixture.path("3f2a");
+    fs::rename(fixture.path("a.ts"), &target).unwrap();
+    std::os::unix::fs::symlink(&target, fixture.path("a.ts")).unwrap();
+
+    let patch = fixture.section("a.ts", "PUT 1:\n+export const updated = 2;");
+    let reply = fixture.edit(&patch, true, 10_000, false);
+    assert_eq!(reply.data["lsp_complete"], true, "{:#}", reply.data);
+    assert_eq!(
+        reply.data["lsp_diagnostics"][0]["file"], "src/a.ts",
+        "{:#}",
+        reply.data
+    );
+    assert!(fixture.path("a.ts").is_symlink());
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        "export const updated = 2;\n"
+    );
+}
+
 #[test]
 fn hashline_diagnostics_distinguish_clean_from_uncollected() {
     let fixture = Fixture::new(&[("AFT_FAKE_LSP_CLEAN_AFTER_CHANGE", "1")]);

@@ -502,10 +502,46 @@ fn what_a_finished_reader_kept_goes_without_another_publication() {
 }
 
 #[test]
-fn a_pass_is_bounded_and_the_next_goes_on_from_there() {
+fn upkeep_sweeps_only_old_unlocked_kept_slots_for_unnamed_checkouts() {
+    let mut store = Store::new();
+    let root = store.indexed("main");
+    let kept = store.family_dir().join("kept");
+    let live = kept.join(checkout_id(&root).to_string());
+    let orphan = kept.join(checkout_id(&root.join("orphan")).to_string());
+    let pending = kept.join(format!("{}.pending", checkout_id(&root.join("pending"))));
+    let locked_name = checkout_id(&root.join("locked"));
+    let locked = kept.join(locked_name.to_string());
+    for path in [&live, &orphan, &pending, &locked] {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::write(path.join("graph.seg"), b"kept graph").unwrap();
+    }
+    let lock_path = kept.join(format!("{locked_name}.lock"));
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+        .unwrap();
+    lock.lock().unwrap();
+    let now = SystemTime::now();
+    let in_use = std::slice::from_ref(&root);
+    assert_eq!(store.pass(now, in_use).orphaned_kept, 0);
+    assert!(orphan.is_dir() && pending.is_dir());
+    let old = now + LEFTOVER_AGE + Duration::from_secs(1);
+    assert_eq!(store.pass(old, in_use).orphaned_kept, 2);
+    assert!(!orphan.exists() && !pending.exists());
+    assert!(live.is_dir() && locked.is_dir());
+    lock.unlock().unwrap();
+    assert_eq!(store.pass(old, in_use).orphaned_kept, 1);
+    assert!(!locked.exists());
+    assert!(live.is_dir() && lock_path.is_file());
+}
+
+#[test]
+fn a_pass_respects_its_deadline_and_can_remove_more_than_sixteen_empty_families() {
     let mut store = Store::new();
     let data = store.storage().join("data");
-    let families = FAMILIES_PER_PASS + 3;
+    let families = SURVEYS_PER_PASS + 3;
     for index in 0..families {
         let id = FamilyId::from_digest(Digest128::of(&index.to_le_bytes()));
         Family::open(&data.join(id.to_string()), id).unwrap();
@@ -528,9 +564,10 @@ fn a_pass_is_bounded_and_the_next_goes_on_from_there() {
         .run_on(&store.layer, &request, Instant::now(), true, &mut None);
     assert_eq!(expired, UpkeepReport::default(), "its time was up");
     let first = store.pass(later, &[]);
-    assert_eq!(first.removed_families, FAMILIES_PER_PASS, "{first:?}");
+    assert_eq!(first.removed_families, families, "{first:?}");
+    assert_eq!(first.surveyed, 0, "{first:?}");
     let second = store.pass(later, &[]);
-    assert_eq!(second.removed_families, 3, "{second:?}");
+    assert_eq!(second, UpkeepReport::default());
     assert!(data.join("not-a-family").exists());
 }
 

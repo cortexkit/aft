@@ -10,12 +10,13 @@ use super::fold::GraphProjection;
 use super::refresh::RefreshWork;
 use super::*;
 use crate::data_layer::content;
-use aft_store::family::StateRef;
+use aft_store::family::{Manifest, StateRef, WriteSession};
 use aft_store::segment::{SegmentMeta, SegmentWriter, FORMAT_VERSION};
 use aft_store::WriterIncarnation;
 use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::time::SystemTime;
 
 const GRAPH: &str = "graph.seg";
 const MANIFEST: &str = "manifest";
@@ -191,6 +192,85 @@ pub(super) fn remove_checkout(family: &Family, checkout: CheckoutId) {
         if let Ok(Some(slot)) = Slot::lock(&parent, &name) {
             let _ = slot.remove();
         }
+    }
+}
+
+/// Finds leftover kept slots without taking the family writer during the scan.
+pub(super) fn orphan_candidates(
+    family: &Family,
+    newest: &Manifest,
+    cutoff: SystemTime,
+    stop: &dyn Fn() -> bool,
+) -> HashSet<CheckoutId> {
+    let parent = keep_root(family);
+    let mut candidates = HashSet::new();
+    if !fs::symlink_metadata(&parent).is_ok_and(|metadata| metadata.is_dir()) {
+        return candidates;
+    }
+    let Ok(entries) = fs::read_dir(parent) else {
+        return candidates;
+    };
+    for entry in entries.flatten() {
+        if stop() {
+            break;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let name = name.strip_suffix(".pending").unwrap_or(name);
+        let Some(checkout) = Digest128::from_hex(name).map(CheckoutId::from_digest) else {
+            continue;
+        };
+        if checkout.to_string() == name
+            && newest.checkout(checkout).is_none()
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && old_or_absent(&entry.path(), cutoff)
+        {
+            candidates.insert(checkout);
+        }
+    }
+    candidates
+}
+
+/// The family writer keeps an orphan from becoming named while it is being
+/// deleted. The slot lock excludes a restore or a save of the same graph.
+pub(super) fn prune_orphans(
+    family: &Family,
+    writer: &WriteSession<'_>,
+    candidates: HashSet<CheckoutId>,
+    cutoff: SystemTime,
+    stop: &dyn Fn() -> bool,
+) -> usize {
+    let parent = keep_root(family);
+    if !fs::symlink_metadata(&parent).is_ok_and(|metadata| metadata.is_dir()) {
+        return 0;
+    }
+    let mut removed = 0;
+    for checkout in candidates {
+        if stop() {
+            break;
+        }
+        if writer.base().checkout(checkout).is_some() {
+            continue;
+        }
+        if let Ok(Some(slot)) = Slot::lock(&parent, &checkout.to_string()) {
+            // A save could have replaced the old directory since the survey.
+            // Keep the lock file: another process may already have it open.
+            if (slot.dir.is_dir() || slot.pending.is_dir())
+                && old_or_absent(&slot.dir, cutoff)
+                && old_or_absent(&slot.pending, cutoff)
+                && slot.remove().is_ok()
+            {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+fn old_or_absent(path: &Path, cutoff: SystemTime) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata.is_dir() && metadata.modified().is_ok_and(|at| at <= cutoff),
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
     }
 }
 
