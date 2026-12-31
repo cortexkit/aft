@@ -384,7 +384,7 @@ pub enum SynapseEmbeddingError {
     InvalidConnectionFile(String),
     /// Synapse has models, but marks none as the default for embedding.
     MissingModel,
-    /// A successful models.list found no installed, admitted code embedder.
+    /// None of the engine's embedding models that can run here suits code.
     NoCodeModel,
     /// This computer cannot search by meaning, and nothing is broken.
     Off(MeaningOff),
@@ -670,6 +670,8 @@ pub mod pause_test_support {
                         let params = &value["params"];
                         let reply = if value["method"] == MODELS_LIST_OPERATION {
                             models_list()
+                        } else if value["method"] == MODELS_CATALOG_OPERATION {
+                            runnable_embedders(&models_list())
                         } else if now < ready_at {
                             refusal(now)
                         } else {
@@ -695,6 +697,22 @@ pub mod pause_test_support {
         let result = run(config, requests);
         server.join().unwrap();
         result
+    }
+
+    /// The catalog's answer beside this list: the installed embedders, and the
+    /// ones under `not_downloaded`, which a real list doesn't have.
+    fn runnable_embedders(list: &Value) -> Value {
+        let rows = |member: &str| {
+            let result = list.get("result").unwrap_or(list);
+            result[member].as_array().cloned().unwrap_or_default()
+        };
+        let mut models = rows("models");
+        models.retain(|row| row["task"] == "embed");
+        models
+            .iter_mut()
+            .for_each(|row| row["install_state"] = json!("installed"));
+        models.extend(rows("not_downloaded"));
+        json!({ "models": models })
     }
 
     #[cfg(test)]
@@ -1628,12 +1646,12 @@ impl SynapseState {
                 .filter(|model| model.code_embedder)
                 .min_by_key(|model| (!model.is_embedding_default, model.model.as_str()));
             let authoritative = models.is_empty() || identifies_tasks(&reply);
-            if code.is_none() && builtin_fallback && authoritative {
-                return Err(SynapseEmbeddingError::NoCodeModel);
-            }
+            // With AFT's own model to fall back to, the engine's text model never
+            // serves code: it's better to say what is missing.
+            let default = default.filter(|_| !(builtin_fallback && authoritative));
             let Some(chosen) = code.or(default) else {
                 return Err(if authoritative {
-                    self.no_model_error(timeout).await
+                    self.no_model_error(timeout, builtin_fallback).await
                 } else {
                     SynapseEmbeddingError::MissingModel
                 });
@@ -1641,7 +1659,7 @@ impl SynapseState {
             let chosen = chosen.model.clone();
             models.iter_mut().find(|model| model.model == chosen)
         } else if models.is_empty() {
-            return Err(self.no_model_error(timeout).await);
+            return Err(self.no_model_error(timeout, false).await);
         } else {
             models.iter_mut().find(|model| model.model == self.model)
         };
@@ -1733,7 +1751,11 @@ impl SynapseState {
 
     /// Why Synapse has no embedding model: its catalog tells a computer that
     /// has not downloaded one from a computer that can run none.
-    async fn no_model_error(&mut self, timeout: Duration) -> SynapseEmbeddingError {
+    async fn no_model_error(
+        &mut self,
+        timeout: Duration,
+        builtin_fallback: bool,
+    ) -> SynapseEmbeddingError {
         let catalog = self
             .call(
                 MODELS_CATALOG_OPERATION,
@@ -1753,6 +1775,11 @@ impl SynapseState {
         };
         if models.is_empty() {
             SynapseEmbeddingError::Off(MeaningOff::UnusableGraphics)
+        } else if builtin_fallback && !models.iter().any(suits_code) {
+            // A model for code that only isn't downloaded yet doesn't count as
+            // missing. Otherwise AFT would index everything with its own model
+            // while the person downloads the better one, and then once more.
+            SynapseEmbeddingError::NoCodeModel
         } else if models
             .iter()
             .any(|model| model["install_state"] == "installed")
@@ -2053,14 +2080,20 @@ pub(crate) fn is_code_model(entry: &Value, task: &str) -> bool {
         .as_str()
         .or_else(|| entry["default_for_task"].as_str())
         == Some(task);
-    let suits_code = entry.get("suited_for").is_none_or(|purposes| {
+    // The list contains only installed lanes that can run here. Unloaded
+    // models and pending self-checks can take a request and load on first use.
+    task_matches
+        && suits_code(entry)
+        && matches!(model_servability(entry), ModelServability::Servable)
+}
+
+/// Without `suited_for` a model suits everything.
+fn suits_code(entry: &Value) -> bool {
+    entry.get("suited_for").is_none_or(|purposes| {
         purposes
             .as_array()
             .is_some_and(|purposes| purposes.iter().any(|purpose| purpose == "code"))
-    });
-    // The list contains only installed lanes that can run here. Unloaded
-    // models and pending self-checks can take a request and load on first use.
-    task_matches && suits_code && matches!(model_servability(entry), ModelServability::Servable)
+    })
 }
 
 fn catalog_advertises_operations(
@@ -3327,6 +3360,41 @@ mod tests {
                         assert_eq!(params["required_epoch"], 2);
                         assert_eq!(params["allow_equivalent"], false);
                     }
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn synapse_code_model_that_is_still_downloading_keeps_aft_from_using_its_own() {
+        use super::pause_test_support::*;
+        for (missing, expected) in [
+            (
+                json!([{"model_id": "qwen3-embedding-0.6b", "task": "embed", "install_state": "downloading"}]),
+                SynapseEmbeddingError::Off(MeaningOff::NoModel).to_string(),
+            ),
+            (
+                json!([{"model_id": "another-text-model", "task": "embed", "suited_for": ["text"], "install_state": "not_installed"}]),
+                SynapseEmbeddingError::NoCodeModel.to_string(),
+            ),
+        ] {
+            let mut sample = models_list_code_sample(false);
+            // Only the ranking model is there, as on a new computer.
+            sample["result"]["models"]
+                .as_array_mut()
+                .unwrap()
+                .truncate(1);
+            sample["result"]["not_downloaded"] = missing;
+            with_fake_synapse_catalog(
+                sample,
+                Arc::new(std::sync::atomic::AtomicU64::new(START)),
+                START,
+                |_| unreachable!("discovery does not embed"),
+                |mut config, _| {
+                    config.model.clear();
+                    config.synapse_builtin_fallback = true;
+                    let error = SynapseEmbeddingClient::from_config(&config).err().unwrap();
+                    assert_eq!(error.to_string(), expected);
                 },
             );
         }

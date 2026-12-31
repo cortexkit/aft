@@ -230,7 +230,11 @@ struct ConfiguredMeaning {
     backend: Option<SemanticBackendConfig>,
 }
 
-const MODEL_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
+const MODEL_RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long the engine must name the same other model before AFT changes to it.
+/// The list is short for a while when the engine starts or exchanges a model,
+/// and a change indexes the project anew.
+const MODEL_SETTLED: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 #[derive(Debug, PartialEq, Eq)]
 enum DiscoveredModel {
@@ -242,7 +246,7 @@ enum DiscoveredModel {
 struct ModelProbe {
     checked_at: Option<std::time::Instant>,
     current: Option<(DiscoveredModel, EmbeddingSelection)>,
-    candidate: Option<DiscoveredModel>,
+    candidate: Option<(DiscoveredModel, std::time::Instant)>,
 }
 
 impl ModelProbe {
@@ -278,11 +282,15 @@ impl ModelProbe {
             .current
             .as_ref()
             .is_some_and(|(current, _)| *current != found);
-        if changed && self.candidate.as_ref() != Some(&found) {
-            // While the engine is starting its list can be incomplete. Require
-            // a second matching answer before replacing the current producer.
-            self.candidate = Some(found);
-            return Ok(false);
+        if changed {
+            let since = match self.candidate.take() {
+                Some((candidate, since)) if candidate == found => since,
+                _ => now,
+            };
+            if now.saturating_duration_since(since) < MODEL_SETTLED {
+                self.candidate = Some((found, since));
+                return Ok(false);
+            }
         }
         self.candidate = None;
         self.current = Some((found, selection));
@@ -371,7 +379,7 @@ mod model_probe_tests {
                         "round {round}"
                     );
                     assert!(!probe.due(now));
-                    now += MODEL_RECHECK;
+                    now += MODEL_SETTLED;
                     let (_, current) = probe.current.as_ref().unwrap();
                     let actual = fingerprint(current);
                     match round {
