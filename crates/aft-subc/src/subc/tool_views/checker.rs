@@ -384,9 +384,9 @@ fn notice_message_views_render_the_summary_and_full_text() {
         let manifest = notice_manifest(&view);
         let schema = serde_json::from_value(manifest["record_schema"].clone()).unwrap();
         for sample in notice_samples(pin) {
-            for (slot, profile, field) in [
-                ("row", Profile::ToolRow, "summary"),
-                ("page", Profile::ToolPage, "text"),
+            for (slot, profile, header, field) in [
+                ("row", Profile::ToolRow, "ToolHeader", "summary"),
+                ("page", Profile::ToolPage, "CardHeader", "text"),
             ] {
                 let tree = evaluate(
                     pin,
@@ -396,12 +396,27 @@ fn notice_message_views_render_the_summary_and_full_text() {
                     &sample,
                     profile,
                 );
-                let tree = format!("{tree:?}");
-                assert!(tree.contains(title), "{pin} {slot}: {tree}");
-                assert!(
-                    tree.contains(&format!("{:?}", sample["input"][field].as_str().unwrap())),
-                    "{pin} {slot}: {tree}"
+                assert_eq!(
+                    tree.blocks
+                        .iter()
+                        .find_map(|node| outcomes::string_prop(node, header, "title")),
+                    Some(title),
+                    "{pin} {slot}: {tree:?}"
                 );
+                let expected = sample["input"][field].as_str().unwrap();
+                let has_text = |text| {
+                    tree.blocks
+                        .iter()
+                        .any(|node| outcomes::string_prop(node, "ToolText", "text") == Some(text))
+                };
+                assert!(has_text(expected), "{pin} {slot}: {tree:?}");
+                if slot == "page" {
+                    assert_eq!(
+                        has_text("The rest of the notice isn't shown."),
+                        sample["input"]["output_cut"].as_bool().unwrap(),
+                        "{pin} {slot}: {tree:?}"
+                    );
+                }
             }
         }
     }
