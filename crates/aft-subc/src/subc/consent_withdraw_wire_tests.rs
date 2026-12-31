@@ -39,6 +39,8 @@ pub(super) struct Fixture {
 
 impl Fixture {
     pub(super) async fn start(session: &str, profile: &str) -> Self {
+        // Another test of this process may set a storage folder of its own.
+        let _storage = crate::test_env::without_storage_override();
         let session = format!("consent-withdraw-{session}");
         let (project, root) = test_root(&session);
         let storage = tempfile::tempdir().unwrap();
