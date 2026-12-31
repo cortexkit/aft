@@ -361,7 +361,7 @@ fn subc_omitted_bash_timeout_resolves_to_thirty_minute_hard_cap() {
         );
         let task_id = extract_task_id(&launch);
         assert_eq!(
-            persisted_timeout_ms(&harness.storage_root(), &task_id),
+            persisted_timeout_ms(&harness.runner_task_storage(), &task_id),
             Some(CONSUMER_DEFAULT_HARD_TIMEOUT_MS),
             "subc translation or engine default changed the omitted-timeout hard cap"
         );
@@ -1702,9 +1702,9 @@ struct SubcHarness {
 }
 
 impl SubcHarness {
-    /// A subc module keeps its state under `$XDG_DATA_HOME/cortexkit/aft`.
-    fn storage_root(&self) -> PathBuf {
-        self.data_home.path().join("cortexkit").join("aft")
+    /// Runner tasks use their own harness partition under the module's store.
+    fn runner_task_storage(&self) -> PathBuf {
+        self.data_home.path().join("cortexkit/aft/runner")
     }
 }
 
@@ -2138,7 +2138,7 @@ fn a02_exit_to_reply_samples(enforce_cadence: bool) {
             tokio::time::sleep(Duration::from_millis(gap_ms)).await;
             let pidfile = h.project.path().join(format!("wrapper-{i}.pid"));
             let observer_file = pidfile.clone();
-            let observer_tasks = session_tasks_dir(&h.storage_root(), SESSION_ID);
+            let observer_tasks = session_tasks_dir(&h.runner_task_storage(), SESSION_ID);
             let observer = std::thread::spawn(move || {
                 let deadline = Instant::now() + Duration::from_secs(15);
                 let pid: u32 = loop {

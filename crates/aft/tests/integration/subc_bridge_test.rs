@@ -225,8 +225,6 @@ struct BridgeInner {
     epoch_started: usize,
     epoch_current: usize,
     epoch_release: bool,
-    deferred_push_started: usize,
-    deferred_push_release: bool,
     configure_events: Vec<ConfigureEvent>,
 }
 
@@ -447,36 +445,6 @@ impl BridgeState {
         let mut guard = self.inner.lock().expect("bridge state lock");
         guard.epoch_release = true;
         self.cv.notify_all();
-    }
-
-    pub(super) fn release_deferred_pushes(&self) {
-        let mut guard = self.inner.lock().expect("bridge state lock");
-        guard.deferred_push_release = true;
-        self.cv.notify_all();
-    }
-
-    fn wait_for_deferred_push_release(&self) {
-        let mut guard = self.inner.lock().expect("bridge state lock");
-        guard.deferred_push_started += 1;
-        self.cv.notify_all();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !guard.deferred_push_release {
-            let now = Instant::now();
-            assert!(
-                now < deadline,
-                "timed out waiting for deferred push release"
-            );
-            let remaining = deadline.saturating_duration_since(now);
-            let (next, result) = self
-                .cv
-                .wait_timeout(guard, remaining)
-                .expect("bridge state condvar");
-            guard = next;
-            assert!(
-                !result.timed_out() || guard.deferred_push_release,
-                "timed out waiting for deferred push release"
-            );
-        }
     }
 
     fn assert_overlap(&self) {
@@ -784,17 +752,6 @@ fn emit_push_frame(ctx: &AppContext, frame: PushFrame) -> bool {
     }
 }
 
-fn defer_push_frame(state: Arc<BridgeState>, ctx: &AppContext, frame: PushFrame) -> bool {
-    let Some(sender) = ctx.progress_sender_handle() else {
-        return false;
-    };
-    thread::spawn(move || {
-        state.wait_for_deferred_push_release();
-        sender(frame);
-    });
-    true
-}
-
 fn slow_configure_requested(req: &RawRequest) -> bool {
     let Some(tiers) = req.params.get("config").and_then(Value::as_array) else {
         return false;
@@ -1078,52 +1035,6 @@ pub(super) fn bridge_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
                     "task_id": task_id,
                     "session_id": session_id,
                 }),
-            )
-        }
-        "subc_test_defer_bash_completed" => {
-            let task_id = req
-                .params
-                .get("task_id")
-                .and_then(Value::as_str)
-                .unwrap_or("subc-test-deferred-completed")
-                .to_string();
-            let session_id = req
-                .params
-                .get("session_id")
-                .and_then(Value::as_str)
-                .unwrap_or_else(|| req.session())
-                .to_string();
-            let emitted = defer_push_frame(
-                Arc::clone(&state),
-                ctx,
-                bash_completed_push(&task_id, &session_id),
-            );
-            Response::success(
-                req.id,
-                json!({ "deferred": emitted, "task_id": task_id, "session_id": session_id }),
-            )
-        }
-        "subc_test_defer_bash_long_running" => {
-            let task_id = req
-                .params
-                .get("task_id")
-                .and_then(Value::as_str)
-                .unwrap_or("subc-test-deferred-long-running")
-                .to_string();
-            let session_id = req
-                .params
-                .get("session_id")
-                .and_then(Value::as_str)
-                .unwrap_or_else(|| req.session())
-                .to_string();
-            let emitted = defer_push_frame(
-                Arc::clone(&state),
-                ctx,
-                bash_long_running_push(&task_id, &session_id),
-            );
-            Response::success(
-                req.id,
-                json!({ "deferred": emitted, "task_id": task_id, "session_id": session_id }),
             )
         }
         "enable_callgraph_store_for_test" => {

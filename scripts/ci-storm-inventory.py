@@ -24,7 +24,7 @@ EXPECTED_TESTS = {f"subc_storm_test::{name}" for name in (
     "reads_during_maintenance",
     "rename_pair",
     "subc_storm_completion_channel_saturation_does_not_delay_binds",
-    "subc_storm_detach_rebind_replays_completion_and_preserves_bash_task",
+    "subc_storm_detach_rebind_preserves_bash_task_for_watch",
     "subc_storm_heavy_init_saturation_does_not_delay_fresh_bind",
     "subc_storm_readiness_accepts_only_verified_omitted_roots",
     "subc_storm_readiness_preserves_disabled_semantic_expectation",

@@ -179,7 +179,16 @@ fn managed_chat_standalone_removes_inherited_and_requested_mark() {
 fn worker_shell_shims_refuse_subprocesses_but_leave_the_head_path_alone() {
     let project = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
-    let mut aft = AftProcess::spawn();
+    // Use the system yes and head for the unshimmed control. An unrelated
+    // temporary PATH entry is not an executable grant in the strict sandbox.
+    let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        [std::path::PathBuf::from("/usr/bin"), "/bin".into()]
+            .into_iter()
+            .chain(std::env::split_paths(&inherited_path)),
+    )
+    .unwrap();
+    let mut aft = AftProcess::spawn_with_env(&[("PATH", path.as_os_str())]);
     let configure = aft.send(
         &json!({
             "id": "shim-config", "command": "configure", "harness": "opencode",
