@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use pdf_oxide::content::operators::{Operator, TextElement};
 use pdf_oxide::content::parser::parse_content_stream;
@@ -24,8 +24,8 @@ pub(super) fn read(
     index: usize,
     forms: &Forms,
     remaining: &mut u64,
+    unreadable: &mut HashSet<usize>,
 ) -> Result<Page, Error> {
-    doc.take_structured_warnings();
     let data = doc
         .get_page_content_data(index)
         .map_err(|_| Error::Unreadable)?;
@@ -40,17 +40,16 @@ pub(super) fn read(
     *remaining = remaining
         .checked_sub(data.len() as u64)
         .ok_or(Error::Budget)?;
-    let mut text = doc.extract_text(index).map_err(|_| Error::Unreadable)?;
-    // The pinned parser returns partial bytes for a damaged /Contents array.
-    // A missing span may change the state of all drawing instructions after it.
-    if doc.take_structured_warnings().iter().any(|warning| {
-        warning.page == Some(index)
-            && warning.category == WarningCategory::SpecViolation
-            && warning.spec_section == Some("7.8.2")
-            && warning.message.starts_with("a /Contents array element ")
-    }) {
+    record_unreadable(doc, unreadable);
+    if unreadable.remove(&index) {
         return Err(Error::Unreadable);
     }
+    let text = doc.extract_text(index);
+    record_unreadable(doc, unreadable);
+    if unreadable.remove(&index) {
+        return Err(Error::Unreadable);
+    }
+    let mut text = text.map_err(|_| Error::Unreadable)?;
     let decoded = decodable(&text);
     let mut lines = if decoded {
         repair_line_seams(doc, index, &mut text);
@@ -64,6 +63,24 @@ pub(super) fn read(
         lines,
         without_text,
     })
+}
+
+fn record_unreadable(doc: &PdfDocument, unreadable: &mut HashSet<usize>) {
+    // The parser can return partial bytes for a damaged /Contents array. A
+    // missing span can change the drawing state, so do not present the rest
+    // as complete. Extraction can read ahead; keep warnings for those pages.
+    for warning in doc.take_structured_warnings() {
+        if warning.category == WarningCategory::SpecViolation
+            && (warning.spec_section == Some("7.8.2")
+                && warning.message.starts_with("a /Contents array element ")
+                || warning.spec_section == Some("7.3.8.2")
+                    && warning
+                        .message
+                        .contains("'s content stream could not be decoded"))
+        {
+            unreadable.extend(warning.page);
+        }
+    }
 }
 
 fn repair_line_seams(doc: &PdfDocument, index: usize, text: &mut String) {

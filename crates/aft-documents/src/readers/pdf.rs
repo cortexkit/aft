@@ -4,6 +4,7 @@ mod page;
 #[cfg(test)]
 pub(crate) mod tests;
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use pdf_oxide::PdfDocument;
@@ -49,6 +50,7 @@ fn read_until(
     let title = recover(|| metadata::title(&doc)).flatten();
     let mut out = TextBuilder::new(limits.text_bytes);
     let mut unpacked = limits.unpacked_bytes;
+    let mut unreadable = HashSet::new();
     let mut read_any = false;
     let mut stopped = false;
     for index in 0..count {
@@ -62,7 +64,7 @@ fn read_until(
         let locator = Locator::Page {
             number: index as u32 + 1,
         };
-        let result = recover(|| page::read(&doc, index, &forms, &mut unpacked));
+        let result = recover(|| page::read(&doc, index, &forms, &mut unpacked, &mut unreadable));
         out.begin(PartKind::Page, &label, None, 1, locator.clone());
         match result {
             Some(Ok(page)) => {
