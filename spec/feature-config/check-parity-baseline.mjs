@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 // must not turn a parity regression into a passing count check.
 const baseline = JSON.parse(
   readFileSync(new URL("./parity-baseline.json", import.meta.url), "utf8"),
-) as { count: number; fixture_ids: string[] };
+);
 const fixturesRoot = resolve(
   process.env.AFT_PARITY_FIXTURES_ROOT ?? "crates/aft/tests/fixtures/config_parity",
 );

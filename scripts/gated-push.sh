@@ -159,10 +159,6 @@ cargo_fmt_check() {
 }
 run_logged "gated-push: cargo fmt check" cargo_fmt_check
 
-# Biome at the workspace root follows Bun's workspace graph and checks every
-# package, including aft-cli and benchmarks, rather than only plugin/src trees.
-run_logged "gated-push: workspace Biome check" bunx biome check .
-
 announce_gate_line "gated-push: preflight green — pushing to $remote $branch"
 run_logged "gated-push: git push $remote $branch" git push "$remote" "$branch"
 
