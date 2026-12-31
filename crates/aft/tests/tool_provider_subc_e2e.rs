@@ -985,9 +985,9 @@ async fn legacy_rpc(
     }
 }
 
-async fn open_legacy_root(
+async fn open_project_free_route(
     connection_file: &Path,
-    root: &Path,
+    old_identity_root: Option<&Path>,
     scope: Option<Value>,
 ) -> (TcpStream, u16, u32) {
     let info = subc_transport::read_for_client(connection_file).unwrap();
@@ -1001,13 +1001,14 @@ async fn open_legacy_root(
         .unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
-        // The legacy root is raw JSON because protocol 0.34's BindIdentity no
-        // longer has a project field, while older consumers still send it.
         let mut request = json!({
             "op":"route.open",
             "target":{"kind":"tool_provider", "module_id":"aft"},
-            "identity":{"harness":"runner", "session":"unscoped-legacy-e2e", "project_root":root},
+            "identity":{"harness":"runner", "session":"project-free-e2e"},
         });
+        if let Some(root) = old_identity_root {
+            request["identity"]["project_root"] = json!(root);
+        }
         if let Some(scope) = &scope {
             request["scope"] = scope.clone();
         }
@@ -1030,14 +1031,9 @@ async fn open_legacy_root(
     }
 }
 
-async fn legacy_root_case(no_project: bool, scoped_without_workdir: bool) {
+async fn project_free_route_case(send_old_identity_root: bool, scoped_without_workdir: bool) {
     let (home, project) = hermetic_home();
     let daemon = HermeticDaemon::start(&home).await;
-    let root = if no_project {
-        Path::new("/")
-    } else {
-        project.as_path()
-    };
     let scope = if scoped_without_workdir {
         wait_for_scope_owner(&project).await;
         Some(json!({
@@ -1047,7 +1043,12 @@ async fn legacy_root_case(no_project: bool, scoped_without_workdir: bool) {
     } else {
         None
     };
-    let (mut stream, channel, epoch) = open_legacy_root(&daemon.connection_file, root, scope).await;
+    let (mut stream, channel, epoch) = open_project_free_route(
+        &daemon.connection_file,
+        send_old_identity_root.then_some(project.as_path()),
+        scope,
+    )
+    .await;
     for (corr, name, arguments) in [
         (2, "read", json!({"path":project.join("seed.txt")})),
         (
@@ -1065,30 +1066,15 @@ async fn legacy_root_case(no_project: bool, scoped_without_workdir: bool) {
         )
         .await;
         let body: Value = serde_json::from_slice(&reply.body).unwrap();
-        if no_project {
-            assert_eq!(reply.header.ty, FrameType::Error, "{body}");
-            assert_eq!(body["code"], "project_required");
-            assert_eq!(
-                body["message"].as_str().unwrap().as_bytes(),
-                b"This connection has no project folder, so AFT cannot run project tools on it."
-            );
-            assert_eq!(body["detail"]["cause"], "filesystem_root");
-            assert_eq!(body["detail"]["source"], "legacy_bind");
-            assert_eq!(body["detail"]["folder"], "/");
-        } else {
-            assert_eq!(reply.header.ty, FrameType::Response, "{body}");
-            assert_ne!(body["isError"], true, "{body}");
-            assert!(
-                String::from_utf8_lossy(&reply.body).contains("seed line one"),
-                "{body}"
-            );
-            if name == "grep" {
-                assert!(
-                    String::from_utf8_lossy(&reply.body).contains("seed.txt"),
-                    "{body}"
-                );
-            }
-        }
+        assert_eq!(reply.header.ty, FrameType::Error, "{body}");
+        assert_eq!(body["code"], "project_required");
+        assert_eq!(
+            body["message"],
+            "This connection has no project folder, so AFT cannot run project tools on it."
+        );
+        assert_eq!(body["detail"]["cause"], "project_folder_missing");
+        assert_eq!(body["detail"]["source"], "none");
+        assert!(body["detail"]["folder"].is_null(), "{body}");
     }
     let catalog = legacy_rpc(&mut stream, channel, epoch, 4, json!({"op":"tool.catalog"})).await;
     assert_eq!(catalog.header.ty, FrameType::Response);
@@ -1120,20 +1106,20 @@ async fn legacy_root_case(no_project: bool, scoped_without_workdir: bool) {
 
 #[tokio::test]
 #[ignore = "opt-in daemon 0.39 integration; run with --features test-scope-owner"]
-async fn tool_provider_subc_e2e_unscoped_legacy_root_serves_files() {
-    legacy_root_case(false, false).await;
+async fn tool_provider_subc_e2e_unscoped_legacy_root_is_ignored() {
+    project_free_route_case(true, false).await;
 }
 
 #[tokio::test]
 #[ignore = "opt-in daemon 0.39 integration; run with --features test-scope-owner"]
-async fn tool_provider_subc_e2e_unscoped_slash_refuses_files_but_serves_catalog() {
-    legacy_root_case(true, false).await;
+async fn tool_provider_subc_e2e_unscoped_route_refuses_files_but_serves_catalog() {
+    project_free_route_case(false, false).await;
 }
 
 #[tokio::test]
 #[ignore = "opt-in daemon 0.39 integration; run with --features test-scope-owner"]
-async fn tool_provider_subc_e2e_scope_without_workdir_uses_filled_legacy_root() {
-    legacy_root_case(false, true).await;
+async fn tool_provider_subc_e2e_scope_without_workdir_refuses_project_tools() {
+    project_free_route_case(true, true).await;
 }
 
 #[cfg(all(target_os = "linux", feature = "test-scope-owner"))]

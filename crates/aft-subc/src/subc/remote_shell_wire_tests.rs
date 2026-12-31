@@ -212,13 +212,7 @@ async fn exercise_shell_lifetime() {
             peer.call(0, 50, local_runner_bind(90, root.as_path()))
                 .await,
         );
-        let mut operator = bind(
-            91,
-            "cingulate",
-            Value::Null,
-            root.as_path(),
-            "management_surface",
-        );
+        let mut operator = bind(91, "cingulate", Value::Null, "management_surface");
         operator["principal"] = json!({"kind":"reserved", "module_id":"cingulate"});
         reply(peer.call(0, 49, operator).await);
         let ctx = executor.actor_context(&root).unwrap();

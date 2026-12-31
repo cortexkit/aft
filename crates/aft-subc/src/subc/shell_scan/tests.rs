@@ -48,12 +48,23 @@ fn world() -> World {
 
 impl World {
     fn module(&self, id: &str) -> ManagementIdentity {
+        let principal = Principal::Reserved {
+            module_id: id.to_owned(),
+        };
+        let folder = self.home.join("shop");
         ManagementIdentity {
-            principal: Some(Principal::Reserved {
-                module_id: id.to_owned(),
-            }),
+            scope: Some(
+                ScopeStamp::new(
+                    principal.clone(),
+                    id,
+                    1,
+                    subc_protocol::scope::ScopeKind::Head,
+                )
+                .with_workdir(Some(folder.to_string_lossy().into_owned())),
+            ),
+            principal: Some(principal),
             harness: Some(id.to_owned()),
-            folder: Some(self.home.join("shop")),
+            folder: Some(folder),
             admission: ManagementAdmission::ShellScanOnly,
             ..Default::default()
         }
@@ -191,6 +202,7 @@ async fn samples_replay_against_the_operation() {
         check(&world, name, &reply);
     }
     let mut no_project = world.module("sample-module");
+    no_project.scope = None;
     no_project.folder = None;
     let name = "project-required";
     let (_, reply) = world.ask(&no_project, &request(&world, name)).await;
@@ -273,37 +285,48 @@ fn a_shell_without_a_scanner_is_refused() {
 #[tokio::test]
 async fn the_project_folder_must_be_a_real_folder() {
     let world = world();
-    let body = json!({"op": OPERATION, "params": {"command": "ls"}});
+    let mut module = world.module("folder-module");
+    module.scope = None;
+    module.folder = None;
     for folder in ["/", "relative/shop", "/no/such/folder"] {
-        let mut module = world.module("folder-module");
-        module.folder = Some(PathBuf::from(folder));
+        let body = json!({"op": OPERATION, "params": {"command": "ls", "project_root": folder}});
         let (_, reply) = world.ask(&module, &body).await;
         assert_eq!(reply["data"]["code"], "project_required", "{folder}");
     }
-    let mut module = world.module("folder-module");
-    module.folder = Some(world.home.join("shop/notes.txt"));
+    let body = json!({"op": OPERATION, "params": {"command": "ls", "project_root": world.home.join("shop/notes.txt")}});
     let (_, reply) = world.ask(&module, &body).await;
     assert_eq!(reply["data"]["code"], "project_required");
 }
 
-#[test]
-fn a_scope_stamp_decides_the_project_folder() {
-    let mut stamp = ScopeStamp::new(
-        Principal::Reserved {
-            module_id: "runner".into(),
-        },
-        "scope",
-        1,
-        subc_protocol::scope::ScopeKind::Head,
-    );
-    let legacy = || Some(PathBuf::from("/legacy"));
-    assert_eq!(route_folder(None, legacy()), legacy());
-    assert_eq!(route_folder(Some(&stamp), legacy()), None);
-    stamp.workdir = Some("/stamped".into());
-    assert_eq!(
-        route_folder(Some(&stamp), legacy()),
-        Some(PathBuf::from("/stamped"))
-    );
+#[tokio::test]
+async fn request_project_is_used_only_on_an_unscoped_route() {
+    let world = world();
+    let mut module = world.module("request-project-module");
+    let scope = module.scope.take();
+    module.folder = None;
+    let project = world.home.join("archive");
+    let cwd = world.home.join("shop");
+    let body = json!({"op": OPERATION, "params": {
+        "command": "ls", "project_root": project, "cwd": cwd,
+    }});
+    let (ty, reply) = world.ask(&module, &body).await;
+    assert_eq!(ty, FrameType::Response);
+    assert_eq!(reply["data"]["project"], json!(project));
+    assert_eq!(reply["data"]["cwd"], json!(cwd));
+
+    module.scope = scope;
+    module.folder = Some(cwd.clone());
+    let (_, reply) = world.ask(&module, &body).await;
+    assert_eq!(reply["data"]["code"], "invalid_params", "{reply}");
+    assert_eq!(reply["data"]["message"], PROJECT_FROM_SCOPE.message);
+
+    let (_, reply) = world
+        .ask(
+            &module,
+            &json!({"op": OPERATION, "params": {"command": "ls"}}),
+        )
+        .await;
+    assert_eq!(reply["data"]["project"], json!(cwd));
 }
 
 #[test]

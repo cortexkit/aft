@@ -187,7 +187,7 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
             call_mode: None,
         })
         .unwrap();
-        bind["identity"]["project_root"] = json!(&root);
+        crate::subc::stamp_bind_workdir_for_test(&mut bind, &root);
         send(
             &mut daemon,
             FrameType::Request,
@@ -205,7 +205,7 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
             String::from_utf8_lossy(&ack.body)
         );
         let mut call = json!({
-            "name": "read", "arguments": {"path":"note.txt"},
+            "name": "read", "preset": "head", "arguments": {"path":"note.txt"},
         });
         if harness == "pi" {
             call["op"] = json!("tool.call");
@@ -214,7 +214,12 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
         }
         send(&mut daemon, FrameType::Request, channel, 1, 21, call).await;
         let reply = receive(&mut daemon, channel, 21).await;
-        assert_eq!(reply.header.ty, FrameType::Response);
+        assert_eq!(
+            reply.header.ty,
+            FrameType::Response,
+            "{}",
+            String::from_utf8_lossy(&reply.body)
+        );
         let result: Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(result["isError"], false, "{harness}: {result}");
         replies.push(reply);
@@ -314,7 +319,7 @@ async fn harness_display_is_negotiated_per_trusted_service_bind() {
     #[cfg(unix)]
     {
         send(&mut daemon, FrameType::Request, 3, 1, 23, json!({
-            "op": "tool.call", "name": "bash", "arguments": {"command":"printf 'first line\n%01100000d\n' 0", "description":"Print a long line"},
+            "op": "tool.call", "name": "bash", "preset": "head", "arguments": {"command":"printf 'first line\n%01100000d\n' 0", "description":"Print a long line"},
         })).await;
         let frame = receive(&mut daemon, 3, 23).await;
         let value: Value = serde_json::from_slice(&frame.body).unwrap();

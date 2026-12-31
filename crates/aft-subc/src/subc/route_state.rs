@@ -18,7 +18,7 @@ impl fmt::Display for RouteChannel {
 pub struct RouteIdentityData {
     pub output_scope: OnceLock<Arc<crate::output_store::OutputScope>>,
     pub root: ProjectRootId,
-    /// Resolved scope workdir, or the daemon-filled root when no workdir is stamped.
+    /// Project folder resolved from the workdir stamped by the service.
     /// The daemon's project id is retained alongside it in `scope.project_id`;
     /// persisted state continues to use the root path, not that id.
     pub project_root: PathBuf,

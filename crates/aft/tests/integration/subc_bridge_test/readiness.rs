@@ -118,7 +118,6 @@ async fn drive_local_history_transfer(input: FakeDaemonInput) {
         &mut stream,
         2,
         20,
-        &root1,
         Some(Principal::Reserved {
             module_id: "prefrontal".into(),
         }),

@@ -1957,7 +1957,7 @@ async fn bind_route_on_channel(stream: &mut TcpStream, root: &Path, v1: bool, ch
                 .then(|| std::collections::BTreeMap::from([("tool-provider".into(), "v1".into())])),
         })
         .unwrap();
-        bind["identity"]["project_root"] = serde_json::json!(root.to_path_buf());
+        aft::subc::stamp_bind_workdir_for_test(&mut bind, root.to_path_buf());
 
         bind
     };
@@ -2001,7 +2001,7 @@ async fn send_tool_call_with_preset(
             .entry("description")
             .or_insert_with(|| json!("Run the timing fixture"));
     }
-    let mut body = json!({ "name": name, "arguments": arguments });
+    let mut body = json!({ "name": name, "preset":"head", "arguments": arguments });
     if let Some(preset) = preset {
         body["preset"] = json!(preset);
     }

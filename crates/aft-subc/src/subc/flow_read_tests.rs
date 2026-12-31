@@ -697,8 +697,11 @@ fn flow_read_head_stamp_bind_preserves_scope_state() {
     let head = head(&head_root);
     let before = std::cell::OnceCell::new();
     bind_observed_with_scope_setup(
-        &root,
-        Some(serde_json::from_value(head_stamp()).unwrap()),
+        Some(
+            serde_json::from_value::<subc_protocol::scope::ScopeStamp>(head_stamp())
+                .unwrap()
+                .with_workdir(Some(root.to_string_lossy().into_owned())),
+        ),
         &root,
         Some(ScopeSetup {
             harness: "runner",
@@ -735,7 +738,7 @@ fn flow_read_head_stamp_bind_preserves_scope_state() {
                 before.set(rows).unwrap();
             },
         }),
-        |_, _, ctx| assert_eq!(&snapshot(ctx), before.get().unwrap()),
+        |_, ctx| assert_eq!(&snapshot(ctx), before.get().unwrap()),
     );
 }
 
