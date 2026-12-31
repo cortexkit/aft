@@ -369,12 +369,21 @@ fn native_restart_preview_keeps_saved_program_input_masked() {
     f.ctx.bash_background().detach();
     let replacement = restart_preview::replay(&f, SESSION);
     fs::write(f.project.join("restart-release"), "").unwrap();
-    restart_preview::assert_previews(&f, &replacement, SESSION, id, true);
-    let status = replacement
-        .status(id, SESSION, Some(&f.project), Some(&f.storage), 16384)
-        .unwrap();
-    assert!(!status.output_preview.contains(PASSWORD));
-    assert!(status.output_preview.contains("{{ck-secret:local-"));
+    // The direct program leaves no shell exit marker. Its replayed output
+    // must still be masked when the replacement cannot recover its exit code.
+    let status = restart_preview::check_previews(&f, &replacement, SESSION, id, true);
+    let capture = fs::read_to_string(&layout.paths.stdout).unwrap();
+    for output in [&status.output_preview, &capture] {
+        assert!(!output.contains(PASSWORD));
+        assert!(
+            output.contains("stdout received <{{ck-secret:local-"),
+            "{output}"
+        );
+        assert!(
+            output.contains("stderr received <{{ck-secret:local-"),
+            "{output}"
+        );
+    }
     replacement.shutdown();
 }
 

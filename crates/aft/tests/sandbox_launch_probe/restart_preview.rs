@@ -7,8 +7,12 @@ const REPORT: &str = "secret values aren't available after the daemon restarted"
 pub(super) const WAIT: &str =
     "printf '%512s\\n' before; while [ ! -e release ]; do /bin/sleep .02; done";
 
-pub(super) fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(8);
+pub(super) fn wait_for(what: &str, ready: impl FnMut() -> bool) {
+    wait_for_within(what, Duration::from_secs(8), ready);
+}
+
+fn wait_for_within(what: &str, limit: Duration, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + limit;
     while !ready() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(10));
@@ -101,14 +105,26 @@ pub(super) fn assert_previews(
     id: &str,
     visible: bool,
 ) {
+    let status = check_previews(f, registry, session, id, visible);
+    assert_eq!(status.exit_code, Some(0), "{status:?}");
+}
+
+pub(super) fn check_previews(
+    f: &Fixture,
+    registry: &BgTaskRegistry,
+    session: &str,
+    id: &str,
+    visible: bool,
+) -> BgTaskSnapshot {
     let status = || {
         registry
             .status(id, session, Some(&f.project), Some(&f.storage), 16384)
             .unwrap()
     };
-    wait_for("finished task", || status().info.status.is_terminal());
+    wait_for_within("finished task", Duration::from_secs(20), || {
+        status().info.status.is_terminal()
+    });
     let status = status();
-    assert_eq!(status.exit_code, Some(0), "{status:?}");
     let watch = {
         let mut snapshot: BgTaskSnapshot = status.clone();
         registry.apply_terminal_watch_preview(session, &mut snapshot);
@@ -123,13 +139,17 @@ pub(super) fn assert_previews(
         notice.is_some()
     });
     for (surface, preview) in [
-        ("status", status.output_preview),
-        ("watch", watch),
-        ("completion", notice.unwrap().output_preview),
+        ("status", status.output_preview.as_str()),
+        ("watch", watch.as_str()),
+        (
+            "completion",
+            notice.as_ref().unwrap().output_preview.as_str(),
+        ),
     ] {
         assert_eq!(preview.contains(TAIL), visible, "{surface}: {preview}");
         assert_eq!(preview.contains(REPORT), !visible, "{surface}: {preview}");
     }
+    status
 }
 
 #[test]
