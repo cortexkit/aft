@@ -362,6 +362,7 @@ fn completed(hooks: &Hooks, id: &str, result: Result<(), &'static str>) {
 mod tests {
     use super::*;
     use futures_util::FutureExt;
+    use std::sync::Mutex;
 
     #[test]
     fn catalog_state_gates_display_reader_and_notice_capability() {
@@ -536,12 +537,6 @@ mod tests {
         assert!(body("bad id").is_err());
         assert!(serde_json::to_vec(&super::super::health()).unwrap().len() < 12 * 1024);
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Mutex;
 
     static QUEUE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
