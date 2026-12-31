@@ -31,13 +31,13 @@ def text(reply):
     return "\n".join(part["text"] for part in reply["content"])
 
 
-def shipped(binary, work, env, read_only, *, personal=False):
+def shipped(binary, work, env, read_only):
     project = fixture(work)
     source = project / "fixture.py"
     original = f"def {NEEDLE}():\n    return 'original'\n".encode()
     source.write_bytes(original)
     with Broker(binary, work, env) as aft:
-        route = aft.bind(project, "shipped-aft", personal=personal)
+        route = aft.bind(project, "shipped-aft")
         reply = aft.tool(route, "read", {"path": source.name})
         require(NEEDLE in text(reply) and "return 'original'" in text(reply), f"wrong read result: {reply!r}")
         if not read_only:
@@ -53,10 +53,23 @@ def shipped(binary, work, env, read_only, *, personal=False):
             reply = aft.tool(route, "search", {"query": NEEDLE, "pattern": NEEDLE})
             hits = reply.get("structuredContent", {}).get("results", [])
             require(any(Path(hit["file"]).name == source.name and hit["exact"] for hit in hits), f"missing exact search hit: {reply!r}")
-    checks = "hello, personal bind, read" if personal else "hello, runner bind, read"
-    if not read_only:
-        checks += ", edit/undo, command, search"
+    checks = "hello, runner bind, read" if read_only else "hello, runner bind, read, edit/undo, command, search"
     print(f"PASS AFT {aft.version}: {checks}, orderly shutdown")
+
+
+def personal(binary, work, env):
+    project = fixture(work)
+    source = project / "fixture.py"
+    source.write_text(f"def {NEEDLE}():\n    return 'original'\n", encoding="utf-8")
+    with Broker(binary, work, env) as aft:
+        runner = aft.bind(project, "shipped-aft", opencode=True)
+        aft.tool(runner, "edit", {"path": source.name, "edits": [{"oldString": "original", "newString": "changed"}]})
+        history = aft.tool(runner, "safety", {"op": "history", "path": str(source)})["structuredContent"]["entries"]
+        require(len(history) == 1, f"runner edit did not leave one undo entry: {history!r}")
+        chat = aft.bind(project, "shipped-aft", personal=True)
+        reply = aft.tool(chat, "safety", {"op": "history", "path": str(source)})
+        require(history[0]["backup_id"] in text(reply), f"personal chat could not see its undo history: {reply!r}")
+    print(f"PASS AFT {aft.version}: hello, personal bind, rendered undo history, orderly shutdown")
 
 
 def grammar(binary, work, env, *, offline):
@@ -139,8 +152,10 @@ def main():
         elif args.mode in ("onnx-install", "onnx"):
             require((args.runtime is None) == (args.mode == "onnx-install"), "only onnx requires --runtime")
             onnx(args.binary, work, env, args.runtime)
+        elif args.mode == "personal":
+            personal(args.binary, work, env)
         else:
-            shipped(args.binary, work, env, args.mode != "shipped", personal=args.mode == "personal")
+            shipped(args.binary, work, env, args.mode == "read")
     except (BrokerError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(f"FAIL {args.mode}: {error}", file=sys.stderr)
         log = work / "subc-process.log"

@@ -243,13 +243,15 @@ class ServiceProgram(CheckedProgram):
             name = "powershell" if arguments.pop("shell", None) == "powershell" else "bash"
             del arguments["permissions_granted"]  # The runner has its own sandbox policy.
         elif command == "bash_status":
-            name, arguments = "bash_status", {"taskId": fields["params"]["task_id"]}
+            # A capped status preview can omit even the first line. Read the
+            # fixture's small command output from its stored stream instead.
+            name, arguments = "bash_status", {"taskId": fields["params"]["task_id"], "outputOffset": 0}
         else:
             raise Failed(f"no service operation for {command}")
         try:
             reply = self.broker.tool(self.routes[session], name, arguments, schema_pin=pin)
         except Refused as error:
-            return dict(success=False, code=error.code, message=error.message)
+            return dict(success=False, code=error.code, message=error.message, data=error.data)
         data = reply.get("structuredContent", {}).copy()
         if command == "zoom":
             entries = data.get("targets", [])
@@ -467,7 +469,7 @@ def launch(aft, session, label, command, timeout):
 
 
 def task_output(reply):
-    return reply.get("output_preview", "")
+    return reply.get("output_page_text", reply.get("output_preview", ""))
 
 
 def seed_tasks(aft, session):

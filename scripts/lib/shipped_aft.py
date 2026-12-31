@@ -37,9 +37,10 @@ class BrokerError(RuntimeError):
 
 
 class Refused(BrokerError):
-    def __init__(self, operation, code, message):
-        super().__init__(f"{operation}: {code}: {message}")
-        self.code, self.message = code, message
+    def __init__(self, operation, code, message, data=None):
+        detail = f"; refusal data: {json.dumps(data, sort_keys=True)}" if data is not None else ""
+        super().__init__(f"{operation}: {code}: {message}{detail}")
+        self.code, self.message, self.data = code, message, data
 
 
 def require(condition, reason):
@@ -327,7 +328,7 @@ class Broker:
                 fields(reply, operation, ("code", "message"), ("detail",))
                 require(isinstance(reply["code"], str) and isinstance(reply["message"], str),
                         f"{operation}: malformed error: {reply!r}")
-                raise Refused(operation, reply["code"], reply["message"])
+                raise Refused(operation, reply["code"], reply["message"], reply.get("detail"))
             require(kind == RESPONSE, f"{operation}: expected a response, got frame {kind}: {reply!r}")
             return reply
 
@@ -500,7 +501,8 @@ class Broker:
         require(type(reply["isError"]) is bool, f"{name}: invalid isError")
         if reply["isError"]:
             require(isinstance(reply.get("errorCode"), str), f"{name}: missing error code")
-            raise Refused(name, reply["errorCode"], "\n".join(part["text"] for part in reply["content"]))
+            raise Refused(name, reply["errorCode"], "\n".join(part["text"] for part in reply["content"]),
+                          reply.get("structuredContent"))
         require("errorCode" not in reply, f"{name}: errorCode on a successful response")
         if channel in self.personal_channels:
             require("structuredContent" not in reply, f"{name}: personal reply exposed structuredContent")

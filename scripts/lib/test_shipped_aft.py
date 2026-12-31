@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
-from shipped_aft import Broker, BrokerError, REQUEST, RESPONSE, STREAM_DATA, SUBC_CAPABILITIES, SUBC_OPS
+from shipped_aft import Broker, BrokerError, Refused, REQUEST, RESPONSE, STREAM_DATA, SUBC_CAPABILITIES, SUBC_OPS
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -108,3 +108,14 @@ class ShippedAftTests(unittest.TestCase):
         peer.receive.return_value = (REQUEST, 0, 40, {"op": "test.unsupported"})
         with self.assertRaisesRegex(BrokerError, "unknown AFT control operation 'test.unsupported'"):
             self.broker.exchange(0, {"op": "health.check"}, "health.check")
+
+    def test_refused_tool_reports_its_permission_asks(self):
+        data = {"asks": [{"kind": "bash", "patterns": ["Write-Output"]}]}
+        self.broker.peer = Mock()
+        self.broker.peer.receive.return_value = (RESPONSE, 1, 1, {
+            "isError": True, "errorCode": "permission_required", "structuredContent": data,
+            "content": [{"type": "text", "text": "bash command requires permission"}],
+        })
+        with self.assertRaisesRegex(Refused, r'"asks": \[\{"kind": "bash", "patterns": \["Write-Output"\]') as caught:
+            self.broker.tool(1, "powershell", {"command": "Write-Output fixture"})
+        self.assertEqual(caught.exception.data, data)

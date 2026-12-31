@@ -62,6 +62,7 @@ class StepFromReleaseTests(unittest.TestCase):
             db.execute("CREATE TABLE fixture (value TEXT)")
             db.execute("INSERT INTO fixture VALUES ('old')")
         db.close()
+
         SCRIPT["save_database"](database, copy)
         with sqlite3.connect(database) as db:
             db.execute("UPDATE fixture SET value = 'new'")
@@ -76,6 +77,12 @@ class StepFromReleaseTests(unittest.TestCase):
         with sqlite3.connect(database) as db:
             self.assertEqual(db.execute("SELECT value FROM fixture").fetchall(), [("old",)])
         db.close()
+
+    def test_command_output_uses_the_captured_page_when_present(self):
+        task_output = SCRIPT["task_output"]
+        self.assertEqual(task_output({"output_preview": "shown 0 of 1 lines (cap)", "output_page_text": "fixture\n"}),
+                         "fixture\n")
+        self.assertEqual(task_output({"output_preview": "legacy fixture\n"}), "legacy fixture\n")
 
 
 if __name__ == "__main__":
