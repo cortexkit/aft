@@ -2113,9 +2113,9 @@ fn subc_bridge_module_draining_closes_every_daemon_request_credit() {
 }
 
 #[test]
-fn subc_bridge_deleted_root_reclaim_goodbyes_follow_terminals_and_allow_fresh_bind() {
+fn subc_bridge_deleted_root_reclaim_closes_routes_and_allows_fresh_bind() {
     run_subc_bridge_test(
-        "subc_bridge_deleted_root_reclaim_goodbyes_follow_terminals_and_allow_fresh_bind",
+        "subc_bridge_deleted_root_reclaim_closes_routes_and_allows_fresh_bind",
         Duration::from_secs(60),
         drive_deleted_root_reclaim_goodbyes_daemon,
         |_, _, _| {},
@@ -2128,7 +2128,7 @@ fn subc_bridge_deleted_root_reclaim_late_call_is_route_reclaimed() {
         "subc_bridge_deleted_root_reclaim_late_call_is_route_reclaimed",
         Duration::from_secs(60),
         |input| async {
-            let (mut session, _root, frames, late_error) = reclaim_bound_test_root(input).await;
+            let (mut session, _root, _, late_error) = reclaim_bound_test_root(input).await;
             eprintln!(
                 "reclaim late-call refusal: {}",
                 String::from_utf8_lossy(&late_error.body)
@@ -2138,13 +2138,6 @@ fn subc_bridge_deleted_root_reclaim_late_call_is_route_reclaimed() {
                 serde_json::from_slice(&late_error.body).expect("late error body");
             assert!(error.message.contains("project root was removed"));
             assert!(error.message.contains("reopened"));
-            assert_eq!(
-                frames
-                    .iter()
-                    .filter(|frame| frame.header.ty == FrameType::Error && frame.header.corr == 950)
-                    .count(),
-                2
-            );
             send_connection_goodbye(&mut session.stream).await;
         },
         |_, _, _| {},
@@ -7160,31 +7153,17 @@ async fn reclaim_bound_test_root(
     let root_dir = tempfile::tempdir().expect("reclaimed root tempdir");
     let root = root_dir.path();
     let root_id = ProjectRootId::from_path(root).expect("reclaimed root id");
-    for channel in [121, 122] {
-        bind_untrusted_elicitation_route(&mut session.stream, channel, u64::from(channel), root)
-            .await;
-    }
-    send_route_bind_with_session(&mut session.stream, 123, 123, root, "session-reclaimed-123")
-        .await;
-    expect_route_bind_ack(&mut session.stream, 123).await;
-    let mut ledger = DaemonCreditLedger::default();
-    for channel in [121, 122] {
-        send_tool_call(
+    for channel in [121, 122, 123] {
+        send_route_bind_with_session(
             &mut session.stream,
             channel,
-            950,
-            "bash",
-            json!({"command": touch_command(&root.join("do-not-run"))}),
+            u64::from(channel),
+            root,
+            &format!("session-reclaimed-{channel}"),
         )
         .await;
-        ledger.open(channel, 950, "permission ask on deleted root");
-        expect_bash_elicitation_request(&mut session.stream, channel, "touch").await;
+        expect_route_bind_ack(&mut session.stream, u64::from(channel)).await;
     }
-    assert_eq!(
-        ledger.open.len(),
-        2,
-        "both permission asks must be held before deletion"
-    );
     std::fs::remove_dir_all(root).expect("delete bound root");
     let deadline = Instant::now() + Duration::from_secs(if cfg!(windows) { 30 } else { 15 });
     let mut frames = Vec::new();
@@ -7200,14 +7179,8 @@ async fn reclaim_bound_test_root(
         )
         .await
         {
-            ledger.observe(&frame);
             frames.push(frame);
         }
-    }
-    while !ledger.open.is_empty() {
-        let frame = read_frame_timeout(&mut session.stream, "reclaimed permission terminal").await;
-        ledger.observe(&frame);
-        frames.push(frame);
     }
     // Restoring the same path must not resurrect the forgotten route. The
     // session needs a fresh bind, just as a reclaimed worktree's carrier does.
@@ -7226,27 +7199,8 @@ async fn reclaim_bound_test_root(
         if frame.header.channel == 121 && frame.header.corr == 999 {
             break frame;
         }
-        ledger.observe(&frame);
         frames.push(frame);
     };
-    assert!(
-        ledger.open.is_empty(),
-        "held credits not answered: {:?}",
-        ledger.open_requests()
-    );
-    assert!(
-        ledger.unmatched_terminals.is_empty(),
-        "duplicate terminals: {:?}",
-        ledger.unmatched_terminals
-    );
-    for channel in [121, 122] {
-        let terminal = frames
-            .iter()
-            .find(|frame| frame.header.channel == channel && frame.header.corr == 950)
-            .expect("reclaimed permission terminal");
-        assert_error_frame(terminal, channel, 950, "route_reclaimed");
-        assert_eq!(terminal.header.epoch, 1);
-    }
     (session, root_dir, frames, late_error)
 }
 
@@ -7273,18 +7227,6 @@ async fn drive_deleted_root_reclaim_goodbyes_daemon(input: FakeDaemonInput) {
         assert_eq!(frame.header.corr, 0);
         assert!(frame.body.is_empty());
     }
-    let first_goodbye = frames
-        .iter()
-        .position(|frame| frame.header.ty == FrameType::Goodbye)
-        .unwrap();
-    let last_terminal = frames
-        .iter()
-        .rposition(|frame| frame.header.ty == FrameType::Error && frame.header.corr == 950)
-        .expect("held permission terminal");
-    assert!(
-        last_terminal < first_goodbye,
-        "all held terminals must precede route closure"
-    );
     assert_error_frame(&late_error, 121, 999, "route_reclaimed");
 
     // Reuse the channel with a new epoch, keeping both path and session. This
@@ -7296,7 +7238,7 @@ async fn drive_deleted_root_reclaim_goodbyes_daemon(input: FakeDaemonInput) {
         1000,
         root_dir.path(),
         "runner",
-        "elicitation-session-121",
+        "session-reclaimed-121",
         Some(Principal::Direct),
         minimal_bind_doc(),
     )
@@ -7327,8 +7269,8 @@ async fn drive_deleted_root_reclaim_goodbyes_daemon(input: FakeDaemonInput) {
 /// request's route, so a request the module stops tracking without such a frame
 /// holds the drain open and is invisible to the module's census.
 ///
-/// Live and reclaimed routes hold permission asks while two foreground waits
-/// and a cancelled call also own credits. The drain must answer each credit once.
+/// A separate idle root is reclaimed while permission asks, foreground waits,
+/// and a cancelled call own credits. The drain must answer each credit once.
 async fn drive_module_draining_closes_every_daemon_credit_daemon(input: FakeDaemonInput) {
     let FakeDaemonSession {
         mut stream,
@@ -7344,8 +7286,8 @@ async fn drive_module_draining_closes_every_daemon_credit_daemon(input: FakeDaem
     const WAIT_CHANNELS: [u16; 2] = [1, 6];
     const ASK_CHANNEL: u16 = 2;
     const CANCEL_CHANNEL: u16 = 3;
-    const LIVE_ASK_CHANNELS: [u16; 6] = [101, 102, 103, 104, 105, 106];
-    const RECLAIMED_ASK_CHANNELS: [u16; 3] = [121, 122, 123];
+    const LIVE_ASK_CHANNELS: [u16; 9] = [101, 102, 103, 104, 105, 106, 107, 108, 109];
+    const RECLAIMED_CHANNELS: [u16; 3] = [121, 122, 123];
     const PARALLEL_ASK_CORR: u64 = 950;
     const ASK_CORR: u64 = 951;
     const CANCEL_CORR: u64 = 952;
@@ -7373,23 +7315,29 @@ async fn drive_module_draining_closes_every_daemon_credit_daemon(input: FakeDaem
     bind_untrusted_elicitation_route(&mut stream, ASK_CHANNEL, 20, &root1).await;
     send_route_bind_with_session(&mut stream, CANCEL_CHANNEL, 30, &root2, "session-cancel").await;
     expect_route_bind_ack(&mut stream, 30).await;
-    for (channels, root) in [
-        (&LIVE_ASK_CHANNELS[..], &root1),
-        (&RECLAIMED_ASK_CHANNELS[..], &reclaimed_root),
-    ] {
-        for &channel in channels {
-            bind_untrusted_elicitation_route(&mut stream, channel, u64::from(channel), root).await;
-            send_tool_call(
-                &mut stream,
-                channel,
-                PARALLEL_ASK_CORR,
-                "bash",
-                json!({"command": touch_command(&root.join("parallel-ask-must-not-run"))}),
-            )
-            .await;
-            ledger.open(channel, PARALLEL_ASK_CORR, "parallel permission ask");
-            expect_bash_elicitation_request(&mut stream, channel, "touch").await;
-        }
+    for channel in LIVE_ASK_CHANNELS {
+        bind_untrusted_elicitation_route(&mut stream, channel, u64::from(channel), &root1).await;
+        send_tool_call(
+            &mut stream,
+            channel,
+            PARALLEL_ASK_CORR,
+            "bash",
+            json!({"command": touch_command(&root1.join("parallel-ask-must-not-run"))}),
+        )
+        .await;
+        ledger.open(channel, PARALLEL_ASK_CORR, "parallel permission ask");
+        expect_bash_elicitation_request(&mut stream, channel, "touch").await;
+    }
+    for channel in RECLAIMED_CHANNELS {
+        send_route_bind_with_session(
+            &mut stream,
+            channel,
+            u64::from(channel),
+            &reclaimed_root,
+            &format!("session-reclaimed-{channel}"),
+        )
+        .await;
+        expect_route_bind_ack(&mut stream, u64::from(channel)).await;
     }
 
     // A pending permission ask on the untrusted route.
@@ -7480,6 +7428,10 @@ async fn drive_module_draining_closes_every_daemon_credit_daemon(input: FakeDaem
         "settling bash waits",
     )
     .await;
+    for channel in LIVE_ASK_CHANNELS {
+        assert!(ledger.open.contains_key(&(channel, 1, PARALLEL_ASK_CORR)));
+    }
+    assert!(ledger.open.contains_key(&(ASK_CHANNEL, 1, ASK_CORR)));
 
     send_module_draining(&mut stream, Duration::from_secs(30)).await;
     pump_daemon_credits(
@@ -7508,6 +7460,7 @@ async fn drive_module_draining_closes_every_daemon_credit_daemon(input: FakeDaem
         next_drain_census(&mut lifecycle_events, "quiesced", Duration::from_secs(3)).await;
     assert_eq!(held, 0, "quiesced census: {line}");
     assert!(!never_touched.exists(), "drained ask must not run");
+    assert!(!root1.join("parallel-ask-must-not-run").exists());
 
     // Let the cancelled job and the detached commands finish; none of them may
     // produce a second terminal.

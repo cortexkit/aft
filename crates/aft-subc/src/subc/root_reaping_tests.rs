@@ -270,10 +270,11 @@ fn reclaim_test_request(pending_permission: bool) -> Vec<Frame> {
 #[test]
 fn deleted_root_reclaim_in_flight_call_is_outcome_unknown() {
     let frames = reclaim_test_request(false);
-    let terminal = frames
-        .iter()
-        .find(|frame| frame.header.ty == FrameType::Error)
-        .unwrap();
+    let [terminal, goodbye] = frames.as_slice() else {
+        panic!("expected one terminal and one Goodbye, got {frames:?}");
+    };
+    assert_eq!(terminal.header.ty, FrameType::Error);
+    assert_eq!(goodbye.header.ty, FrameType::Goodbye);
     assert_eq!(
         (
             terminal.header.channel,
@@ -291,10 +292,11 @@ fn deleted_root_reclaim_in_flight_call_is_outcome_unknown() {
 #[test]
 fn deleted_root_reclaim_pending_permission_is_route_reclaimed() {
     let frames = reclaim_test_request(true);
-    let terminal = frames
-        .iter()
-        .find(|frame| frame.header.ty == FrameType::Error)
-        .unwrap();
+    let [terminal, goodbye] = frames.as_slice() else {
+        panic!("expected one terminal and one Goodbye, got {frames:?}");
+    };
+    assert_eq!(terminal.header.ty, FrameType::Error);
+    assert_eq!(goodbye.header.ty, FrameType::Goodbye);
     assert_eq!(
         (
             terminal.header.channel,
@@ -307,11 +309,6 @@ fn deleted_root_reclaim_pending_permission_is_route_reclaimed() {
     assert_eq!(error.code, "route_reclaimed");
     assert!(error.message.contains("project root was removed"));
     assert!(error.message.contains("reopened"));
-    assert_eq!(
-        frames.last().unwrap().header.ty,
-        FrameType::Goodbye,
-        "permission terminal must precede Goodbye"
-    );
 }
 
 /// The control for the deleted-root reclamation above: a root whose
