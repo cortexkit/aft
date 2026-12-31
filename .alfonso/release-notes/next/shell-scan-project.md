@@ -1,0 +1,1 @@
+- For module authors: a `shell.scan` request can name its project in `params.project_root` (capability `shell-scan-project/v1`). Please use it when AFT offers it: AFT 1.0 no longer reads the folder from the route.
