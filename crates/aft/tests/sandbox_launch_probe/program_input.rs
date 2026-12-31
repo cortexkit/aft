@@ -372,16 +372,22 @@ fn native_restart_preview_keeps_saved_program_input_masked() {
     // The direct program leaves no shell exit marker. Its replayed output
     // must still be masked when the replacement cannot recover its exit code.
     let status = restart_preview::check_previews(&f, &replacement, SESSION, id, true);
-    let capture = fs::read_to_string(&layout.paths.stdout).unwrap();
-    for output in [&status.output_preview, &capture] {
-        assert!(!output.contains(PASSWORD));
+    assert!(!status.output_preview.contains(PASSWORD));
+    for (stream, path) in [
+        ("stdout", &layout.paths.stdout),
+        ("stderr", &layout.paths.stderr),
+    ] {
+        let output = fs::read_to_string(path).unwrap();
+        let masked = format!("{stream} received <{{{{ck-secret:local-");
         assert!(
-            output.contains("stdout received <{{ck-secret:local-"),
-            "{output}"
+            !output.contains(PASSWORD),
+            "the {stream} capture contains the password"
         );
+        assert!(output.contains(&masked), "{stream}: {output}");
         assert!(
-            output.contains("stderr received <{{ck-secret:local-"),
-            "{output}"
+            status.output_preview.contains(&masked),
+            "{}",
+            status.output_preview
         );
     }
     replacement.shutdown();
