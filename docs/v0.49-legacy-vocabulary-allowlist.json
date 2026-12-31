@@ -1515,12 +1515,23 @@
     },
     {
       "path": "crates/aft-tools/src/subc_format.rs",
-      "line": 594,
-      "column": 35,
+      "line": 573,
+      "column": 39,
       "token": "filePath",
-      "text": ".or_else(|| file.get(\"filePath\"))",
-      "location": "line 594, column 35",
-      "ordinal": 2,
+      "text": "file.get(\"filePath\")",
+      "location": "line 573, column 39",
+      "ordinal": 1,
+      "class": "internal-compatibility",
+      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
+    },
+    {
+      "path": "crates/aft-tools/src/subc_format.rs",
+      "line": 575,
+      "column": 71,
+      "token": "filePath",
+      "text": "file.get(\"movePath\").or_else(|| file.get(\"filePath\"))",
+      "location": "line 575, column 71",
+      "ordinal": 1,
       "class": "internal-compatibility",
       "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
     },
@@ -3161,6 +3172,17 @@
       "token": "filePath",
       "text": "{\"filePath\": \"src/zoom_other.ts\", \"symbol\": \"otherHelper\"}",
       "location": "line 1495, column 23",
+      "ordinal": 1,
+      "class": "internal-compatibility",
+      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
+    },
+    {
+      "path": "crates/aft/tests/integration/tool_call_parity_test.rs",
+      "line": 911,
+      "column": 17,
+      "token": "filePath",
+      "text": "json!({\"filePath\":path}),",
+      "location": "line 911, column 17",
       "ordinal": 1,
       "class": "internal-compatibility",
       "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
