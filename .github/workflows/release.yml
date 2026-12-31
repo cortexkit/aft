@@ -781,7 +781,7 @@ jobs:
         run: rustup toolchain install "$RUST_VERSION" --profile minimal
       - name: Generate the app's notices
         if: matrix.built == 'true' && env.AFT_MACOS_APP == 'true'
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
         with:
@@ -902,7 +902,7 @@ jobs:
         run: rustup toolchain install "$RUST_VERSION" --profile minimal
       - name: Generate the app's notices
         if: matrix.built == 'true'
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
         with:
@@ -1921,7 +1921,7 @@ jobs:
           done
 
       - name: Generate macOS ARM64 notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-macos.outputs.rust_version }}
         with:
@@ -1931,7 +1931,7 @@ jobs:
           program-name: ck-aft
           output: release-notices/darwin-arm64/THIRD-PARTY-NOTICES.md
       - name: Generate macOS x64 notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-macos.outputs.darwin_x64_rust_version }}
         with:
@@ -1941,7 +1941,7 @@ jobs:
           program-name: ck-aft
           output: release-notices/darwin-x64/THIRD-PARTY-NOTICES.md
       - name: Generate Linux ARM64 notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-linux-arm64.outputs.rust_version }}
         with:
@@ -1951,7 +1951,7 @@ jobs:
           program-name: ck-aft
           output: release-notices/linux-arm64/THIRD-PARTY-NOTICES.md
       - name: Generate Linux x64 notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-linux-x64.outputs.rust_version }}
         with:
@@ -1961,7 +1961,7 @@ jobs:
           program-name: ck-aft
           output: release-notices/linux-x64/THIRD-PARTY-NOTICES.md
       - name: Generate Windows ARM64 notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-win32-arm64.outputs.rust_version }}
         with:
@@ -1973,7 +1973,7 @@ jobs:
           program-name: ck-aft
           output: release-notices/windows-arm64/THIRD-PARTY-NOTICES.md
       - name: Generate Windows x64 notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-win32-x64.outputs.rust_version }}
         with:
@@ -2028,7 +2028,7 @@ jobs:
           ls -la ./*.zip ./*.zip.sha256
 
       - name: Check macOS ARM64 ZIP notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-macos.outputs.rust_version }}
         with:
@@ -2039,7 +2039,7 @@ jobs:
           program-name: ck-aft
           archive: installer-assets/ck-aft-darwin-arm64.zip
       - name: Check macOS x64 ZIP notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-macos.outputs.darwin_x64_rust_version }}
         with:
@@ -2050,7 +2050,7 @@ jobs:
           program-name: ck-aft
           archive: installer-assets/ck-aft-darwin-x64.zip
       - name: Check Linux ARM64 ZIP notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-linux-arm64.outputs.rust_version }}
         with:
@@ -2061,7 +2061,7 @@ jobs:
           program-name: ck-aft
           archive: installer-assets/ck-aft-linux-arm64.zip
       - name: Check Linux x64 ZIP notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-linux-x64.outputs.rust_version }}
         with:
@@ -2072,7 +2072,7 @@ jobs:
           program-name: ck-aft
           archive: installer-assets/ck-aft-linux-x64.zip
       - name: Check Windows ARM64 ZIP notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-win32-arm64.outputs.rust_version }}
         with:
@@ -2085,7 +2085,7 @@ jobs:
           program-name: ck-aft
           archive: installer-assets/ck-aft-windows-arm64.zip
       - name: Check Windows x64 ZIP notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@2821cae466d14a7bd470215ab79b33406ec1bfd3
+        uses: cortexkit/commons/.github/actions/third-party-notices@376a780b508b9897f66850eefc1ae9dacf7e8e19
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-win32-x64.outputs.rust_version }}
         with:
