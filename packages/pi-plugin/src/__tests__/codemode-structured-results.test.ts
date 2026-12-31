@@ -337,6 +337,17 @@ describe("read structured results", () => {
     ).rejects.toThrow("Hashline tag unavailable");
   });
 
+  test("a document read keeps plain numbers even when line tags are requested", async () => {
+    const text = "1: ── slide 1: Milestones ──\n(PowerPoint, 1 slide, 1 lines of text)";
+    const { tools } = hoisted(
+      () => ({ success: true, kind: "document", format: "power_point", text }),
+      { read: true },
+    );
+    const result = await run(tools.get("read")!, { path: "slides.pptx", with_hashline_tag: true });
+    expect(result.content).toEqual([{ type: "text", text }]);
+    expect(result.structuredContent).toBe(text);
+  });
+
   test("an image resolves to Pi's image object with the model's note", async () => {
     const { tools } = hoisted(
       () => ({

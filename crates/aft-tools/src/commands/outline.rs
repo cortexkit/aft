@@ -356,6 +356,12 @@ fn outline_single_file(
     file: &str,
     redirect_to: Option<&str>,
 ) -> Response {
+    if let Some(input) = super::document::probe(&path, false) {
+        capture::single_file();
+        let response = document_outline(req, ctx, input, &path, file);
+        capture::single_done(response.data["complete"] == true);
+        return response;
+    }
     if let Err(error) = crate::data_layer::grammar::prepare_for_read(ctx, &path) {
         return crate::data_layer::grammar::error_response_for_path(&req.id, &error, &path);
     }
@@ -1482,6 +1488,8 @@ struct OutlineFileEntry {
     path: String,
     language: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    document: Option<super::document::Summary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     symbols: Option<usize>,
     lines: Option<usize>,
     #[serde(skip)]
@@ -1584,13 +1592,16 @@ impl From<OutlineTable> for String {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct OutlineFileContentStats {
     binary: bool,
     lines: Option<usize>,
+    document: Option<super::document::Summary>,
 }
 
+mod document;
 mod files_read;
+use document::{document_outline, document_outline_row};
 #[cfg(test)]
 mod files_tests;
 
@@ -1764,7 +1775,7 @@ fn handle_outline_files_mode(
     let mut empty_targets = Vec::new();
     let mut skipped_files = Vec::new();
     let mut names_folder = false;
-    let mut reads = files_read::Reads::default();
+    let mut reads = files_read::Reads::new(crate::root_cache::cache_root(&ctx.config()));
     let mut unchecked_targets = 0;
     // Files that already have their row. Folders of one call can overlap, and
     // a file can be named beside a folder that holds it.
@@ -2297,7 +2308,7 @@ fn append_outline_directory_tree(
             continue;
         };
         let file_id = file_entries.len();
-        let mut entry = outline_file_entry(&path, display_root, reads.content(&path));
+        let mut entry = files_read::outline_file_entry(&path, display_root, reads.content(&path));
         entry.cloud_only = reads.cloud_only.contains(&path);
         file_entries.push(entry);
         directory_nodes[parent_id].direct_files.push(file_id);
@@ -2515,43 +2526,6 @@ fn plan_outline_file_rows_with_length(
     }
 
     rows
-}
-
-fn outline_file_entry(
-    path: &Path,
-    display_root: &Path,
-    (content, unread_at_deadline): (OutlineFileContentStats, bool),
-) -> OutlineFileEntry {
-    let rel_path =
-        relative_path_from_root(path, display_root).unwrap_or_else(|| path_to_slash(path));
-    let ambiguous = crate::parser::downloaded::ambiguous_hdl_path(path);
-    let detected_language = if ambiguous {
-        None
-    } else {
-        crate::parser::detect_language_any(path, cfg!(feature = "wasm-grammars"))
-    };
-    let language = if content.binary {
-        "binary"
-    } else {
-        outline_file_language(path, detected_language)
-    };
-
-    // Treat hardware description language (HDL) candidates as potential code
-    // for rollup planning, without claiming a language until a rendered file's
-    // source has been checked.
-    let hdl_candidate = ambiguous && !content.binary && downloaded_language(path).is_some();
-    OutlineFileEntry {
-        path: rel_path,
-        language: language.to_string(),
-        symbols: None,
-        lines: content.lines,
-        absolute_path: path.to_path_buf(),
-        data_doc: !hdl_candidate && is_data_doc_outline_file(path, detected_language),
-        recovery: None,
-        parse_failed: false,
-        unread_at_deadline,
-        cloud_only: false,
-    }
 }
 
 fn hdl_file_symbol_budget() -> Duration {
@@ -2937,7 +2911,17 @@ fn files_table_widths(
     let language_width = rows
         .iter()
         .filter_map(|row| match row {
-            OutlineTableRow::File(file_id) => Some(file_entries[*file_id].language.len()),
+            OutlineTableRow::File(file_id) => {
+                let entry = &file_entries[*file_id];
+                Some(
+                    entry.language.len()
+                        + entry
+                            .document
+                            .as_ref()
+                            .and_then(|doc| doc.title.as_ref())
+                            .map_or(0, |title| 4 + title.len()),
+                )
+            }
             OutlineTableRow::Rollup(_) => None,
         })
         .max()
@@ -2968,6 +2952,17 @@ fn files_table_fields(
     match row {
         OutlineTableRow::File(file_id) => {
             let entry = &file_entries[*file_id];
+            if let Some(document) = &entry.document {
+                let middle = match &document.title {
+                    Some(title) => format!("{} · {title}", entry.language),
+                    None => entry.language.clone(),
+                };
+                return (
+                    entry.path.clone(),
+                    middle,
+                    entry.lines.map(|lines| lines.to_string()),
+                );
+            }
             (
                 entry.path.clone(),
                 format!(
@@ -3453,6 +3448,16 @@ fn outline_many_files(
         }
         if metadata.is_file() {
             crate::run_tool_call::read_trace::note_file(metadata.len());
+            if let Some(input) = super::document::probe(&path, false) {
+                capture::batch_file(index.0, &path, "document");
+                let (text, incomplete) =
+                    document_outline_row(req, ctx, input, &path, &rel_path, discovered);
+                writer.content_incomplete |= incomplete;
+                if !writer.push_text(text, Vec::new(), Some(path), None) {
+                    break;
+                }
+                continue;
+            }
         }
         if let Some(error) = downloaded_language(&path)
             .and_then(|_| crate::parser::downloaded::check_source_size(&path, metadata.len()).err())
@@ -6361,6 +6366,7 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
                 cloud_only: false,
                 path: format!("root/d{:03}/f{i:05}.ts", i / 100),
                 language: "typescript".into(),
+                document: None,
                 symbols: Some(i % 150),
                 lines: Some(i + 1),
                 absolute_path: PathBuf::new(),
@@ -6433,6 +6439,7 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
                 cloud_only: false,
                 path: path_to_slash(path),
                 language: "code".into(),
+                document: None,
                 symbols: None,
                 lines: Some(2),
                 absolute_path: path.clone(),
@@ -9266,6 +9273,7 @@ impl<T> Boxed for GenericBox<T> { pub fn boxed(&self) {} }
             cloud_only: false,
             path: path.to_string(),
             language: language.to_string(),
+            document: None,
             symbols: Some(symbols),
             lines,
             absolute_path: PathBuf::from(path),
@@ -9277,7 +9285,7 @@ impl<T> Boxed for GenericBox<T> { pub fn boxed(&self) {} }
     }
 
     fn inspect_outline_file_content(path: &Path) -> std::io::Result<OutlineFileContentStats> {
-        files_read::inspect(path, None, false).map(|(stats, _)| stats)
+        files_read::inspect(path, None, false, None).map(|(stats, _)| stats)
     }
 
     #[test]

@@ -52,6 +52,11 @@ impl Format {
         1
     }
 
+    /// Whether this build has an extractor for this format.
+    pub fn has_reader(self) -> bool {
+        !matches!(self, Self::Pdf)
+    }
+
     /// "an Excel file", for a sentence.
     pub fn with_article(self) -> &'static str {
         match self {

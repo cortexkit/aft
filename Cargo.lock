@@ -854,6 +854,7 @@ dependencies = [
  "aft-base",
  "aft-compress",
  "aft-db",
+ "aft-documents",
  "aft-engine",
  "aft-github",
  "aft-index",
@@ -1001,6 +1002,7 @@ dependencies = [
  "which",
  "windows-sys 0.61.2",
  "zeroize",
+ "zip",
 ]
 
 [[package]]

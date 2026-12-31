@@ -172,7 +172,7 @@ export function whenGhReadEnabled(enabled: boolean, description: string): string
 }
 
 const READ_DESCRIPTION =
-  "Read file contents with line numbers or sorted directory entries. Use startLine/endLine or 1-based offset/limit for either. Directory limit defaults to and is capped at 1000; enumeration stops at 10,000 entries and partial listings carry a shown/total trailer. Backed by AFT's indexed Rust reader — faster than the built-in `read` on large repos. Images are returned as attachments on vision-capable models; PDFs and non-vision models are not yet supported.";
+  "Read file contents with line numbers or sorted directory entries. Use startLine/endLine or 1-based offset/limit for either. Directory limit defaults to and is capped at 1000; enumeration stops at 10,000 entries and partial listings carry a shown/total trailer. Backed by AFT's indexed Rust reader — faster than the built-in `read` on large repos. Supported images (PNG, JPEG, GIF, WebP) are returned as tool attachments; range arguments are ignored for them. PDF, Word, Excel, PowerPoint, EPUB and email files are returned as text with line numbers; lines like `── page 4 ──` name the place.";
 
 function readDescription(ghReadEnabled: boolean): string {
   const githubDescription = whenGhReadEnabled(ghReadEnabled, ISSUE_AND_PR_READ_DESCRIPTION);
@@ -737,6 +737,9 @@ export function registerHoistedTools(
             throw new Error(response.text || response.message || "read failed");
           }
           const agentText = response.text;
+          if (response.kind === "document" || response.document_pending === true) {
+            return withStructuredContent(textResult(agentText, response), agentText);
+          }
           if (wantsTag) {
             const tag = response.hashline_tag;
             if (

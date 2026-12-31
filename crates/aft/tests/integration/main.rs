@@ -74,6 +74,7 @@ mod remote_shell_test;
 mod developer_tools_git_test;
 #[cfg(debug_assertions)]
 mod doctor_conformance;
+mod document_tools_test;
 // Syscall census of store durability; uses dyld interposition, so macOS only.
 #[cfg(target_os = "macos")]
 mod durability_census_test;

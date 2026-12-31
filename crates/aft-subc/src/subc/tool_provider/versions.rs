@@ -34,14 +34,14 @@ const VERSIONS: &[(&str, ToolVersion)] = &[
     ("grep", ToolVersion::new(1, 1, 0)),
     ("inspect", ToolVersion::new(1, 3, 0)),
     ("move", ToolVersion::new(1, 1, 0)),
-    ("outline", ToolVersion::new(1, 2, 0)),
+    ("outline", ToolVersion::new(1, 3, 0)),
     ("patch", ToolVersion::new(1, 2, 0)),
     ("powershell", ToolVersion::new(2, 0, 0)),
-    ("read", INITIAL),
+    ("read", ToolVersion::new(1, 1, 0)),
     ("safety", ToolVersion::new(1, 1, 0)),
     ("search", ToolVersion::new(1, 4, 0)),
     ("write", INITIAL),
-    ("zoom", ToolVersion::new(1, 1, 0)),
+    ("zoom", ToolVersion::new(1, 2, 0)),
 ];
 
 // This history is frozen independently of today's schemas and version table.

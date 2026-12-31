@@ -2080,6 +2080,9 @@ fn end_of_file_note(data: &Value) -> String {
 }
 
 pub(crate) fn format_read_footer(agent_specified_range: bool, data: &Value) -> String {
+    if data["kind"] == "document" {
+        return String::new();
+    }
     let truncated = data.get("truncated").and_then(Value::as_bool);
     if agent_specified_range {
         return if truncated == Some(false) {
@@ -3203,6 +3206,13 @@ fn format_zoom_text(target_label: &str, response: &Value) -> String {
         .get("content")
         .and_then(Value::as_str)
         .unwrap_or("");
+    if response["document_pending"] == true {
+        return content_text.to_owned();
+    }
+    if kind == "document_cells" {
+        let notice = response["document_notice"].as_str().unwrap_or_default();
+        return format!("{target_label} [{name}]\n\n{content_text}{notice}");
+    }
     if is_zoom_ambiguity(response) {
         return format!("{target_label}\n\n{content_text}");
     }
@@ -3265,6 +3275,9 @@ fn format_zoom_text(target_label: &str, response: &Value) -> String {
         .and_then(Value::as_array);
     if let Some(called_by) = called_by.filter(|calls| !calls.is_empty()) {
         append_zoom_annotation_calls(&mut out, "called_by (this file)", called_by);
+    }
+    if let Some(notice) = response["document_notice"].as_str() {
+        out.push(notice.into());
     }
 
     out.join("\n")
