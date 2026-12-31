@@ -362,7 +362,7 @@ async fn drive(
         } else if services.is_none() {
             services = Some(readers::Services::start(Arc::clone(client)));
         }
-        display::publish_one(client.as_ref(), hooks()).await;
+        let more_records = display::publish_due(client.as_ref(), hooks()).await;
         let mut publisher = RealPublisher(client);
         let due = state.due();
         if !due.is_empty() {
@@ -419,7 +419,7 @@ async fn drive(
         }
         // Only hints read newly settled rows. Retries read their own bounded
         // set of ledger keys; idle waits never start a ledger scan.
-        if wait_for_work(&SETTLED, state.next_retry()).await {
+        if wait_for_work(&SETTLED, state.next_retry(), more_records).await {
             if !scan_pending {
                 state.hint();
             }
@@ -428,9 +428,16 @@ async fn drive(
     }
 }
 
-async fn wait_for_work(settled: &Notify, retry: Option<tokio::time::Instant>) -> bool {
+async fn wait_for_work(
+    settled: &Notify,
+    retry: Option<tokio::time::Instant>,
+    more_records: bool,
+) -> bool {
     tokio::select! {
+        // A settled result counts even when records are still waiting.
+        biased;
         _ = settled.notified() => true,
+        _ = std::future::ready(()), if more_records => false,
         _ = DISPLAY.notified() => false,
         _ = async {
             if let Some(deadline) = retry { tokio::time::sleep_until(deadline).await; }
