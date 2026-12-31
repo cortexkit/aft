@@ -124,6 +124,8 @@ mod patch_diagnostics;
 pub mod policy_environment;
 #[cfg(test)]
 mod read_deny_embedding_tests;
+#[cfg(test)]
+mod text_target_tests;
 pub use crate::grep_executor::multi_path;
 #[cfg(test)]
 mod os_metadata_tests;

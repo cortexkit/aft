@@ -531,6 +531,9 @@ fn write_patched_file(
     target: PatchTarget<'_>,
 ) -> Result<PatchedFile, String> {
     let path = file.abs.as_path();
+    if let PatchTarget::Read(_, observation) = target {
+        observation.check(path).map_err(|error| error.to_string())?;
+    }
     let (original, moved_from) = match target {
         PatchTarget::Absent => (None, None),
         PatchTarget::Read(original, _) => (Some(original), None),
@@ -686,6 +689,29 @@ struct PatchedFile {
 struct UpdateFailure {
     message: String,
     rollback_skipped_reason: Option<&'static str>,
+    refusal: Option<Value>,
+}
+
+impl UpdateFailure {
+    fn not_text(error: &AftError) -> Self {
+        Self {
+            message: error.to_string(),
+            rollback_skipped_reason: None,
+            refusal: Some(error.to_error_json()),
+        }
+    }
+
+    fn into_report(self, path: &str) -> Value {
+        let mut failure = json!({ "path": path, "error": self.message });
+        if let Some(reason) = self.rollback_skipped_reason {
+            failure["rollback_skipped_reason"] = json!(reason);
+        }
+        if let Some(detail) = self.refusal {
+            failure["code"] = detail["code"].clone();
+            failure["kind"] = detail["kind"].clone();
+        }
+        failure
+    }
 }
 
 impl From<String> for UpdateFailure {
@@ -693,6 +719,7 @@ impl From<String> for UpdateFailure {
         Self {
             message,
             rollback_skipped_reason: None,
+            refusal: None,
         }
     }
 }
@@ -953,11 +980,16 @@ fn apply_add(
     backed_paths: &mut HashSet<PathBuf>,
     write_warnings: &mut Vec<String>,
     admission: &PatchAdmission,
-) -> Result<AppliedHunkResult, String> {
+) -> Result<AppliedHunkResult, UpdateFailure> {
     if resolved.source.abs.exists() {
+        let file = &resolved.source.abs;
+        if let Ok(bytes) = edit::mutation::read_regular(file) {
+            edit::text_target::require_text(file, &bytes)
+                .map_err(|error| UpdateFailure::not_text(&error))?;
+        }
         return Err(
             "file already exists. Use *** Update File: to modify, or *** Delete File: first if you want to replace it entirely."
-                .to_string(),
+                .to_string().into(),
         );
     }
 
@@ -1048,8 +1080,13 @@ fn apply_update(
     admission: &PatchAdmission,
     failure_index: usize,
 ) -> Result<AppliedHunkResult, UpdateFailure> {
-    let (original, observation) = edit::read_edit_source(&resolved.source.abs)
-        .map_err(|error| format!("failed to read file: {error}"))?;
+    let (original, observation) =
+        edit::read_edit_source(&resolved.source.abs).map_err(|error| {
+            edit::text_target::refusal(&error).map_or_else(
+                || format!("failed to read file: {error}").into(),
+                UpdateFailure::not_text,
+            )
+        })?;
     let patched = apply_update_chunks_reporting(
         &original,
         &path_string(&resolved.source.abs),
@@ -1216,6 +1253,7 @@ fn apply_move_update(
         return Err(UpdateFailure {
             message: "move: destination changed before syntax rollback".to_string(),
             rollback_skipped_reason: Some(reason),
+            refusal: None,
         });
     }
     let dest_snapshot_taken = written.snapshot_taken;
@@ -1676,8 +1714,8 @@ fn apply_patch(
                         applied.push(result);
                     }
                     Err(error) => {
-                        output_lines.push(format!("Failed to create {path}: {error}"));
-                        add_failure(&mut failures, path, error);
+                        output_lines.push(format!("Failed to create {path}: {}", error.message));
+                        failures.push(error.into_report(path));
                     }
                 }
             }
@@ -1755,11 +1793,7 @@ fn apply_patch(
                     }
                     Err(error) => {
                         output_lines.push(format!("Failed to update {path}: {}", error.message));
-                        let mut failure = json!({ "path": path, "error": error.message });
-                        if let Some(reason) = error.rollback_skipped_reason {
-                            failure["rollback_skipped_reason"] = json!(reason);
-                        }
-                        failures.push(failure);
+                        failures.push(error.into_report(path));
                     }
                 }
             }
@@ -1873,6 +1907,8 @@ fn apply_patch(
     let output = output_lines.join("\n");
 
     if applied.is_empty() && !failures.is_empty() {
+        let refusal = (failures.len() == 1 && failures[0]["code"] == "not_a_text_file")
+            .then(|| failures[0].clone());
         let mut data = json!({
             "output": output,
             "complete": false,
@@ -1883,6 +1919,16 @@ fn apply_patch(
         });
         if !write_warnings.is_empty() {
             data["warnings"] = json!(write_warnings);
+        }
+        if let Some(refusal) = refusal {
+            data["path"] = refusal["path"].clone();
+            data["kind"] = refusal["kind"].clone();
+            return Response::error_with_data(
+                &req.id,
+                "not_a_text_file",
+                refusal["error"].as_str().unwrap_or(&output),
+                data,
+            );
         }
         return Response::error_with_data(
             req.id.clone(),

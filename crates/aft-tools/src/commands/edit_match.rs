@@ -257,8 +257,11 @@ fn handle_append_with_open(
     let existed = version.exists();
     edit::mutation::before_check(path.as_path());
     let file_locks = edit::mutation::lock_files(&[path.as_path()]);
-    if let Err(error) = version.check(path.as_path()) {
-        return Response::error(&req.id, error.code(), error.to_string());
+    if let Err(error) = version
+        .check(path.as_path())
+        .and_then(|()| version.require_text(path.as_path()))
+    {
+        return Response::from_error(&req.id, &error);
     }
 
     let _mutation = crate::runtime_drain::record_leaf_file_mutation(ctx, [path.as_path()]);
@@ -363,7 +366,7 @@ fn handle_append_with_open(
         return Response::error(&req.id, "denied_floor", error.to_string());
     }
     if existed {
-        if let Err(error) = edit::guarded::check_seen(path.as_path(), &version) {
+        if let Err(error) = edit::guarded::check_seen_with_content(path.as_path(), &version) {
             return changed(error);
         }
     }
@@ -1088,6 +1091,9 @@ fn handle_glob_edit_match_inner(
         let matches = literal_matches(&source, &needles);
         if matches.is_empty() {
             continue;
+        }
+        if let Err(error) = edit::text_target::require_text(path, source.as_bytes()) {
+            return Response::from_error(&req.id, &error);
         }
 
         let validated_path = match validate_glob_edit_path(ctx, &req.id, path) {
@@ -2062,7 +2068,10 @@ fn handle_single_file_edit_match(
     let (source, observation) = match edit::read_edit_source(&path) {
         Ok(s) => s,
         Err(e) => {
-            return Response::error(&req.id, "file_not_found", format!("{}: {}", file, e));
+            return edit::text_target::refusal(&e).map_or_else(
+                || Response::error(&req.id, "file_not_found", format!("{}: {}", file, e)),
+                |error| Response::from_error(&req.id, error),
+            );
         }
     };
 
