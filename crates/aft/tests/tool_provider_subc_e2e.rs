@@ -49,17 +49,6 @@ struct HermeticDaemon {
 
 impl HermeticDaemon {
     async fn start(home: &Path) -> Self {
-        // The embedded service has the test process's config home, while AFT
-        // has a fixture home. Use the module file so AFT can recover locally
-        // when the service refuses that path and says approval is off.
-        let user_file = home.join("config/cortexkit/aft.jsonc");
-        if user_file.is_file() {
-            std::fs::rename(
-                &user_file,
-                user_file.with_file_name(aft_base::subc_config::MODULE_USER_CONFIG_NAME),
-            )
-            .unwrap();
-        }
         Self::start_with(home, |config| {
             config
                 .with_config_store_root(home.join("authority"))
@@ -299,13 +288,29 @@ async fn stop_session_repeats_are_bounded_by_daemon_tool_route_credit() {
     assert_eq!(receive(&mut module).await.header.corr, 34);
 }
 
-fn hermetic_home() -> (tempfile::TempDir, PathBuf, PathBuf) {
+fn hermetic_home() -> (PathBuf, PathBuf) {
+    // The test runner gives the embedded daemon its own config home. AFT
+    // must use that same path for the service to accept its declaration.
+    let home = std::env::var_os("AFT_REAL_DAEMON_CASE_DIR")
+        .map(PathBuf::from)
+        .expect("run the ignored daemon tests with scripts/ci-real-daemon-tests.sh");
+    let project = prepare_hermetic_home(&home);
+    (home, project)
+}
+
+#[cfg(all(target_os = "linux", feature = "test-scope-owner"))]
+fn fresh_hermetic_home() -> (tempfile::TempDir, PathBuf, PathBuf) {
     // The CI runner owns cleanup while it retains logs for its failure report.
     let temp = tempfile::Builder::new()
         .disable_cleanup(diagnostics::enabled())
         .tempdir()
         .unwrap();
     let home = std::fs::canonicalize(temp.path()).unwrap();
+    let project = prepare_hermetic_home(&home);
+    (temp, home, project)
+}
+
+fn prepare_hermetic_home(home: &Path) -> PathBuf {
     for dir in [
         "runtime",
         "config/cortexkit",
@@ -371,7 +376,7 @@ fn hermetic_home() -> (tempfile::TempDir, PathBuf, PathBuf) {
     )
     .unwrap();
     std::fs::write(project.join("seed.txt"), "seed line one\nseed line two\n").unwrap();
-    (temp, home, project)
+    project
 }
 
 fn options(role_versions: Option<&[(&str, &str)]>) -> CallOptions {
@@ -487,7 +492,7 @@ async fn scope_watch_real_daemon_confirms_end_after_route_close_without_polling(
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
-    let (_temp, home, project) = hermetic_home();
+    let (home, project) = hermetic_home();
     let health_file = home.join("watch-health.json");
     let config_path = home.join("config/cortexkit/subc.jsonc");
     let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
@@ -747,7 +752,7 @@ fn legacy_reply_comparison_rejects_a_plugin_id_from_another_route() {
 #[tokio::test]
 #[ignore = "opt-in daemon 0.39 integration; run with --features test-scope-owner"]
 async fn tool_provider_subc_e2e_role_versions_select_v1_and_leave_legacy_routes_unchanged() {
-    let (_temp, home, project) = hermetic_home();
+    let (home, project) = hermetic_home();
     let daemon = HermeticDaemon::start(&home).await;
     let consumer = SubcConsumer::connect(&daemon.connection_file, ConsumerOptions::default())
         .await
@@ -908,7 +913,7 @@ async fn tool_provider_subc_e2e_role_versions_select_v1_and_leave_legacy_routes_
 #[tokio::test]
 #[ignore = "opt-in daemon 0.39 integration; run with --features test-scope-owner"]
 async fn tool_provider_subc_e2e_scope_workdir_compatibility_bind_serves_files() {
-    let (_temp, home, project) = hermetic_home();
+    let (home, project) = hermetic_home();
     let daemon = HermeticDaemon::start(&home).await;
     let consumer = SubcConsumer::connect(&daemon.connection_file, ConsumerOptions::default())
         .await
@@ -1027,7 +1032,7 @@ async fn open_legacy_root(
 }
 
 async fn legacy_root_case(no_project: bool, scoped_without_workdir: bool) {
-    let (_temp, home, project) = hermetic_home();
+    let (home, project) = hermetic_home();
     let daemon = HermeticDaemon::start(&home).await;
     let root = if no_project {
         Path::new("/")
@@ -1158,7 +1163,7 @@ fn assert_ordered_completion_expiry(params: &Value, fixture_started_at: u64) {
 #[ignore = "opt-in real-daemon runner transport; Linux only, needs test-scope-owner"]
 async fn runner_notice_real_daemon_scoped_carrier_authority() {
     let fixture_started_at = notice_fixture_now_ms();
-    let (_temp, home, _project) = hermetic_home();
+    let (home, _project) = hermetic_home();
     let config_path = home.join("config/cortexkit/subc.jsonc");
     let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
     let helper = option_env!("CARGO_BIN_EXE_aft-test-scope-owner").unwrap();
@@ -1233,7 +1238,7 @@ async fn runner_notice_real_daemon_scoped_carrier_authority() {
 #[ignore = "opt-in real-daemon runner transport; Linux only, needs test-scope-owner"]
 async fn runner_notice_real_daemon_recovers_concrete_harnesses_without_model() {
     let fixture_started_at = notice_fixture_now_ms();
-    let (_temp, home, _project) = hermetic_home();
+    let (home, _project) = hermetic_home();
     let config_path = home.join("config/cortexkit/subc.jsonc");
     let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
     let mut module = config["modules"]["aft-test-scope-owner"].clone();
@@ -1314,7 +1319,7 @@ async fn runner_notice_real_daemon_recovers_concrete_harnesses_without_model() {
 #[tokio::test]
 #[ignore = "opt-in real-daemon consumer identity; Linux only, needs test-scope-owner"]
 async fn vault_transports_real_daemon_keep_implicit_aft_principal_and_scope() {
-    let (_temp, home, _project) = hermetic_home();
+    let (home, _project) = hermetic_home();
     let config_path = home.join("config/cortexkit/subc.jsonc");
     let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
     let mut module = config["modules"]["aft-test-scope-owner"].clone();
@@ -1361,7 +1366,7 @@ async fn basal_flow_head_read_capture_uses_real_route_open() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use sha2::{Digest, Sha256};
 
-    let (_temp, home, project) = hermetic_home();
+    let (home, project) = hermetic_home();
     let script = b"export default 37;\n";
     let manifest = b"{\"id\":\"sample\"}\n";
     std::fs::create_dir(project.join("flows")).unwrap();

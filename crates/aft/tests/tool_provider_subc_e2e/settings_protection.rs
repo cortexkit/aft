@@ -50,7 +50,7 @@ pub(super) async fn refused_file_counts_while_protection_is_off() {
         for case in 0..CASES.len() {
             // The embedded service takes the settings folder from the
             // environment, so each case gets a process of its own.
-            let (_temp, home, _project) = hermetic_home();
+            let (_temp, home, _project) = fresh_hermetic_home();
             let output = Command::new(std::env::current_exe().unwrap())
                 .args(["--ignored", "--nocapture", "--exact"])
                 .arg("tool_provider_subc_e2e::settings_real_daemon_refused_file_counts_while_protection_is_off")
