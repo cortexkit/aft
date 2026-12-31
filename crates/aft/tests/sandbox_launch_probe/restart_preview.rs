@@ -5,7 +5,7 @@ use aft::bash_background::registry::{BgTaskRegistry, BgTaskSnapshot};
 pub(super) const TAIL: &str = "after-restart";
 const REPORT: &str = "secret values aren't available after the daemon restarted";
 pub(super) const WAIT: &str =
-    "printf '%512s\\n' before; while [ ! -e release ]; do sleep .02; done";
+    "printf '%512s\\n' before; while [ ! -e release ]; do /bin/sleep .02; done";
 
 pub(super) fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -217,7 +217,7 @@ fn native_restart_preview_balanced_withholds_after_a_new_session_mask() {
     let layout = running(
         &f,
         SESSION,
-        &format!("{WAIT}; echo {TAIL}; cat release"),
+        &format!("{WAIT}; echo {TAIL}; /bin/cat release"),
         unused_door(),
     );
     f.ctx.bash_background().detach();

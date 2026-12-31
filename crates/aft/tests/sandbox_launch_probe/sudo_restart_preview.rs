@@ -123,7 +123,7 @@ fn native_restart_preview_password_request_is_refused_when_the_record_cannot_be_
     let (handler, _installed, _keep) = password_door(&f, session, SandboxMode::Credentials);
     let layout = running(
         &f, session,
-        &format!("{WAIT}; sudo /bin/echo restart-storage-error </dev/null; echo $? > refused; while [ ! -e done ]; do sleep .02; done"),
+        &format!("{WAIT}; sudo /bin/echo restart-storage-error </dev/null; echo $? > refused; while [ ! -e done ]; do /bin/sleep .02; done"),
         handler,
     );
     let saved = layout.paths.json.with_extension("backup");
