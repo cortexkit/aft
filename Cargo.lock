@@ -164,6 +164,7 @@ dependencies = [
  "aft-store",
  "calamine",
  "cfb",
+ "cortexkit-sandbox",
  "flate2",
  "html5ever",
  "icu_casemap",
@@ -2541,9 +2542,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-sandbox"
-version = "0.3.14"
+version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "385f0635c9eced8bd2998764757136f7d83f09b2645c7aa7eb73dc5022bd5eff"
+checksum = "79b392c580cf4e284f424bfea174b62f08e377b7fff665cf49f2b2553b1ee3b4"
 dependencies = [
  "landlock",
  "libc",

@@ -8,6 +8,8 @@ use super::{platform, wire};
 
 pub const ENTRY_ARG: &str = "--aft-document-reader";
 pub(super) const READY: [u8; 4] = *b"AFTD";
+/// Exit code of a reader that could not give up its access.
+pub(super) const NOT_CONFINED: u8 = 3;
 
 thread_local! {
     static RECOVERING: Cell<bool> = const { Cell::new(false) };
@@ -43,17 +45,23 @@ pub fn run_entry(args: &[impl AsRef<OsStr>]) -> ExitCode {
         #[cfg(not(unix))]
         std::process::exit(1);
     }));
-    if serve(parent).is_ok() {
+    if platform::protect_child().is_err()
+        || close_inherited().is_err()
+        || platform::watch_parent(parent).is_err()
+    {
+        return ExitCode::FAILURE;
+    }
+    if confine_self().is_err() {
+        return ExitCode::from(NOT_CONFINED);
+    }
+    if serve().is_ok() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
 }
 
-fn serve(parent: u32) -> io::Result<()> {
-    platform::protect_child()?;
-    confine_self()?;
-    platform::watch_parent(parent)?;
+fn serve() -> io::Result<()> {
     let mut input = BufReader::new(io::stdin().lock());
     let mut output = io::stdout().lock();
     output.write_all(&READY)?;
@@ -82,8 +90,43 @@ fn serve(parent: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// AFT sets close-on-exec on its descriptors, but macOS can't do that while it
+/// opens a socket, so a reader started in between inherits it. macOS refuses to
+/// confine a process that holds a socket. This comes before the parent watch,
+/// whose queue macOS lists as a pipe.
+#[cfg(all(unix, not(test)))]
+fn close_inherited() -> io::Result<()> {
+    use cortexkit_sandbox::{open_files, OpenFileKind};
+
+    for file in open_files()? {
+        // macOS ends a process that closes a descriptor the system guards.
+        if file.number > libc::STDERR_FILENO && file.kind != OpenFileKind::Other {
+            unsafe { libc::close(file.number) };
+        }
+    }
+    Ok(())
+}
+
+/// Give up files, the network and other programs before any document bytes
+/// arrive, so that a document which takes over its parser reaches nothing.
+///
+/// Linux wants exactly one thread here, and its parent watch starts none. The
+/// one on macOS is already running, because confinement could refuse it.
+#[cfg(all(unix, not(test)))]
 fn confine_self() -> io::Result<()> {
-    // Install confinement here while the process has one thread, before the
-    // parent watcher starts and before any document bytes enter the process.
+    cortexkit_sandbox::confine_self_to_open_files()
+        .map(|_| ())
+        .map_err(io::Error::other)
+}
+
+/// Windows limits the process from outside, in `platform::attach_job`. A unit
+/// test's reader is the test program itself, which has several threads.
+#[cfg(any(not(unix), test))]
+fn confine_self() -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(any(not(unix), test))]
+fn close_inherited() -> io::Result<()> {
     Ok(())
 }
