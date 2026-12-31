@@ -8,7 +8,7 @@ use self::inline::{Counts, Inline, References};
 use self::numbering::{ListState, Numbering};
 use self::styles::{val, Styles, W};
 use crate::package::{damaged, Line, Node, Ns, Package, Relationships, Result};
-use crate::{DocumentText, Format, GapKind, Limits, Locator, PartKind, TextBuilder};
+use crate::{DocumentText, Format, Limits, Locator, PartKind, TextBuilder};
 
 const WORD_TYPES: &[&str] = &[
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",

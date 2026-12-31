@@ -203,13 +203,14 @@ fn chapter_labels(
         .min()
     {
         let root = package.xml(nav)?;
-        if let Some(toc) = root.descendants().find(|node| {
+        let toc = root.descendants().find(|node| {
             node.is(Ns::Html, "nav")
                 && (node
                     .attr(Ns::Epub, "type")
                     .is_some_and(|types| types.split_ascii_whitespace().any(|kind| kind == "toc"))
                     || node.attr(Ns::None, "role") == Some("doc-toc"))
-        }) {
+        });
+        if let Some(toc) = toc {
             for link in toc.descendants().filter(|node| node.is(Ns::Html, "a")) {
                 if let Some(href) = link.attr(Ns::None, "href") {
                     add_label(

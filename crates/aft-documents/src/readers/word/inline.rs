@@ -87,7 +87,7 @@ impl<'a> References<'a> {
 fn index<'a>(
     root: Option<&'a Node>,
     parent: &str,
-    tag: &str,
+    tag: &'static str,
 ) -> Result<HashMap<&'a str, &'a Node>> {
     let mut result = HashMap::new();
     if let Some(root) = root {
