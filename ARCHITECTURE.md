@@ -54,7 +54,7 @@ Below the engine, six area crates own the implementations:
 | `aft-shell` | Shell execution, sandbox spawning, task tracking and worker broker provisioning | `aft-github`, `aft-edit`; its tests also use `aft-inspect` and `aft-index` |
 
 Areas can use shared foundation, database, parsing and index-format code from
-`aft-base`, `aft-compress`, `aft-db`, `aft-net`, `aft-parse` and `aft-store`, and the standalone
+`aft-base`, `aft-compress`, `aft-db`, `aft-documents`, `aft-net`, `aft-parse` and `aft-store`, and the standalone
 `aft-tokenizer` and `aft-secret-rules` libraries. `aft-compress` sits above
 `aft-base` and below the area crates, and owns bash output compression,
 the filter registry and the list envelope of bash output
@@ -62,6 +62,9 @@ the filter registry and the list envelope of bash output
 it owns URL fetching, secret consent, the secret proxy and local-secret policy.
 `aft-base` owns process-group supervision (`process`), which the shell and
 language servers share.
+`aft-documents` owns document text and source locations. AFT passes opened,
+hashed bytes to a separate, bounded reader process. Compressed text is cached
+by content, format and reader version outside the project index families.
 
 `aft-shell` compiles beside `aft-index` and `aft-inspect`, so its library must
 not depend on either; it reaches the file watcher through an interface that the
@@ -282,6 +285,7 @@ permission revocations and one-time approval claims and recovers lost call admis
 | Runtime state | `crates/aft-engine/src/context.rs` (`AppContext`) |
 | ENGRAM backup catalog | `crates/aft-engine/src/engram_catalog.rs` |
 | Index store formats | `crates/aft-store/` |
+| Document text, reader process and cache | `crates/aft-documents/` |
 | Index store in AFT | `crates/aft-index/src/data_layer/`, `crates/aft-inspect/src/inspect/data_sources.rs`, `crates/aft-tools/src/` (`data_layer.rs`, `trace_measure_run.rs`, `commands/data_callgraph.rs`, `commands/data_search.rs`) |
 | Text search | `crates/aft-index/src/grep_executor.rs`, `crates/aft-index/src/data_layer/text_scope.rs` |
 | Semantic search | `crates/aft-tools/src/commands/semantic_search/`; `crates/aft-index/src/` (`search_b2/`, `search_state/`, `synapse_embed.rs`, `semantic_index.rs`, `data_layer/vectors.rs`) |
