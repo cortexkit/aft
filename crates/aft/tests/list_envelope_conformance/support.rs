@@ -333,6 +333,18 @@ pub const SURFACE_SPECS: &[SurfaceSpec] = &[
     },
     SurfaceSpec {
         requires: None,
+        command: "grep",
+        mode: "",
+        list_id: "payload.document_errors",
+        unit: Unit::Files,
+        narrow: &["path", "include"],
+        reasons: &[ReasonSpec {
+            reason: Reason::Cap,
+            kind: ReasonKind::Selecting,
+        }],
+    },
+    SurfaceSpec {
+        requires: None,
         command: "search",
         mode: "",
         list_id: "payload.skipped_files",
@@ -502,6 +514,11 @@ fn build_case_envelope(surface: SurfaceSpec, fired: &[Reason]) -> Option<ListEnv
     if surface.list_id == "payload.skipped_files" {
         return Some(skipped_files_envelope(20, 23));
     }
+    if surface.list_id == "payload.document_errors" {
+        return Some(aft_index::list_surfaces::grep::document_errors_envelope(
+            5, 7,
+        ));
+    }
     let has = |reason| fired.contains(&reason);
     match (surface.command, surface.mode) {
         ("ast_search", "matches") => Some(aft_index::list_surfaces::ast_search_envelope(
@@ -639,6 +656,9 @@ fn expected_total(surface: SurfaceSpec, fired: &[Reason]) -> Total {
     }
     if surface.list_id == "payload.skipped_files" {
         return Total::Exact(23);
+    }
+    if surface.list_id == "payload.document_errors" {
+        return Total::Exact(7);
     }
     let has = |reason| fired.contains(&reason);
     match (surface.command, surface.mode) {

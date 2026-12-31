@@ -123,13 +123,9 @@ pub(super) fn disclose(body: &mut Value, documents: &DocumentGrep, project: &Pat
             .len()
             .saturating_sub(DOCUMENT_FAILURES_SHOWN);
         if more > 0 {
-            use crate::list_envelope::{ListEnvelope, Reason, Total, Unit};
-            let envelope = ListEnvelope::new(
+            let envelope = aft_index::list_surfaces::grep::document_errors_envelope(
                 errors.len(),
-                Total::Exact(documents.failed.len()),
-                Unit::Files,
-                vec![Reason::Cap],
-                &["path", "include"],
+                documents.failed.len(),
             );
             body["document_errors_list_envelope"] = json!(envelope);
             note.push_str(&format!("\nand {more} more"));

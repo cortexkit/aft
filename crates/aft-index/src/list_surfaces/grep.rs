@@ -259,3 +259,12 @@ pub fn rendered_grep_match_count(data: &Value) -> usize {
 
 /// Display names retained for an explicitly ignored search scope.
 pub const MAX_IGNORED_SCOPE_NAMES: usize = 3;
+pub fn document_errors_envelope(shown: usize, total: usize) -> ListEnvelope {
+    ListEnvelope::new(
+        shown,
+        Total::Exact(total),
+        Unit::Files,
+        vec![Reason::Cap],
+        &["path", "include"],
+    )
+}
