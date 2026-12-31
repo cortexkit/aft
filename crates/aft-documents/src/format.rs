@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 /// How many bytes of a file [`Format::detect`] needs.
 pub const HEAD_BYTES: usize = 1024;
+pub(crate) const COMPOUND_MAGIC: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,13 +30,15 @@ impl Format {
         }
         let ending = name.extension()?.to_str()?.to_ascii_lowercase();
         let zip = head.starts_with(b"PK\x03\x04");
-        let compound = head.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+        // Encrypted Office Open XML uses a compound file, not ZIP. Its directory
+        // can be past the header read here, so `read` checks the stream itself.
+        let compound = head.starts_with(COMPOUND_MAGIC);
         match ending.as_str() {
-            "docx" | "docm" | "dotx" if zip => Some(Self::Word),
-            "xlsx" | "xlsm" | "xltx" if zip => Some(Self::Excel),
+            "docx" | "docm" | "dotx" if zip || compound => Some(Self::Word),
+            "xlsx" | "xlsm" | "xltx" if zip || compound => Some(Self::Excel),
             "xls" if compound => Some(Self::OldExcel),
             "ods" if zip => Some(Self::OpenSheet),
-            "pptx" | "pptm" | "ppsx" if zip => Some(Self::PowerPoint),
+            "pptx" | "pptm" | "ppsx" if zip || compound => Some(Self::PowerPoint),
             "epub" if zip => Some(Self::Epub),
             "eml" if is_header(head) => Some(Self::Email),
             "mbox" if head.starts_with(b"From ") => Some(Self::Mailbox),

@@ -7,6 +7,7 @@
 
 mod error;
 mod format;
+pub(crate) mod html;
 pub mod readers;
 mod text;
 
@@ -40,6 +41,20 @@ pub fn read(format: Format, bytes: &[u8], limits: &Limits) -> Result<DocumentTex
         return Err(DocumentError::FileTooLarge {
             limit: limits.file_bytes,
         });
+    }
+    if matches!(format, Format::Word | Format::Excel | Format::PowerPoint)
+        && bytes.starts_with(crate::format::COMPOUND_MAGIC)
+    {
+        let compound = cfb::CompoundFile::open(std::io::Cursor::new(bytes));
+        return Err(
+            if compound.is_ok_and(|file| file.is_stream("/EncryptedPackage")) {
+                DocumentError::Protected
+            } else {
+                DocumentError::Damaged {
+                    what: "OOXML compound file".into(),
+                }
+            },
+        );
     }
     match format {
         Format::Word => readers::word::read(bytes, limits),

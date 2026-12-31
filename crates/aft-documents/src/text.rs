@@ -164,9 +164,7 @@ impl TextBuilder {
             return false;
         }
         if self.text.len() + line.len() + 1 > self.limit {
-            self.full = true;
-            let place = self.parts.last().map(|part| part.label.clone());
-            self.gap(GapKind::TextCut, place, 1);
+            self.cut();
             return false;
         }
         for (index, piece) in line.split(['\n', '\r']).enumerate() {
@@ -201,6 +199,18 @@ impl TextBuilder {
 
     pub fn is_full(&self) -> bool {
         self.full
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.limit - self.text.len()
+    }
+
+    pub(crate) fn cut(&mut self) {
+        if !self.full {
+            self.full = true;
+            let place = self.parts.last().map(|part| part.label.clone());
+            self.gap(GapKind::TextCut, place, 1);
+        }
     }
 
     pub fn finish(mut self, format: Format, title: Option<String>) -> DocumentText {
