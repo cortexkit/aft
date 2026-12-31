@@ -1102,8 +1102,8 @@ fn user_bash_env_is_applied_and_disclosed_once_without_values() {
     assert!(aft.shutdown().success());
 }
 
-/// A project's `bash.env` is disclosed as untrusted, then applies once the
-/// project is on the filter trust list, and the notice never shows a value.
+/// A project's `bash.env` is named as unused, then applies once the project is
+/// on the filter trust list, and no notice shows a value or comes twice.
 #[cfg(unix)]
 #[test]
 fn project_bash_env_applies_only_after_trust_and_is_disclosed_once() {
@@ -1178,12 +1178,24 @@ fn project_bash_env_applies_only_after_trust_and_is_disclosed_once() {
         .to_string(),
     );
     let reply = trusted["output"].as_str().unwrap();
-    // The untrusted first reply already claimed the once-per-session notice,
-    // so this reply applies the value without repeating it.
-    assert!(!reply.contains("BASHENV_PROJECT_ENV"), "{reply}");
+    // "Not used" and "applied" are separate notices, so the names are told once
+    // when they start to count, never the values.
+    assert!(reply.contains("BASHENV_PROJECT_ENV (project)"), "{reply}");
+    assert!(!reply.contains("isn't used"), "{reply}");
     assert!(!reply.contains("project-secret-value"), "{reply}");
     let task = wait_for_status(&mut aft, trusted["task_id"].as_str().unwrap(), "completed");
     assert_eq!(task["output_preview"], "project-secret-value");
+    let again = aft.send(
+        &json!({
+            "id": "project-env-again",
+            "command": "bash",
+            "session_id": "project-env-trusted-session",
+            "params": { "command": "true", "background": true, "foreground_orchestrate": true }
+        })
+        .to_string(),
+    );
+    let reply = again["output"].as_str().unwrap();
+    assert!(!reply.contains("BASHENV_PROJECT_ENV"), "{reply}");
 
     assert!(aft.shutdown().success());
 }
