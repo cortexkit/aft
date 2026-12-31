@@ -250,7 +250,7 @@ fn cleaning_preserves_different_units_read_by_two_checkouts_and_matches_cold_bui
 
 #[test]
 fn cleaning_rewrites_a_segment_with_more_than_ten_percent_live_and_settles() {
-    let mut fixture = Fixture::with_live_text(0, ["one", "one"], 60);
+    let mut fixture = Fixture::with_live_text(0, ["one", "one"], 30);
     fixture.store.upkeep.limits.max_written = 1 << 20;
     let pass = fixture.pass();
     assert_eq!(pass.cleanings, 1, "{pass:?}");
@@ -268,7 +268,9 @@ fn cleaning_rewrites_a_segment_with_more_than_ten_percent_live_and_settles() {
 
 #[test]
 fn cleaning_retires_and_rewrites_in_the_same_pass_even_when_it_retires_again_next_time() {
-    let two_sources = || Fixture::from_projects(180, ["one", "two"]);
+    // Both source segments still provide indexed text. Retirement alone
+    // would drop a source that has no remaining reader, without rewriting it.
+    let two_sources = || Fixture::with_live_text(180, ["one", "two"], 1);
     let mut sizing = two_sources();
     sizing.store.upkeep.limits.source_batch = sizing.bytes;
     let first_bytes = std::cell::Cell::new(0);
@@ -303,7 +305,7 @@ fn cleaning_retires_and_rewrites_in_the_same_pass_even_when_it_retires_again_nex
 
     let mut fixture = two_sources();
     fixture.store.upkeep.limits.source_batch = fixture.bytes;
-    fixture.store.upkeep.limits.max_written = first_bytes.get().max(512);
+    fixture.store.upkeep.limits.max_written = first_bytes.get();
     for (index, ghost) in ["missing-one", "missing-two"].into_iter().enumerate() {
         fixture.add_missing_checkout(ghost);
         let before = fixture.generation();
@@ -311,7 +313,7 @@ fn cleaning_retires_and_rewrites_in_the_same_pass_even_when_it_retires_again_nex
         assert_eq!(
             (report.gone, report.cleaned, report.cleanings),
             (1, 1, 1),
-            "{report:?}"
+            "{ghost}: {report:?}"
         );
         assert_eq!(fixture.generation(), before.next().next());
         assert!(
@@ -733,7 +735,14 @@ fn cleaning_takes_fewer_segments_when_the_replacement_gets_too_large() {
         let layer = DataLayer::new(1 << 20, 1);
         let mut budget = clean::WriteBudget::new(limits.max_written);
         match plan.publish(&family, snapshot, &layer, &mut budget, deadline, &|| false) {
-            Ok(clean::Written::Cleaned(cleaned)) => cleaned,
+            Ok(clean::Written::Cleaned(cleaned)) => {
+                assert_eq!(budget.written, cleaned.bytes_written);
+                assert!(budget.written + budget.reserved <= limits.max_written);
+                if let Some(cap) = max_written {
+                    assert!(budget.reserved >= cap);
+                }
+                cleaned
+            }
             _ => panic!("expected cleaned segments"),
         }
     };

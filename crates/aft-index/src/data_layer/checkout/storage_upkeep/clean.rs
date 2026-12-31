@@ -359,19 +359,12 @@ impl Plan {
             let mut chosen = &self.victims[..];
             let (id, victims, removed, allowance) = loop {
                 let removed: u64 = chosen.iter().map(|victim| victim.len).sum();
-                let estimated: u64 = chosen.iter().map(|victim| victim.live).sum();
-                // Leave room for an underestimate, but don't spend the whole pass
-                // on a small attempt. Either the actual replacement frees more
-                // than it writes and meets the floor, or it is not published.
+                // Postings and graph tables don't shrink in proportion to the
+                // number of live units. Cap the real output by the space it
+                // must give back and the pass's remaining write allowance.
                 let worthwhile =
                     (removed.saturating_sub(1) / 2).min(removed.saturating_sub(self.min_freed));
-                let allowance = estimated
-                    .saturating_mul(2)
-                    .max(budget.limit / 4)
-                    .max(8 << 10)
-                    .min(worthwhile)
-                    .min(self.max_written)
-                    .min(budget.room());
+                let allowance = worthwhile.min(self.max_written).min(budget.room());
                 if allowance < MIN_REPLACEMENT_ROOM {
                     return Ok(if budget.exhausted() {
                         Written::Budget
