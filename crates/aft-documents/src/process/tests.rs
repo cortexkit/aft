@@ -183,7 +183,12 @@ fn document_process_queue_holds_a_limited_number_of_bytes() {
     // When the reader goes on, a caller that still waits gets its turn.
     let late = submit(&reader, root, b"made-up:late", deadline()).unwrap();
     assert!(late.is_some());
-    assert_eq!(queued(), (0, 0));
+    // The worker leaves the queue a moment after it has answered.
+    let end = deadline();
+    while queued() != (0, 0) {
+        assert!(Instant::now() < end, "{:?}", queued());
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
