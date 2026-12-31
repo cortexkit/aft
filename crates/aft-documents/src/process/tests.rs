@@ -55,10 +55,24 @@ pub(super) fn fixture_answer(format: Format, bytes: &[u8]) -> Option<super::wire
             thread::sleep(Duration::from_millis(4));
         }
     }
+    let text = format!("{}:{}", std::process::id(), bytes.len());
+    #[cfg(target_os = "linux")]
+    let text = if bytes == b"made-up:peak-rss" {
+        // Ask the kernel in the reader, without relying on a procfs mount.
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        // getrusage writes the structure on success. On Linux ru_maxrss is KiB.
+        assert_eq!(
+            unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) },
+            0
+        );
+        unsafe { usage.assume_init() }.ru_maxrss.to_string()
+    } else {
+        text
+    };
     Some(Ok(DocumentText {
         format,
         title: None,
-        text: format!("{}:{}", std::process::id(), bytes.len()),
+        text,
         parts: Vec::new(),
         gaps: Vec::new(),
     }))
@@ -240,18 +254,14 @@ fn pdf_stream_bombs_fail_one_read_without_ending_the_process() {
             .contains("A page of text"));
         #[cfg(target_os = "linux")]
         {
-            let status = std::fs::read_to_string(format!("/proc/{}/status", reader.pid())).unwrap();
-            let peak_kib: usize = status
-                .lines()
-                .find_map(|line| line.strip_prefix("VmHWM:"))
+            let peak_kib: usize = reader
+                .read(request(), b"made-up:peak-rss".to_vec(), deadline())
                 .unwrap()
-                .split_whitespace()
-                .next()
-                .unwrap()
+                .text
                 .parse()
                 .unwrap();
             println!("{name} bomb: reader peak {peak_kib} KiB");
-            assert!(peak_kib < 1024 * 1024);
+            assert!((1..1024 * 1024).contains(&peak_kib));
         }
     }
 }

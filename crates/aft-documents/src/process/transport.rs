@@ -80,11 +80,6 @@ impl Reader {
         !matches!(self.child.try_wait(), Ok(None))
     }
 
-    #[cfg(all(test, target_os = "linux"))]
-    pub(super) fn pid(&self) -> u32 {
-        self.child.id()
-    }
-
     pub(super) fn read(
         &mut self,
         request: wire::Request,

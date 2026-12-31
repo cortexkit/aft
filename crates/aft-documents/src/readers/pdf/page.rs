@@ -53,7 +53,7 @@ pub(super) fn read(
     }
     let decoded = decodable(&text);
     let mut lines = if decoded {
-        restore_joining_word_seams(doc, index, &mut text);
+        repair_line_seams(doc, index, &mut text);
         join_lines(&text)
     } else {
         Vec::new()
@@ -66,7 +66,7 @@ pub(super) fn read(
     })
 }
 
-fn restore_joining_word_seams(doc: &PdfDocument, index: usize, text: &mut String) {
+fn repair_line_seams(doc: &PdfDocument, index: usize, text: &mut String) {
     // The text API can fuse a phrase such as "Vor- und Nachteile". Restore
     // its boundary only when the page geometry shows the runs on adjacent
     // lines and the exact joined token is in the text.
@@ -99,30 +99,44 @@ fn restore_joining_word_seams(doc: &PdfDocument, index: usize, text: &mut String
             continue;
         };
         let joining = word.trim_end_matches(|ch: char| !ch.is_alphabetic() && !is_mark(ch));
-        if !stem.is_empty() && joining_word(joining) {
-            restore_joining_word(text, stem, joining);
+        if stem.is_empty() || !joining.chars().next().is_some_and(char::is_lowercase) {
+            continue;
+        }
+        if joining_word(joining) {
+            let restored = format!("{stem}-\n{joining}");
+            for hyphen in ["", "-"] {
+                if replace_unique_word(text, &format!("{stem}{hyphen}{joining}"), &restored) {
+                    break;
+                }
+            }
+        } else {
+            // Some pages have their physical line break flattened to a space
+            // without closing the hyphen. The positioned runs still show it.
+            replace_unique_word(
+                text,
+                &format!("{stem}- {joining}"),
+                &format!("{stem}{joining}"),
+            );
         }
     }
 }
 
-fn restore_joining_word(text: &mut String, stem: &str, joining: &str) {
-    for hyphen in ["", "-"] {
-        let fused = format!("{stem}{hyphen}{joining}");
-        let mut occurrences = text.match_indices(&fused).filter_map(|(start, _)| {
-            let end = start + fused.len();
-            let word_character = |ch: char| ch.is_alphanumeric() || is_mark(ch);
-            (!text[..start].ends_with(word_character) && !text[end..].starts_with(word_character))
-                .then_some(start..end)
-        });
-        // Leave ambiguous repetitions alone rather than rewriting a legitimate
-        // occurrence of the same word elsewhere on the page.
-        if let Some(range) = occurrences.next() {
-            if occurrences.next().is_none() {
-                text.replace_range(range, &format!("{stem}-\n{joining}"));
-                return;
-            }
+fn replace_unique_word(text: &mut String, before: &str, after: &str) -> bool {
+    let mut occurrences = text.match_indices(before).filter_map(|(start, _)| {
+        let end = start + before.len();
+        let word_character = |ch: char| ch.is_alphanumeric() || is_mark(ch);
+        (!text[..start].ends_with(word_character) && !text[end..].starts_with(word_character))
+            .then_some(start..end)
+    });
+    // Leave ambiguous repetitions alone rather than rewriting a legitimate
+    // occurrence of the same word elsewhere on the page.
+    if let Some(range) = occurrences.next() {
+        if occurrences.next().is_none() {
+            text.replace_range(range, after);
+            return true;
         }
     }
+    false
 }
 
 fn bad_letter(ch: char) -> bool {
