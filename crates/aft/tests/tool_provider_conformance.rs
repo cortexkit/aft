@@ -1834,7 +1834,7 @@ async fn s1_database_unavailable_refuses_keyed_read_and_shell_but_not_keyless_re
     let subject = Subject::head();
     let stamp = RouteStamp {
         principal: "direct".into(),
-        scope: Some(cortexkit_role_tool_provider::scope::ScopeIdentity {
+        scope: Some(cortexkit_role_harness::ScopeStamp {
             owner: "direct".into(),
             scope_ref: "ledger-unavailable-head".into(),
             scope_epoch: 1,

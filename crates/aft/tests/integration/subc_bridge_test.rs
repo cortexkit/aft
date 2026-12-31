@@ -1691,7 +1691,7 @@ async fn complete_initial_attach(
         .expect("hello ack frame"),
     )
     .await;
-    aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
+    service_peer::finish_startup(&mut stream, &hello, &[]).await;
     send_connection_goodbye(&mut stream).await;
 }
 
@@ -3339,7 +3339,7 @@ async fn drive_s1_rejection_daemon(
         .expect("hello ack frame"),
     )
     .await;
-    aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
+    service_peer::finish_startup(&mut stream, &hello, &[]).await;
 
     // An mcp:* front binds a route with a CLEAN config (no marker).
     let bind = {
@@ -6667,7 +6667,7 @@ async fn open_status_bar_module(input: &FakeDaemonInput) -> tokio::net::TcpStrea
         .expect("hello ack frame"),
     )
     .await;
-    aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
+    service_peer::finish_startup(&mut stream, &hello, &[]).await;
     send_route_bind(&mut stream, 1, 10, &input.root1).await;
     loop {
         let frame = read_frame_timeout(&mut stream, "RouteBindAck").await;
@@ -9332,7 +9332,7 @@ async fn drive_malformed_fed_harness_bind_production_daemon(
         .expect("hello ack frame"),
     )
     .await;
-    aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
+    service_peer::finish_startup(&mut stream, &hello, &[]).await;
 
     let bind = {
         let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {

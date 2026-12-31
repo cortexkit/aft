@@ -15,7 +15,7 @@ use super::super::{
     read_any_frame_timeout, send_control_request, send_registered_tool_call, send_route_bind,
     tool_result_body, FAKE_DAEMON_VERSION,
 };
-use super::{accept_fake_module, ack_catalog_update};
+use super::accept_fake_module;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
