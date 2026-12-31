@@ -851,7 +851,7 @@ pub enum WriterEnqueueOutcome {
 }
 
 impl WriterEnqueueOutcome {
-    #[cfg(any(test, all(unix, feature = "test-hooks")))]
+    #[cfg(test)]
     pub fn is_enqueued(&self) -> bool {
         matches!(self, Self::Enqueued)
     }

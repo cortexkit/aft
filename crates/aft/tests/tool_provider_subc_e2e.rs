@@ -777,16 +777,16 @@ async fn settings_real_daemon_refused_file_counts_while_protection_is_off() {
 #[tokio::test]
 #[ignore = "opt-in real-daemon index test; needs test-scope-owner"]
 async fn hosted_meaning_serves_daemon_head_routes() {
-    for harness in ["runner", "opencode2", "claude-code", "antigravity"] {
-        hosted_meaning::check_route(harness, false).await;
-    }
+    // Prove that a runner with a daemon-owned Head scope can search a hosted
+    // meaning index. The test scope owner grants this route to a direct client.
+    hosted_meaning::check_route(false).await;
 }
 
 #[cfg(all(target_os = "linux", feature = "test-scope-owner"))]
 #[tokio::test]
 #[ignore = "opt-in real-daemon index test; needs test-scope-owner"]
 async fn hosted_meaning_stays_off_with_only_a_worker_route() {
-    hosted_meaning::check_route("runner", true).await;
+    hosted_meaning::check_route(true).await;
 }
 
 fn refusal_code(error: &CallError) -> Option<String> {

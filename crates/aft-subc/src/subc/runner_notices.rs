@@ -1693,6 +1693,10 @@ fn deliver(
 #[path = "runner_notices_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "runner_notices_warning_tests.rs"]
+mod warning_tests;
+
 #[cfg(feature = "test-runner-notice-fixtures")]
 #[path = "runner_notice_recovery_fixture.rs"]
 mod recovery_fixture;

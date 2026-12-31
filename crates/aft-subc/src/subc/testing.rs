@@ -313,18 +313,12 @@ pub mod health_status {
     pub use super::super::watch_delivery::health_from_census;
 
     pub mod push {
-        pub use super::super::super::detached_replay::{PushBuffer, SessionIdentities};
         pub use super::super::super::push::{
             drain_lossy_push_batch, drain_lossy_push_batch_with_hook, enqueue_lossy_push_frame,
-            enqueue_lossy_push_frame_with_hook, fan_out_lossy_push_frame,
-            fan_out_reliable_push_frame, process_lossy_push_envelope_batch,
-            process_reliable_push_frame, CompletedTaskIds, LossyOverflow, StatusPushes,
+            fan_out_lossy_push_frame, process_lossy_push_envelope_batch, CompletedTaskIds,
+            LossyOverflow,
         };
-        pub use super::super::super::route_test_fixtures::{
-            completion_frame_with_session, progress_routes, status_frame,
-        };
-        #[cfg(unix)]
-        pub use super::super::super::wire::try_enqueue_writer_frame;
+        pub use super::super::super::route_test_fixtures::progress_routes;
     }
     pub use super::super::route_test_fixtures::{route_identity, route_identity_with_harness};
 

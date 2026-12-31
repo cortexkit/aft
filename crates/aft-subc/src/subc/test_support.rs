@@ -215,8 +215,6 @@ pub(super) fn wait_for_actor_root_count(app: &App, expected: usize) {
     }
 }
 
-pub(super) use super::route_test_fixtures::{status_frame, status_frame_with_session};
-
 pub(super) fn completion_frame(task_id: &str) -> PushFrame {
     completion_frame_with_session(task_id, "session-1")
 }
@@ -273,13 +271,6 @@ pub(super) use super::route_test_fixtures::{
 
 pub(super) fn progress_frame(request_id: &str, kind: ProgressKind, chunk: &str) -> PushFrame {
     PushFrame::Progress(ProgressFrame::new(request_id, kind, chunk))
-}
-
-pub(super) fn status_seq(frame: &PushFrame) -> Option<u64> {
-    match frame {
-        PushFrame::StatusChanged(status) => status.snapshot.get("seq").and_then(|v| v.as_u64()),
-        _ => None,
-    }
 }
 
 pub(super) fn completion_task(frame: &PushFrame) -> Option<&str> {

@@ -1,20 +1,10 @@
 //! Route fixtures shared by the library and integration harnesses.
 
 use super::*;
-use crate::protocol::{BashCompletedFrame, BgTaskStatus, StatusChangedFrame};
+#[cfg(test)]
+use crate::protocol::{BashCompletedFrame, BgTaskStatus};
 
-pub fn status_frame(seq: u64) -> PushFrame {
-    status_frame_with_session(seq, None)
-}
-
-pub fn status_frame_with_session(seq: u64, session_id: Option<&str>) -> PushFrame {
-    PushFrame::StatusChanged(StatusChangedFrame {
-        frame_type: "status_changed",
-        session_id: session_id.map(str::to_string),
-        snapshot: json!({ "seq": seq }),
-    })
-}
-
+#[cfg(test)]
 pub fn completion_frame_with_session(task_id: &str, session_id: &str) -> PushFrame {
     PushFrame::BashCompleted(BashCompletedFrame {
         ingress_missed: None,
@@ -53,7 +43,12 @@ pub fn progress_routes(
 ) {
     // Even routes sharing a session must not receive each other's output.
     let routes: HashMap<_, _> = (1..=count)
-        .map(|channel| (route_key(channel, 7), route_identity(root, "same-session")))
+        .map(|channel| {
+            let mut route =
+                route_identity_with_harness(root, "same-session", BindTrust::FirstParty, "runner");
+            Arc::get_mut(&mut route.0).unwrap().role = tool_provider::RouteRole::ToolProviderV1;
+            (route_key(channel, 7), route)
+        })
         .collect();
     let roots = HashMap::from([(root.clone(), routes.keys().copied().collect())]);
     (routes, roots)

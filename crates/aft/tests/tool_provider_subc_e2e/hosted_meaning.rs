@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 
 const QUESTION: &str = "Where does the spacecraft decide on a safe place to land?";
 
-pub(super) async fn check_route(harness: &str, worker: bool) {
+pub(super) async fn check_route(worker: bool) {
     let (_temp, home, project) = hermetic_home();
     let (base_url, start_embedding, mock) = MockEmbedder::start().await;
     configure(&home, &project, &base_url, worker);
@@ -24,51 +24,16 @@ pub(super) async fn check_route(harness: &str, worker: bool) {
         &consumer,
         &project,
         "e2e-project",
-        harness,
+        "runner",
         "hosted-meaning",
         Some(&[("tool-provider", "v1")]),
     )
     .await
     .expect("bind daemon-owned project scope");
-    let readiness = if worker {
-        start_embedding.send(()).unwrap();
-        None
-    } else {
-        // Runner routes do not receive status pushes. Observe the same root
-        // through a Worker route that cannot open meaning search itself.
-        let observer = open_with_harness(
-            &consumer,
-            &project,
-            "e2e-status-observer",
-            "mcp:status-observer",
-            "meaning-readiness",
-            None,
-        )
-        .await
-        .expect("bind status observer");
-        let mut pushes = consumer
-            .push_events(&observer)
-            .expect("subscribe to AFT pushes");
-        // Keep the fill from finishing before the observer is listening.
-        start_embedding.send(()).unwrap();
-        Some(
-            tokio::time::timeout(Duration::from_secs(25), async {
-                while let Some(push) = pushes.recv().await {
-                    let event: Value = serde_json::from_slice(&push.body).unwrap();
-                    if event["type"] == "status_changed"
-                        && event["snapshot"]["semantic_index"]["status"] == "ready"
-                    {
-                        return true;
-                    }
-                }
-                false
-            })
-            .await,
-        )
-    };
+    start_embedding.send(()).unwrap();
     // A database that is busy at the bind keeps every index off until AFT
-    // retries, and a search then calls meaning search disabled.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    // retries. Observe readiness and the result on the actual tool route.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(if worker { 15 } else { 25 });
     let search = loop {
         let search = request(
             &consumer,
@@ -83,10 +48,12 @@ pub(super) async fn check_route(harness: &str, worker: bool) {
         .await
         .expect("search through the daemon route");
         let search = String::from_utf8(search).expect("search reply is text or JSON");
-        if !worker
-            || search.contains("semantic: unavailable")
-            || tokio::time::Instant::now() >= deadline
-        {
+        let expected = if worker {
+            search.contains("semantic: unavailable (meaning search runs only for projects a main agent has open)")
+        } else {
+            search.contains("semantic: ready")
+        };
+        if expected || tokio::time::Instant::now() >= deadline {
             break search;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -102,11 +69,7 @@ pub(super) async fn check_route(harness: &str, worker: bool) {
     } else {
         assert!(
             search.contains("semantic: ready") && search.contains("src/lib.rs"),
-            "{harness} Head route did not serve a meaning result: {search}"
-        );
-        assert!(
-            matches!(readiness, Some(Ok(true))),
-            "{harness} readiness push"
+            "Head route did not serve a meaning result: {search}"
         );
         assert!(mock.calls.queries.load(Ordering::Relaxed) > 0, "{search}");
     }
@@ -185,15 +148,12 @@ async fn serve_embedding(stream: TcpStream, calls: &EmbeddingCalls) -> std::io::
 }
 
 fn configure(home: &Path, project: &Path, base_url: &str, worker: bool) {
-    let path = home.join("config/cortexkit/subc.jsonc");
-    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let flag = if worker {
-        "AFT_TEST_SCOPE_WORKER"
-    } else {
-        "AFT_TEST_SCOPE_STATUS_OBSERVER"
-    };
-    config["modules"]["aft-test-scope-owner"]["env"][flag] = json!("1");
-    std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+    if worker {
+        let path = home.join("config/cortexkit/subc.jsonc");
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        config["modules"]["aft-test-scope-owner"]["env"]["AFT_TEST_SCOPE_WORKER"] = json!("1");
+        std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+    }
     let config = json!({
         "indexes": {"trigram": false, "callgraph": false, "semantic": true},
         "semantic": {"backend": "openai_compatible", "model": "fixture", "base_url": base_url}

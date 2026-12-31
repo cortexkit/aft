@@ -654,9 +654,9 @@ fn frame_session(frame: &PushFrame) -> Option<&str> {
         PushFrame::BashCompleted(completed) => Some(completed.session_id.as_str()),
         PushFrame::BashLongRunning(long_running) => Some(long_running.session_id.as_str()),
         PushFrame::BashPatternMatch(pattern_match) => Some(pattern_match.session_id.as_str()),
-        PushFrame::ConfigureWarnings(warnings) => warnings.session_id.as_deref(),
-        PushFrame::StatusChanged(status) => status.session_id.as_deref(),
-        PushFrame::Progress(_) => None,
+        PushFrame::ConfigureWarnings(_) | PushFrame::StatusChanged(_) | PushFrame::Progress(_) => {
+            None
+        }
     }
 }
 
@@ -665,16 +665,6 @@ fn frame_task_identity(frame: &PushFrame) -> Option<&crate::bash_background::Tas
         PushFrame::BashCompleted(frame) => frame.launching_identity.as_ref(),
         PushFrame::BashLongRunning(frame) => frame.launching_identity.as_ref(),
         PushFrame::BashPatternMatch(frame) => frame.launching_identity.as_ref(),
-        _ => None,
-    }
-}
-
-fn root_broadcast_kind(frame: &PushFrame) -> Option<&'static str> {
-    match frame {
-        PushFrame::StatusChanged(status) if status.session_id.is_none() => Some("status_changed"),
-        PushFrame::ConfigureWarnings(warnings) if warnings.session_id.is_none() => {
-            Some("configure_warnings")
-        }
         _ => None,
     }
 }
@@ -757,6 +747,9 @@ pub(super) fn progress_sender_for_root(
     root_id: ProjectRootId,
 ) -> ProgressSender {
     Arc::new(Box::new(move |frame: PushFrame| {
+        if matches!(frame, PushFrame::StatusChanged(_)) {
+            return;
+        }
         // Producers on watchdogs and executor workers must never wait for routing.
         if frame_is_reliable(&frame) {
             push_senders.reliable_tx.send((root_id.clone(), frame));
@@ -794,7 +787,6 @@ enum LossyPushKey {
         request_id: String,
         kind: LossyProgressKind,
     },
-    StatusChanged,
     BashLongRunning {
         task_id: String,
     },
@@ -847,13 +839,13 @@ fn lossy_push_key(frame: &PushFrame) -> Option<LossyPushKey> {
             request_id: progress.request_id.clone(),
             kind: LossyProgressKind::from(&progress.kind),
         }),
-        PushFrame::StatusChanged(_) => Some(LossyPushKey::StatusChanged),
         PushFrame::BashLongRunning(long_running) => Some(LossyPushKey::BashLongRunning {
             task_id: long_running.task_id.clone(),
         }),
         PushFrame::BashCompleted(_)
         | PushFrame::BashPatternMatch(_)
-        | PushFrame::ConfigureWarnings(_) => None,
+        | PushFrame::ConfigureWarnings(_)
+        | PushFrame::StatusChanged(_) => None,
     }
 }
 
@@ -864,25 +856,13 @@ pub fn enqueue_lossy_push_frame(
     root: ProjectRootId,
     frame: PushFrame,
 ) {
-    enqueue_lossy_push_frame_with_hook(tx, overflow, sequence, root, frame, || {});
-}
-
-pub fn enqueue_lossy_push_frame_with_hook(
-    tx: &mpsc::Sender<LossyPushEnvelope>,
-    overflow: &LossyOverflow,
-    sequence: &AtomicU64,
-    root: ProjectRootId,
-    frame: PushFrame,
-    before_send: impl FnOnce(),
-) {
     let order = sequence.fetch_add(1, Ordering::Relaxed);
-    before_send();
     match tx.try_send((order, root, frame)) {
         Ok(()) => {}
         Err(mpsc::error::TrySendError::Full((order, root, frame))) => {
             // The bounded lossy channel protects emitters from blocking. When the
             // channel is saturated, keep the newest coalescable frame out-of-band
-            // so a full channel drops stale status/progress, not the latest update.
+            // so a full channel drops stale progress, not the latest update.
             overflow.push_latest(order, root, frame);
         }
         Err(mpsc::error::TrySendError::Closed(_)) => {}
@@ -1473,6 +1453,12 @@ fn matching_route_channels(
     root: &ProjectRootId,
     frame: &PushFrame,
 ) -> Vec<RouteChannel> {
+    if matches!(
+        frame,
+        PushFrame::StatusChanged(_) | PushFrame::ConfigureWarnings(_)
+    ) {
+        return Vec::new();
+    }
     if let PushFrame::Progress(progress) = frame {
         let Some(channels) = root_channels.get(root) else {
             return Vec::new();
@@ -1504,11 +1490,7 @@ fn matching_route_channels(
         if routes
             .get(channel)
             .is_some_and(super::runner_notices::runner_route)
-            && (frame_is_bash_observation(frame)
-                || matches!(
-                    frame,
-                    PushFrame::StatusChanged(_) | PushFrame::ConfigureWarnings(_)
-                ))
+            && frame_is_bash_observation(frame)
         {
             return false;
         }
@@ -1644,20 +1626,14 @@ pub fn fan_out_lossy_push_frame(
         };
     }
 
-    let body = if let PushFrame::StatusChanged(status) = frame {
-        let body = crate::status_push::bounded_body(status);
-        metrics.record_status_push(root, &body, matched_channels);
-        body.bytes
-    } else {
-        match serde_json::to_vec(frame) {
-            Ok(body) => body,
-            Err(error) => {
-                log::warn!("subc attach: failed to serialize PushFrame for fan-out: {error}");
-                return FanOutResult {
-                    matched_channels,
-                    sent_frames: 0,
-                };
-            }
+    let body = match serde_json::to_vec(frame) {
+        Ok(body) => body,
+        Err(error) => {
+            log::warn!("subc attach: failed to serialize PushFrame for fan-out: {error}");
+            return FanOutResult {
+                matched_channels,
+                sent_frames: 0,
+            };
         }
     };
 
@@ -1672,12 +1648,6 @@ pub fn fan_out_lossy_push_frame(
             )
         })
         .count();
-
-    if let Some(kind) =
-        root_broadcast_kind(frame).filter(|_| !matches!(frame, PushFrame::StatusChanged(_)))
-    {
-        metrics.record_root_broadcast(root, kind, body.len(), sent_frames);
-    }
 
     FanOutResult {
         matched_channels,
@@ -1755,18 +1725,6 @@ pub fn fan_out_reliable_push_frame(
     frame: &PushFrame,
     lifecycle_probe: Option<&SubcTestLifecycleProbe>,
 ) -> FanOutResult {
-    if let PushFrame::ConfigureWarnings(warning) = frame {
-        for route in routes.values().filter(|route| {
-            &route.root == root
-                && super::runner_notices::runner_route(route)
-                && warning
-                    .session_id
-                    .as_ref()
-                    .is_none_or(|session| &route.session == session)
-        }) {
-            super::runner_notices::warning(route, root, warning);
-        }
-    }
     let matching_channels = matching_route_channels(routes, root_channels, root, frame);
     let matched_channels = matching_channels.len();
     if matched_channels == 0 {
@@ -1834,11 +1792,6 @@ pub fn fan_out_reliable_push_frame(
         if let Some(task) = completed_task_id(frame) {
             log::info!("subc completion push: task={task} outcome=sent routes={sent_frames} matched={matched_channels} root={} owner={:?}", root.as_path().display(), frame_task_identity(frame));
         }
-        if let Some(kind) = root_broadcast_kind(frame) {
-            if let Ok(body) = serde_json::to_vec(frame) {
-                metrics.record_root_broadcast(root, kind, body.len(), sent_frames);
-            }
-        }
     }
 
     FanOutResult {
@@ -1864,6 +1817,20 @@ pub fn process_reliable_push_frame(
     String,
     Option<crate::bash_background::TaskIdentity>,
 )> {
+    if let PushFrame::ConfigureWarnings(warning) = &frame {
+        // Runner warnings go through session.send, not the old configure-warning Push.
+        for route in routes.values().filter(|route| {
+            route.root == root
+                && super::runner_notices::runner_route(route)
+                && warning
+                    .session_id
+                    .as_ref()
+                    .is_none_or(|session| &route.session == session)
+        }) {
+            super::runner_notices::warning(route, &root, warning);
+        }
+        return None;
+    }
     let durable_bg_session = durable_bg_session_key(&root, &frame);
     if frame_task_identity(&frame).is_some_and(super::runner_notices::is_runner) {
         let task = completed_task_id(&frame).map(str::to_string);
@@ -1894,7 +1861,7 @@ pub fn process_reliable_push_frame(
         return None;
     }
     // Runner notices consume the internal event above. Production routes do
-    // not receive the old completion, watch or configure-warning pushes.
+    // not receive the old completion or watch pushes.
     if !metrics.test_legacy_route_edge.load(Ordering::Relaxed) {
         return None;
     }
@@ -2206,184 +2173,6 @@ fn recover_ingress_completions<'a>(
     }
 }
 
-#[derive(Default)]
-pub struct StatusPushes {
-    pub pending: HashMap<ProjectRootId, PendingStatus>,
-    pub published: HashMap<RouteChannel, u64>,
-    awaiting_binds: HashSet<ProjectRootId>,
-}
-
-pub struct PendingStatus {
-    order: Option<u64>,
-    frame: Option<crate::protocol::StatusChangedFrame>,
-    body: Option<Arc<Vec<u8>>>,
-    recipients: VecDeque<RouteChannel>,
-    cursor: Option<RouteChannel>,
-    session: Option<String>,
-    queued_recipients: HashSet<RouteChannel>,
-}
-
-const STATUS_FANOUT_TURN_BYTES: usize = 1024 * 1024;
-
-impl StatusPushes {
-    pub(super) fn awaiting_binds(&mut self, roots: impl Iterator<Item = ProjectRootId>) {
-        self.awaiting_binds.clear();
-        self.awaiting_binds.extend(roots);
-    }
-
-    pub fn queue(
-        &mut self,
-        root: ProjectRootId,
-        order: Option<u64>,
-        frame: crate::protocol::StatusChangedFrame,
-    ) {
-        // A producer can pause between assigning an envelope order and sending
-        // it. Such a late envelope must not replace newer, still-pending state.
-        if let (Some(order), Some(pending)) = (order, self.pending.get(&root)) {
-            if pending.order.is_some_and(|latest| order <= latest) {
-                return;
-            }
-        }
-        // Keep the newest state and resume at the first recipient still waiting,
-        // rather than restarting every update at routes already served.
-        let cursor = self
-            .pending
-            .get(&root)
-            .and_then(|pending| pending.recipients.front().copied().or(pending.cursor));
-        let session = frame.session_id.clone();
-        self.pending.insert(
-            root,
-            PendingStatus {
-                order,
-                frame: Some(frame),
-                body: None,
-                recipients: VecDeque::new(),
-                cursor,
-                session,
-                queued_recipients: HashSet::new(),
-            },
-        );
-    }
-
-    pub fn drain_turn(
-        &mut self,
-        writer: &WriterSender,
-        metrics: &DispatchPathMetrics,
-        routes: &HashMap<RouteChannel, RouteIdentity>,
-        roots: &HashMap<ProjectRootId, HashSet<RouteChannel>>,
-    ) {
-        // RouteChannel includes the epoch. Forget released routes before another
-        // publication turn so neither closed nor reused channels retain state.
-        self.published
-            .retain(|channel, _| routes.contains_key(channel));
-        for (root, pending) in &mut self.pending {
-            pending
-                .queued_recipients
-                .retain(|channel| routes.contains_key(channel));
-            if let Some(frame) = pending.frame.take() {
-                let envelope = PushFrame::StatusChanged(frame);
-                let mut recipients = matching_route_channels(routes, roots, root, &envelope);
-                recipients.sort_by_key(|route| (route.channel, route.epoch));
-                if let Some(cursor) = pending.cursor {
-                    let start = recipients.partition_point(|route| {
-                        (route.channel, route.epoch) < (cursor.channel, cursor.epoch)
-                    });
-                    let len = recipients.len();
-                    if len > 0 {
-                        recipients.rotate_left(start % len);
-                    }
-                }
-                if !recipients.is_empty() || self.awaiting_binds.contains(root) {
-                    let PushFrame::StatusChanged(frame) = envelope else {
-                        unreachable!()
-                    };
-                    let body = crate::status_push::bounded_body(&frame);
-                    metrics.record_status_push(root, &body, recipients.len());
-                    pending.body = Some(Arc::new(body.bytes));
-                    pending.recipients = recipients.into();
-                }
-            }
-            // The ACK may finish after a snapshot was sent to existing routes.
-            // Retain only its bounded bytes and session, then select any newly
-            // published siblings without sending the snapshot twice to old ones.
-            if pending.body.is_some() && pending.recipients.is_empty() {
-                let mut recipients = matching_session_route_channels(
-                    routes,
-                    roots,
-                    root,
-                    pending.session.as_deref(),
-                    false,
-                );
-                recipients.retain(|channel| !pending.queued_recipients.contains(channel));
-                recipients.retain(|channel| {
-                    !routes
-                        .get(channel)
-                        .is_some_and(super::runner_notices::runner_route)
-                });
-                recipients.sort_by_key(|route| (route.channel, route.epoch));
-                pending.recipients = recipients.into();
-            }
-            let Some(body) = pending.body.as_ref() else {
-                continue;
-            };
-            let wire_bytes = body.len() + subc_protocol::HEADER_LEN;
-            let mut spent = 0;
-            while let Some(channel) = pending.recipients.front().copied() {
-                let live = roots
-                    .get(root)
-                    .is_some_and(|channels| channels.contains(&channel))
-                    && routes.get(&channel).is_some_and(|identity| {
-                        &identity.root == root
-                            && pending
-                                .session
-                                .as_ref()
-                                .is_none_or(|session| &identity.session == session)
-                    });
-                if !live {
-                    pending.recipients.pop_front();
-                    continue;
-                }
-                if pending.order.is_some_and(|order| {
-                    self.published
-                        .get(&channel)
-                        .is_some_and(|latest| order <= *latest)
-                }) {
-                    pending.queued_recipients.insert(channel);
-                    pending.recipients.pop_front();
-                    continue;
-                }
-                if spent + wire_bytes > STATUS_FANOUT_TURN_BYTES {
-                    metrics
-                        .status_push_aggregate_limited_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    break;
-                }
-                match try_send_shared_push_body(writer, metrics, channel, Arc::clone(body)) {
-                    PushSendOutcome::Sent => {
-                        pending.queued_recipients.insert(channel);
-                        if let Some(order) = pending.order {
-                            // The writer's FIFO now owns this snapshot, even if
-                            // the socket has not written it yet.
-                            self.published.insert(channel, order);
-                        }
-                        spent += wire_bytes;
-                        pending.recipients.pop_front();
-                    }
-                    PushSendOutcome::Backpressure => break,
-                    PushSendOutcome::PermanentFailure => {
-                        pending.recipients.pop_front();
-                    }
-                }
-            }
-        }
-        self.pending.retain(|root, pending| {
-            self.awaiting_binds.contains(root)
-                || pending.frame.is_some()
-                || !pending.recipients.is_empty()
-        });
-    }
-}
-
 pub(super) fn process_lossy_push_frame(
     writer_tx: &WriterSender,
     metrics: &DispatchPathMetrics,
@@ -2443,21 +2232,14 @@ pub fn process_lossy_push_envelope_batch(
     root_channels: &HashMap<ProjectRootId, HashSet<RouteChannel>>,
     completed_tasks: &CompletedTaskIds,
     mut batch: Vec<LossyPushEnvelope>,
-    statuses: &mut StatusPushes,
 ) {
     batch.sort_by_key(|(order, _, _)| *order);
-    let mut other_frames = Vec::new();
-    for (order, root, frame) in batch {
-        match frame {
-            PushFrame::StatusChanged(status) => {
-                if metrics.test_legacy_route_edge.load(Ordering::Relaxed) {
-                    statuses.queue(root, Some(order), status);
-                }
-            }
-            frame => other_frames.push((root, frame)),
-        }
-    }
-    for (root, frame) in coalesce_push_batch(other_frames) {
+    for (root, frame) in coalesce_push_batch(
+        batch
+            .into_iter()
+            .map(|(_, root, frame)| (root, frame))
+            .collect(),
+    ) {
         process_lossy_push_frame(
             writer_tx,
             metrics,
@@ -2559,7 +2341,11 @@ mod tests {
         ] {
             assert_eq!(
                 matching_route_channels(&routes, &roots, &root, &frame),
-                vec![channel]
+                if matches!(frame, PushFrame::ConfigureWarnings(_)) {
+                    Vec::new()
+                } else {
+                    vec![channel]
+                }
             );
             assert!(process_reliable_push_frame(
                 &writer,
@@ -2576,7 +2362,6 @@ mod tests {
             )
             .is_none());
         }
-        let mut statuses = StatusPushes::default();
         process_lossy_push_envelope_batch(
             &writer,
             &metrics,
@@ -2598,9 +2383,7 @@ mod tests {
                     )),
                 ),
             ],
-            &mut statuses,
         );
-        assert!(statuses.pending.is_empty());
         assert!(rx.try_recv().is_err());
         assert!(retained.iter().next().is_none());
 
@@ -2614,7 +2397,7 @@ mod tests {
     }
 
     #[test]
-    fn runner_routes_receive_neither_completion_frames_nor_root_broadcasts() {
+    fn retired_broadcasts_match_no_route_and_bash_frames_skip_runner_routes() {
         let (_dir, root) = test_root("runner-frame-cutover");
         let runner = caller_route(&root, "reserved:broca", "broca");
         let plugin = caller_route(&root, "direct", "opencode");
@@ -2635,12 +2418,7 @@ mod tests {
                 vec![],
             )),
         ] {
-            assert_eq!(
-                matching_route_channels(&routes, &roots, &root, &frame)
-                    .into_iter()
-                    .collect::<HashSet<_>>(),
-                HashSet::from([route_key(2, 1), route_key(3, 1)])
-            );
+            assert!(matching_route_channels(&routes, &roots, &root, &frame).is_empty());
         }
         let mut frame = completion_frame_with_session("owned-task", "moved-session");
         if let PushFrame::BashCompleted(frame) = &mut frame {
@@ -3079,7 +2857,6 @@ mod tests {
         );
         ctx.bash_background().shutdown();
     }
-    use crate::protocol::StatusChangedFrame;
 
     const TEST_PROGRESS_BODY_LIMIT: usize = 16 * 1024;
 
@@ -3106,6 +2883,13 @@ mod tests {
         let frame = progress_frame("request-a", ProgressKind::Stdout, chunk);
         std::thread::spawn(move || handle(frame)).join().unwrap();
         rx.recv().unwrap()
+    }
+
+    fn progress_chunk(frame: &PushFrame) -> Option<&str> {
+        match frame {
+            PushFrame::Progress(progress) => Some(&progress.chunk),
+            _ => None,
+        }
     }
 
     use super::super::route_test_fixtures::progress_routes;
@@ -3455,20 +3239,12 @@ mod tests {
         );
 
         let tagged_warnings = configure_warnings_frame(Some("session-d"));
-        assert_eq!(frame_session(&tagged_warnings), Some("session-d"));
+        assert_eq!(frame_session(&tagged_warnings), None);
         assert!(frame_is_reliable(&tagged_warnings));
 
         let untagged_warnings = configure_warnings_frame(None);
         assert_eq!(frame_session(&untagged_warnings), None);
         assert!(frame_is_reliable(&untagged_warnings));
-
-        let tagged_status = status_frame_with_session(1, Some("session-e"));
-        assert_eq!(frame_session(&tagged_status), Some("session-e"));
-        assert!(!frame_is_reliable(&tagged_status));
-
-        let project_status = status_frame(2);
-        assert_eq!(frame_session(&project_status), None);
-        assert!(!frame_is_reliable(&project_status));
 
         let progress = progress_frame("request-1", ProgressKind::Stdout, "chunk");
         assert_eq!(frame_session(&progress), None);
@@ -3476,7 +3252,7 @@ mod tests {
     }
 
     #[test]
-    fn fan_out_push_frame_routes_session_scoped_and_project_scoped_frames() {
+    fn legacy_completion_frame_routes_only_to_its_session() {
         let (_root_dir, root) = test_root("subc-session-routing-root");
         let (writer_tx, mut writer_rx) = mpsc::channel::<WriterFrame>(8);
         let metrics = DispatchPathMetrics::new();
@@ -3524,38 +3300,6 @@ mod tests {
             writer_rx.try_recv().is_err(),
             "session-scoped frame must not broadcast to sibling sessions"
         );
-
-        let project_result = fan_out_lossy_push_frame(
-            &writer_tx,
-            &metrics,
-            &routes,
-            &root_channels,
-            &root,
-            &status_frame(9),
-        );
-        assert_eq!(
-            project_result,
-            FanOutResult {
-                matched_channels: 2,
-                sent_frames: 2,
-            }
-        );
-        let project_channels: HashSet<_> = [
-            writer_rx
-                .try_recv()
-                .expect("first project push")
-                .header
-                .channel,
-            writer_rx
-                .try_recv()
-                .expect("second project push")
-                .header
-                .channel,
-        ]
-        .into_iter()
-        .collect();
-        assert_eq!(project_channels, HashSet::from([1, 2]));
-        assert!(writer_rx.try_recv().is_err());
     }
 
     #[test]
@@ -3709,13 +3453,13 @@ mod tests {
         let (_other_dir, other_root) = test_root("subc-coalesce-other");
 
         let output = coalesce_push_batch(vec![
-            (root.clone(), status_frame(1)),
+            (root.clone(), originated_progress("old")),
             (root.clone(), completion_frame("task-1")),
-            (root.clone(), status_frame(2)),
+            (root.clone(), originated_progress("latest")),
             (root.clone(), completion_frame("task-2")),
             (root.clone(), long_running_frame("long-task", 100)),
             (root.clone(), long_running_frame("long-task", 200)),
-            (other_root.clone(), status_frame(9)),
+            (other_root.clone(), originated_progress("other")),
         ]);
 
         let completion_tasks: Vec<_> = output
@@ -3724,19 +3468,19 @@ mod tests {
             .collect();
         assert_eq!(completion_tasks, vec!["task-1", "task-2"]);
 
-        let root_statuses: Vec<_> = output
+        let root_progress: Vec<_> = output
             .iter()
             .filter(|(output_root, _)| output_root == &root)
-            .filter_map(|(_, frame)| status_seq(frame))
+            .filter_map(|(_, frame)| progress_chunk(frame))
             .collect();
-        assert_eq!(root_statuses, vec![2]);
+        assert_eq!(root_progress, vec!["latest"]);
 
-        let other_statuses: Vec<_> = output
+        let other_progress: Vec<_> = output
             .iter()
             .filter(|(output_root, _)| output_root == &other_root)
-            .filter_map(|(_, frame)| status_seq(frame))
+            .filter_map(|(_, frame)| progress_chunk(frame))
             .collect();
-        assert_eq!(other_statuses, vec![9]);
+        assert_eq!(other_progress, vec!["other"]);
 
         let long_running_elapsed: Vec<_> = output
             .iter()
@@ -3808,37 +3552,38 @@ mod tests {
             &lossy_overflow,
             &lossy_seq,
             root.clone(),
-            status_frame(1),
+            originated_progress("first"),
         );
         enqueue_lossy_push_frame(
             &lossy_tx,
             &lossy_overflow,
             &lossy_seq,
             root.clone(),
-            status_frame(2),
+            originated_progress("overflow"),
         );
         enqueue_lossy_push_frame(
             &lossy_tx,
             &lossy_overflow,
             &lossy_seq,
             root.clone(),
-            status_frame(3),
+            originated_progress("latest"),
         );
 
         let mut batch = vec![lossy_rx.try_recv().expect("first lossy frame queued")];
         batch.extend(lossy_overflow.drain());
         batch.sort_by_key(|(order, _, _)| *order);
-        let statuses: Vec<_> = coalesce_push_batch(
+        let coalesced = coalesce_push_batch(
             batch
                 .into_iter()
                 .map(|(_, root, frame)| (root, frame))
                 .collect(),
-        )
-        .iter()
-        .filter_map(|(_, frame)| status_seq(frame))
-        .collect();
+        );
+        let progress: Vec<_> = coalesced
+            .iter()
+            .filter_map(|(_, frame)| progress_chunk(frame))
+            .collect();
 
-        assert_eq!(statuses, vec![3]);
+        assert_eq!(progress, vec!["latest"]);
     }
 
     #[test]
@@ -3859,8 +3604,8 @@ mod tests {
 
         let (returned_tx, returned_rx) = std::sync::mpsc::channel();
         let producer = std::thread::spawn(move || {
-            sender(status_frame(1));
-            sender(status_frame(2));
+            sender(originated_progress("queued"));
+            sender(originated_progress("overflow"));
             sender(completion_frame("reliable-after-lossy-full"));
             returned_tx.send(()).expect("announce sender returned");
         });
@@ -3874,7 +3619,7 @@ mod tests {
         let (_, received_root, received_frame) =
             lossy_rx.try_recv().expect("first lossy frame queued");
         assert_eq!(received_root, root);
-        assert_eq!(status_seq(&received_frame), Some(1));
+        assert_eq!(progress_chunk(&received_frame), Some("queued"));
         assert!(
             lossy_rx.try_recv().is_err(),
             "full lossy channel should keep later frames in overflow"
@@ -3882,7 +3627,7 @@ mod tests {
         let overflow_batch = lossy_overflow.drain();
         assert_eq!(overflow_batch.len(), 1);
         assert_eq!(overflow_batch[0].1, root);
-        assert_eq!(status_seq(&overflow_batch[0].2), Some(2));
+        assert_eq!(progress_chunk(&overflow_batch[0].2), Some("overflow"));
 
         let (reliable_root, reliable_frame) = reliable_rx
             .try_recv()
@@ -3895,55 +3640,66 @@ mod tests {
         assert!(reliable_rx.try_recv().is_err());
     }
 
-    #[test]
-    fn fan_out_lossy_push_frame_drops_when_writer_is_full_without_blocking() {
-        let (_root_dir, root) = test_root("subc-writer-full-root");
-        let (writer_tx, mut writer_rx) = mpsc::channel::<WriterFrame>(1);
-        let metrics = DispatchPathMetrics::new();
-        writer_tx
-            .try_send(WriterFrame::plain(
-                Frame::build(FrameType::Ping, control_flags(), 0, 0, 1, Vec::new()).unwrap(),
-            ))
-            .expect("prefill writer queue");
+    #[tokio::test]
+    async fn progress_pressure_preserves_reliable_tool_replies() {
+        let (_dir, root) = test_root("progress-full-writer");
+        let (routes, roots) = progress_routes(&root, 2);
+        let (writer, mut rx) = mpsc::channel::<WriterFrame>(2);
+        let metrics = Arc::new(DispatchPathMetrics::new());
+        let terminal = |corr| {
+            Frame::build(
+                FrameType::Response,
+                control_flags(),
+                1,
+                7,
+                corr,
+                b"{}".to_vec(),
+            )
+            .unwrap()
+        };
+        send_reliable_writer_frame(&writer, &metrics, terminal(20), "tool response")
+            .await
+            .unwrap();
+        let large = originated_progress(&"x".repeat(64 * 1024));
+        let outcome = fan_out_lossy_push_frame(&writer, &metrics, &routes, &roots, &root, &large);
+        assert_eq!(outcome.matched_channels, 1);
+        assert_eq!(outcome.sent_frames, 1);
+        assert_eq!(writer.capacity(), 0);
 
-        let mut root_channels = HashMap::new();
-        root_channels.insert(root.clone(), HashSet::from([route_key(7, 1)]));
-
-        let routes = HashMap::new();
-        let (returned_tx, returned_rx) = std::sync::mpsc::channel();
-        let producer = std::thread::spawn(move || {
-            let result = fan_out_lossy_push_frame(
-                &writer_tx,
-                &metrics,
-                &routes,
-                &root_channels,
-                &root,
-                &status_frame(1),
-            );
-            returned_tx.send(result).expect("announce fan-out returned");
-        });
-        // Hold the queued frame until fan-out returns; this observes dropped
-        // backpressure directly rather than using 50 ms as a proxy.
-        let result = returned_rx
-            .recv_timeout(Duration::from_secs(30))
-            .expect("fan-out returned with full writer queue still undrained");
-        producer.join().expect("fan-out producer");
-        assert_eq!(
-            result,
-            FanOutResult {
-                matched_channels: 1,
-                sent_frames: 0,
-            }
-        );
-
-        let queued = writer_rx
-            .try_recv()
-            .expect("prefilled frame remains queued");
-        assert_eq!(queued.header.ty, FrameType::Ping);
+        let send = {
+            let metrics = Arc::clone(&metrics);
+            let reply = terminal(21);
+            tokio::spawn(async move {
+                send_reliable_writer_frame(&writer, &metrics, reply, "tool response").await
+            })
+        };
+        tokio::task::yield_now().await;
         assert!(
-            writer_rx.try_recv().is_err(),
-            "push should be dropped on full writer"
+            !send.is_finished(),
+            "the terminal must wait for writer capacity"
         );
+        let first = rx.try_recv().unwrap();
+        assert_eq!(
+            (first.header.ty, first.header.corr),
+            (FrameType::Response, 20)
+        );
+        assert_eq!(rx.try_recv().unwrap().header.ty, FrameType::Push);
+        tokio::time::timeout(Duration::from_secs(30), send)
+            .await
+            .expect("terminal did not resume after writer capacity opened")
+            .expect("terminal sender panicked")
+            .expect("terminal writer closed");
+        let last = rx.try_recv().expect("second tool response");
+        assert_eq!(
+            (
+                last.header.ty,
+                last.header.channel,
+                last.header.epoch,
+                last.header.corr
+            ),
+            (FrameType::Response, 1, 7, 21)
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -3951,14 +3707,14 @@ mod tests {
         const MATCHING_ROUTES: usize = 8;
 
         let (_root_dir, root) = test_root("subc-shared-lossy-body-root");
-        let frame = PushFrame::StatusChanged(StatusChangedFrame::new(
-            None,
-            json!({"detail": "x".repeat(4 * 1024)}),
-        ));
-        let expected_body = serde_json::to_vec(&frame).expect("serialize status Push frame");
-        let routes = HashMap::new();
+        let frame = long_running_frame_with_session("task", "same-session", 42);
+        let expected_body = serde_json::to_vec(&frame).expect("serialize reminder Push frame");
         let expected_headers: HashSet<_> = (1..=MATCHING_ROUTES)
             .map(|channel| route_key(channel as u16, (channel * 10) as u32))
+            .collect();
+        let routes = expected_headers
+            .iter()
+            .map(|&channel| (channel, route_identity(&root, "same-session")))
             .collect();
         let mut root_channels = HashMap::new();
         root_channels.insert(root.clone(), expected_headers.clone());
