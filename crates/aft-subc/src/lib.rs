@@ -177,7 +177,6 @@ pub(crate) use aft_engine::semantic_admission;
 pub(crate) use aft_engine::semantic_index;
 pub(crate) use aft_engine::stale_storage;
 pub(crate) use aft_engine::standing_roots;
-pub(crate) use aft_engine::status_push;
 pub(crate) use aft_engine::synapse_embed;
 #[cfg(any(test, feature = "test-hooks"))]
 pub(crate) use aft_engine::test_bridge::test_env;

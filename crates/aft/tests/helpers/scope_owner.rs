@@ -79,14 +79,7 @@ async fn run() {
         .with_carriers(vec![ScopeCarrier::new(Principal::Direct)]);
     let legacy_scope = ScopeRecord::new("e2e-no-workdir", 1, ScopeKind::Head)
         .with_carriers(vec![ScopeCarrier::new(Principal::Direct)]);
-    let mut scopes = vec![scope, legacy_scope];
-    if std::env::var_os("AFT_TEST_SCOPE_STATUS_OBSERVER").is_some() {
-        scopes.push(
-            ScopeRecord::new("e2e-status-observer", 1, ScopeKind::Worker)
-                .with_workdir(Some(project.to_string_lossy().into_owned()))
-                .with_carriers(vec![ScopeCarrier::new(Principal::Direct)]),
-        );
-    }
+    let scopes = vec![scope, legacy_scope];
     let scope_count = scopes.len();
     let reply = handle
         .scope_sync(1, scopes)

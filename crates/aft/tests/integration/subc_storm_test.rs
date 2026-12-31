@@ -21,6 +21,7 @@ use aft::watcher_filter::{
     WatcherThreadHandle,
 };
 use serde_json::{json, Value};
+use subc_protocol::scope::{ScopeKind, ScopeStamp};
 use subc_protocol::session::{
     HealthReport, HealthStatus, ModuleControlRequest, ModuleControlResponse,
 };
@@ -49,13 +50,9 @@ const BIND_ACK_BOUND: Duration = Duration::from_secs(2 * DEBUG_BOUND_MULTIPLIER 
 const SETUP_BIND_BOUND: Duration = Duration::from_secs(12);
 const TOOL_BOUND: Duration = Duration::from_secs(5 * DEBUG_BOUND_MULTIPLIER as u64);
 const HEALTH_BOUND: Duration = Duration::from_millis(500 * DEBUG_BOUND_MULTIPLIER as u64);
-/// Completion pushes ride the bg_events wake nudge, which coalesces at most
-/// once per 250ms tick BY DESIGN — so a completion landing just after a tick
-/// boundary pays up to a full tick before egress even starts. 700ms left
-/// ~zero headroom over that design latency and fired at 709ms on a quiet
-/// machine (isolation, 2026-08-09). The bound exists to catch pushes that do
-/// not arrive (the lossy-funnel bug class), not to police tick jitter.
-const COMPLETION_PUSH_BOUND: Duration = Duration::from_millis(1000 * DEBUG_BOUND_MULTIPLIER as u64);
+/// Bound the Bash watch reply separately from ordinary tool calls so a lost
+/// command completion cannot go unnoticed in the storm traffic.
+const COMPLETION_BOUND: Duration = Duration::from_millis(1000 * DEBUG_BOUND_MULTIPLIER as u64);
 /// Mirrors the module's pending-bind deadline, which sits 1.5 s inside the
 /// daemon's 12 s bind relay so the module's named refusal arrives first.
 const ROUTE_BIND_DEADLINE: Duration = Duration::from_millis(10_500);
@@ -185,7 +182,7 @@ impl StormTiming {
         bind_bound: BIND_ACK_BOUND,
         tool_bound: TOOL_BOUND,
         health_bound: HEALTH_BOUND,
-        completion_bound: COMPLETION_PUSH_BOUND,
+        completion_bound: COMPLETION_BOUND,
         measure_in_storm_stats: true,
     };
 }
@@ -205,6 +202,7 @@ struct ToolTiming {
     name: &'static str,
     bound: Duration,
     measure_in_storm_stats: bool,
+    watch: Option<(u64, Duration)>,
 }
 
 #[derive(Debug)]
@@ -216,6 +214,9 @@ struct HealthTiming {
 
 #[derive(Debug)]
 struct CompletionTiming {
+    route: u16,
+    epoch: u32,
+    marker: String,
     started_at: Instant,
     bound: Duration,
     measure_in_storm_stats: bool,
@@ -227,6 +228,7 @@ struct StormStats {
     max_tool_latency: Duration,
     max_health_latency: Duration,
     max_completion_latency: Duration,
+    completions: usize,
 }
 
 struct SlowEmbeddingServer {
@@ -1312,7 +1314,7 @@ async fn drive_storm_daemon(input: FakeDaemonInput, scale: StormScale) {
         .and_then(|raw| raw.parse::<u64>().ok())
         .unwrap_or(5_000);
     let embedding = SlowEmbeddingServer::start(Duration::from_millis(delay_ms));
-    write_user_semantic_config(&input.user_config_path, &embedding.base_url);
+    write_storm_user_config(&input.user_config_path, &embedding.base_url);
     let session = subc_bridge_test::open_fake_daemon_session(input).await;
     let (tx, mut rx) = start_io(session.stream);
     let (_tempdirs, roots) = create_storm_roots(scale.roots);
@@ -1328,13 +1330,11 @@ async fn drive_storm_daemon(input: FakeDaemonInput, scale: StormScale) {
 
     for route in &routes {
         corr += 1;
-        send_bind_epoch(
+        send_head_bind_epoch(
             &tx,
-            route.channel,
-            route.epoch,
+            route,
             corr,
             &roots[route.root_index],
-            &route.session,
             storm_project_config(true, semantic_roots.contains(&route.root_index), false, 0),
         );
         pending_binds.insert(
@@ -1349,6 +1349,7 @@ async fn drive_storm_daemon(input: FakeDaemonInput, scale: StormScale) {
     }
     let mut setup_stats = StormStats::default();
     drain_until_idle(
+        &tx,
         &mut rx,
         &mut pending_binds,
         &mut pending_tools,
@@ -1382,6 +1383,7 @@ async fn drive_storm_daemon(input: FakeDaemonInput, scale: StormScale) {
     )
     .await;
     drain_until_idle(
+        &tx,
         &mut rx,
         &mut pending_binds,
         &mut pending_tools,
@@ -1410,6 +1412,7 @@ async fn drive_storm_daemon(input: FakeDaemonInput, scale: StormScale) {
     )
     .await;
     drain_until_idle(
+        &tx,
         &mut rx,
         &mut pending_binds,
         &mut pending_tools,
@@ -1447,10 +1450,14 @@ async fn drive_storm_daemon(input: FakeDaemonInput, scale: StormScale) {
         HEALTH_BOUND
     );
     assert!(
-        stats.max_completion_latency <= COMPLETION_PUSH_BOUND,
-        "max reliable completion push latency {:?} exceeded {:?}",
+        stats.completions > 0,
+        "measured phase did not observe Bash terminals"
+    );
+    assert!(
+        stats.max_completion_latency <= COMPLETION_BOUND,
+        "max Bash watch terminal latency {:?} exceeded {:?}",
         stats.max_completion_latency,
-        COMPLETION_PUSH_BOUND
+        COMPLETION_BOUND
     );
     send_goodbye_and_wait(&tx).await;
 }
@@ -1465,7 +1472,7 @@ async fn run_storm_phase(
     pending_binds: &mut HashMap<u64, BindTiming>,
     pending_tools: &mut HashMap<u64, ToolTiming>,
     pending_health: &mut HashMap<u64, HealthTiming>,
-    pending_completions: &mut HashMap<String, CompletionTiming>,
+    pending_completions: &mut HashMap<u64, CompletionTiming>,
     stats: &mut StormStats,
     run_for: Duration,
     timing: StormTiming,
@@ -1489,7 +1496,16 @@ async fn run_storm_phase(
             let route_has_pending_bind = pending_binds
                 .values()
                 .any(|bind| bind.route == route.channel);
-            if now >= route.next_bind_at && !route_has_pending_bind {
+            // A rebind replaces the channel's epoch. Let the launch and its
+            // watch finish on that epoch while other routes continue rebinding.
+            let route_has_pending_completion = pending_tools
+                .values()
+                .any(|tool| tool.route == route.channel && tool.watch.is_some())
+                || pending_completions
+                    .values()
+                    .any(|completion| completion.route == route.channel);
+            if now >= route.next_bind_at && !route_has_pending_bind && !route_has_pending_completion
+            {
                 route.bind_count += 1;
                 route.epoch = route
                     .epoch
@@ -1501,13 +1517,11 @@ async fn run_storm_phase(
                 if !semantic_enabled {
                     touch_between_rebinds(&roots[route.root_index], route.bind_count);
                 }
-                send_bind_epoch(
+                send_head_bind_epoch(
                     tx,
-                    route.channel,
-                    route.epoch,
+                    route,
                     *corr,
                     &roots[route.root_index],
-                    &route.session,
                     storm_project_config(true, semantic_enabled, config_change, 0),
                 );
                 pending_binds.insert(
@@ -1529,31 +1543,28 @@ async fn run_storm_phase(
             let route_has_pending_bind = pending_binds
                 .values()
                 .any(|bind| bind.route == route.channel);
-            if now >= route.next_tool_at && !route_has_pending_tool && !route_has_pending_bind {
+            if now >= route.next_tool_at
+                && !route_has_pending_tool
+                && !route_has_pending_bind
+                && !route_has_pending_completion
+            {
                 route.tool_count += 1;
                 *corr += 1;
-                send_interactive_tool(
-                    tx,
-                    route,
-                    *corr,
-                    &roots[route.root_index],
-                    pending_completions,
-                    timing,
-                );
-                let name = match route.tool_count % 4 {
-                    0 => "read",
-                    1 => "write",
-                    2 => "subc_test_emit_bash_completed",
-                    _ => "subc_test_enqueue_watcher_event",
-                };
+                let tool_corr = *corr;
+                let name = send_interactive_tool(tx, route, tool_corr);
+                let watch = (name == "bash").then(|| {
+                    *corr += 1;
+                    (*corr, timing.completion_bound)
+                });
                 pending_tools.insert(
-                    *corr,
+                    tool_corr,
                     ToolTiming {
                         route: route.channel,
                         started_at: now,
                         name,
                         bound: timing.tool_bound,
                         measure_in_storm_stats: timing.measure_in_storm_stats,
+                        watch,
                     },
                 );
                 route.next_tool_at = now + Duration::from_millis(500);
@@ -1575,6 +1586,7 @@ async fn run_storm_phase(
         }
 
         read_one_or_sleep(
+            tx,
             rx,
             pending_binds,
             pending_tools,
@@ -2154,13 +2166,16 @@ fn touch_between_rebinds(root: &Path, count: usize) {
     .expect("write storm touch file");
 }
 
-fn write_user_semantic_config(path: &Path, base_url: &str) {
+fn write_storm_user_config(path: &Path, base_url: &str) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("user config parent");
     }
     std::fs::write(
         path,
         json!({
+            // This in-process module runs in the test executable, which cannot
+            // serve AFT's native sandbox launcher subcommand.
+            "sandbox": { "profile": { "head": "off" } },
             "semantic": {
                 "backend": "openai_compatible",
                 "model": "storm-embedding",
@@ -2200,61 +2215,24 @@ fn send_interactive_tool(
     tx: &mpsc::UnboundedSender<Frame>,
     route: &RouteSpec,
     corr: u64,
-    root: &Path,
-    pending_completions: &mut HashMap<String, CompletionTiming>,
-    timing: StormTiming,
-) {
-    match route.tool_count % 4 {
-        0 => send_tool_epoch(
-            tx,
-            route.channel,
-            route.epoch,
-            corr,
-            "read",
-            json!({ "filePath": "README.md", "limit": 20 }),
-        ),
-        1 => send_tool_epoch(
-            tx,
-            route.channel,
-            route.epoch,
-            corr,
+) -> &'static str {
+    let (name, args) = match route.tool_count % 4 {
+        0 => ("read", json!({ "filePath": "README.md", "limit": 20 })),
+        1 => (
             "write",
             json!({
                 "filePath": format!("storm_session_{}.txt", route.channel),
                 "content": format!("route={} tool={}\n", route.channel, route.tool_count),
             }),
         ),
-        2 => {
-            let task_id = format!("storm-completion-{}-{}", route.channel, route.tool_count);
-            pending_completions.insert(
-                task_id.clone(),
-                CompletionTiming {
-                    started_at: Instant::now(),
-                    bound: timing.completion_bound,
-                    measure_in_storm_stats: timing.measure_in_storm_stats,
-                },
-            );
-            send_tool_epoch(
-                tx,
-                route.channel,
-                route.epoch,
-                corr,
-                "subc_test_emit_bash_completed",
-                json!({ "task_id": task_id, "session_id": route.session }),
-            );
-        }
-        _ => {
-            let _ = root;
-            send_tool_epoch(
-                tx,
-                route.channel,
-                route.epoch,
-                corr,
-                "subc_test_enqueue_watcher_event",
-                json!({}),
-            );
-        }
-    }
+        2 => (
+            "bash",
+            json!({ "command": format!("sleep 0.1; printf 'storm-completion-{corr}\\n'"), "background": true }),
+        ),
+        _ => ("subc_test_enqueue_watcher_event", json!({})),
+    };
+    send_tool_epoch(tx, route.channel, route.epoch, corr, name, args);
+    name
 }
 
 pub(super) fn start_io(
@@ -2306,6 +2284,48 @@ fn send_bind_epoch(
     session: &str,
     doc: Value,
 ) {
+    send_bind_with_scope(tx, channel, epoch, corr, root, session, doc, None);
+}
+
+fn send_head_bind_epoch(
+    tx: &mpsc::UnboundedSender<Frame>,
+    route: &RouteSpec,
+    corr: u64,
+    root: &Path,
+    doc: Value,
+) {
+    // Meaning indexing follows the daemon's Head scope, not the runner label.
+    let mut scope = ScopeStamp::new(
+        Principal::Reserved {
+            module_id: "aft-test-scope-owner".into(),
+        },
+        &route.session,
+        1,
+        ScopeKind::Head,
+    );
+    scope.workdir = Some(root.to_string_lossy().into_owned());
+    send_bind_with_scope(
+        tx,
+        route.channel,
+        route.epoch,
+        corr,
+        root,
+        &route.session,
+        doc,
+        Some(scope),
+    );
+}
+
+fn send_bind_with_scope(
+    tx: &mpsc::UnboundedSender<Frame>,
+    channel: u16,
+    epoch: u32,
+    corr: u64,
+    root: &Path,
+    session: &str,
+    doc: Value,
+    scope: Option<ScopeStamp>,
+) {
     super::subc_bridge_test::write_bind_project_config(root, &doc);
     let request = {
         let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
@@ -2318,7 +2338,7 @@ fn send_bind_epoch(
             consumer_capabilities: None,
             principal: Some(Principal::Direct),
             admission_facts: Default::default(),
-            scope: None,
+            scope,
             role_versions: None,
             call_mode: None,
         })
@@ -2531,16 +2551,18 @@ fn send_goodbye(tx: &mpsc::UnboundedSender<Frame>) {
 }
 
 async fn read_one_or_sleep(
+    tx: &mpsc::UnboundedSender<Frame>,
     rx: &mut mpsc::UnboundedReceiver<Frame>,
     pending_binds: &mut HashMap<u64, BindTiming>,
     pending_tools: &mut HashMap<u64, ToolTiming>,
     pending_health: &mut HashMap<u64, HealthTiming>,
-    pending_completions: &mut HashMap<String, CompletionTiming>,
+    pending_completions: &mut HashMap<u64, CompletionTiming>,
     stats: &mut StormStats,
     timeout: Duration,
 ) {
     if let Ok(Some(frame)) = tokio::time::timeout(timeout, rx.recv()).await {
         process_storm_frame(
+            tx,
             frame,
             pending_binds,
             pending_tools,
@@ -2552,11 +2574,12 @@ async fn read_one_or_sleep(
 }
 
 async fn drain_until_idle(
+    tx: &mpsc::UnboundedSender<Frame>,
     rx: &mut mpsc::UnboundedReceiver<Frame>,
     pending_binds: &mut HashMap<u64, BindTiming>,
     pending_tools: &mut HashMap<u64, ToolTiming>,
     pending_health: &mut HashMap<u64, HealthTiming>,
-    pending_completions: &mut HashMap<String, CompletionTiming>,
+    pending_completions: &mut HashMap<u64, CompletionTiming>,
     stats: &mut StormStats,
     timeout: Duration,
 ) {
@@ -2568,6 +2591,7 @@ async fn drain_until_idle(
             || !pending_completions.is_empty())
     {
         read_one_or_sleep(
+            tx,
             rx,
             pending_binds,
             pending_tools,
@@ -2597,11 +2621,12 @@ async fn drain_until_idle(
 }
 
 fn process_storm_frame(
+    tx: &mpsc::UnboundedSender<Frame>,
     frame: Frame,
     pending_binds: &mut HashMap<u64, BindTiming>,
     pending_tools: &mut HashMap<u64, ToolTiming>,
     pending_health: &mut HashMap<u64, HealthTiming>,
-    pending_completions: &mut HashMap<String, CompletionTiming>,
+    pending_completions: &mut HashMap<u64, CompletionTiming>,
     stats: &mut StormStats,
 ) {
     match frame.header.ty {
@@ -2639,9 +2664,43 @@ fn process_storm_frame(
             }
         }
         FrameType::Response => {
+            let body: Value = serde_json::from_slice(&frame.body).expect("tool response body");
+            assert_ne!(
+                body["isError"].as_bool(),
+                Some(true),
+                "tool failed: {body:?}"
+            );
+            let result = body.get("structuredContent").unwrap_or(&body);
+            if let Some(timing) = pending_completions.remove(&frame.header.corr) {
+                assert_eq!(
+                    (frame.header.channel, frame.header.epoch),
+                    (timing.route, timing.epoch)
+                );
+                assert_eq!(result["status"], "completed", "{body:?}");
+                assert_eq!(result["exit_code"], 0, "{body:?}");
+                assert!(
+                    result["output_preview"]
+                        .as_str()
+                        .is_some_and(|out| out.contains(&timing.marker)),
+                    "wrong task terminal: {body:?}"
+                );
+                let elapsed = timing.started_at.elapsed();
+                assert!(
+                    elapsed <= timing.bound,
+                    "Bash watch terminal {} took {elapsed:?}, exceeding {:?}",
+                    timing.marker,
+                    timing.bound
+                );
+                if timing.measure_in_storm_stats {
+                    stats.completions += 1;
+                    stats.max_completion_latency = stats.max_completion_latency.max(elapsed);
+                }
+                return;
+            }
             let timing = pending_tools
                 .remove(&frame.header.corr)
                 .expect("unexpected tool response");
+            assert_eq!(timing.route, frame.header.channel);
             let elapsed = timing.started_at.elapsed();
             assert!(
                 elapsed <= timing.bound,
@@ -2653,27 +2712,38 @@ fn process_storm_frame(
             if timing.measure_in_storm_stats {
                 stats.max_tool_latency = stats.max_tool_latency.max(elapsed);
             }
-            let body: Value = serde_json::from_slice(&frame.body).expect("tool response body");
-            assert_ne!(
-                body.get("isError").and_then(Value::as_bool),
-                Some(true),
-                "tool failed: {body:?}"
-            );
+            if let Some((watch_corr, bound)) = timing.watch {
+                let task = result["task_id"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("Bash task id missing: {body:?}"));
+                let epoch = frame.header.epoch;
+                pending_completions.insert(
+                    watch_corr,
+                    CompletionTiming {
+                        route: timing.route,
+                        epoch,
+                        marker: format!("storm-completion-{}", frame.header.corr),
+                        started_at: Instant::now(),
+                        bound,
+                        measure_in_storm_stats: timing.measure_in_storm_stats,
+                    },
+                );
+                send_tool_epoch(
+                    tx,
+                    timing.route,
+                    epoch,
+                    watch_corr,
+                    "bash_watch",
+                    json!({"taskId": task}),
+                );
+            }
         }
         FrameType::Push => {
-            if let Some(task_id) = push_task_id(&frame) {
-                if let Some(timing) = pending_completions.remove(task_id.as_str()) {
-                    let elapsed = timing.started_at.elapsed();
-                    assert!(
-                        elapsed <= timing.bound,
-                        "completion {task_id} push took {elapsed:?}, exceeding {:?}",
-                        timing.bound
-                    );
-                    if timing.measure_in_storm_stats {
-                        stats.max_completion_latency = stats.max_completion_latency.max(elapsed);
-                    }
-                }
-            }
+            let body: Value = serde_json::from_slice(&frame.body).expect("push body");
+            assert_eq!(
+                body["type"], "progress",
+                "unexpected unsolicited frame: {body:?}"
+            );
         }
         FrameType::Error => {
             let body: Value = serde_json::from_slice(&frame.body).expect("error body");
@@ -2710,10 +2780,9 @@ async fn wait_for_ready_health(
     roots: &[PathBuf],
     semantic_roots: &HashSet<usize>,
 ) {
-    // Readiness is an observable state transition, not a performance assertion. A
-    // generous deadline keeps cold index builds valid under full-suite I/O contention;
-    // each health response still proves the module is live while the poll waits.
-    let deadline = Instant::now() + Duration::from_secs(120);
+    // Leave room inside the scenario watchdog to print the last health report
+    // if an index does not reach its expected state. Each poll also checks transport liveness.
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         *corr += 1;
         send_control(tx, *corr, ModuleControlRequest::HealthCheck {});
@@ -3129,13 +3198,6 @@ fn is_ack(frame: &Frame, corr: u64) -> bool {
     }
     serde_json::from_slice::<ModuleControlResponse>(&frame.body)
         .is_ok_and(|response| matches!(response, ModuleControlResponse::RouteBindAck {}))
-}
-
-fn push_task_id(frame: &Frame) -> Option<String> {
-    let body: Value = serde_json::from_slice(&frame.body).ok()?;
-    body.get("task_id")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
 }
 
 struct EnvGuard {

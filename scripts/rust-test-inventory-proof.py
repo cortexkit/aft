@@ -401,7 +401,7 @@ def require_health_status_suite(entries: list[NextestEntry]) -> None:
         "subc::health::tests::",
         "subc::health::dependencies::tests::",
         "subc::perf_sweep::tests::",
-        "subc::push::tests::status_push_",
+        "subc::push::tests::progress_pressure_",
         "subc::installed_routes::tests::status_kv_tracks_installed_routes_and_channel_replacement",
         "subc::tool_provider::route_tests::legacy_decoding_preserves_base_commit_identity",
     )

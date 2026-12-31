@@ -330,7 +330,6 @@ pub(super) async fn run_module_loop_with_task_scopes(
     let mut retry_buffer: RetryBuffer = HashMap::new();
     let mut reclaimed_routes = ReclaimedRoutes::default();
     let mut completed_tasks = push::CompletedTaskIds::default();
-    let mut status_pushes = push::StatusPushes::default();
     let mut live_roots: HashMap<ProjectRootId, RootMeta> = HashMap::new();
     let mut pending_binds: HashMap<RouteChannel, PendingBind> = HashMap::new();
     let mut pending_bash_asks: HashMap<ReverseCorrKey, PendingBashAsk> = HashMap::new();
@@ -476,12 +475,6 @@ pub(super) async fn run_module_loop_with_task_scopes(
         {
             break Err(error);
         }
-        status_pushes.awaiting_binds(
-            pending_binds
-                .values()
-                .filter(|pending| !pending.cancelled && !pending.deadline_reported)
-                .map(|pending| pending.bind_root_id.clone()),
-        );
         if tokio::time::Instant::now() >= next_drain_at {
             push::recover_reliable_ingress(
                 &writer_tx,
@@ -662,12 +655,8 @@ pub(super) async fn run_module_loop_with_task_scopes(
                 &root_channels,
                 &completed_tasks,
                 batch,
-                &mut status_pushes,
             );
         }
-
-        dispatch_path_metrics.mark_frame_loop_step("StatusPushes::drain_turn", "", 0);
-        status_pushes.drain_turn(&writer_tx, &dispatch_path_metrics, &routes, &root_channels);
 
         // The drain-tick arm below guarantees this select returns by
         // `next_drain_at`; publishing that promise lets the stall watchdog tell
@@ -1784,7 +1773,6 @@ pub(super) async fn run_module_loop_with_task_scopes(
                     &root_channels,
                     &completed_tasks,
                     batch,
-                    &mut status_pushes,
                 );
             }
             Some(done) = bash_deferred_rx.recv() => {
