@@ -3409,7 +3409,7 @@ async fn bind_route_stamped_with_mode(
 ) -> Result<Route, HarnessError> {
     bind_route_stamped_with_kind(
         handle,
-        project,
+        Some(project),
         harness,
         session,
         role_versions,
@@ -3424,7 +3424,7 @@ async fn bind_route_stamped_with_mode(
 #[allow(clippy::too_many_arguments)]
 async fn bind_route_stamped_with_kind(
     handle: &Process,
-    project: &Path,
+    project: Option<&Path>,
     harness: &str,
     session: &str,
     role_versions: Option<BTreeMap<String, String>>,
@@ -3470,7 +3470,9 @@ async fn bind_route_stamped_with_kind(
             call_mode: mode,
         })
         .unwrap();
-        aft::subc::stamp_bind_workdir_for_test(&mut bind, project);
+        if let Some(project) = project {
+            aft::subc::stamp_bind_workdir_for_test(&mut bind, project);
+        }
 
         bind
     };
@@ -3506,7 +3508,7 @@ async fn bind_route_stamped_with_kind(
     Ok(Route {
         wire,
         channel,
-        scoped_preset: Some("head"),
+        scoped_preset: project.map(|_| "head"),
         legacy_diagnostics: None,
         #[cfg(feature = "test-hooks")]
         yield_bash_ready: None,
