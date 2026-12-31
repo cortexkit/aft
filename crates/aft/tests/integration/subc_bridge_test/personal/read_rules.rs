@@ -100,7 +100,14 @@ fn personal_read_rules_close_either_spelling_of_an_outside_file() {
             let resolved = named.canonicalize().unwrap();
             assert!(named.starts_with("/tmp") && resolved.starts_with("/private/tmp"));
             bind(&mut stream, &root1).await;
-            for (index, denied) in ["/tmp/**", "/private/tmp/**"].into_iter().enumerate() {
+            for (index, list) in [
+                rules(&[("*", "allow"), ("/tmp/**", "deny")]),
+                rules(&[("*", "allow"), ("/private/tmp/**", "deny")]),
+                rules(&[("/tmp/**", "allow")]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let id = 420 + index as u64;
                 submit(
                     &mut stream,
@@ -108,7 +115,7 @@ fn personal_read_rules_close_either_spelling_of_an_outside_file() {
                     id,
                     "grep",
                     json!({"pattern":"outside marker","path":named}),
-                    Some(rules(&[("*", "allow"), (denied, "deny")])),
+                    Some(list),
                 )
                 .await;
                 let (replies, asks) = answers(&mut stream, &[id]).await;
@@ -123,7 +130,7 @@ fn personal_read_rules_close_either_spelling_of_an_outside_file() {
                     "the closed file must not reach the host: {asks:?}"
                 );
             }
-            send(&mut stream, 422, "read", json!({"path":named}), None).await;
+            send(&mut stream, 423, "read", json!({"path":named}), None).await;
             let (id, ask) = question(&mut stream).await;
             assert_eq!(ask["patterns"], json!([named, resolved]));
             assert_eq!(ask["always"], ask["patterns"]);
@@ -135,7 +142,7 @@ fn personal_read_rules_close_either_spelling_of_an_outside_file() {
                 answer("decline", "denied_by_rule", "deny"),
             )
             .await;
-            let frame = terminal(&mut stream, 422).await;
+            let frame = terminal(&mut stream, 423).await;
             assert!(tool_result_is_error(&frame));
             assert!(!tool_result_text(&frame).contains("outside marker"));
             send_connection_goodbye(&mut stream).await;
