@@ -1,9 +1,12 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 use subc_client_rs::config::{ConfigGetReply, ConfigGetRequest, ConfigStatus, ConfigView};
 use subc_control::{ScopeWatchRequest, ScopeWatchResponse, ScopeWatchState, ScopeWatchStatus};
+use subc_protocol::config::{
+    ConfigAppliedReply, ConfigAppliedRequest, ConfigChanged, ConfigLayer, ConfigLayerSnapshot,
+};
 use subc_protocol::scope::{ScopeStamp, ScopeStatus};
 use subc_protocol::session::{ModuleControlRequestFromModule, ModuleControlResponseToModule};
 use subc_protocol::{Flags, Frame, FrameType, Principal, Priority};
@@ -16,6 +19,8 @@ pub struct ServiceResponder {
     settings_approval: bool,
     scope_watch_exhausted: bool,
     watches: HashSet<u64>,
+    settings_generation: u64,
+    pending_settings: HashMap<Option<String>, u64>,
     project_files: HashMap<String, PathBuf>,
     scopes: Vec<ScopeStamp>,
 }
@@ -31,6 +36,29 @@ impl ServiceResponder {
     pub fn with_scope_watch_exhausted(mut self) -> Self {
         self.scope_watch_exhausted = true;
         self
+    }
+
+    /// Announce a settings delivery and require AFT to acknowledge it before
+    /// the driver tests a bind that depends on the new view.
+    pub fn settings_changed(&mut self, project: Option<String>) -> Frame {
+        self.settings_generation += 1;
+        self.pending_settings
+            .insert(project.clone(), self.settings_generation);
+        let mut change = ConfigChanged::new(self.settings_generation, vec![]);
+        change.project_id = project;
+        Frame::build(
+            FrameType::Push,
+            Flags::new(false, Priority::Passive, false),
+            0,
+            0,
+            0,
+            serde_json::to_vec(&change).unwrap(),
+        )
+        .expect("settings changed frame")
+    }
+
+    pub fn settings_pending(&self) -> bool {
+        !self.pending_settings.is_empty()
     }
 
     /// Remember the scope and project that the fixture, acting as the service,
@@ -83,6 +111,23 @@ impl ServiceResponder {
                 (FrameType::Response, json!({"op": op}))
             }
             "config.get" => self.config_get(body),
+            "config.applied" => {
+                let applied: ConfigAppliedRequest = serde_json::from_value(body).unwrap();
+                let generation = self
+                    .pending_settings
+                    .remove(&applied.project_id)
+                    .expect("announced settings delivery");
+                assert_eq!(
+                    (applied.generation, applied.attempt),
+                    (generation, generation)
+                );
+                assert!(
+                    applied.result.is_ack(),
+                    "fixture settings rejected: {:?}",
+                    applied.reasons
+                );
+                (FrameType::Response, json!(ConfigAppliedReply::new()))
+            }
             "config.modules" => (
                 FrameType::Response,
                 json!({"op": op, "stamped": self.settings_approval, "modules": [
@@ -137,10 +182,10 @@ impl ServiceResponder {
 
     fn config_get(&self, body: Value) -> (FrameType, Value) {
         let request: ConfigGetRequest = serde_json::from_value(body).expect("config.get request");
-        let mut effective = self
-            .user_file
-            .as_deref()
-            .map_or_else(|| json!({}), read_config);
+        let mut files = Vec::new();
+        if let Some(user_file) = self.user_file.as_deref() {
+            files.push((user_file, ConfigLayer::User));
+        }
         if let Some(id) = &request.project_id {
             let Some(project_file) = self.project_files.get(id) else {
                 return (
@@ -148,19 +193,53 @@ impl ServiceResponder {
                     json!({"code": "unknown_project", "message": "project not registered in the fixture"}),
                 );
             };
-            overlay(&mut effective, read_config(project_file));
+            files.push((project_file, ConfigLayer::Project));
         }
+        let mut effective = json!({});
+        let mut sources = BTreeMap::new();
+        let mut layers = Vec::new();
+        for (path, layer) in files {
+            if let Some((bytes, doc)) = read_config(path) {
+                overlay(
+                    &mut effective,
+                    doc,
+                    &mut sources,
+                    "",
+                    layer.known_layer().unwrap(),
+                );
+                let mut snapshot = ConfigLayerSnapshot::file(
+                    "aft",
+                    layer.clone(),
+                    path.to_string_lossy(),
+                    Some(bytes),
+                );
+                if layer == ConfigLayer::Project {
+                    snapshot.project_id.clone_from(&request.project_id);
+                }
+                layers.push(snapshot);
+            }
+        }
+        let pending = self.pending_settings.get(&request.project_id).copied();
         let mut view = ConfigView::new(
-            0,
+            pending.unwrap_or_default(),
             effective,
-            Default::default(),
-            vec![],
-            ConfigStatus::Unstamped,
+            sources,
+            layers,
+            if pending.is_some() {
+                ConfigStatus::Pending
+            } else {
+                ConfigStatus::Unstamped
+            },
         );
         view.project_id = request.project_id;
+        view.attempt = pending;
         (
             FrameType::Response,
-            json!(ConfigGetReply::new(Some(view), None)),
+            if pending.is_some() {
+                json!(ConfigGetReply::new(None, Some(view)))
+            } else {
+                json!(ConfigGetReply::new(Some(view), None))
+            },
         )
     }
 
@@ -223,25 +302,44 @@ fn project_config_path(workdir: &Path) -> PathBuf {
     workdir.join(".cortexkit").join("aft.jsonc")
 }
 
-fn read_config(path: &Path) -> Value {
-    match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&aft_base::jsonc::strip_jsonc(&text))
-            .unwrap_or_else(|error| panic!("invalid fixture settings {}: {error}", path.display())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+fn read_config(path: &Path) -> Option<(Vec<u8>, Value)> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let doc = subc_config::parse_layer(&bytes).unwrap_or_else(|error| {
+                panic!("invalid fixture settings {}: {error}", path.display())
+            });
+            Some((bytes, doc))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => panic!("reading fixture settings {}: {error}", path.display()),
     }
 }
 
-fn overlay(base: &mut Value, value: Value) {
-    if let (Some(base), Value::Object(entries)) = (base.as_object_mut(), &value) {
+fn overlay(
+    base: &mut Value,
+    value: Value,
+    sources: &mut BTreeMap<String, subc_config::Layer>,
+    path: &str,
+    layer: subc_config::Layer,
+) {
+    if let Value::Object(entries) = value {
+        if !base.is_object() {
+            *base = json!({});
+        }
+        let base = base.as_object_mut().unwrap();
         for (key, value) in entries {
+            let path = format!("{}/{}", path, key.replace('~', "~0").replace('/', "~1"));
             overlay(
-                base.entry(key.clone()).or_insert(Value::Null),
-                value.clone(),
+                base.entry(key).or_insert(Value::Null),
+                value,
+                sources,
+                &path,
+                layer,
             );
         }
     } else {
         *base = value;
+        sources.insert(path.into(), layer);
     }
 }
 

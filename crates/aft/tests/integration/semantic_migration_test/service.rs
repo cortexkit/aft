@@ -15,8 +15,8 @@ use tokio::net::TcpStream as Bus;
 use super::*;
 use crate::standalone_search_deferred_test::read_http_request;
 use crate::subc_detach_test::{
-    control_flags, read_any_frame_timeout, send_connection_goodbye, send_frame, send_route_bind,
-    send_tool_call, write_raw_connection_file_with_version,
+    control_flags, read_any_frame_timeout, send_connection_goodbye, send_frame,
+    send_head_route_bind, send_tool_call, write_raw_connection_file_with_version,
 };
 
 const QUERY: &str = "where do credentials get renewed before they expire";
@@ -143,7 +143,7 @@ impl Module {
     }
 
     async fn bind(&mut self, fixture: &Fixture) {
-        send_route_bind(&mut self.stream, &fixture.root, 1, "opencode", 1).await;
+        send_head_route_bind(&mut self.stream, &fixture.root).await;
     }
 
     async fn reply(&mut self, corr: u64) -> (FrameType, Value) {

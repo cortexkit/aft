@@ -5,15 +5,15 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use subc_protocol::session::ModuleControlRequest;
-use subc_protocol::{Frame, FrameType, PROTOCOL_VERSION};
+use subc_protocol::{BindIdentity, Frame, FrameType, Principal, RouteTarget, PROTOCOL_VERSION};
 use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VERSION};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::test_helpers::{aft_binary::aft_binary, AftProcess};
 
 use super::super::{
-    read_any_frame_timeout, send_control_request, send_registered_tool_call, send_route_bind,
-    tool_result_body, FAKE_DAEMON_VERSION,
+    read_any_frame_timeout, send_control_request, send_registered_tool_call, tool_result_body,
+    FAKE_DAEMON_VERSION,
 };
 use super::accept_fake_module;
 
@@ -279,7 +279,28 @@ impl Session {
 
     async fn bind(&mut self, fixture: &Fixture) {
         self.corr += 1;
-        send_route_bind(&mut self.stream, 1, self.corr, &fixture.root).await;
+        let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
+            route_channel: 1,
+            epoch: 1,
+            target: RouteTarget::ToolProvider {
+                module_id: "aft".into(),
+            },
+            identity: BindIdentity::new("runner", "damaged-database"),
+            principal: Some(Principal::Direct),
+            consumer_capabilities: None,
+            admission_facts: Default::default(),
+            scope: Some(subc_protocol::scope::ScopeStamp::new(
+                Principal::Direct,
+                "damaged-database",
+                1,
+                subc_protocol::scope::ScopeKind::Head,
+            )),
+            role_versions: None,
+            call_mode: None,
+        })
+        .unwrap();
+        aft::subc::stamp_bind_workdir_for_test(&mut bind, &fixture.root);
+        send_control_request(&mut self.stream, self.corr, bind).await;
         let frame = reply(&mut self.stream, self.corr).await;
         assert_eq!(
             frame.header.ty,
@@ -294,6 +315,12 @@ impl Session {
         let arguments = arguments(tool, fixture);
         send_registered_tool_call(&mut self.stream, 1, self.corr, tool, arguments, true).await;
         let frame = reply(&mut self.stream, self.corr).await;
+        assert_eq!(
+            frame.header.ty,
+            FrameType::Response,
+            "{}",
+            String::from_utf8_lossy(&frame.body)
+        );
         tool_result_body(&frame)["structuredContent"].clone()
     }
 }

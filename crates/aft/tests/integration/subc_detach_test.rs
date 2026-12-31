@@ -1177,7 +1177,7 @@ async fn module_listener_refuses_bus_consumers_without_consuming_module_restarts
             .unwrap(),
         )
         .await;
-        let stream = accept_module(&listener).await;
+        let (stream, _) = accept_module_hello(&listener).await;
         let ack = read_any_frame_timeout(&mut module, "module hello ack").await;
         assert_eq!(ack.header.ty, FrameType::HelloAck);
         assert_eq!(ack.header.corr, 1);
@@ -1492,6 +1492,12 @@ fn subc_startup_failure_diagnostics_include_exit_status_and_stderr() {
 }
 
 pub(super) async fn accept_module(listener: &ModuleListener) -> TcpStream {
+    let (mut stream, hello) = accept_module_hello(listener).await;
+    crate::test_helpers::service_peer::finish_startup(&mut stream, &hello, &[]).await;
+    stream
+}
+
+async fn accept_module_hello(listener: &ModuleListener) -> (TcpStream, Frame) {
     // A daemon whose startup copies its own debug image into a private pin
     // can take 10-14 s on a CI runner without fast file cloning, before it
     // connects, and two daemons copying at once on a slow runner have taken
@@ -1519,8 +1525,7 @@ pub(super) async fn accept_module(listener: &ModuleListener) -> TcpStream {
         .expect("hello ack frame"),
     )
     .await;
-    crate::test_helpers::service_peer::finish_startup(&mut stream, &hello, &[]).await;
-    stream
+    (stream, hello)
 }
 
 pub(super) trait FixtureIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {
@@ -1541,7 +1546,7 @@ async fn bind_route_as(stream: &mut impl FixtureIo, root: &Path, channel: u16, h
 }
 
 pub(super) async fn bind_route_at_epoch(stream: &mut TcpStream, root: &Path, epoch: u32) {
-    bind_route_as_at_epoch(stream, root, ROUTE_CHANNEL, "opencode", epoch).await;
+    send_route_bind(stream, root, ROUTE_CHANNEL, "opencode", epoch).await;
 }
 
 async fn bind_route_as_at_epoch(
@@ -1573,6 +1578,30 @@ pub(super) async fn send_route_bind(
     harness: &str,
     epoch: u32,
 ) {
+    send_route_bind_with_scope(stream, root, channel, harness, epoch, None).await;
+}
+
+pub(super) async fn send_head_route_bind(stream: &mut impl FixtureIo, root: &Path) {
+    let scope = subc_protocol::scope::ScopeStamp::new(
+        Principal::Reserved {
+            module_id: "llm-runner".into(),
+        },
+        SESSION_ID,
+        1,
+        subc_protocol::scope::ScopeKind::Head,
+    )
+    .with_owner_authorized(true);
+    send_route_bind_with_scope(stream, root, ROUTE_CHANNEL, "opencode", 1, Some(scope)).await;
+}
+
+async fn send_route_bind_with_scope(
+    stream: &mut impl FixtureIo,
+    root: &Path,
+    channel: u16,
+    harness: &str,
+    epoch: u32,
+    scope: Option<subc_protocol::scope::ScopeStamp>,
+) {
     let request = {
         let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
             route_channel: channel,
@@ -1591,7 +1620,7 @@ pub(super) async fn send_route_bind(
             }),
             consumer_capabilities: None,
             admission_facts: Default::default(),
-            scope: None,
+            scope,
             role_versions: None,
             call_mode: None,
         })
@@ -1776,7 +1805,12 @@ pub(super) async fn read_tool_response(
     label: &str,
 ) -> Frame {
     let frame = read_frame_timeout(stream, label).await;
-    assert_eq!(frame.header.ty, FrameType::Response, "{label} frame type");
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "{label} frame type: {}",
+        frame_body(&frame)
+    );
     assert_eq!(frame.header.channel, ROUTE_CHANNEL, "{label} channel");
     assert_eq!(frame.header.corr, corr, "{label} corr");
     frame

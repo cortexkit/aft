@@ -30,7 +30,7 @@ pub(super) async fn drive_daemon(input: FakeDaemonInput) {
             "compressed": false,
         });
         arguments[mode] = json!(true);
-        let body = json!({ "name": "bash", "arguments": arguments, "worker_session": true });
+        let body = json!({ "name": "bash", "arguments": arguments, "preset": "worker" });
         let started = Instant::now();
         send_frame(
             &mut stream,

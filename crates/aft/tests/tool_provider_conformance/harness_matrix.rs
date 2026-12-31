@@ -2,6 +2,23 @@
 
 use super::*;
 
+async fn publish_project_config(process: &Process, project: &Path) {
+    let wire = &process.wire;
+    let change = wire
+        .service
+        .lock()
+        .unwrap()
+        .settings_changed(Some(project.to_string_lossy().into_owned()));
+    wire.send(&change).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while wire.service.lock().unwrap().settings_pending() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("module did not accept the changed project view");
+}
+
 async fn bind_catalog_route(
     process: &Process,
     project: &Path,
@@ -31,9 +48,9 @@ async fn bind_catalog_route(
 async fn real_module_project_harness_matrix_rebind_and_restart_identity() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
-    let process = Subject::head().spawn(&state).await.unwrap();
     std::fs::create_dir_all(state.join("config/cortexkit")).unwrap();
     std::fs::write(state.join("config/cortexkit/aft.jsonc"), serde_json::to_vec(&json!({"disabled_tools": [], "harnesses": {"runner": {"disabled_tools": ["aft_outline"]}, "opencode": {"disabled_tools": ["aft_search"]}}})).unwrap()).unwrap();
+    let process = Subject::head().spawn(&state).await.unwrap();
     let p1 = state.join("project");
     let p2 = state.join("project2");
     std::fs::create_dir_all(p2.join(".cortexkit")).unwrap();
@@ -65,8 +82,9 @@ async fn real_module_project_harness_matrix_rebind_and_restart_identity() {
         let expected = platform.expected(&name, linux);
         assert!(
             serde_json::to_vec(reply).unwrap() == serde_json::to_vec(&expected).unwrap(),
-            "{}/{name} full bytes differ",
-            std::env::consts::OS
+            "{}/{name} full bytes differ: {}",
+            std::env::consts::OS,
+            legacy_mismatch_diagnostic(&expected, reply).unwrap_or_else(|| "member order".into())
         );
     };
     let request = json!({"system_text":{"preset":"broca","params":{"worker":false}}});
@@ -95,6 +113,7 @@ async fn real_module_project_harness_matrix_rebind_and_restart_identity() {
     for (route, reply) in &routes {
         assert_eq!(&catalog_reply(route, request.clone()).await, reply);
     }
+    publish_project_config(&process, &p1).await;
     for (harness, fixture) in [("runner", all_tools), ("opencode", "p1_opencode_rebound")] {
         let route = bind_catalog_route(&process, &p1, harness, fixture)
             .await
@@ -106,6 +125,7 @@ async fn real_module_project_harness_matrix_rebind_and_restart_identity() {
         assert_eq!(&catalog_reply(route, request.clone()).await, reply);
     }
     std::fs::write(p1.join(".cortexkit/aft.jsonc"), project_config(vec![])).unwrap();
+    publish_project_config(&process, &p1).await;
     let restored = bind_route(&process, &p1, "runner", "restored")
         .await
         .unwrap();

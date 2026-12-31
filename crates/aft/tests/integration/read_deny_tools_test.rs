@@ -778,7 +778,7 @@ fn every_agent_tool_is_in_the_read_deny_table() {
 mod daemon {
     use super::*;
     use crate::subc_detach_test::{
-        accept_module, frame_body, read_tool_response, send_route_bind, send_tool_call,
+        accept_module, frame_body, read_tool_response, send_head_route_bind, send_tool_call,
         write_connection_file, ModuleListener, ModuleProcess,
     };
     use tokio::net::TcpStream;
@@ -833,7 +833,7 @@ mod daemon {
                     &self.data_home,
                 );
                 let mut stream = accept_module(&listener).await;
-                send_route_bind(&mut stream, &self.root, 1, "opencode", 1).await;
+                send_head_route_bind(&mut stream, &self.root).await;
                 (process, listener, stream)
             }));
         }

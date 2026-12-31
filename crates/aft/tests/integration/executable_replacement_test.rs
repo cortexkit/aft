@@ -37,8 +37,20 @@ impl Daemon {
         storage: &Path,
         env: &[(&str, &std::ffi::OsStr)],
     ) -> Self {
+        Self::spawn_with_shim(binary, root, home, storage, env, None).await
+    }
+
+    async fn spawn_with_shim(
+        binary: &Path,
+        root: &Path,
+        home: &Path,
+        storage: &Path,
+        env: &[(&str, &std::ffi::OsStr)],
+        shim_binary: Option<&Path>,
+    ) -> Self {
         use std::os::unix::process::CommandExt;
 
+        write_pin_config(home, storage, "off", shim_binary);
         let listener = write_connection_file(root).await;
         let child = Command::new(binary)
             .arg("--subc")
@@ -84,7 +96,10 @@ impl Daemon {
                 1,
                 self.epoch,
                 self.corr,
-                serde_json::to_vec(&json!({ "name": name, "arguments": arguments })).unwrap(),
+                serde_json::to_vec(
+                    &json!({ "name": name, "preset": "head", "arguments": arguments }),
+                )
+                .unwrap(),
             )
             .unwrap(),
         )
@@ -118,6 +133,13 @@ async fn configure_with_shim_binary(
     mode: &str,
     shim_binary: Option<&Path>,
 ) {
+    write_pin_config(home, storage, mode, shim_binary);
+    crate::test_helpers::service_peer::publish_user_config(&mut aft.stream).await;
+    aft.epoch += 1;
+    bind_route_at_epoch(&mut aft.stream, project, aft.epoch).await;
+}
+
+fn write_pin_config(home: &Path, storage: &Path, mode: &str, shim_binary: Option<&Path>) {
     let config_dir = home.join("config/cortexkit");
     std::fs::create_dir_all(&config_dir).unwrap();
     let mut config = json!({
@@ -132,8 +154,6 @@ async fn configure_with_shim_binary(
         config["gh_shim"] = json!({ "binary_path": binary });
     }
     std::fs::write(config_dir.join("aft.jsonc"), config.to_string()).unwrap();
-    aft.epoch += 1;
-    bind_route_at_epoch(&mut aft.stream, project, aft.epoch).await;
 }
 
 async fn foreground(aft: &mut Daemon, command: &str) -> Value {

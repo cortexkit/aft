@@ -264,6 +264,7 @@ async fn bind_route_as(
         })
         .unwrap();
         aft::subc::stamp_bind_workdir_for_test(&mut bind, root);
+        aft::subc::stamp_bind_project_for_test(&mut bind);
 
         bind
     };

@@ -200,9 +200,10 @@ fn personal_disabled_tool_is_hidden_and_refused_at_dispatch() {
                 assert_eq!(reply.header.ty, FrameType::Error);
                 let reply: Value = serde_json::from_slice(&reply.body).unwrap();
                 assert_eq!(reply["code"], "tool_disabled", "{reply}");
-                // A settings change only applies to a new bind.
+                // Editing the file alone does not replace the service's view.
                 std::fs::write(&user_config, r#"{ "disabled_tools": [] }"#).unwrap();
             }
+            service_peer::publish_user_config(&mut stream).await;
             bind_chat(
                 &mut stream,
                 &root1,

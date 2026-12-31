@@ -190,8 +190,15 @@ async fn pinned_executable_linux_shell_keeps_the_gh_shim_refusal() {
     copy_and_warm_aft(&deploy);
     let path =
         std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
-    let mut aft =
-        Daemon::spawn_with_env(&deploy, &module, &home, &storage, &[("PATH", &path)]).await;
+    let mut aft = Daemon::spawn_with_shim(
+        &deploy,
+        &module,
+        &home,
+        &storage,
+        &[("PATH", &path)],
+        Some(&real_gh),
+    )
+    .await;
     configure_with_shim_binary(&mut aft, &home, &project, &storage, "off", Some(&real_gh)).await;
 
     let result = foreground(&mut aft, "gh --shim-version").await;
