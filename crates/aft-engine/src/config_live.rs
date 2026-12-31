@@ -1789,6 +1789,9 @@ fn classification_is_exhaustive(config: &Config) {
         powershell_tool: _,
         env: _,
         project_env: _,
+        filters: _,
+        project_filter_settings: _,
+        project_settings_stamped: _,
         runon_env: _,
     } = bash;
     let crate::config::ShellConfig { env_provider: _ } = shell;
