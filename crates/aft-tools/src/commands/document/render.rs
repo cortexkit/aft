@@ -104,7 +104,7 @@ pub(in crate::commands) fn part_end(doc: &DocumentText, index: usize, total: usi
         })
 }
 
-fn marker_detail<'a>(part: &Part, line: &'a str) -> Option<&'a str> {
+pub(super) fn marker_detail<'a>(part: &Part, line: &'a str) -> Option<&'a str> {
     let line = line.strip_prefix("── ")?.strip_suffix(" ──")?;
     let line = if part.kind == PartKind::Sheet {
         line.strip_prefix("sheet ")?

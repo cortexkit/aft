@@ -141,7 +141,17 @@ fn document_zoom_names_the_extracted_cell_overlap_and_missing_rows() {
     );
     let outside = zoom("Budget!C1");
     assert!(!outside.success);
-    assert!(outside.data["message"].as_str().unwrap().contains("A1:B2"));
+    assert_eq!(
+        outside.data["message"],
+        "No cells with content in Budget!C1. The extracted text ends at row 2."
+    );
+    let mut complete = text;
+    complete.gaps.clear();
+    let outside = super::zoom("zoom", &complete, Path::new("costs.xlsx"), "Budget!E1:F9");
+    assert_eq!(
+        outside.data["message"],
+        "No cells with content in Budget!E1:F9. The sheet uses A1:B5."
+    );
 }
 
 #[test]

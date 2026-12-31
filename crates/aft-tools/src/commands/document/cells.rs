@@ -99,15 +99,14 @@ impl std::fmt::Display for Range {
 
 fn columns(line: &str) -> Option<Vec<u32>> {
     let fields = fields(line)?;
+    if fields[0] != "Row" {
+        return None;
+    }
     let columns: Vec<_> = fields[1..]
         .iter()
         .map(|name| column(name))
         .collect::<Option<_>>()?;
-    (!columns.is_empty()
-        && columns
-            .windows(2)
-            .all(|pair| pair[0].checked_add(1) == Some(pair[1])))
-    .then_some(columns)
+    (!columns.is_empty() && columns.windows(2).all(|pair| pair[0] < pair[1])).then_some(columns)
 }
 
 pub(super) fn is_header(line: &str) -> bool {
@@ -150,16 +149,21 @@ impl<'a> Table<'a> {
     }
 
     fn select(&self, requested: Range) -> Option<Selection> {
-        let first = requested.first.col.max(*self.columns.first()?);
-        let last = requested.last.col.min(*self.columns.last()?);
-        let overlap = first <= last;
+        let first_column = self
+            .columns
+            .partition_point(|col| *col < requested.first.col);
+        let after_column = self
+            .columns
+            .partition_point(|col| *col <= requested.last.col);
+        let columns = &self.columns[first_column..after_column];
         let mut output = String::new();
         let mut full = false;
-        if overlap {
-            push_row(&mut output, "Row", (first..=last).map(letters));
-            push_row(&mut output, "---", (first..=last).map(|_| "---"));
+        if !columns.is_empty() {
+            push_row(&mut output, "Row", columns.iter().copied().map(letters));
+            push_row(&mut output, "---", columns.iter().map(|_| "---"));
         }
         let (mut table_first_row, mut table_last_row) = (None, 0);
+        let mut table_rows = 0;
         let (mut shown_first, mut shown_last) = (None, 0);
         let (mut first_line, mut last_line, mut shown_rows) = (0, 0, 0);
         for (index, line) in self.data.lines().enumerate() {
@@ -176,11 +180,17 @@ impl<'a> Table<'a> {
             }
             table_first_row.get_or_insert(row);
             table_last_row = row;
-            if full || !overlap || !(requested.first.row..=requested.last.row).contains(&row) {
+            table_rows += 1;
+            if full
+                || columns.is_empty()
+                || !(requested.first.row..=requested.last.row).contains(&row)
+            {
                 continue;
             }
-            let col_offset = self.columns[0];
-            let cells = &body[1 + (first - col_offset) as usize..=1 + (last - col_offset) as usize];
+            let cells = &body[1 + first_column..1 + after_column];
+            if cells.iter().all(|cell| cell.is_empty()) {
+                continue;
+            }
             let mut display = String::new();
             push_row(&mut display, body[0], cells.iter().copied());
             if output.len() + display.len() > crate::tool_output::LIST_BODY_BYTES
@@ -209,14 +219,18 @@ impl<'a> Table<'a> {
             },
         };
         let shown = shown_first.map(|row| Range {
-            first: Cell { col: first, row },
+            first: Cell {
+                col: columns[0],
+                row,
+            },
             last: Cell {
-                col: last,
+                col: *columns.last().unwrap(),
                 row: shown_last,
             },
         });
         Some(Selection {
             used,
+            table_rows,
             shown,
             first_line,
             last_line,
@@ -236,6 +250,7 @@ fn push_row(out: &mut String, row: &str, values: impl IntoIterator<Item = impl A
 
 struct Selection {
     used: Range,
+    table_rows: u32,
     shown: Option<Range>,
     first_line: usize,
     last_line: usize,
@@ -269,8 +284,17 @@ pub(super) fn zoom(
         .take(end.saturating_sub(first) + 1)
         .map(str::len)
         .sum::<usize>();
-    let selection = Table::parse(&doc.text[offset..offset + length], first)
-        .and_then(|table| table.select(requested));
+    let body = &doc.text[offset..offset + length];
+    let sheet_range = body
+        .lines()
+        .next()
+        .and_then(|line| super::render::marker_detail(sheet, line))
+        .and_then(|detail| Range::parse(detail.split(',').next()?.trim()));
+    let was_cut = doc.gaps.iter().any(|gap| {
+        matches!(gap.kind, GapKind::RowsLeftOut | GapKind::TextCut)
+            && gap.place.as_deref() == Some(sheet.label.as_str())
+    });
+    let selection = Table::parse(body, first).and_then(|table| table.select(requested));
     let Some(selection) = selection else {
         return Response::error(
             id,
@@ -282,10 +306,15 @@ pub(super) fn zoom(
         let why = if selection.full {
             "The requested row is too wide for this reply. Use fewer columns.".into()
         } else {
-            format!(
-                "Cells {}!{range} not found. The sheet's extracted range is {}.",
-                sheet.label, selection.used
-            )
+            let width = if was_cut {
+                format!(
+                    "The extracted text ends at row {}.",
+                    selection.used.last.row
+                )
+            } else {
+                format!("The sheet uses {}.", sheet_range.unwrap_or(selection.used))
+            };
+            format!("No cells with content in {}!{range}. {width}", sheet.label)
         };
         return Response::error(id, "symbol_not_found", why);
     };
@@ -299,31 +328,27 @@ pub(super) fn zoom(
         }),
     );
     if shown != requested || selection.full {
-        let left_out = doc.gaps.iter().find(|gap| {
-            gap.kind == GapKind::RowsLeftOut && gap.place.as_deref() == Some(sheet.label.as_str())
-        });
         let why = if selection.full {
             "The reply reached its limit. Use a smaller cell range.".into()
-        } else if let Some(gap) = left_out.filter(|_| requested.last.row > selection.used.last.row)
-        {
-            let kept = if selection.used.first.row == 1 {
-                format!("the first {} rows", selection.used.last.row)
+        } else if was_cut {
+            let last = selection.used.last.row;
+            if let Some(end) = sheet_range
+                .map(|range| range.last.row)
+                .filter(|end| *end > last && requested.last.row > last)
+            {
+                let kept = if selection.table_rows == last {
+                    format!("the first {last} rows")
+                } else {
+                    format!("rows with text through row {last}")
+                };
+                format!("The sheet goes on to row {end}, but AFT keeps {kept}.")
             } else {
-                format!(
-                    "rows {}–{}",
-                    selection.used.first.row, selection.used.last.row
-                )
-            };
-            format!(
-                "The sheet goes on to row {}, but AFT keeps {kept}.",
-                selection.used.last.row.saturating_add(gap.count)
-            )
-        } else if doc.gaps.iter().any(|gap| {
-            gap.kind == GapKind::TextCut && gap.place.as_deref() == Some(sheet.label.as_str())
-        }) {
-            "The extracted text reached its limit on this sheet.".into()
-        } else {
+                format!("The extracted text ends at row {last}.")
+            }
+        } else if sheet_range.unwrap_or(selection.used) == shown {
             "The sheet has no cells beyond that.".into()
+        } else {
+            "Only cells with content are shown.".into()
         };
         response.data["document_notice"] = format!("Shown: {shown}. {why}").into();
     }
@@ -349,12 +374,31 @@ mod tests {
 
     #[test]
     fn document_cell_table_rejects_bad_columns_rows_and_dangling_pipes() {
-        assert!(columns("| Row | A | C |").is_none());
+        assert!(columns("| Row | C | A |").is_none());
         assert!(fields("| A | B \\|").is_none());
         let repeated = "| Row | AA |\n| --- | --- |\n| 1 | alpha |\n| 1 | beta |\n";
         let table = Table::parse(repeated, 1).unwrap();
         assert!(table.select(Range::parse("AA1").unwrap()).is_none());
         assert!(Range::parse("AA20:AZ1").is_none());
         assert!(Range::parse("A+1").is_none());
+    }
+
+    #[test]
+    fn document_cell_table_preserves_sparse_rows_and_columns() {
+        let table = Table::parse(
+            "| Row | A | C |\n| --- | --- | --- |\n| 2 | α | 20 |\n| 8 | β | 60 |\n",
+            1,
+        )
+        .unwrap();
+        let result = table.select(Range::parse("A1:C9").unwrap()).unwrap();
+        assert_eq!(
+            result.output,
+            "| Row | A | C |\n| --- | --- | --- |\n| 2 | α | 20 |\n| 8 | β | 60 |\n"
+        );
+        assert!(table
+            .select(Range::parse("B2").unwrap())
+            .unwrap()
+            .shown
+            .is_none());
     }
 }

@@ -3111,7 +3111,6 @@ struct OutlineWorkItem {
     path: Option<PathBuf>,
     rel_path: String,
     group: usize,
-    discovered: bool,
 }
 
 /// Time kept back from the request deadline, so that a batch stopped between
