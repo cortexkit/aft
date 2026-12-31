@@ -27,6 +27,9 @@ impl Reader {
         let mut command = Command::new(aft_base::pinned_executable::path()?);
         command
             .env_clear()
+            // pdf_oxide caps each decoded stream, not the sum of its internal
+            // reads. The child memory and time limits also cover those reads.
+            .env("PDF_OXIDE_MAX_DECOMPRESS_MB", "64")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

@@ -20,11 +20,12 @@ use aft_store::ContentKey;
 use crate::cache::{Cached, Key, Writes};
 use crate::{DocumentError, DocumentText, Format, Limits};
 
+pub(crate) use child::recover_pdf;
 pub use child::{run_entry, ENTRY_ARG};
 pub(crate) use wire::MAX_ANSWER_BYTES;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// AFT's one reader. A caller's deadline bounds its wait; the extraction may
 /// finish later and publish a result for the next caller.

@@ -1250,6 +1250,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "an internal delivery queue bound, not a limit on results returned to an agent",
     },
     ExclusionEntry {
+        file: "readers/pdf/metadata.rs",
+        enclosing_item: "headings",
+        location_or_primitive: "MAX_BOOKMARKS",
+        reason: "bounds optional parts derived from a PDF's bookmarks, not a paginated result list; it does not cut the page text",
+    },
+    ExclusionEntry {
         file: "subc/bash_notice_text.rs",
         enclosing_item: "long_running",
         location_or_primitive: "120 UTF-16 code-unit command preview",
