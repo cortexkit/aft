@@ -334,7 +334,7 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
                 } else if !preview {
                     continue;
                 }
-                let mut details = serde_json::json!({"filePath": file.requested_path});
+                let mut details = serde_json::json!({"path": file.requested_path});
                 edit_target::attach_report(&mut details, &documents[&file.canonical_path].0, edited);
                 document_files.push(details);
             }
@@ -390,6 +390,22 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
             }
             // A slow server must not hold the binding, file or backup-store locks.
             if !document_files.is_empty() {
+                if let Some(rows) = payload
+                    .pointer_mut("/metadata/files")
+                    .and_then(Value::as_array_mut)
+                {
+                    let by_path: BTreeMap<_, _> = document_files
+                        .iter()
+                        .filter_map(|details| Some((details["path"].as_str()?, details)))
+                        .collect();
+                    // The renderer emits one metadata row for each display
+                    // file in order, even when the diff exceeds its budget.
+                    for (row, file) in rows.iter_mut().zip(&display_files) {
+                        if let Some(details) = by_path.get(file.requested_path.as_str()) {
+                            row["document_edits"] = serde_json::json!([details]);
+                        }
+                    }
+                }
                 payload["document_files"] = serde_json::json!(document_files);
             }
             if !envelope.preview {

@@ -393,6 +393,12 @@ fn document_edit_hashline_rejects_stale_container_even_with_same_text() {
     let (tag, _) = tags(&mut aft, "A violet compass.");
     let edited = ok(&mut aft, edit(&tag));
     assert!(edited.to_string().contains("A gold compass."), "{edited}");
+    let file = &edited["metadata"]["files"][0];
+    assert_eq!(
+        file["document_edits"][0]["document_places"][0]["place"], "Field notes",
+        "{edited}"
+    );
+    assert!(file["patch"].as_str().unwrap().contains("+A gold compass."));
     assert!(read(&mut aft)["content"]
         .as_str()
         .unwrap()

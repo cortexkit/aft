@@ -1517,7 +1517,7 @@ fn format_edit_response(data: &Value) -> String {
             .unwrap_or_default()
             .to_string();
         append_patch_diagnostics(&mut output, data);
-        document_edits::append_hashline(&mut output, data);
+        document_edits::append_patch(&mut output, data);
         return output;
     }
     if data.get("nothing_written").and_then(Value::as_bool) == Some(true) {

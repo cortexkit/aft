@@ -18,23 +18,6 @@ pub(super) fn append_patch(output: &mut String, data: &Value) {
     }
 }
 
-pub(super) fn append_hashline(output: &mut String, data: &Value) {
-    for document in data["document_files"].as_array().into_iter().flatten() {
-        let path = document["filePath"].as_str();
-        let patch = data
-            .pointer("/metadata/files")
-            .and_then(Value::as_array)
-            .and_then(|files| {
-                files.iter().find(|file| {
-                    file["filePath"].as_str() == path || file["relativePath"].as_str() == path
-                })
-            })
-            .and_then(|file| file["patch"].as_str());
-        append_diff(output, patch);
-        append_notes(output, document);
-    }
-}
-
 pub(super) fn append_edit(output: &mut String, data: &Value) {
     if data["document_edit"] == true {
         append_diff(

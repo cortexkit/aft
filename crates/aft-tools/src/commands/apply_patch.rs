@@ -921,7 +921,7 @@ fn build_preview_response(
                             Err(error) => return Response::from_error(&req.id, &error),
                         };
                         after.clone_from(&edited.text.text);
-                        let mut details = json!({"filePath": path_string(source)});
+                        let mut details = json!({"path": path_string(source)});
                         edit_target::attach_report(&mut details, &document, &edited);
                         document_files.push(details);
                         virtual_documents
