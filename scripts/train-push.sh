@@ -202,16 +202,11 @@ if [ -z "$skew_pattern" ]; then
   skew_pattern='lock|version|pin|sibling'
 fi
 
-# A lockfile name next to a drift word in the TAIL of a failing job's log.
-# A lock check that is one phase inside a larger step ends in such a line
-# ("Cargo.lock drifted", "bun.lock is out of date"), and the tail is the only
-# part of a failing log that can still name skew once the step name is
-# generic. Only the tail is judged, so a Cargo.lock mention in an early build
-# line cannot call a later test failure skew; and unlike the name arms this
-# one stays narrower than skew_pattern on purpose, because matching real
-# output is easier to keep conservative than matching prose.
+# A Cargo.lock drift message in the tail can identify skew even when the
+# step has a generic name. Looking only at the tail prevents a Cargo.lock
+# mention early in the build from classifying a later test failure as skew.
 skew_log_tail() {
-  tail -40 | grep -Ei 'Cargo\.lock|bun\.lock' | grep -Eqi 'drift|stale|out of date|out-of-date|changed|would change|differs|mismatch'
+  tail -40 | grep -Fi 'Cargo.lock' | grep -Eqi 'drift|stale|out of date|out-of-date|changed|would change|differs|mismatch'
 }
 
 # The whole skew verdict, from the failing jobs' name|job-id lines as the

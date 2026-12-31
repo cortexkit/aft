@@ -358,7 +358,7 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
-      # Use the integration shards' cache and pins for the real-server libtest.
+      # Use the integration shards' isolated server cache and pins for libtest.
       - uses: actions/cache/restore@v4
         if: runner.environment == 'github-hosted'
         with:
@@ -777,7 +777,7 @@ jobs:
           RUSTFLAGS: "-D warnings"
 
   # ---------------------------------------------------------------------------
-  # Rust + plugin tests on macOS
+  # Rust tests on macOS
   #
   # These lanes test macOS-specific behavior: FSEvents watcher delivery,
   # /var-to-/private/var canonicalization, broken-symlink fallback,
@@ -788,7 +788,7 @@ jobs:
   # hosted Apple Silicon runners. Limit Cargo to two concurrent jobs to reduce
   # memory pressure on these 7 GB runners. Share the archives through artifacts:
   # eight shards for lib/bin tests and three for integration tests.
-  # Watcher tests stay serial; conformance and Bun tests use their own lane.
+  # Watcher tests stay serial; conformance runs in a separate lane.
   # ---------------------------------------------------------------------------
   unit-macos-nextest-archive:
     name: Cargo test archive (macOS)

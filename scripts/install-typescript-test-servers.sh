@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# Install the pinned TypeScript releases that the real-server integration
-# tests use (crates/aft/tests/integration/typescript_native_lsp_test.rs):
+# Install pinned TypeScript servers for the real-server Rust tests. The
+# installs have their own manifests and do not use repository dependencies:
 #   <dir>/ts7/node_modules  typescript 7 and its platform package, served by
 #                           the native language server (tsc --lsp --stdio)
 #   <dir>/ts5/node_modules  typescript 5 and typescript-language-server
 #   <dir>/ts4/node_modules  typescript 4.9, served by the language server in ts5
-# and export all three paths through $GITHUB_ENV when it is set. A directory
-# restored from the CI cache is verified and reused; anything incomplete is
-# reinstalled. The tests fail, rather than skip, when these variables point at
-# a missing install, so a broken step cannot hide the coverage.
+# CI exports these paths through $GITHUB_ENV. To run locally, set
+# AFT_TEST_TS7_NODE_MODULES, AFT_TEST_TS5_NODE_MODULES, and
+# AFT_TEST_TS4_NODE_MODULES to the corresponding paths printed below. The
+# tests report skips when the paths are unset. CI verifies the versions before
+# exporting any paths, including when it restores installs from the cache.
 #
 # Changing a version here changes this file's hash, which is the cache key.
 set -euo pipefail
