@@ -1,0 +1,1 @@
+- A command whose output ends with empty lines no longer says that lines were left out ("shown 1 of 3 lines (cap)").
