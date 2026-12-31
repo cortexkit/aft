@@ -216,7 +216,7 @@ impl Inbox {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(!remaining.is_zero(), "timed out waiting for {label}");
-            match tokio::time::timeout(remaining, read_subc_frame(stream)).await {
+            match tokio::time::timeout(remaining, read_service_frame(stream)).await {
                 Ok(frame) => self.frames.push(
                     frame
                         .expect("read frame")
@@ -249,7 +249,7 @@ impl Inbox {
         let deadline = Instant::now() + period;
         while let Ok(frame) = tokio::time::timeout(
             deadline.saturating_duration_since(Instant::now()),
-            read_subc_frame(stream),
+            read_service_frame(stream),
         )
         .await
         {

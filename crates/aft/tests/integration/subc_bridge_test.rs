@@ -41,6 +41,8 @@ mod disabled_tools;
 mod management_surface;
 mod readiness;
 mod repeat_breaker;
+mod service_peer;
+use service_peer::read_service_frame;
 mod worker_wait_limit;
 use readiness::personal;
 use readiness::{ack_catalog_update, read_ready_catalog_update, supported_hello_ack};
@@ -220,6 +222,7 @@ struct BridgeInner {
     slow_configure_started: usize,
     slow_configure_finished: usize,
     slow_configure_release: bool,
+    hold_configure: HashSet<String>,
     epoch_started: usize,
     epoch_current: usize,
     epoch_release: bool,
@@ -750,23 +753,6 @@ fn emit_push_frame(ctx: &AppContext, frame: PushFrame) -> bool {
     }
 }
 
-fn slow_configure_requested(req: &RawRequest) -> bool {
-    let Some(tiers) = req.params.get("config").and_then(Value::as_array) else {
-        return false;
-    };
-    tiers.iter().any(|tier| {
-        let Some(doc) = tier.get("doc").and_then(Value::as_str) else {
-            return false;
-        };
-        let Ok(doc) = serde_json::from_str::<Value>(doc) else {
-            return false;
-        };
-        doc.get("subc_test_slow_configure")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    })
-}
-
 fn inspect_dead_code_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
     match req.command.as_str() {
         "configure" => aft::commands::configure::handle_configure(&req, ctx),
@@ -821,7 +807,8 @@ pub(super) fn bridge_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
                 );
             }
             state.configure(&req, ctx);
-            if slow_configure_requested(&req) {
+            let hold = state.inner.lock().unwrap().hold_configure.remove(&req.id);
+            if hold {
                 state.slow_configure();
             }
             if req.id == "subc-bind-5" {
@@ -1373,10 +1360,10 @@ fn run_subc_bridge_test_inner<E, F, Fut, A>(
     );
     let conn_path = roots.conn_dir.path().join("subc-connection.json");
     let user_config_path = roots.storage.path().join("user-aft.jsonc");
-    // Written before the module connects, so the module reads it at startup.
-    if let Some(doc) = user_config_doc {
-        std::fs::write(&user_config_path, doc).expect("write user config");
-    }
+    // Transport scenarios don't need background indexing unless they opt in.
+    let defaults = minimal_bind_doc().to_string();
+    std::fs::write(&user_config_path, user_config_doc.unwrap_or(&defaults))
+        .expect("write fixture user settings");
 
     let ctx = Arc::new(
         AppContext::new(
@@ -3657,9 +3644,9 @@ pub(super) async fn open_fake_daemon_session_with_hello(
 
 pub(super) async fn open_fake_daemon_session_with_ops(
     input: FakeDaemonInput,
-    advertised_ops: &[&str],
+    manual_ops: &[&str],
 ) -> (FakeDaemonSession, ModuleHelloBody) {
-    readiness::open_fake_daemon_session_starting(input, advertised_ops, false).await
+    readiness::open_fake_daemon_session_starting(input, manual_ops, false).await
 }
 
 pub(super) async fn open_fake_daemon_session(input: FakeDaemonInput) -> FakeDaemonSession {
@@ -10629,16 +10616,25 @@ async fn send_route_bind_with_harness_session_principal_and_doc_epoch(
     harness: &str,
     session: &str,
     principal: Option<Principal>,
-    doc: Value,
+    mut doc: Value,
 ) {
     let consumer_capabilities: Option<Vec<String>> = None;
-    // Config is read by AFT from <root>/.cortexkit/aft.jsonc, NOT from the wire
-    // (the wire `config` is ignored since the unification). Write the bind's doc
-    // (real config fields + any subc_test_* directives the fake dispatch reads)
-    // to the project config file so it reaches handle_control_request's local
-    // read. The wire `config` is still attached but no longer consulted by
-    // production; keeping it asserts it's harmlessly ignored.
-    write_bind_project_config(root, &doc);
+    if doc
+        .as_object_mut()
+        .and_then(|doc| doc.remove("subc_test_slow_configure"))
+        == Some(json!(true))
+    {
+        current_bridge_state()
+            .inner
+            .lock()
+            .unwrap()
+            .hold_configure
+            .insert(format!("subc-bind-{route_channel}"));
+    }
+    let needs_project_view = doc != minimal_bind_doc();
+    if needs_project_view {
+        write_bind_project_config(root, &doc);
+    }
 
     let request = {
         let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
@@ -10657,6 +10653,9 @@ async fn send_route_bind_with_harness_session_principal_and_doc_epoch(
         })
         .unwrap();
         aft::subc::stamp_bind_workdir_for_test(&mut bind, root.to_path_buf());
+        if needs_project_view {
+            aft::subc::stamp_bind_project_for_test(&mut bind);
+        }
 
         bind
     };
@@ -10770,11 +10769,12 @@ async fn send_bg_events_cancel(stream: &mut tokio::net::TcpStream, channel: u16,
 }
 
 async fn send_frame(stream: &mut tokio::net::TcpStream, frame: Frame) {
+    service_peer::observe_bind(stream, &frame);
     write_frame(stream, &frame).await.expect("write frame");
 }
 
 async fn read_any_frame_timeout(stream: &mut tokio::net::TcpStream, label: &str) -> Frame {
-    tokio::time::timeout(Duration::from_secs(30), read_subc_frame(stream))
+    tokio::time::timeout(Duration::from_secs(30), read_service_frame(stream))
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
         .expect("read frame")
@@ -10787,7 +10787,7 @@ async fn read_frame_timeout(stream: &mut tokio::net::TcpStream, label: &str) -> 
         let now = Instant::now();
         assert!(now < deadline, "timed out waiting for {label}");
         let remaining = deadline.saturating_duration_since(now);
-        let frame = tokio::time::timeout(remaining, read_subc_frame(stream))
+        let frame = tokio::time::timeout(remaining, read_service_frame(stream))
             .await
             .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
             .expect("read frame")
@@ -10810,7 +10810,7 @@ async fn read_frame_within(
             return None;
         }
         let remaining = deadline.saturating_duration_since(now);
-        let frame = match tokio::time::timeout(remaining, read_subc_frame(stream)).await {
+        let frame = match tokio::time::timeout(remaining, read_service_frame(stream)).await {
             Ok(Ok(Some(frame))) => frame,
             Ok(Ok(None)) => panic!("EOF waiting for {label}"),
             Ok(Err(error)) => panic!("read frame for {label}: {error}"),
@@ -10845,7 +10845,7 @@ async fn read_any_frame_until(
         return None;
     }
     let remaining = deadline.saturating_duration_since(now);
-    match tokio::time::timeout(remaining, read_subc_frame(stream)).await {
+    match tokio::time::timeout(remaining, read_service_frame(stream)).await {
         Ok(Ok(Some(frame))) => Some(frame),
         Ok(Ok(None)) => panic!("EOF waiting for {label}"),
         Ok(Err(error)) => panic!("read frame for {label}: {error}"),

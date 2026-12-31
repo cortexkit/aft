@@ -85,7 +85,7 @@ pub(in crate::subc_bridge_test) async fn bind_chat_configured(
 ) {
     write_bind_project_config(root, &config);
     let mut body = chat_bind_body(root, channel, harness, kind, session);
-    body["scope"]["project_id"] = json!("ignored-personal-project");
+    aft::subc::stamp_bind_project_for_test(&mut body);
     send_control_request(stream, corr, body).await;
     expect_route_bind_ack(stream, corr).await;
 }

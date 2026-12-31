@@ -355,7 +355,7 @@ mod route_state_tests;
 #[cfg(any(test, feature = "test-hooks"))]
 mod route_test_fixtures;
 #[cfg(any(test, feature = "test-hooks"))]
-pub use route_test_fixtures::stamp_bind_workdir_for_test;
+pub use route_test_fixtures::{stamp_bind_project_for_test, stamp_bind_workdir_for_test};
 mod route_trust;
 #[cfg(test)]
 mod route_trust_tests;

@@ -674,6 +674,7 @@ struct Process {
 /// ordered queue that the exclusive [`WireGuard`] reads.
 struct Wire {
     writer: AsyncMutex<tokio::net::tcp::OwnedWriteHalf>,
+    service: Mutex<aft_subc::testing::ServiceResponder>,
     unclaimed: AsyncMutex<mpsc::UnboundedReceiver<Result<Frame, String>>>,
     waiters: Mutex<HashMap<(u16, u64), mpsc::UnboundedSender<Frame>>>,
     next_corr: AtomicU64,
@@ -686,6 +687,11 @@ impl Wire {
         self.next_corr.fetch_add(1, Ordering::SeqCst)
     }
     async fn send(&self, frame: &Frame) -> Result<(), HarnessError> {
+        if frame.header.ty == FrameType::Request && frame.header.channel == 0 {
+            if let Ok(body) = serde_json::from_slice(&frame.body) {
+                self.service.lock().unwrap().observe_bind(&body);
+            }
+        }
         write_frame(&mut *self.writer.lock().await, frame)
             .await
             .map_err(harness_error)
@@ -821,6 +827,14 @@ fn spawn_reader(
                     continue;
                 }
                 FrameType::Push => continue,
+                FrameType::Request if frame.header.channel == 0 => {
+                    let reply = wire.service.lock().unwrap().response(&frame, &[]).unwrap();
+                    if let Err(error) = wire.send(&reply).await {
+                        let _ = unclaimed.send(Err(error.to_string()));
+                        break;
+                    }
+                    continue;
+                }
                 FrameType::Request if frame.header.channel != 0 => {
                     if let Some(command) = stand_in.claims(&frame) {
                         stand_in.asks.lock().unwrap().push(FiledAsk {
@@ -1204,11 +1218,13 @@ impl Harness for Subject {
         )
         .await
         .map_err(harness_error)?;
-        aft_subc::testing::finish_service_startup(&mut stream, &hello).await;
+        let mut service = aft_subc::testing::ServiceResponder::default();
+        aft_subc::testing::finish_service_startup_with(&mut stream, &hello, &mut service).await;
         let (read, write) = stream.into_split();
         let (unclaimed_tx, unclaimed_rx) = mpsc::unbounded_channel();
         let wire = Arc::new(Wire {
             writer: AsyncMutex::new(write),
+            service: Mutex::new(service),
             unclaimed: AsyncMutex::new(unclaimed_rx),
             waiters: Mutex::default(),
             next_corr: AtomicU64::new(100),
@@ -1415,6 +1431,7 @@ async fn premature_trigger_diagnostics_include_response_error_and_eof() {
         let (unclaimed_tx, unclaimed_rx) = mpsc::unbounded_channel();
         let wire = Arc::new(Wire {
             writer: AsyncMutex::new(write),
+            service: Mutex::default(),
             unclaimed: AsyncMutex::new(unclaimed_rx),
             waiters: Mutex::default(),
             next_corr: AtomicU64::new(100),
@@ -3472,6 +3489,7 @@ async fn bind_route_stamped_with_kind(
         .unwrap();
         if let Some(project) = project {
             aft::subc::stamp_bind_workdir_for_test(&mut bind, project);
+            aft::subc::stamp_bind_project_for_test(&mut bind);
         }
 
         bind

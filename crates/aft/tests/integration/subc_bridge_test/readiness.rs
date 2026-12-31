@@ -1,7 +1,7 @@
 use std::{path::Path, time::Duration};
 
 use aft::{config::IndexKind, context::Executor, db, path_identity::ProjectRootId};
-use aft_subc::testing::{finish_service_startup, supported_service_ack};
+use aft_subc::testing::supported_service_ack;
 use serde_json::{json, Value};
 use subc_client_rs::config::{ConfigGetReply, ConfigStatus, ConfigView};
 use subc_protocol::manifest::ProviderRole;
@@ -372,7 +372,7 @@ async fn reply_to_settings(stream: &mut TcpStream, op: &str, reply: Value) {
 
 pub(super) async fn open_fake_daemon_session_starting(
     input: FakeDaemonInput,
-    advertised_ops: &[&str],
+    manual_ops: &[&str],
     custom_startup: bool,
 ) -> (FakeDaemonSession, ModuleHelloBody) {
     let FakeDaemonInput {
@@ -393,7 +393,7 @@ pub(super) async fn open_fake_daemon_session_starting(
         ..
     } = input;
     let (stream, hello_body) =
-        accept_fake_module(&listener, &key, &daemon_id, advertised_ops, custom_startup).await;
+        accept_fake_module(&listener, &key, &daemon_id, manual_ops, custom_startup).await;
 
     (
         FakeDaemonSession {
@@ -418,7 +418,7 @@ async fn accept_fake_module(
     listener: &tokio::net::TcpListener,
     key: &[u8],
     daemon_id: &[u8; subc_transport::DAEMON_ID_LEN],
-    advertised_ops: &[&str],
+    manual_ops: &[&str],
     custom_startup: bool,
 ) -> (TcpStream, ModuleHelloBody) {
     let (mut stream, _) = listener.accept().await.expect("accept aft client");
@@ -435,9 +435,7 @@ async fn accept_fake_module(
     let hello = read_any_frame_timeout(&mut stream, "ModuleHello").await;
     assert_eq!(hello.header.ty, FrameType::Hello);
     let hello_body: ModuleHelloBody = serde_json::from_slice(&hello.body).expect("hello body");
-    let mut ack = supported_service_ack();
-    ack.subc_ops
-        .extend(advertised_ops.iter().map(|op| (*op).into()));
+    let ack = supported_service_ack();
     send_frame(
         &mut stream,
         Frame::build(
@@ -452,7 +450,7 @@ async fn accept_fake_module(
     )
     .await;
     if !custom_startup {
-        finish_service_startup(&mut stream, &hello).await;
+        super::service_peer::finish_startup(&mut stream, &hello, manual_ops).await;
     }
 
     (stream, hello_body)
