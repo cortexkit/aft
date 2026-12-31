@@ -1,0 +1,1 @@
+- Approving a project's settings now lets AFT use its `bash.env` and `bash.filters`, without a separate trust command.

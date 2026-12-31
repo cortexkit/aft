@@ -20,11 +20,11 @@
 //! Filters come from three sources, layered project > user > builtin by filename:
 //! - **builtin**: shipped via `include_str!()` from `compress/builtin_filters/`
 //! - **user**: `~/.config/aft/filters/*.toml` (or `$XDG_CONFIG_HOME`-aware path)
-//! - **project**: `<project>/.cortexkit/aft/filters/*.toml` — trust-gated, see [`crate::compress::trust`]
+//! - **project**: `bash.filters`, then `.cortexkit/aft/filters/*.toml`, subject to project trust
 //!
 //! Bad filters are skipped with a warning, never panic.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -107,9 +107,24 @@ pub struct FilterRegistry {
     all: Vec<TomlFilter>,
     /// Non-fatal load warnings the agent or doctor command should surface.
     warnings: Vec<String>,
+    project_folder_ignored: bool,
+    project_settings_allowed: bool,
 }
 
 impl FilterRegistry {
+    pub(super) fn note_project_sources(&mut self, folder_ignored: bool, settings_allowed: bool) {
+        self.project_folder_ignored = folder_ignored;
+        self.project_settings_allowed = settings_allowed;
+    }
+
+    pub fn project_folder_ignored(&self) -> bool {
+        self.project_folder_ignored
+    }
+
+    pub fn project_settings_allowed(&self) -> bool {
+        self.project_settings_allowed
+    }
+
     /// Look up a filter for a command. Returns the highest-priority filter
     /// whose `matches[]` contains the command's program name.
     pub fn lookup(&self, command: &str) -> Option<&TomlFilter> {
@@ -220,28 +235,40 @@ pub fn build_registry(
         }
     }
 
-    load_overrides(registry, user_dir, project_dir)
+    load_overrides(registry, user_dir, project_dir, Vec::new(), Vec::new())
 }
 
 fn load_overrides(
     mut registry: FilterRegistry,
     user_dir: Option<&Path>,
     project_dir: Option<&Path>,
+    user_settings: Vec<TomlFilter>,
+    project_settings: Vec<TomlFilter>,
 ) -> FilterRegistry {
     // User: loaded if dir exists.
     if let Some(dir) = user_dir {
-        load_dir(dir, &mut registry, |path| FilterSource::User {
-            path: path.to_path_buf(),
+        load_dir(dir, &mut registry, &user_settings, |path| {
+            FilterSource::User {
+                path: path.to_path_buf(),
+            }
         });
+    }
+    for filter in user_settings {
+        insert_filter(&mut registry, filter);
     }
 
     // Project: loaded if dir exists. Caller is responsible for trust gating
     // *before* calling this — pass `None` for `project_dir` if the project
     // is untrusted.
     if let Some(dir) = project_dir {
-        load_dir(dir, &mut registry, |path| FilterSource::Project {
-            path: path.to_path_buf(),
+        load_dir(dir, &mut registry, &project_settings, |path| {
+            FilterSource::Project {
+                path: path.to_path_buf(),
+            }
         });
+    }
+    for filter in project_settings {
+        insert_filter(&mut registry, filter);
     }
 
     registry
@@ -252,14 +279,122 @@ pub fn build_standard_registry(
     user_dir: Option<&Path>,
     project_dir: Option<&Path>,
 ) -> FilterRegistry {
+    build_standard_registry_with_settings(user_dir, project_dir, None, None)
+}
+
+pub(super) type SettingsFilters<'a> = (FilterSource, &'a BTreeMap<String, serde_json::Value>);
+
+pub(super) fn build_standard_registry_with_settings(
+    user_dir: Option<&Path>,
+    project_dir: Option<&Path>,
+    user_settings: Option<SettingsFilters<'_>>,
+    project_settings: Option<SettingsFilters<'_>>,
+) -> FilterRegistry {
     // Only shipped, immutable definitions are shared. User/project files are
     // re-read on each reset so trust changes and edits remain root-specific.
     static BUILTINS: OnceLock<FilterRegistry> = OnceLock::new();
     let builtins = BUILTINS.get_or_init(|| build_registry(super::builtin_filters::ALL, None, None));
-    load_overrides(builtins.clone(), user_dir, project_dir)
+    let mut registry = builtins.clone();
+    let mut parse = |settings: Option<SettingsFilters<'_>>| {
+        settings.map_or_else(Vec::new, |(source, entries)| {
+            parse_settings(source, entries, &mut registry.warnings)
+        })
+    };
+    let (user, project) = (parse(user_settings), parse(project_settings));
+    load_overrides(registry, user_dir, project_dir, user, project)
 }
 
-fn load_dir<F>(dir: &Path, registry: &mut FilterRegistry, source_for: F)
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn settings_override_same_name_files_and_use_normal_match_precedence() {
+        let user = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        fs::write(
+            user.path().join("mine.toml"),
+            "[filter]\nmatches=['old-user']",
+        )
+        .unwrap();
+        fs::write(
+            project.path().join("shared.toml"),
+            "[filter]\nmatches=['old-project']",
+        )
+        .unwrap();
+        let user_settings = BTreeMap::from([(
+            "mine".into(),
+            json!({"filter":{"matches":["new-user","git"]},"cap":{"max_lines":3}}),
+        )]);
+        let project_settings = BTreeMap::from([
+            (
+                "shared".into(),
+                json!({"filter":{"matches":["new-project"]}}),
+            ),
+            ("git".into(), json!({"cap":{"max_lines":1}})),
+        ]);
+        let registry = build_standard_registry_with_settings(
+            Some(user.path()),
+            Some(project.path()),
+            Some((
+                FilterSource::User {
+                    path: user.path().join("aft.jsonc"),
+                },
+                &user_settings,
+            )),
+            Some((
+                FilterSource::Project {
+                    path: project.path().join("aft.jsonc"),
+                },
+                &project_settings,
+            )),
+        );
+        assert!(registry.lookup("old-user").is_none());
+        assert!(registry.lookup("old-project").is_none());
+        assert_eq!(registry.lookup("new-user").unwrap().max_lines, 3);
+        assert!(registry.lookup("new-project").is_some());
+        assert_eq!(registry.lookup("git status").unwrap().max_lines, 1);
+    }
+
+    #[test]
+    fn settings_name_and_skip_oversized_excess_and_invalid_filters() {
+        let mut entries = BTreeMap::from([
+            ("bad".into(), json!({"strip":{"patterns":["["]}})),
+            (
+                "big".into(),
+                json!({"filter":{"description":"X".repeat(4096)}}),
+            ),
+        ]);
+        for i in 0..49 {
+            entries.insert(format!("named-{i:02}"), json!({}));
+        }
+        let registry = build_standard_registry_with_settings(
+            None,
+            None,
+            None,
+            Some((
+                FilterSource::Project {
+                    path: "aft.jsonc".into(),
+                },
+                &entries,
+            )),
+        );
+        for name in ["bad", "big", "named-48"] {
+            assert!(registry.lookup(name).is_none(), "{name}");
+            assert!(
+                registry
+                    .warnings()
+                    .iter()
+                    .any(|warning| warning.contains(name)),
+                "{name}"
+            );
+        }
+        assert!(registry.lookup("named-47").is_some());
+    }
+}
+
+fn load_dir<F>(dir: &Path, registry: &mut FilterRegistry, settings: &[TomlFilter], source_for: F)
 where
     F: Fn(&Path) -> FilterSource,
 {
@@ -284,6 +419,14 @@ where
     paths.sort();
 
     for path in paths {
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("<unknown>");
+        // A setting replaces the file, including keywords no longer in its matches.
+        if settings.iter().any(|filter| filter.name == name) {
+            continue;
+        }
         let content = match fs::read_to_string(&path) {
             Ok(s) => s,
             Err(e) => {
@@ -293,13 +436,8 @@ where
                 continue;
             }
         };
-        let name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("<unknown>")
-            .to_string();
         let source = source_for(&path);
-        match parse_filter(&name, &content, source) {
+        match parse_filter(name, &content, source) {
             Ok(filter) => insert_filter(registry, filter),
             Err(e) => registry
                 .warnings
@@ -397,7 +535,10 @@ struct RawAnsi {
 /// for surfacing in warnings; never panics.
 pub fn parse_filter(name: &str, content: &str, source: FilterSource) -> Result<TomlFilter, String> {
     let raw: RawFilter = toml::from_str(content).map_err(|e| format!("invalid TOML: {e}"))?;
+    compile_filter(name, raw, source)
+}
 
+fn compile_filter(name: &str, raw: RawFilter, source: FilterSource) -> Result<TomlFilter, String> {
     let mut matches = raw.filter.matches;
     if matches.is_empty() {
         // Default to filename-as-program when [filter].matches is omitted.
@@ -492,6 +633,47 @@ pub fn parse_filter(name: &str, content: &str, source: FilterSource) -> Result<T
         shortcircuit_replacement,
         strip_ansi,
     })
+}
+
+fn parse_settings(
+    source: FilterSource,
+    entries: &BTreeMap<String, serde_json::Value>,
+    warnings: &mut Vec<String>,
+) -> Vec<TomlFilter> {
+    const MAX_FILTERS: usize = 50;
+    const MAX_JSON_BYTES: usize = 4 * 1024;
+    let mut filters = Vec::new();
+    for (index, (name, value)) in entries.iter().enumerate() {
+        let parse = || {
+            if index >= MAX_FILTERS {
+                return Err(format!(
+                    "a settings file can define at most {MAX_FILTERS} filters"
+                ));
+            }
+            if value.to_string().len() > MAX_JSON_BYTES {
+                return Err(format!(
+                    "the definition exceeds {MAX_JSON_BYTES} bytes as JSON"
+                ));
+            }
+            if !value.is_object() {
+                return Err("expected a JSON object".into());
+            }
+            let raw = RawFilter::deserialize(value).map_err(|e| format!("invalid JSON: {e}"))?;
+            compile_filter(name, raw, source.clone())
+        };
+        match parse() {
+            Ok(filter) => filters.push(filter),
+            Err(error) => {
+                let tier = if matches!(&source, FilterSource::User { .. }) {
+                    "User"
+                } else {
+                    "Project"
+                };
+                warnings.push(format!("{tier} bash.filters entry {name:?}: {error}"));
+            }
+        }
+    }
+    filters
 }
 
 fn build_regex(pattern: &str, multiline: bool) -> Result<Arc<Regex>, String> {

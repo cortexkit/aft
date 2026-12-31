@@ -408,6 +408,11 @@ impl Session {
         self.hint.notify_one();
     }
 
+    fn refresh_project_views(&self) {
+        self.project_hints.lock().extend(self.projects.ids());
+        self.hint.notify_one();
+    }
+
     pub(super) async fn run(
         &self,
         control: Arc<readiness::DaemonControl>,

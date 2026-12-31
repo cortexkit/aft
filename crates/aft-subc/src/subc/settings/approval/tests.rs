@@ -62,7 +62,7 @@ impl Service {
     fn start(core: Core, greeting: (bool, bool)) -> Self {
         let (mut service, control) = Self::connect(core);
         // The task that follows the state keeps the connection's side alive.
-        service.watch = Some(ApprovalWatch::start(greeting, &service.app, &control));
+        service.watch = Some(ApprovalWatch::start(greeting, &service.app, &control, None));
         service
     }
 
@@ -82,10 +82,27 @@ impl Service {
         question
     }
 
-    async fn announce(&self, watch: &Question, on: bool) {
+    async fn announce(&mut self, watch: &Question, on: bool) {
         let state = json!({"op": "config.watch", "event": "resync", "modules": [], "stamped": on});
         assert!(watch.answer(FrameType::StreamData, state));
         self.wait_for(on).await;
+        let status = self.request().await;
+        assert_eq!(status.body, json!({"op":"config.status"}));
+        let mut reply = subc_control::config::ConfigStatus::default();
+        reply.state = if on { "active" } else { "unstamped" }.into();
+        reply.approval = on.then(|| subc_control::config::ConfigApproval::new(true, None));
+        assert!(status.answer(
+            FrameType::Response,
+            json!({"op":"config.status", "status":reply})
+        ));
+        let approval = self.app.settings_approval().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while approval.project_settings_protected() != Some(on) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("status arrives for this resync");
     }
 
     async fn wait_for(&self, on: bool) {
@@ -112,10 +129,10 @@ impl Service {
         tokio::task::spawn_blocking(move || approval.holds_back(file))
     }
 
-    /// AFT opens one client connection for everything, and none when its own
-    /// connection serves it.
-    fn assert_connections(&self, core: Core) {
-        assert_eq!(self.client.opened(), usize::from(core == Core::Older));
+    /// Status always uses the same client connection, including when watch
+    /// and file questions can be served on the module's own connection.
+    fn assert_connections(&self) {
+        assert_eq!(self.client.opened(), 1);
     }
 }
 
@@ -201,7 +218,7 @@ async fn follows_the_state_and_asks(core: Core) {
 
     service.announce(&watch, false).await;
     service.announce(&watch, true).await;
-    service.assert_connections(core);
+    service.assert_connections();
 }
 
 #[tokio::test]
@@ -226,10 +243,15 @@ async fn settings_approval_question_at_the_start_ends_in_time() {
             assert_eq!(asked.await.unwrap(), Some(on));
         }
         // The watch uses the connection that the questions opened.
-        service.watch = Some(ApprovalWatch::start((true, true), &service.app, &control));
+        service.watch = Some(ApprovalWatch::start(
+            (true, true),
+            &service.app,
+            &control,
+            None,
+        ));
         let watch = service.opened().await;
         service.announce(&watch, true).await;
-        service.assert_connections(core);
+        service.assert_connections();
     }
 }
 
@@ -295,7 +317,7 @@ async fn settings_approval_state_is_forgotten_when_the_watch_or_the_connection_e
         // AFT opens the watch again and learns the state from its first event.
         let again = service.opened().await;
         service.announce(&again, true).await;
-        service.assert_connections(core);
+        service.assert_connections();
 
         let approval = service.app.settings_approval().unwrap();
         service.watch.take();
@@ -305,7 +327,7 @@ async fn settings_approval_state_is_forgotten_when_the_watch_or_the_connection_e
         (&mut service.own).await.unwrap();
         let late = tokio::task::spawn_blocking(move || approval.holds_back("sample.jsonc"));
         assert!(!late.await.unwrap());
-        service.assert_connections(core);
+        service.assert_connections();
     }
 }
 

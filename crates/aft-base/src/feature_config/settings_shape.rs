@@ -145,6 +145,16 @@ pub(crate) fn edits(
 /// cache opt-out was accepted but ignored; null in a harness was invalid.
 pub(crate) fn null_path(block: &Map<String, Value>) -> Option<String> {
     fn check(value: &Value, path: &mut Vec<String>) -> Option<String> {
+        // The filter compiler reports invalid definitions one entry at a time.
+        let parts = path.as_slice();
+        let bash = if matches!(parts.first(), Some(key) if key == "harnesses") {
+            parts.get(2..).unwrap_or_default()
+        } else {
+            parts
+        };
+        if matches!(bash, [section, key, _, ..] if section == "bash" && key == "filters") {
+            return None;
+        }
         match value {
             Value::Null if !matches!(path.as_slice(), [storage, cache] if storage == "storage" && cache == "cache_dir") => {
                 Some(path.join("."))

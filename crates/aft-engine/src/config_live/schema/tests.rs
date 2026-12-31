@@ -1028,7 +1028,7 @@ fn project_filters_declaration_is_advanced_live_and_user_only() {
     let fields = &schema.normalized()["properties"]["bash"]["properties"];
     let setting = &fields["project_filters"];
     assert_eq!(setting["title"], "Project output filters");
-    assert_eq!(setting["description"], "Choose whether Bash uses output filters from projects you have not trusted. This setting has no effect when Bash output compression is off.");
+    assert_eq!(setting["description"], "Choose whether Bash uses bash.filters and filter files from every project, even without approval or prior trust. This setting has no effect when Bash output compression is off.");
     assert_eq!(setting["default"], "trusted_only");
     assert_eq!(setting["x-ck-level"], "advanced");
     assert_eq!(setting["x-ck-apply"], "live");

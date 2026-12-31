@@ -290,9 +290,20 @@ async fn subc_settings_real_daemon_reviews_and_delivers_project_settings() {
     }
     fs::write(
         &project_file,
-        r#"{"bash":{"env":{"SETTINGS_PROJECT":"from_project"}}}"#,
+        r#"{"bash":{"env":{"SETTINGS_PROJECT":"from_project"},"filters":{"fixture":{"filter":{"matches":["printf"]},"strip":{"patterns":["^FILTER_NOISE$"]}}}}}"#,
     )
     .unwrap();
+    let probe = serde_json::to_vec(&json!({"name":"bash","preset":"head","arguments":{"command":"printf '%s:%s:%s\\n%s\\n' \"$SETTINGS_USER\" \"$SETTINGS_WORKSPACE\" \"${SETTINGS_PROJECT-unset}\" FILTER_NOISE", "compressed":true}})).unwrap();
+    let before = consumer
+        .request(&route, probe.clone(), CallOptions::default())
+        .await
+        .unwrap();
+    let before = String::from_utf8_lossy(&before);
+    assert!(
+        before.contains("from_user:from_workspace:unset"),
+        "{before}"
+    );
+    assert!(before.contains("FILTER_NOISE"), "{before}");
     let generation = approve(&mut operator, "config.plan").await;
     let shown = eventually(
         &daemon,
@@ -310,7 +321,6 @@ async fn subc_settings_real_daemon_reviews_and_delivers_project_settings() {
         shown.effective["bash"]["env"],
         json!({"SETTINGS_USER":"from_user","SETTINGS_WORKSPACE":"from_workspace","SETTINGS_PROJECT":"from_project"})
     );
-    let probe = serde_json::to_vec(&json!({"name":"bash","preset":"head","arguments":{"command":"printf '%s:%s:%s' \"$SETTINGS_USER\" \"$SETTINGS_WORKSPACE\" \"$SETTINGS_PROJECT\""}})).unwrap();
     let mut output = String::new();
     // The desktop shows approved settings before the daemon has delivered
     // them to AFT. Check the existing route, not just the desktop view.
@@ -321,7 +331,9 @@ async fn subc_settings_real_daemon_reviews_and_delivers_project_settings() {
                 .await
                 .unwrap();
             output = String::from_utf8_lossy(&bytes).into_owned();
-            if output.contains("from_user:from_workspace:from_project") {
+            if output.contains("from_user:from_workspace:from_project")
+                && !output.contains("FILTER_NOISE")
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;

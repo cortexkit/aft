@@ -85,12 +85,31 @@ The list covers a time window, so changes made by other processes in that window
 
 `bash.env` adds fixed variables to every local shell command (for example, `"env": { "TZ": "UTC" }`). Both tiers accept it, with one shape:
 
-- **User tier** always applies. **Project tier** applies only while the project is trusted (`aft doctor filters trust`), checked on every command; a linked worktree inherits its main checkout's trust unless trust was explicitly withdrawn from the worktree. Untrusting a project takes effect on the next command, with no reload.
+- **User tier** always applies. **Project tier** applies when Settings protection is on and the service delivers the project's approved settings. When protection is off or its state is unknown, only projects already on AFT's trust list can set these variables. A linked worktree inherits its main checkout's prior trust unless it was withdrawn from the worktree.
 - On the same name, **the user value wins** and the project value is ignored; a project can add names but cannot undo a user's. A harness block's `bash.env` merges its names into that tier's base map instead of replacing it.
 - Refused names reject the whole config, naming the key: names that hijack startup, redirect a lookup root, inject into an interpreter or Git, or drive AFT, the sandbox, or a build worker are refused at both tiers, and credentials, identity, proxy, and TLS-trust names are refused at the project tier only. Matching is case-insensitive on every platform.
 - `bash.runon_env` (user tier only) lists the `bash.env` names whose value also goes to a `runon` build-server job. Every other value applies to local commands only, a project's values are never sent, and the job's disclosure names what it did not receive.
 
-Per-call `env` entries and the command's own `export` both override configured values, and config changes apply to future commands without a restart. The first bash reply in each session lists the applied names with their tier, never their values, and says when a project map was ignored as untrusted or shadowed by a user value. When a command starts while the same trimmed command is already running in the same project and canonical working directory, AFT adds a warning with its task ID, age, and whether it belongs to this session; the command still runs.
+Per-call `env` entries and the command's own `export` both override configured values, and config and protection changes apply to future commands without a restart. Bash lists the applied names with their tier, never their values, once per session. It also says when protection is off and the project map isn't used, or when a user value shadows a project value. When a command starts while the same trimmed command is already running in the same project and canonical working directory, AFT adds a warning with its task ID, age, and whether it belongs to this session; the command still runs.
+
+`bash.filters` defines named filters for compressed shell output. Use the same sections as in a TOML filter, written as JSON. For example:
+
+```json
+{
+  "bash": {
+    "filters": {
+      "example-tool": {
+        "strip": { "patterns": ["^Progress:"] },
+        "cap": { "max_lines": 30, "keep": "tail" }
+      }
+    }
+  }
+}
+```
+
+If `filter.matches` is omitted, the name is the command to match. A settings file can define up to 50 filters, each up to 4 KiB as JSON. AFT names and skips definitions that exceed those limits or fail to compile. Project filters take precedence over user filters, which take precedence over built-ins when they match the same command. Within each tier, a valid setting replaces a filter file of the same name.
+
+User filter settings always count. With the default `bash.project_filters: "trusted_only"`, project filter settings follow the same trust rule as `bash.env`. The project's legacy `.cortexkit/aft/filters/` folder still needs prior trust of that checkout; approving the settings file doesn't approve that folder. Nothing in that folder is converted. Set `bash.project_filters: "always"` in your own settings to use both project filter settings and legacy filter files without approval or prior trust. This does not allow project `bash.env`.
 
 On Linux, daemon mode puts bash tasks, sandboxed or not, in systemd user scopes by default (`bash.linux_scope: true`). Tasks can continue to run through an AFT module restart while the same systemd user manager is active.
 
@@ -535,7 +554,7 @@ Omit an optional setting instead of using `null`.
     "enabled": true,
 
     // Fixed extra variables for every local shell command. A project's names
-    // apply only while the project is trusted; a user value wins on the same
+    // apply after settings approval or prior trust; a user value wins on the same
     // name. Per-call env and the command's own export override these.
     // Startup hooks, lookup roots, interpreter injectors and protected
     // variables are refused.

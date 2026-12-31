@@ -85,7 +85,7 @@ fn handle(
     if let Err(response) = check_permissions(req, ctx, params, &input, &workdir) {
         return response;
     }
-    let project_trusted = !ctx.config_live().daemon_managed() && super::project_env_trusted(ctx);
+    let project_trusted = super::project_env_trusted(ctx);
     let path = params
         .env
         .get("PATH")

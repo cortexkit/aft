@@ -1,5 +1,8 @@
 //! Project-scoped settings slots shared by the routes bound to a root.
 use super::*;
+use aft_base::subc_config::ProjectBashSettings;
+
+mod bash_settings;
 use std::sync::Weak;
 use tokio::task::JoinSet;
 
@@ -55,6 +58,10 @@ impl ViewState {
 }
 
 impl Projects {
+    pub(super) fn ids(&self) -> Vec<String> {
+        self.0.lock().keys().cloned().collect()
+    }
+
     pub(super) fn slot(&self, id: &str, user: &ApprovedUser, schema: &Arc<Schema>) -> Arc<Project> {
         let mut slots = self.0.lock();
         if let Some(project) = slots.get(id).and_then(Weak::upgrade) {
@@ -147,8 +154,8 @@ impl Project {
             return Ok(Fetched::Answered);
         }
         match project_tier(&self.schema, &next) {
-            Ok(tier) => {
-                self.settings.replace(tier);
+            Ok((tier, bash)) => {
+                self.settings.replace_project(tier, bash);
                 reload_roots(executor, &self.settings).await;
                 self.report(control, &next, Ok(())).await;
                 *current = ViewState::loaded(next);
@@ -157,14 +164,14 @@ impl Project {
                 self.report(control, &next, Err(error)).await;
                 self.keep_after_invalid_reply(&mut current, error);
                 if !matches!(*current, ViewState::Project { .. }) {
-                    if let Some((previous, tier)) = recovery.and_then(|view| {
+                    if let Some((previous, (tier, bash))) = recovery.and_then(|view| {
                         let view =
                             project_view(ConfigGetReply::new(Some(view), None), Some(&self.id))
                                 .ok()?;
                         let tier = project_tier(&self.schema, &view).ok()?;
                         Some((view, tier))
                     }) {
-                        self.settings.replace(tier);
+                        self.settings.replace_project(tier, bash);
                         reload_roots(executor, &self.settings).await;
                         *current = ViewState::loaded(previous);
                     }
@@ -274,7 +281,10 @@ async fn request_project_view(
     .unwrap_or(Err(ControlError::Timeout))
 }
 
-fn project_tier(schema: &Schema, view: &ConfigView) -> Result<ConfigTier, &'static str> {
+fn project_tier(
+    schema: &Schema,
+    view: &ConfigView,
+) -> Result<(ConfigTier, ProjectBashSettings), &'static str> {
     // Before approvals are enabled, the daemon checks the schema but does not
     // ask AFT to review files. Check AFT's additional rules before using the view.
     let mut layers = Vec::new();
@@ -300,7 +310,14 @@ fn project_tier(schema: &Schema, view: &ConfigView) -> Result<ConfigTier, &'stat
     .map_err(|_| "invalid_settings_view")?;
     let mut effective = view.effective.clone();
     prioritize_layers_over_harnesses(&mut effective, &view.sources);
-    validate_effective(&effective, &view.sources).map_err(|_| "invalid_settings_view")
+    let project_bash = bash_settings::separate(
+        &mut effective,
+        &layers,
+        view.status != ConfigStatus::Unstamped,
+    );
+    let tier =
+        validate_effective(&effective, &view.sources).map_err(|_| "invalid_settings_view")?;
+    Ok((tier, project_bash))
 }
 
 fn prioritize_layers_over_harnesses(

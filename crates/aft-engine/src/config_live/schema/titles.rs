@@ -99,6 +99,7 @@ pub(super) fn title(path: &str) -> Option<&'static str> {
         "bash.disclaim_privacy" => Some("Withhold macOS privacy access"),
         "bash.powershell_tool" => Some("Pi PowerShell tool"),
         "bash.env" => Some("Environment variables"),
+        "bash.filters" => Some("Command output filters"),
         "bash.runon_env" => Some("Variables sent to remote runs"),
         "shell" => Some("Shell environment"),
         "shell.env_provider" => Some("Project environment loader"),

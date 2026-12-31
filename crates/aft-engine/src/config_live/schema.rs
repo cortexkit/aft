@@ -75,6 +75,9 @@ pub fn settings_declaration() -> Value {
         "restrict_to_project_root".into(),
         json!({"type": "boolean"}),
     );
+    // Keep entries as individually named rows. The filter compiler, not the
+    // service, checks regexes and the count and size of definitions.
+    fields["bash"]["properties"]["filters"]["additionalProperties"] = filter_definition();
     let overrides = harness::fields(fields);
     // The daemon does not allow hidden marks inside dynamic maps like harnesses.
     fields["restrict_to_project_root"]["x-ck-hidden"] = json!(true);
@@ -126,6 +129,21 @@ pub fn settings_declaration() -> Value {
     setup_sections(&mut schema["properties"]);
     order_page(&mut schema["properties"]);
     schema
+}
+
+fn filter_definition() -> Value {
+    let strings = json!({"type":"array","items":{"type":"string"}});
+    let count = json!({"type":"integer","minimum":0});
+    let section = |properties| json!({"type":"object","properties":properties});
+    section(json!({
+        "filter": section(json!({"matches": strings, "description": {"type":"string"}})),
+        "strip": section(json!({"patterns": strings})),
+        "truncate": section(json!({"line_max": count})),
+        "cap": section(json!({"max_lines": count, "keep": {"type":"string"}})),
+        "class_cap": section(json!({"class": {"type":"string"}, "max": count, "patterns": strings})),
+        "shortcircuit": section(json!({"when": {"type":"string"}, "replacement": {"type":"string"}})),
+        "ansi": section(json!({"strip": {"type":"boolean"}}))
+    }))
 }
 
 /// Replace the editor text of the settings the page describes in its own words.

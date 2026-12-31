@@ -93,8 +93,9 @@ impl PreparedBindConfig {
         let installer_read_sequence = crate::lsp_install_state::installer_settings_read_sequence();
         let approved_history = approved_user
             .map(|source| (Some(source.clone()), source.user_snapshot_with_provenance()));
-        let (user, migration) = if let Some(user) = approved_user {
-            (Some(ObservedFile::approved(user.snapshot())), None)
+        let approved_view = approved_user.map(ApprovedUser::snapshot_with_project_bash);
+        let (user, migration) = if let Some((tier, _)) = &approved_view {
+            (Some(ObservedFile::approved(tier.clone())), None)
         } else if let Some(path) = user_path {
             cache.observe(path, None)?
         } else {
@@ -144,6 +145,9 @@ impl PreparedBindConfig {
             });
         }
         if let Some(approved) = approved_user {
+            if let Some((_, Some(project))) = approved_view {
+                project.apply(&mut resolution.config, Some(harness));
+            }
             approved.restore_head_profile_source(&mut resolution.config, Some(harness));
             (
                 resolution.config.lsp_user_max_servers,

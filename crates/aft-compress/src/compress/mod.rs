@@ -94,6 +94,17 @@ pub struct FilterRegistryPaths {
     pub project_root: Option<PathBuf>,
     pub project_filters: ProjectFilters,
     pub project_trust: Option<bool>,
+    pub settings: FilterSettings,
+}
+
+#[derive(Clone, Default)]
+pub struct FilterSettings {
+    pub user_file: Option<PathBuf>,
+    pub user: BTreeMap<String, serde_json::Value>,
+    pub project: BTreeMap<String, serde_json::Value>,
+    pub project_approved: bool,
+    pub project_legacy_trust: Option<bool>,
+    pub staged_storage: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -106,12 +117,18 @@ struct FilterRegistrySlot {
     project: Option<Arc<ProjectLookup>>,
     trust_stamp: Option<trust::ChangeStamp>,
     retry_lookup_at: Option<Instant>,
+    approved_settings: bool,
 }
 
 /// How long the project service gets to come back before it is asked again.
 const LOOKUP_RETRY: Duration = Duration::from_secs(30);
 
 impl SharedFilterRegistry {
+    pub fn generation_after_approval_change(&self, approved: bool) -> Option<u64> {
+        let slot = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        (slot.approved_settings != approved).then_some(slot.generation)
+    }
+
     /// Return the generation if inputs need to be supplied. An eager reset
     /// always needs inputs, even if a registry is already in use.
     pub fn generation_needing_paths(&self, eager: bool) -> Option<u64> {
@@ -176,6 +193,7 @@ impl SharedFilterRegistry {
         slot.project = None;
         slot.trust_stamp = trust_stamp;
         slot.retry_lookup_at = None;
+        slot.approved_settings = paths.settings.project_approved;
         // A person may have edited the filter files, so read them again.
         slot.pending = Some(paths);
         slot.loaded = false;
@@ -189,6 +207,7 @@ impl SharedFilterRegistry {
         mut paths: FilterRegistryPaths,
         project: ProjectLookup,
         trusted: bool,
+        settings_trusted: bool,
     ) {
         let mut slot = self.0.write().unwrap_or_else(PoisonError::into_inner);
         if slot.generation != generation {
@@ -197,8 +216,11 @@ impl SharedFilterRegistry {
         slot.retry_lookup_at =
             matches!(project, ProjectLookup::Unavailable).then(|| Instant::now() + LOOKUP_RETRY);
         slot.project = Some(Arc::new(project));
-        if trusted && paths.project_trust == Some(false) {
-            paths.project_trust = Some(true);
+        if (trusted && paths.project_trust == Some(false))
+            || (settings_trusted && paths.settings.project_legacy_trust == Some(false))
+        {
+            paths.project_trust = Some(trusted);
+            paths.settings.project_legacy_trust = Some(settings_trusted);
             slot.generation = slot.generation.wrapping_add(1);
             slot.pending = Some(paths);
             slot.loaded = false;
@@ -238,6 +260,7 @@ impl SharedFilterRegistry {
                 paths.project_root.as_deref(),
                 paths.project_filters,
                 paths.project_trust,
+                &paths.settings,
             );
             self.install(generation, registry);
         }
@@ -1090,7 +1113,14 @@ pub fn build_registry_for_paths(
     project_root: Option<&Path>,
     project_filters: ProjectFilters,
 ) -> FilterRegistry {
-    build_registry_with_trust(harness, storage_dir, project_root, project_filters, None)
+    build_registry_with_trust(
+        harness,
+        storage_dir,
+        project_root,
+        project_filters,
+        None,
+        &FilterSettings::default(),
+    )
 }
 
 fn build_registry_with_trust(
@@ -1099,6 +1129,7 @@ fn build_registry_with_trust(
     project_root: Option<&Path>,
     project_filters: ProjectFilters,
     project_trust: Option<bool>,
+    settings: &FilterSettings,
 ) -> FilterRegistry {
     let user_dir = storage_dir.map(|dir| {
         repair_legacy_user_filter_dir(dir, harness.clone());
@@ -1111,7 +1142,47 @@ fn build_registry_with_trust(
         })
         .map(project_filter_dir);
 
-    toml_filter::build_standard_registry(user_dir.as_deref(), project_dir.as_deref())
+    let user_settings = (!settings.user.is_empty()).then(|| {
+        let path = settings
+            .user_file
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("aft.jsonc"));
+        (toml_filter::FilterSource::User { path }, &settings.user)
+    });
+    let project_settings = project_root
+        .filter(|root| {
+            !settings.project.is_empty()
+                && (project_filters == ProjectFilters::Always
+                    || settings.project_approved
+                    || settings.project_legacy_trust.unwrap_or_else(|| {
+                        storage_dir.is_some_and(|storage| {
+                            trust::is_project_env_trusted_with_staged(
+                                storage,
+                                root,
+                                settings.staged_storage.as_deref(),
+                            )
+                        })
+                    }))
+        })
+        .map(|root| {
+            let path = aft_base::subc_config::cortexkit_project_config_path(root);
+            (
+                toml_filter::FilterSource::Project { path },
+                &settings.project,
+            )
+        });
+    let settings_allowed = project_settings.is_some();
+    let mut registry = toml_filter::build_standard_registry_with_settings(
+        user_dir.as_deref(),
+        project_dir.as_deref(),
+        user_settings,
+        project_settings,
+    );
+    registry.note_project_sources(
+        project_dir.is_none() && project_root.is_some_and(|root| project_filter_dir(root).is_dir()),
+        settings_allowed,
+    );
+    registry
 }
 
 /// Normalize a shell command for compressor dispatch by walking past
@@ -2022,6 +2093,7 @@ mod tests {
             project_root: None,
             project_filters: ProjectFilters::TrustedOnly,
             project_trust: None,
+            settings: Default::default(),
         };
         shared.reset(paths.clone(), None);
         let building = shared.generation_needing_paths(true).unwrap();
@@ -2057,6 +2129,7 @@ mod tests {
                 project_root: None,
                 project_filters: ProjectFilters::TrustedOnly,
                 project_trust: None,
+                settings: Default::default(),
             },
             None,
         );
@@ -2083,15 +2156,22 @@ mod tests {
             project_root: Some(project.path().to_owned()),
             project_filters: ProjectFilters::TrustedOnly,
             project_trust: Some(false),
+            settings: Default::default(),
         };
         let reset = || shared.reset_for_project(paths.clone(), None, None).unwrap();
         let load = || shared.read().unwrap();
         let first = reset();
         let second = reset();
-        shared.finish_project_lookup(first, paths.clone(), ProjectLookup::Standalone, true);
+        shared.finish_project_lookup(first, paths.clone(), ProjectLookup::Standalone, true, false);
         let builtins = load();
         assert!(builtins.lookup("project-fixture").is_none());
-        shared.finish_project_lookup(second, paths.clone(), ProjectLookup::Standalone, true);
+        shared.finish_project_lookup(
+            second,
+            paths.clone(),
+            ProjectLookup::Standalone,
+            true,
+            false,
+        );
         let trusted = load();
         assert!(trusted.lookup("project-fixture").is_some());
 
@@ -2102,7 +2182,13 @@ mod tests {
             "[filter]\nmatches = [\"edited-fixture\"]\n",
         )
         .unwrap();
-        shared.finish_project_lookup(refresh, paths.clone(), ProjectLookup::Standalone, true);
+        shared.finish_project_lookup(
+            refresh,
+            paths.clone(),
+            ProjectLookup::Standalone,
+            true,
+            false,
+        );
         let edited = load();
         assert!(edited.lookup("project-fixture").is_none());
         assert!(edited.lookup("edited-fixture").is_some());
@@ -2126,12 +2212,19 @@ mod tests {
             project_root: Some(project.path().to_owned()),
             project_filters: ProjectFilters::TrustedOnly,
             project_trust: Some(false),
+            settings: Default::default(),
         };
         let stamp = Some(trust::ChangeStamp::read(storage.path()));
         let first = shared
             .reset_for_project(paths.clone(), None, stamp)
             .unwrap();
-        shared.finish_project_lookup(first, paths.clone(), ProjectLookup::Unavailable, false);
+        shared.finish_project_lookup(
+            first,
+            paths.clone(),
+            ProjectLookup::Unavailable,
+            false,
+            false,
+        );
         let builtins = shared.read().unwrap();
         assert!(shared.retry_failed_lookup(storage.path()).is_none());
 
@@ -2140,7 +2233,7 @@ mod tests {
         assert!(shared.retry_failed_lookup(storage.path()).is_none());
         assert!(Arc::ptr_eq(&builtins, &shared.read().unwrap()));
 
-        shared.finish_project_lookup(retry, paths, ProjectLookup::Standalone, true);
+        shared.finish_project_lookup(retry, paths, ProjectLookup::Standalone, true, false);
         assert!(shared.read().unwrap().lookup("project-fixture").is_some());
         shared.make_lookup_retry_due_for_test();
         assert!(shared.retry_failed_lookup(storage.path()).is_none());

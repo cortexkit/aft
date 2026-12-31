@@ -13,7 +13,31 @@ pub struct ApprovedUser(Arc<Approved>);
 
 enum Approved {
     User(RwLock<ApprovedUserSnapshot>),
-    Project(RwLock<Option<ConfigTier>>, ApprovedUser),
+    Project(
+        RwLock<Option<(ConfigTier, Option<ProjectBashSettings>)>>,
+        ApprovedUser,
+    ),
+}
+
+#[derive(Clone)]
+pub struct ProjectBashSettings {
+    pub tier: ConfigTier,
+    pub stamped: bool,
+}
+
+impl ProjectBashSettings {
+    pub fn apply(&self, config: &mut crate::config::Config, harness: Option<&Harness>) {
+        let project = crate::config_resolve::resolve_config_for_mode(
+            std::slice::from_ref(&self.tier),
+            harness,
+            ConfigMode::Subc(None),
+        );
+        if project.errors.is_empty() {
+            config.bash.project_env = project.config.bash.project_env;
+            config.bash.project_filter_settings = project.config.bash.project_filter_settings;
+            config.bash.project_settings_stamped = self.stamped;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,7 +127,13 @@ impl ApprovedUser {
                     provenance,
                 };
             }
-            Approved::Project(current, _) => *current.write() = Some(tier),
+            Approved::Project(current, _) => *current.write() = Some((tier, None)),
+        }
+    }
+
+    pub fn replace_project(&self, tier: ConfigTier, bash: ProjectBashSettings) {
+        if let Approved::Project(current, _) = self.0.as_ref() {
+            *current.write() = Some((tier, Some(bash)));
         }
     }
 
@@ -114,9 +144,17 @@ impl ApprovedUser {
     }
 
     pub fn snapshot(&self) -> ConfigTier {
+        self.snapshot_with_project_bash().0
+    }
+
+    /// Keep a view's approval provenance and project Bash values together.
+    pub fn snapshot_with_project_bash(&self) -> (ConfigTier, Option<ProjectBashSettings>) {
         match self.0.as_ref() {
-            Approved::User(user) => user.read().tier.clone(),
-            Approved::Project(tier, user) => tier.read().clone().unwrap_or_else(|| user.snapshot()),
+            Approved::User(user) => (user.read().tier.clone(), None),
+            Approved::Project(tier, user) => tier
+                .read()
+                .clone()
+                .unwrap_or_else(|| (user.snapshot(), None)),
         }
     }
 

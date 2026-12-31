@@ -912,12 +912,17 @@ pub struct BashConfig {
     /// values.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
-    /// Validated project-tier `bash.env` values. The resolver never applies
-    /// them: `commands/bash.rs` merges them only while the project root is on
-    /// the filter trust list at the time of the call, and a name the user tier
-    /// already sets keeps the user value.
+    /// Validated project-tier `bash.env` values, gated at command time. A name
+    /// the user tier already sets keeps the user value.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub project_env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub filters: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_filter_settings: BTreeMap<String, serde_json::Value>,
+    /// The service delivered this project view from its approval store, not directly from disk.
+    #[serde(skip)]
+    pub project_settings_stamped: bool,
     /// User-only names whose `bash.env` value is also sent to a `runon` build
     /// job. Every other configured name stays on this machine, and a project
     /// value is never sent.
@@ -1020,6 +1025,9 @@ impl Default for BashConfig {
             powershell_tool: false,
             env: BTreeMap::new(),
             project_env: BTreeMap::new(),
+            filters: BTreeMap::new(),
+            project_filter_settings: BTreeMap::new(),
+            project_settings_stamped: false,
             runon_env: Vec::new(),
         }
     }
