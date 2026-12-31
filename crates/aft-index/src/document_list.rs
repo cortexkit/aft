@@ -205,6 +205,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn document_search_rejects_0870s_unfolded_filter_and_never_writes_its_header() {
+        use aft_documents::list_storage;
+
+        // Captured with the 0.87.0 writer after indexing a line
+        // containing Kündigung and Straße with its ASCII-only filter.
+        const OLD: &[u8] = include_bytes!("../tests/fixtures/document-list-0.87.0.bin");
+        const OLD_MAGIC: &[u8] = b"AFT Document List 1\n";
+        let frame = OLD.strip_prefix(OLD_MAGIC).unwrap();
+        let newline = frame.iter().position(|&byte| byte == b'\n').unwrap();
+        let root: PathBuf = serde_json::from_slice(&frame[..newline]).unwrap();
+        let payload = &frame[newline + 1 + Digest128::LEN..];
+        let list: DocumentList = serde_json::from_slice(payload).unwrap();
+        assert!(matches!(
+            &list.entries[Path::new("lease.docx")].identity,
+            DocumentIdentity::Document {
+                trigrams: Some(_),
+                passage_totals: None,
+                ..
+            }
+        ));
+
+        let temp = tempfile::tempdir().unwrap();
+        // Publish to get the file name used by both versions for this root.
+        list.publish(temp.path(), &root).unwrap();
+        let path = std::fs::read_dir(temp.path().join("documents/lists"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        std::fs::write(&path, OLD).unwrap();
+        assert!(list_storage::load(temp.path(), &root).is_none());
+        assert!(DocumentList::load(temp.path(), &root).entries.is_empty());
+
+        list.publish(temp.path(), &root).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(b"AFT Document List 2\n"));
+        // The 0.87.0 reader checks the old prefix before checking the root or
+        // any entry, so the new list is as unusable to it as an absent list.
+        assert!(!bytes.starts_with(OLD_MAGIC));
+        assert_eq!(DocumentList::load(temp.path(), &root).entries.len(), 1);
+    }
+
+    #[test]
     fn document_search_filter_preserves_bm25_totals_and_possible_field_hits() {
         use crate::grep_executor::documents::rank::{Corpus, Query};
         use aft_documents::{Locator, PartKind, TextBuilder};
