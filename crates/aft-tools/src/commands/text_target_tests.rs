@@ -204,6 +204,14 @@ refuses_format!(
     "AFT would destroy characters in it."
 );
 refuses_format!(
+    windows_encoding,
+    "prices.txt",
+    b"12 \x80 \x96 billig\n",
+    "Latin-1 or another legacy encoding",
+    "isn't UTF-8 text (Latin-1 or another legacy encoding)",
+    "AFT would destroy characters in it."
+);
+refuses_format!(
     utf16_bom,
     "notes.txt",
     b"\xff\xfeH\0i\0",

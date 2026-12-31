@@ -131,7 +131,8 @@ fn looks_like_bomless_utf16(bytes: &[u8]) -> bool {
 fn looks_like_legacy_text(bytes: &[u8]) -> bool {
     // The UTF-8 error cannot identify a legacy encoding. Only name Latin-1
     // as a possibility when the bytes look like text rather than binary data.
+    // Windows puts the euro sign and dashes at 0x80 to 0x9f.
     bytes
         .iter()
-        .all(|&b| b.is_ascii_graphic() || b.is_ascii_whitespace() || b >= 0xa0)
+        .all(|&b| b.is_ascii_graphic() || b.is_ascii_whitespace() || b >= 0x80)
 }
