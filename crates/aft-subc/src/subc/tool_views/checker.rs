@@ -337,6 +337,23 @@ fn bash_rows_keep_both_ends_and_prefer_the_description() {
 }
 
 fn notice_samples(pin: &str) -> Vec<Value> {
+    let example = match pin {
+        "nv1:aft:hint:1" => Some((
+            "Use search for the next lookup.",
+            "It can match related names, too.",
+        )),
+        "nv1:aft:warning:1" => Some((
+            "Project settings were ignored.",
+            "Review aft.jsonc before retrying.",
+        )),
+        _ => None,
+    };
+    if let Some((summary, detail)) = example {
+        return vec![
+            json!({"input":{"summary":summary,"text":format!("{summary}\n\n{detail}"),"output_cut":false}}),
+            json!({"input":{"summary":summary,"text":format!("{summary}\n\n…"),"output_cut":true}}),
+        ];
+    }
     let wake: Value = fixture_json(
         "notice-records/phone-reader-notice-records-aft-v2/02-wake-records-with-notices.json",
     );
@@ -355,6 +372,54 @@ fn notice_samples(pin: &str) -> Vec<Value> {
     }
     samples.extend(outcomes::notice_samples(pin));
     samples
+}
+
+#[test]
+fn notice_message_views_render_the_summary_and_full_text() {
+    for (pin, title) in [
+        ("nv1:aft:hint:1", "Hint from AFT"),
+        ("nv1:aft:warning:1", "Warning from AFT"),
+    ] {
+        let view = notices::view(pin).unwrap();
+        let manifest = notice_manifest(&view);
+        let schema = serde_json::from_value(manifest["record_schema"].clone()).unwrap();
+        for sample in notice_samples(pin) {
+            for (slot, profile, header, field) in [
+                ("row", Profile::ToolRow, "ToolHeader", "summary"),
+                ("page", Profile::ToolPage, "CardHeader", "text"),
+            ] {
+                let tree = evaluate(
+                    pin,
+                    &manifest["template"][slot],
+                    &schema,
+                    &view.notice.data_schema,
+                    &sample,
+                    profile,
+                );
+                assert_eq!(
+                    tree.blocks
+                        .iter()
+                        .find_map(|node| outcomes::string_prop(node, header, "title")),
+                    Some(title),
+                    "{pin} {slot}: {tree:?}"
+                );
+                let expected = sample["input"][field].as_str().unwrap();
+                let has_text = |text| {
+                    tree.blocks
+                        .iter()
+                        .any(|node| outcomes::string_prop(node, "ToolText", "text") == Some(text))
+                };
+                assert!(has_text(expected), "{pin} {slot}: {tree:?}");
+                if slot == "page" {
+                    assert_eq!(
+                        has_text("The rest of the notice isn't shown."),
+                        sample["input"]["output_cut"].as_bool().unwrap(),
+                        "{pin} {slot}: {tree:?}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn finished_notice_samples() -> impl Iterator<Item = Value> {

@@ -504,7 +504,9 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                 crate::secret::consent::CARD_DAY_CAPABILITY.to_string(),
             ]
             .into_iter()
-            .chain(super::rich_ui::notices::WRITER_CAPABILITY.map(str::to_owned))
+            .chain(super::rich_ui::notices::WRITER_CAPABILITY.into_iter().flat_map(|writer| {
+                [writer, super::rich_ui::notices::EACH_CAPABILITY].map(str::to_owned)
+            }))
             .collect(),
             requires: Vec::new(),
             must_never_reach: Vec::new(),
@@ -1157,6 +1159,7 @@ mod tests {
                 "secret-rule-port/v1".to_string(),
                 "secret-card-day/v1".to_string(),
                 "notice-record-writer/v1".to_string(),
+                "notice-record-each/v1".to_string(),
             ]
         );
         assert!(capabilities.requires.is_empty());
@@ -1187,7 +1190,8 @@ mod tests {
                 "secret-use-fleet/v1",
                 "secret-rule-port/v1",
                 "secret-card-day/v1",
-                "notice-record-writer/v1"
+                "notice-record-writer/v1",
+                "notice-record-each/v1"
             ]))
         );
     }
@@ -1636,7 +1640,7 @@ mod tests {
         assert_eq!(
             top.insert(
                 "capabilities".to_string(),
-                json!({"provides": ["call-keepalive/v1", "tool-provider/v1", "call-modes/v1", "tool-views/v1", "session-notices/v1", "scope-background-tasks/v1", "call-yield/v1", "stop-session/v1", "held-release/v1", "flow-scopes/v1", "worker-runs/v1", "scope-on-behalf-of/v1", "scope-workdir/v1", "page-collect/v1", "permissions/v1", "shell-scan/v1", "shell-scan-project/v1", "shells/v1", "operator-app/v1", "system-text-facts/v1", "secret-use-fleet/v1", "secret-rule-port/v1", "secret-card-day/v1", "notice-record-writer/v1"], "requires": [], "must_never_reach": []}),
+                json!({"provides": ["call-keepalive/v1", "tool-provider/v1", "call-modes/v1", "tool-views/v1", "session-notices/v1", "scope-background-tasks/v1", "call-yield/v1", "stop-session/v1", "held-release/v1", "flow-scopes/v1", "worker-runs/v1", "scope-on-behalf-of/v1", "scope-workdir/v1", "page-collect/v1", "permissions/v1", "shell-scan/v1", "shell-scan-project/v1", "shells/v1", "operator-app/v1", "system-text-facts/v1", "secret-use-fleet/v1", "secret-rule-port/v1", "secret-card-day/v1", "notice-record-writer/v1", "notice-record-each/v1"], "requires": [], "must_never_reach": []}),
             ),
             None
         );

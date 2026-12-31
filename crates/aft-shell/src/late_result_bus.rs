@@ -6,6 +6,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    future::Future,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -103,6 +104,7 @@ const HELD_SCAN_SQL: &str = "SELECT rowid,settled_at,seq,CASE WHEN acked=0 AND l
 use crate::db::call_ledger::SETTLED;
 
 static DISPLAY: LazyLock<Notify> = LazyLock::new(Notify::new);
+static NOTICE_AVAILABILITY: Notify = Notify::const_new();
 
 static HEALTH: LazyLock<parking_lot::Mutex<BusHealth>> = LazyLock::new(Default::default);
 
@@ -153,6 +155,17 @@ fn failure(code: &'static str) {
 #[doc(hidden)]
 pub fn display_committed() {
     DISPLAY.notify_one();
+}
+
+#[doc(hidden)]
+pub fn notice_publication_available() -> bool {
+    let connected = HEALTH.lock().connected;
+    connected && display::notice_reader().ok().flatten().is_some()
+}
+
+#[doc(hidden)]
+pub fn notice_availability_changed() -> impl Future<Output = ()> {
+    NOTICE_AVAILABILITY.notified()
 }
 
 #[doc(hidden)]
@@ -298,6 +311,7 @@ async fn run(
     let _ = tokio::time::timeout(IO_TIMEOUT, consumer.close()).await;
     display::invalidate_reader();
     HEALTH.lock().connected = false;
+    NOTICE_AVAILABILITY.notify_waiters();
 }
 
 async fn drive(

@@ -222,6 +222,23 @@ struct SkipCollector {
     files: std::collections::BTreeMap<PathBuf, std::collections::BTreeSet<String>>,
     walk_permission_denials: HashMap<PathBuf, String>,
     scopes: usize,
+    /// Commands that only name cloud-only files. They can't name a file that is
+    /// too large to read whole, so they don't switch that limit on.
+    cloud_scopes: usize,
+}
+
+impl SkipCollector {
+    fn depth(&mut self, only_when_cloud: bool) -> &mut usize {
+        if only_when_cloud {
+            &mut self.cloud_scopes
+        } else {
+            &mut self.scopes
+        }
+    }
+
+    fn is_outermost(&self) -> bool {
+        self.scopes == 0 && self.cloud_scopes == 0
+    }
 }
 impl Budget {
     /// Collect skips for native search without adding a request deadline or
@@ -832,17 +849,18 @@ fn with_skips(only_when_cloud: bool, run: impl FnOnce() -> Response) -> Response
             .large_read_skips
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let root = skips.scopes == 0;
-        skips.scopes += 1;
+        let root = skips.is_outermost();
+        *skips.depth(only_when_cloud) += 1;
         root
     };
-    struct Depth(Arc<Mutex<SkipCollector>>);
+    struct Depth(Arc<Mutex<SkipCollector>>, bool);
     impl Drop for Depth {
         fn drop(&mut self) {
-            self.0.lock().unwrap_or_else(|e| e.into_inner()).scopes -= 1;
+            let mut skips = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            *skips.depth(self.1) -= 1;
         }
     }
-    let depth = Depth(budget.large_read_skips);
+    let depth = Depth(budget.large_read_skips, only_when_cloud);
     let mut response = run();
     drop(depth);
     if root {
@@ -897,7 +915,7 @@ fn disclose_skips(response: &mut Response, only_cloud: bool) {
         .large_read_skips
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if skipped.scopes != 0 {
+    if !skipped.is_outermost() {
         return;
     }
     if let Some(existing) = response.data["skipped_files"]

@@ -418,7 +418,7 @@ fn document_mail_html_no_fetch_markdown_and_deep_nesting() {
 
 #[test]
 fn document_mail_mbox_offsets_unquote_limits_and_encryption() {
-    let first = "From initial Fri Jan 1 08:00:00 2027\nFrom: a@example.invalid\nDate: as written\nSubject: First\n\n>From behind the mail escape\n>>From already quoted\n";
+    let first = "From initial Fri Jan 1 08:00:00 2027\nFrom: a@example.invalid\nDate: as written\nSubject: First\n\n>From behind the mail escape\n>>From already quoted\n\n";
     let second =
         "From second Fri Jan 1 09:00:00 2027\nFrom: b@example.invalid\nSubject: Second\n\nNext\n";
     let bytes = format!("{first}{second}");
@@ -438,17 +438,19 @@ fn document_mail_mbox_offsets_unquote_limits_and_encryption() {
     assert!(result
         .text
         .contains("From behind the mail escape\n>From already quoted\n"));
-    assert_eq!(
-        read(
-            Format::Mailbox,
-            bytes.as_bytes(),
-            &Limits {
-                unpacked_bytes: 10,
-                ..Limits::default()
-            }
-        ),
-        Err(DocumentError::UnpacksTooLarge { limit: 10 })
-    );
+    let cut = read(
+        Format::Mailbox,
+        bytes.as_bytes(),
+        &Limits {
+            unpacked_bytes: first.split_once('\n').unwrap().1.len() as u64 * 3,
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(cut.parts.len(), 1);
+    assert!(cut.text.contains("From behind the mail escape"));
+    assert!(!cut.text.contains("Second"));
+    assert!(cut.gaps.iter().any(|gap| gap.kind == GapKind::TextCut));
     for raw in [
         "Content-Type: application/pkcs7-mime; smime-type=enveloped-data\n\nabc",
         "Subject: Hidden\n\n-----BEGIN PGP MESSAGE-----\nabc",
@@ -464,6 +466,72 @@ fn document_mail_mbox_offsets_unquote_limits_and_encryption() {
         .text
         .contains("Readable"));
     assert!(read(Format::Email, b"\x00\x00", &Limits::default()).is_err());
+}
+
+#[test]
+fn document_mail_mbox_envelopes_need_a_blank_line_and_headers() {
+    let first = concat!(
+        "From first Fri Jan 1 08:00:00 2027\r\nSubject: First\r\n\r\n",
+        "This is body text.\r\nFrom a line inside a paragraph\r\nX-Body: still body\r\n\r\n",
+        "From the beginning, the explanation was readable.\r\nNo header follows.\r\n\r\n",
+    );
+    let second = concat!(
+        "From second Fri Jan 1 09:00:00 2027\r\n",
+        ">From quoted envelope preamble\r\nSubject: Second\r\n\r\nNext body text.\r\n"
+    );
+    let bytes = format!("{first}{second}");
+    let result = read(Format::Mailbox, bytes.as_bytes(), &Limits::default()).unwrap();
+    assert_eq!(result.parts.len(), 2);
+    assert_eq!(
+        result.parts[1].locator,
+        Locator::Message {
+            offset: first.len() as u64
+        }
+    );
+    assert!(result
+        .text
+        .contains("From a line inside a paragraph\nX-Body: still body"));
+    assert!(result
+        .text
+        .contains("From the beginning, the explanation was readable."));
+    assert!(result.text.contains("Subject: Second\n\nNext body text."));
+    assert!(!result.text.contains("quoted envelope preamble"));
+}
+
+#[test]
+fn document_mail_mbox_keeps_readable_messages_around_a_bad_message() {
+    let first = "From first Fri Jan 1 08:00:00 2027\nSubject: Before\n\nThe first text.\n\n";
+    let bad = format!(
+        "From middle Fri Jan 1 09:00:00 2027\n{}",
+        "Content-Type: message/rfc822\n\n".repeat(257)
+    );
+    let last = "From last Fri Jan 1 10:00:00 2027\nSubject: After\n\nThe last text.\n";
+    let bytes = format!("{first}{bad}{last}");
+    let result = read(Format::Mailbox, bytes.as_bytes(), &Limits::default()).unwrap();
+    assert_eq!(
+        result
+            .parts
+            .iter()
+            .map(|part| part.label.as_str())
+            .collect::<Vec<_>>(),
+        ["message 1", "message 3"]
+    );
+    assert_eq!(
+        result.parts[1].locator,
+        Locator::Message {
+            offset: (first.len() + bad.len()) as u64
+        }
+    );
+    assert!(result.text.contains("The first text."));
+    assert!(result.text.contains("The last text."));
+    assert!(result
+        .gaps
+        .iter()
+        .any(|gap| gap.kind == GapKind::UnreadPart && gap.place.as_deref() == Some("message 2")));
+    assert!(matches!(
+        read(Format::Mailbox, bad.as_bytes(), &Limits::default()),
+        Err(DocumentError::Damaged { .. })
+    ));
 }
 
 #[test]

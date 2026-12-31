@@ -18,11 +18,12 @@ pub(super) fn heading(node: &Node) -> Option<usize> {
 
 pub(super) fn label(node: &Node, limit: usize) -> String {
     let mut line = Inline::new(limit);
+    line.keep_breaks = false;
     line.children(node, &mut 0);
     line.line.text().trim().to_owned()
 }
 
-pub(super) fn render(body: &Node, place: &str, limit: usize, out: &mut TextBuilder) {
+pub(super) fn render(body: &Node, place: &str, limit: usize, out: &mut TextBuilder) -> u32 {
     let mut renderer = Render {
         out,
         limit,
@@ -40,6 +41,7 @@ pub(super) fn render(body: &Node, place: &str, limit: usize, out: &mut TextBuild
             .out
             .gap(GapKind::Picture, Some(place.to_owned()), renderer.pictures);
     }
+    renderer.pictures
 }
 
 struct Render<'a> {
@@ -74,7 +76,7 @@ impl Render<'_> {
     }
 
     fn block(&mut self, node: &Node) {
-        if self.out.is_full() {
+        if self.out.is_full() || skip(node) {
             return;
         }
         if let Some(level) = heading(node) {
@@ -206,6 +208,19 @@ fn is_block(name: &str) -> bool {
     )
 }
 
+fn skip(node: &Node) -> bool {
+    node.attr(Ns::None, "hidden").is_some()
+        || node.attr(Ns::Epub, "type").is_some_and(|types| {
+            types
+                .split_ascii_whitespace()
+                .any(|kind| matches!(kind, "pagebreak" | "page-list"))
+        })
+        || matches!(
+            node.attr(Ns::None, "role"),
+            Some("doc-pagebreak" | "doc-pagelist")
+        )
+}
+
 fn integer(node: &Node, name: &str) -> Option<i64> {
     node.attr(Ns::None, name)?.parse().ok()
 }
@@ -213,6 +228,7 @@ fn integer(node: &Node, name: &str) -> Option<i64> {
 struct Inline {
     line: Line,
     space: bool,
+    keep_breaks: bool,
 }
 
 impl Inline {
@@ -220,6 +236,7 @@ impl Inline {
         Self {
             line: Line::new(limit),
             space: false,
+            keep_breaks: true,
         }
     }
 
@@ -261,7 +278,14 @@ impl Inline {
     }
 
     fn node(&mut self, node: &Node, pictures: &mut u32) {
-        if node.is(Ns::Svg, "svg") {
+        if skip(node) {
+            return;
+        }
+        if node.is(Ns::Epub, "switch") {
+            if let Some(fallback) = node.child(Ns::Epub, "default") {
+                self.children(fallback, pictures);
+            }
+        } else if node.is(Ns::Svg, "svg") {
             let alt = node
                 .child(Ns::Svg, "title")
                 .or_else(|| node.child(Ns::Svg, "desc"))
@@ -270,10 +294,11 @@ impl Inline {
         } else if node.ns == Ns::Html {
             match node.name.as_str() {
                 "head" | "script" | "style" | "template" | "rp" => {}
-                "br" => {
+                "br" if self.keep_breaks => {
                     self.line.push("<br>");
                     self.space = false;
                 }
+                "br" => self.space = true,
                 "rt" => {
                     self.line.push(" (");
                     self.space = false;

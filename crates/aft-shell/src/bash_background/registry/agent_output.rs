@@ -100,6 +100,13 @@ pub(super) fn capture_prefixes(buffer: &BgBuffer) -> [u64; 2] {
 }
 
 impl BgTaskRegistry {
+    #[doc(hidden)]
+    pub fn mask_session_notice_text(&self, session: &str, text: &str) -> String {
+        self.with_chat_output_masks(session, SecretValues::default())
+            .redact(text)
+            .into_owned()
+    }
+
     pub(super) fn with_chat_output_masks(
         &self,
         session: &str,

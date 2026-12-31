@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -64,20 +63,18 @@ fn pdf_attachment(outcome: &Outcome) -> Option<Option<String>> {
         Outcome::Error(DocumentError::Protected) | Outcome::Pending => None,
         Outcome::Error(error) => Some(Some(error.to_string())),
         Outcome::Text(text) => {
-            let scans: HashSet<_> = text
-                .gaps
-                .iter()
-                .filter(|gap| gap.kind == GapKind::PageWithoutText)
-                .filter_map(|gap| gap.place.as_deref())
-                .collect();
-            let mut pages = text
+            // Every page has a numbered marker, including truly blank pages
+            // that don't produce a PageWithoutText gap. Markers aren't text.
+            let mut markers = text
                 .parts
                 .iter()
                 .filter(|part| part.kind == PartKind::Page)
+                .map(|part| part.first_line as usize)
                 .peekable();
-            let all_scanned =
-                pages.peek().is_some() && pages.all(|page| scans.contains(page.label.as_str()));
-            (all_scanned || text.text.trim().is_empty()).then(|| Some(PDF_NO_TEXT.into()))
+            let has_text = text.text.lines().enumerate().any(|(index, line)| {
+                markers.next_if(|number| *number == index + 1).is_none() && !line.trim().is_empty()
+            });
+            (!has_text).then(|| Some(PDF_NO_TEXT.into()))
         }
     }
 }

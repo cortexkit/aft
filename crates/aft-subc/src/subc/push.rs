@@ -228,6 +228,17 @@ impl CompletionDelivery {
         self.registries.lock().unwrap().get(root).cloned()
     }
 
+    pub(super) fn keep_registry(
+        &self,
+        root: ProjectRootId,
+        registry: &crate::bash_background::BgTaskRegistry,
+    ) {
+        self.registries
+            .lock()
+            .unwrap()
+            .insert(root, registry.clone());
+    }
+
     fn is_settled(&self, root: &ProjectRootId, task: &str) -> bool {
         let key = (root.clone(), task.into());
         let already = {
@@ -1747,6 +1758,7 @@ pub fn fan_out_reliable_push_frame(
     lifecycle_probe: Option<&SubcTestLifecycleProbe>,
 ) -> FanOutResult {
     if let PushFrame::ConfigureWarnings(warning) = frame {
+        let registry = metrics.completion_delivery.registry(root);
         for route in routes.values().filter(|route| {
             &route.root == root
                 && super::runner_notices::runner_route(route)
@@ -1755,7 +1767,7 @@ pub fn fan_out_reliable_push_frame(
                     .as_ref()
                     .is_none_or(|session| &route.session == session)
         }) {
-            super::runner_notices::warning(route, root, warning);
+            super::runner_notices::warning(route, root, warning, registry.as_ref());
         }
     }
     let matching_channels = matching_route_channels(routes, root_channels, root, frame);
@@ -1881,6 +1893,12 @@ pub fn process_reliable_push_frame(
             {
                 super::runner_notices::enqueue(registry, frame);
             }
+        } else {
+            log::warn!(
+                "runner notice not sent: its project isn't known task={} root={}",
+                task.as_deref().unwrap_or("-"),
+                root.as_path().display()
+            );
         }
         return None;
     }
