@@ -2060,7 +2060,8 @@ class CISpeedWorkflowTests(unittest.TestCase):
             )
         violations = []
         for source in (root / "src").rglob("*.rs"):
-            if source == root / "src/main.rs":
+            # The entry files of the shipped program and of the test-only pipe program.
+            if source in (root / "src/main.rs", root / "src/aft_pipe.rs"):
                 continue
             for name in emitted:
                 if re.search(rf'(?:option_env|env)\s*!\s*\(\s*"{re.escape(name)}"', source.read_text()):
