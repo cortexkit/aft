@@ -1,0 +1,98 @@
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+/// How many bytes of a file [`Format::detect`] needs.
+pub const HEAD_BYTES: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Format {
+    Word,
+    Excel,
+    /// `.xls`, the binary format before 2007.
+    OldExcel,
+    OpenSheet,
+    PowerPoint,
+    Epub,
+    Email,
+    Mailbox,
+    Pdf,
+}
+
+impl Format {
+    /// The format of a file by its name and its first bytes. Both must agree, except
+    /// for a PDF, which its first bytes prove.
+    pub fn detect(name: &Path, head: &[u8]) -> Option<Self> {
+        if head.starts_with(b"%PDF-") {
+            return Some(Self::Pdf);
+        }
+        let ending = name.extension()?.to_str()?.to_ascii_lowercase();
+        let zip = head.starts_with(b"PK\x03\x04");
+        let compound = head.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+        match ending.as_str() {
+            "docx" | "docm" | "dotx" if zip => Some(Self::Word),
+            "xlsx" | "xlsm" | "xltx" if zip => Some(Self::Excel),
+            "xls" if compound => Some(Self::OldExcel),
+            "ods" if zip => Some(Self::OpenSheet),
+            "pptx" | "pptm" | "ppsx" if zip => Some(Self::PowerPoint),
+            "epub" if zip => Some(Self::Epub),
+            "eml" if is_header(head) => Some(Self::Email),
+            "mbox" if head.starts_with(b"From ") => Some(Self::Mailbox),
+            _ => None,
+        }
+    }
+
+    /// The version of what a reader puts out. A higher one makes AFT read a file
+    /// again whose text it has kept.
+    pub fn version(self) -> u32 {
+        1
+    }
+
+    /// "an Excel file", for a sentence.
+    pub fn with_article(self) -> &'static str {
+        match self {
+            Self::Word => "a Word file",
+            Self::Excel | Self::OldExcel => "an Excel file",
+            Self::OpenSheet => "an OpenDocument spreadsheet",
+            Self::PowerPoint => "a PowerPoint file",
+            Self::Epub => "an EPUB book",
+            Self::Email => "an email",
+            Self::Mailbox => "a mailbox file",
+            Self::Pdf => "a PDF",
+        }
+    }
+}
+
+/// An email begins with a header field: a name without spaces, then a colon.
+fn is_header(head: &[u8]) -> bool {
+    let line = head.split(|byte| *byte == b'\n').next().unwrap_or(head);
+    line.iter()
+        .position(|byte| *byte == b':')
+        .is_some_and(|colon| colon > 0 && line[..colon].iter().all(u8::is_ascii_graphic))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_format_needs_the_name_and_the_first_bytes() {
+        let detect = |name: &str, head: &[u8]| Format::detect(Path::new(name), head);
+        let zip = b"PK\x03\x04rest".as_slice();
+        assert_eq!(detect("Budget.XLSX", zip), Some(Format::Excel));
+        assert_eq!(detect("letter.docx", zip), Some(Format::Word));
+        assert_eq!(detect("letter.docx", b"plain text"), None);
+        assert_eq!(detect("archive.zip", zip), None);
+        assert_eq!(detect("without ending", b"%PDF-1.7\n"), Some(Format::Pdf));
+        assert_eq!(
+            detect("note.eml", b"Received: from host\r\nTo: x\r\n"),
+            Some(Format::Email)
+        );
+        assert_eq!(detect("note.eml", b"no header here: at all"), None);
+        assert_eq!(
+            detect("all.mbox", b"From a@example.com Mon"),
+            Some(Format::Mailbox)
+        );
+    }
+}

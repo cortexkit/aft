@@ -146,6 +146,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aft-documents"
+version = "0.86.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aft-edit"
 version = "0.86.0"
 dependencies = [
