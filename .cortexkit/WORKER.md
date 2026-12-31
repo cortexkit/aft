@@ -1,13 +1,15 @@
 # Worker guide: AFT
 
-The commands to build, check and test this repository, the commands not to use, and how to tell that a check really ran. Use the exact commands here. Never substitute a bare package-runner name (`npx biome`, `npx tsc`): from a package folder it can fetch an unrelated npm package and "pass" without checking anything.
+The commands to build, check and test this repository, the commands not to use, and how to tell that a check really ran. Use the exact commands here.
 
 A check that prints nothing and exits 0 is not a pass unless this guide says that check is silent on success. Report the version line and the number of checks run.
 
 ## Rust (`crates/aft`, package `agent-file-tools`)
 
-Integration suites require `--features test-hooks` explicitly. Lib-only tests do
-not need it; production and release builds must never enable it.
+Integration suites require `--features test-hooks` explicitly; it also turns on
+`stdin-loop`, which the tests that drive AFT over stdin need (they start
+`aft-pipe`, never the shipped `aft`). Lib-only tests need neither; production and
+release builds must never enable them.
 
 Unit tests live in the crate that owns the code: `aft-engine`, `aft-tools`,
 `aft-subc`, or the top layer `agent-file-tools`. Run a filtered test with
