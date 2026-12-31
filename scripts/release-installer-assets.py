@@ -40,7 +40,10 @@ PAGE_MARKER = "[//]: # (settings:"
 # macOS app but doesn't recognise the program in it as CortexKit's own.
 # From 0.25.47 on, an update may change the app folder's name ("Code Tools.app"
 # until AFT 0.77.0) and leaves no second folder behind.
-REQUIRES_CORE = "0.25.47"
+# AFT 1.0 has no other way than the service: the approval of a project's
+# settings is their only trust, and 0.25.68 is the oldest service that AFT's
+# test of it ran against.
+REQUIRES_CORE = "0.25.68"
 # What `ck upgrade --undo` needs to know about AFT's data. Stores are databases
 # that it copies before an upgrade and puts back; the key is the file's path in
 # AFT's data folder. Formats are files that it leaves as they are, so it must
