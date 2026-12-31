@@ -1869,10 +1869,10 @@ pub fn process_reliable_push_frame(
                 super::runner_notices::enqueue(registry, frame);
             }
         } else {
-            log::warn!(
-                "runner notice not sent: its project isn't known task={} root={}",
-                task.as_deref().unwrap_or("-"),
-                root.as_path().display()
+            tracing::warn!(
+                task = task.as_deref().unwrap_or("-"),
+                root = %root.as_path().display(),
+                "a runner notice wasn't sent because its project isn't known"
             );
         }
         return None;
