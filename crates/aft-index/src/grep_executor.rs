@@ -2173,7 +2173,9 @@ impl TargetIgnoreRules {
     }
 
     fn load(matchers: &mut Vec<Arc<ignore::gitignore::Gitignore>>, root: &Path, file: &Path) {
-        if !aft_base::network_share::look::is_file(file) {
+        if !aft_base::network_share::look::metadata(file).is_ok_and(|metadata| {
+            metadata.is_file() && aft_base::cloud_files::content_is_local(file, &metadata)
+        }) {
             return;
         }
         let mut builder = ignore::gitignore::GitignoreBuilder::new(root);

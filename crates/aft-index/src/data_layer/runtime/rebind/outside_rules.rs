@@ -78,10 +78,10 @@ fn exclude_file(root: &Path) -> Option<PathBuf> {
     let git_dir = if marker.is_dir() {
         marker
     } else {
-        let text = std::fs::read_to_string(&marker).ok()?;
+        let text = crate::bounded_io::read_content_to_string(&marker).ok()?;
         root.join(text.strip_prefix("gitdir:")?.trim())
     };
-    let common = match std::fs::read_to_string(git_dir.join("commondir")) {
+    let common = match crate::bounded_io::read_content_to_string(git_dir.join("commondir")) {
         Ok(common) => git_dir.join(common.trim()),
         Err(_) => git_dir,
     };

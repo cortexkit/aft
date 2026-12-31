@@ -1034,11 +1034,13 @@ mod tests {
         assert_eq!(OPENS.load(Ordering::Relaxed), 0);
         assert_eq!(first.state.paths()[0].kind, PathKind::CloudOnly);
         assert_eq!(first.counters.read, 0);
+        let persisted = CheckoutState::decode_payload(&first.state.encode()).unwrap();
+        assert_eq!(persisted.paths(), first.state.paths());
 
         drop(cloud);
         // A watcher refresh must pick it up even with the same size and mtime.
         let paths = [b"document.txt".to_vec()];
-        let local = scan_paths(&root, &policy, &first.state, &paths, &sink).unwrap();
+        let local = scan_paths(&root, &policy, &persisted, &paths, &sink).unwrap();
         assert_eq!(local.changed, paths);
         assert_eq!(local.state.paths()[0].content, ContentKey::of(b"needle"));
         assert_eq!(OPENS.load(Ordering::Relaxed), 1);

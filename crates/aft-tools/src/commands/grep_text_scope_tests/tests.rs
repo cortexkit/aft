@@ -78,6 +78,8 @@ fn compiled(pattern: &str, case_insensitive: bool) -> CompiledPattern {
 fn cloud_indexed_grep_keeps_postings_but_skips_verification_on_disk() {
     let mut fixture = Fixture::new();
     let file = fixture.write("evicted.txt", b"verified_marker\n");
+    let placeholder = fixture.write("placeholder.txt", b"unread_marker\n");
+    let _placeholder = aft_base::cloud_files::test_support::mark_cloud_only(&placeholder);
     let checkout = fixture.bind();
     let view = checkout.view().unwrap();
     let _cloud = aft_base::cloud_files::test_support::mark_cloud_only(&file);
@@ -106,8 +108,13 @@ fn cloud_indexed_grep_keeps_postings_but_skips_verification_on_disk() {
         })
     };
     let hit = grep("verified_marker");
-    assert_eq!(hit.data["cloud_only"]["count"], 1, "{hit:?}");
-    assert!(grep("unrelated_xyz").data.get("cloud_only").is_none());
+    assert_eq!(hit.data["cloud_only"]["count"], 2, "{hit:?}");
+    let miss = grep("unrelated_xyz");
+    assert_eq!(
+        miss.data["cloud_only"]["paths"],
+        serde_json::json!([placeholder]),
+        "{miss:?}"
+    );
     assert!(opens.paths().is_empty());
 }
 

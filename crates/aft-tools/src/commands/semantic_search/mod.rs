@@ -9720,6 +9720,26 @@ mod tests {
     }
 
     #[test]
+    fn cloud_search_fallback_skips_a_placeholder_and_reports_the_gap_once() {
+        let (_project, root, ctx) = search_status_fixture();
+        let path = root.join("a.rs");
+        let _cloud = aft_base::cloud_files::test_support::mark_cloud_only(&path);
+        let probe = crate::project_content::Probe::new(&root);
+        let response =
+            handle_semantic_search(&search_status_request(STATUS_PATTERN, 10, None), &ctx);
+        assert_eq!(response.data["result_count"], 1, "{response:?}");
+        assert_eq!(response.data["cloud_only"]["count"], 1);
+        assert!(!probe.paths().contains(&path));
+        let text = search_status_render(&response, false);
+        assert_eq!(
+            text.matches("1 file is only in the cloud, so AFT didn't read it.")
+                .count(),
+            1
+        );
+        assert!(text.contains("needle_two"));
+    }
+
+    #[test]
     fn search_status_unobserved_pattern_can_complete_on_disk_and_from_index() {
         let (_project, root, ctx) = search_status_fixture();
         let response =

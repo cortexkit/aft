@@ -1718,7 +1718,9 @@ fn build_outline_gitignore(
     ignore_file: &Path,
 ) -> Option<Arc<ignore::gitignore::Gitignore>> {
     if crate::project_content::is_in_closed_cortexkit_data(ignore_file)
-        || !aft_base::network_share::look::is_file(ignore_file)
+        || !aft_base::network_share::look::metadata(ignore_file).is_ok_and(|metadata| {
+            metadata.is_file() && aft_base::cloud_files::content_is_local(ignore_file, &metadata)
+        })
     {
         return None;
     }
@@ -5549,6 +5551,10 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
         assert_eq!(opens.opens.load(std::sync::atomic::Ordering::Relaxed), 0);
         let folder = outline(serde_json::json!({"directory": root}));
         assert_eq!(folder.data["cloud_only"]["count"], 1);
+        assert!(folder.data["text"]
+            .as_str()
+            .unwrap()
+            .contains("1 file is only in the cloud, so AFT didn't read it."));
         assert!(!folder.data["text"]
             .as_str()
             .unwrap()
