@@ -1806,7 +1806,7 @@ pub fn auto_format_write_target(
     if let Some(target) = outside_format_target(path, config) {
         return auto_format_with(
             tool_policy,
-            path,
+            &target,
             written,
             FormatInputs {
                 enabled: config.user_formatting.format_on_edit,
