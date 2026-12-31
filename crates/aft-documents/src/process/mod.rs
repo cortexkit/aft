@@ -11,7 +11,7 @@ mod tests;
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
-use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,10 @@ pub(crate) use wire::MAX_ANSWER_BYTES;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Bytes of documents that may wait for the reader. They belong to callers that
+/// may be gone already, so without a limit a burst of large files would stay in
+/// AFT's memory. It's room for two files of the largest size.
+const MAX_QUEUED_BYTES: usize = 128 << 20;
 
 /// AFT's one reader. A caller's deadline bounds its wait; the extraction may
 /// finish later and publish a result for the next caller.
@@ -35,6 +39,7 @@ pub struct DocumentReader {
     worker: Mutex<Option<Worker>>,
     idle_timeout: Duration,
     document_timeout: Duration,
+    queued_bytes: usize,
 }
 
 impl DocumentReader {
@@ -48,6 +53,7 @@ impl DocumentReader {
             worker: Mutex::new(None),
             idle_timeout,
             document_timeout,
+            queued_bytes: MAX_QUEUED_BYTES,
         }
     }
 
@@ -72,8 +78,9 @@ impl DocumentReader {
         self.keep(root, content, text);
     }
 
-    /// Read bytes already opened and hashed by the caller. `None` means the
-    /// request is still in the queue or in the reader, not that it failed.
+    /// Read bytes already opened and hashed by the caller. `None` means that
+    /// the document isn't read yet: it's still in the queue or in the reader, or
+    /// the queue had no room for it until the deadline.
     pub fn read(
         &self,
         root: &Path,
@@ -85,24 +92,27 @@ impl DocumentReader {
         let limits = Limits::default();
         let request = wire::Request { format, limits };
         let key = Key::new(root, format, content);
+        let (pending, tx) = self.worker()?;
         let flight = {
-            let mut worker = self.worker.lock().unwrap();
-            let worker = self.ensure_worker(&mut worker)?;
-            let mut pending = worker.pending.lock().unwrap();
-            if let Some(flight) = pending.get(&key) {
+            let mut queue = pending.wait_for_room(bytes.len(), self.queued_bytes, deadline, |q| {
+                q.flights.contains_key(&key)
+            });
+            if let Some(flight) = queue.flights.get(&key) {
                 Arc::clone(flight)
+            } else if !queue.has_room(bytes.len(), self.queued_bytes) {
+                return Ok(None);
             } else {
+                let size = bytes.len();
                 let flight = Arc::new(Flight::default());
-                worker
-                    .tx
-                    .send(Job::Read(ReadJob {
-                        key: key.clone(),
-                        request,
-                        bytes,
-                        flight: Arc::clone(&flight),
-                    }))
-                    .map_err(|_| ended("document reader supervisor ended"))?;
-                pending.insert(key, Arc::clone(&flight));
+                tx.send(Job::Read(ReadJob {
+                    key: key.clone(),
+                    request,
+                    bytes,
+                    flight: Arc::clone(&flight),
+                }))
+                .map_err(|_| ended("document reader supervisor ended"))?;
+                queue.bytes += size;
+                queue.flights.insert(key, Arc::clone(&flight));
                 flight
             }
         };
@@ -123,22 +133,26 @@ impl DocumentReader {
         if Instant::now() >= deadline {
             return Ok(None);
         }
+        let size = bytes.len() + request.old.len() + request.new.len();
+        let (pending, jobs) = self.worker()?;
         let (tx, rx) = mpsc::channel();
         {
-            let mut worker = self.worker.lock().unwrap();
-            self.ensure_worker(&mut worker)?
-                .tx
-                .send(Job::Edit(EditJob {
-                    request: wire::Request { format, limits },
-                    bytes,
-                    edit: wire::EditText {
-                        old: request.old.into(),
-                        new: request.new.into(),
-                    },
-                    deadline,
-                    answer: tx,
-                }))
-                .map_err(|_| EditRefusal::ReaderEnded)?;
+            let mut queue = pending.wait_for_room(size, self.queued_bytes, deadline, |_| false);
+            if !queue.has_room(size, self.queued_bytes) {
+                return Ok(None);
+            }
+            jobs.send(Job::Edit(EditJob {
+                request: wire::Request { format, limits },
+                bytes,
+                edit: wire::EditText {
+                    old: request.old.into(),
+                    new: request.new.into(),
+                },
+                deadline,
+                answer: tx,
+            }))
+            .map_err(|_| EditRefusal::ReaderEnded)?;
+            queue.bytes += size;
         }
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(answer) => answer.map(Some),
@@ -148,17 +162,17 @@ impl DocumentReader {
         }
     }
 
-    fn ensure_worker<'a>(
-        &self,
-        worker: &'a mut Option<Worker>,
-    ) -> Result<&'a Worker, DocumentError> {
+    /// The queue and its sender, with the supervisor started if needed.
+    fn worker(&self) -> Result<(Pending, mpsc::Sender<Job>), DocumentError> {
+        let mut worker = self.worker.lock().unwrap();
         if worker.is_none() {
             *worker = Some(
                 Worker::start(self.idle_timeout, self.document_timeout)
                     .map_err(|_| ended("could not start document reader supervisor"))?,
             );
         }
-        Ok(worker.as_ref().unwrap())
+        let worker = worker.as_ref().unwrap();
+        Ok((Arc::clone(&worker.pending), worker.tx.clone()))
     }
 }
 
@@ -200,6 +214,16 @@ enum Job {
     Edit(EditJob),
 }
 
+impl Job {
+    /// What it holds in memory while it waits.
+    fn size(&self) -> usize {
+        match self {
+            Self::Read(job) => job.bytes.len(),
+            Self::Edit(job) => job.bytes.len() + job.edit.old.len() + job.edit.new.len(),
+        }
+    }
+}
+
 struct ReadJob {
     key: Key,
     request: wire::Request,
@@ -215,7 +239,49 @@ struct EditJob {
     answer: mpsc::Sender<wire::EditAnswer>,
 }
 
-type Pending = Arc<Mutex<HashMap<Key, Arc<Flight>>>>;
+type Pending = Arc<Waiting>;
+
+#[derive(Default)]
+struct Waiting {
+    queue: Mutex<Queue>,
+    /// The reader took a document out of the queue.
+    room: Condvar,
+}
+
+impl Waiting {
+    /// Wait until `bytes` more fit into the queue, `enough` is true, or the
+    /// deadline passes. The caller looks which of them it was.
+    fn wait_for_room(
+        &self,
+        bytes: usize,
+        limit: usize,
+        deadline: Instant,
+        enough: impl Fn(&Queue) -> bool,
+    ) -> MutexGuard<'_, Queue> {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let (queue, _) = self
+            .room
+            .wait_timeout_while(self.queue.lock().unwrap(), wait, |queue| {
+                !enough(queue) && !queue.has_room(bytes, limit)
+            })
+            .unwrap();
+        queue
+    }
+}
+
+#[derive(Default)]
+struct Queue {
+    flights: HashMap<Key, Arc<Flight>>,
+    /// Of the documents that the reader hasn't taken yet.
+    bytes: usize,
+}
+
+impl Queue {
+    /// One document always fits, however large it is.
+    fn has_room(&self, bytes: usize, limit: usize) -> bool {
+        self.bytes == 0 || self.bytes.saturating_add(bytes) <= limit
+    }
+}
 
 struct Worker {
     pending: Pending,
@@ -251,6 +317,8 @@ fn run_queue(rx: mpsc::Receiver<Job>, pending: &Pending, idle: Duration, timeout
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        pending.queue.lock().unwrap().bytes -= job.size();
+        pending.room.notify_all();
         let ReadJob {
             key,
             request,
@@ -267,7 +335,9 @@ fn run_queue(rx: mpsc::Receiver<Job>, pending: &Pending, idle: Duration, timeout
             read_and_keep(&key, request, bytes, &mut child, timeout, &mut writes)
         });
         flight.publish(answer);
-        pending.lock().unwrap().remove(&key);
+        pending.queue.lock().unwrap().flights.remove(&key);
+        // A caller without room may have waited for this very document.
+        pending.room.notify_all();
     }
 }
 

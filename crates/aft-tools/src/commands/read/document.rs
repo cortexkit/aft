@@ -1,13 +1,16 @@
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use aft_documents::{DocumentError, DocumentText, Format, Gap, GapKind, PartKind};
+use aft_documents::{DocumentError, DocumentText, Format, GapKind, PartKind};
 use serde_json::json;
 
 use super::super::document::{self, Input, Mode, Outcome};
-use super::{capture, read_window, RawRequest, Response, SniffedMedia};
+use super::{capture, read_window, RawRequest, ReadWindow, Response, SniffedMedia};
 
 const PDF_NO_TEXT: &str = "This PDF has no text layer, so it's attached as a file.";
+const PAGES_WITHOUT_TEXT: &str =
+    "The lines asked for are pages without a text layer, so the PDF is attached as a file.";
 
 pub(super) fn read_with_capture(
     req: &RawRequest,
@@ -31,7 +34,7 @@ pub(super) fn read_with_capture(
     };
     let outcome = input.resolve(root, Mode::Read(document::deadline()));
     if let Some(notice) = (format == Format::Pdf)
-        .then(|| pdf_attachment(&outcome))
+        .then(|| pdf_attachment(&outcome, read_window(req).ok().as_ref()))
         .flatten()
     {
         capture::media(SniffedMedia::Pdf, size);
@@ -71,26 +74,59 @@ pub(super) fn read_with_capture(
     }
 }
 
-/// Explain why the original file should be attached instead of showing text.
-fn pdf_attachment(outcome: &Outcome) -> Option<String> {
-    match outcome {
-        Outcome::Error(DocumentError::Protected) | Outcome::Pending => None,
-        Outcome::Error(error) => Some(error.to_string()),
-        Outcome::Text(text) => {
-            // Every page has a numbered marker, including truly blank pages
-            // that don't produce a PageWithoutText gap. Markers aren't text.
-            let mut markers = text
-                .parts
-                .iter()
-                .filter(|part| part.kind == PartKind::Page)
-                .map(|part| part.first_line as usize)
-                .peekable();
-            let has_text = text.text.lines().enumerate().any(|(index, line)| {
-                markers.next_if(|number| *number == index + 1).is_none() && !line.trim().is_empty()
-            });
-            (!has_text).then(|| PDF_NO_TEXT.into())
-        }
+/// Explain why the original file should be attached instead of showing text:
+/// it has none, or the lines asked for are only scanned pages. A PDF that also
+/// has text isn't attached otherwise, because a model pays for every page.
+fn pdf_attachment(outcome: &Outcome, window: Option<&ReadWindow>) -> Option<String> {
+    let text = match outcome {
+        Outcome::Error(DocumentError::Protected) | Outcome::Pending => return None,
+        Outcome::Error(error) => return Some(error.to_string()),
+        Outcome::Text(text) => text,
+    };
+    // Every page has a numbered marker, including truly blank pages that don't
+    // produce a PageWithoutText gap. Markers aren't text.
+    let mut markers = text
+        .parts
+        .iter()
+        .filter(|part| part.kind == PartKind::Page)
+        .map(|part| part.first_line as usize)
+        .peekable();
+    let written: Vec<usize> = text
+        .text
+        .lines()
+        .enumerate()
+        .filter(|(index, line)| {
+            markers.next_if(|number| *number == index + 1).is_none() && !line.trim().is_empty()
+        })
+        .map(|(index, _)| index + 1)
+        .collect();
+    if written.is_empty() {
+        return Some(PDF_NO_TEXT.into());
     }
+    let window = window?;
+    let start = window.start as usize;
+    let end = window
+        .end
+        .unwrap_or(window.start as u64 + window.limit as u64 - 1) as usize;
+    let shows = |line: usize| (start..=end).contains(&line);
+    (scanned_pages(text).any(shows) && !written.into_iter().any(shows))
+        .then(|| PAGES_WITHOUT_TEXT.into())
+}
+
+/// The marker lines of the pages that show something but have no text.
+fn scanned_pages(doc: &DocumentText) -> impl Iterator<Item = usize> + '_ {
+    let without_text: HashSet<&str> = doc
+        .gaps
+        .iter()
+        .filter(|gap| gap.kind == GapKind::PageWithoutText)
+        .filter_map(|gap| gap.place.as_deref())
+        .collect();
+    doc.parts
+        .iter()
+        .filter(move |part| {
+            part.kind == PartKind::Page && without_text.contains(part.label.as_str())
+        })
+        .map(|part| part.first_line as usize)
 }
 
 fn render(req: &RawRequest, doc: &DocumentText, byte_size: u64) -> Response {
@@ -111,7 +147,16 @@ fn render(req: &RawRequest, doc: &DocumentText, byte_size: u64) -> Response {
         .unwrap_or(window.start as u64 + window.limit as u64 - 1);
     let end = (requested_end as usize).min(total);
     let width = end.to_string().len();
-    let note = gaps_line(&doc.gaps);
+    let mut note = document::gaps_line(&doc.gaps);
+    let attachable = super::base64_len(byte_size as usize)
+        .is_some_and(|len| len <= super::MAX_INLINE_BASE64_BYTES);
+    if let Some(line) = scanned_pages(doc).next().filter(|_| attachable) {
+        let _ = write!(
+            note,
+            "\n(To see such a page, read only its line, for example startLine {line} and \
+             endLine {line}. The PDF is then attached.)"
+        );
+    }
     let heading = document::count_label(doc);
     // Reserve room for the footer, including its paging hint, rather than
     // letting the final reply cut rows after we have reported their range.
@@ -168,53 +213,6 @@ fn render(req: &RawRequest, doc: &DocumentText, byte_size: u64) -> Response {
             "read_output_frozen": true,
         }),
     )
-}
-
-fn gaps_line(gaps: &[Gap]) -> String {
-    let (shown, omitted) = gaps.split_at(gaps.len().min(5));
-    if shown.is_empty() {
-        return String::new();
-    }
-    let mut phrases: Vec<_> = shown.iter().map(gap_phrase).collect();
-    if !omitted.is_empty() {
-        phrases.push(format!("and {} more", omitted.len()));
-    }
-    format!("\n(Not in the text: {}.)", phrases.join("; "))
-}
-
-fn gap_phrase(gap: &Gap) -> String {
-    let place = gap
-        .place
-        .as_deref()
-        .map(|name| document::bounded_label(name, 128).replace(['\n', '\r'], " "));
-    if gap.kind == GapKind::PageWithoutText {
-        return place.map_or_else(
-            || format!("{} pages have no text layer", gap.count),
-            |name| format!("{name} has no text layer"),
-        );
-    }
-    if gap.kind == GapKind::TextCut {
-        return place.map_or_else(
-            || "the text reached its limit".into(),
-            |name| format!("the text reached its limit at {name}"),
-        );
-    }
-    let (singular, plural) = match gap.kind {
-        GapKind::Picture => ("picture", "pictures"),
-        GapKind::Animation => ("animation", "animations"),
-        GapKind::Chart => ("chart", "charts"),
-        GapKind::EmbeddedObject => ("embedded object", "embedded objects"),
-        GapKind::DeletedText => ("tracked deletion", "tracked deletions"),
-        GapKind::Attachment => ("attachment", "attachments"),
-        GapKind::RowsLeftOut => ("row left out", "rows left out"),
-        GapKind::UnreadPart => ("unread part", "unread parts"),
-        GapKind::PageWithoutText | GapKind::TextCut => unreachable!(),
-    };
-    let name = if gap.count == 1 { singular } else { plural };
-    match place {
-        Some(place) => format!("{} {name} on {place}", gap.count),
-        None => format!("{} {name}", gap.count),
-    }
 }
 
 #[cfg(test)]

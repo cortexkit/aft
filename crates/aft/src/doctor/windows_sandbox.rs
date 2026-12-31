@@ -141,13 +141,26 @@ fn fallback_finding(blocker: Blocker, id: &str, role: &str) -> Finding {
         Blocker::LauncherMissing => "the Windows sandbox launcher (aft-mxc-launch.exe) is missing next to aft.exe. Install AFT from a release package to use it.",
         Blocker::InvalidLauncher => "AFT couldn't verify the Windows sandbox launcher. Install a matching AFT release.",
     };
-    super::finding(
+    let finding = super::finding(
         id,
         Severity::Warning,
         format!("{role} commands run without a sandbox on this computer, because {reason}"),
         Vec::new(),
         blocker.cause(),
-    )
+    );
+    // Commands work without PowerShell 7 here, but Setup can install it, and
+    // without the step it would say that there is nothing to set up.
+    if blocker == Blocker::Shell {
+        with_powershell_step(finding)
+    } else {
+        finding
+    }
+}
+
+fn with_powershell_step(finding: Finding) -> Finding {
+    finding
+        .with_setup_step(SetupStepId::new(POWERSHELL_STEP).expect("valid built-in setup step"))
+        .expect("valid built-in finding")
 }
 
 fn findings(blocker: Blocker) -> Vec<Finding> {
@@ -177,9 +190,7 @@ fn findings(blocker: Blocker) -> Vec<Finding> {
         return vec![blocked];
     }
     vec![
-        blocked
-            .with_setup_step(SetupStepId::new(POWERSHELL_STEP).expect("valid built-in setup step"))
-            .expect("valid built-in finding"),
+        with_powershell_step(blocked),
         super::finding(
             "sandbox.commands_blocked_command",
             Severity::Warning,
@@ -260,7 +271,12 @@ mod tests {
             assert_eq!(found.len(), 1, "{blocker:?}");
             assert_eq!(found[0].severity(), Severity::Warning);
             assert_eq!(found[0].summary(), summary);
-            assert!(found[0].setup_step().is_none());
+            // Setup offers PowerShell 7 at this level, too.
+            assert_eq!(
+                found[0].setup_step().map(ToString::to_string).as_deref(),
+                (blocker == Blocker::Shell).then_some(POWERSHELL_STEP),
+                "{blocker:?}"
+            );
             assert!(report(Level::Off, Some(blocker)).is_empty());
             assert_eq!(report(Level::Active, Some(blocker))[0].severity(), Severity::Warning);
         }

@@ -1,5 +1,10 @@
 import { fail } from "./errors.js";
 import {
+  DOCUMENT_ERRORS_SURFACE_ID,
+  documentErrorsFault,
+  expectedDocumentErrorsEnd,
+} from "./document-errors-t6.js";
+import {
   expectedIgnoredEntriesDisclosure,
   IGNORED_ENTRIES_DISCLOSURE_PREFIX,
   IGNORED_ENTRIES_SURFACE_ID,
@@ -200,6 +205,18 @@ export function assertT6Trailer(
   const subjectCall = t6.call_id ?? scenario.compare_call_id;
   if (subjectCall !== call.id) return;
   const matches = [...text.matchAll(new RegExp(TRUNCATION_TRAILER_PATTERN, "gm"))];
+  if (t6.surface_id === DOCUMENT_ERRORS_SURFACE_ID) {
+    const expected = expectedDocumentErrorsEnd(t6.fixture);
+    if (expected === undefined || t6.expected_disclosure !== expected) {
+      throw new Error(`${scenario.id}: document_errors must pin the end of its preview`);
+    }
+    if (matches.length !== 0) {
+      throw new Error(`${scenario.id}: document_errors rendered a generic truncation trailer`);
+    }
+    const fault = documentErrorsFault(text, t6.fixture);
+    if (fault !== undefined) throw new Error(`${scenario.id}: document_errors: ${fault}`);
+    return;
+  }
   if (t6.surface_id === IGNORED_ENTRIES_SURFACE_ID) {
     const expected = expectedIgnoredEntriesDisclosure(t6.fixture);
     if (expected === undefined || t6.expected_disclosure !== expected) {

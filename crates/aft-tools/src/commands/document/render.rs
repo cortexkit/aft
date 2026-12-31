@@ -1,7 +1,8 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::Path;
 
-use aft_documents::{DocumentText, Format, Locator, Part, PartKind};
+use aft_documents::{DocumentText, Format, Gap, GapKind, Locator, Part, PartKind};
 use serde::Serialize;
 use serde_json::json;
 
@@ -89,6 +90,55 @@ pub(in crate::commands) fn bounded_label(text: &str, bytes: usize) -> Cow<'_, st
     }
 }
 
+/// What a person sees in the document and the text doesn't have, as a line of its
+/// own, or nothing.
+pub(in crate::commands) fn gaps_line(gaps: &[Gap]) -> String {
+    let (shown, omitted) = gaps.split_at(gaps.len().min(5));
+    if shown.is_empty() {
+        return String::new();
+    }
+    let mut phrases: Vec<_> = shown.iter().map(gap_phrase).collect();
+    if !omitted.is_empty() {
+        phrases.push(format!("and {} more", omitted.len()));
+    }
+    format!("\n(Not in the text: {}.)", phrases.join("; "))
+}
+
+fn gap_phrase(gap: &Gap) -> String {
+    let place = gap
+        .place
+        .as_deref()
+        .map(|name| bounded_label(name, 128).replace(['\n', '\r'], " "));
+    if gap.kind == GapKind::PageWithoutText {
+        return place.map_or_else(
+            || format!("{} pages have no text layer", gap.count),
+            |name| format!("{name} has no text layer"),
+        );
+    }
+    if gap.kind == GapKind::TextCut {
+        return place.map_or_else(
+            || "the text reached its limit".into(),
+            |name| format!("the text reached its limit at {name}"),
+        );
+    }
+    let (singular, plural) = match gap.kind {
+        GapKind::Picture => ("picture", "pictures"),
+        GapKind::Animation => ("animation", "animations"),
+        GapKind::Chart => ("chart", "charts"),
+        GapKind::EmbeddedObject => ("embedded object", "embedded objects"),
+        GapKind::DeletedText => ("tracked deletion", "tracked deletions"),
+        GapKind::Attachment => ("attachment", "attachments"),
+        GapKind::RowsLeftOut => ("row left out", "rows left out"),
+        GapKind::UnreadPart => ("unread part", "unread parts"),
+        GapKind::PageWithoutText | GapKind::TextCut => unreachable!(),
+    };
+    let name = if gap.count == 1 { singular } else { plural };
+    match place {
+        Some(place) => format!("{} {name} on {place}", gap.count),
+        None => format!("{} {name}", gap.count),
+    }
+}
+
 /// A heading includes its subheadings, and a page includes any bookmarks
 /// placed in it. A new page, sheet, slide, chapter or message ends either.
 pub(in crate::commands) fn part_end(doc: &DocumentText, index: usize, total: usize) -> usize {
@@ -172,6 +222,7 @@ pub(in crate::commands) fn outline(
             doc.parts.len()
         ));
     }
+    text.push_str(&gaps_line(&doc.gaps));
     json!({
         "text":text, "kind":"document", "format":doc.format, "title":doc.title,
         "parts":shown, "gaps":doc.gaps, "complete":complete, "content_files":[path],
@@ -305,8 +356,33 @@ pub(in crate::commands) fn zoom_lines(
             "content_files":[path], "complete":shown_end == end,
         }),
     );
+    let mut notices = Vec::new();
     if shown_end < end {
-        response.data["document_notice"] = format!("Showing only lines {start}-{shown_end} of {start}-{end}. Use read with startLine {} to continue.", shown_end + 1).into();
+        notices.push(format!("Showing only lines {start}-{shown_end} of {start}-{end}. Use read with startLine {} to continue.", shown_end + 1));
+    }
+    // Only what is missing in the part that was asked for.
+    let places: HashSet<&str> = doc
+        .parts
+        .iter()
+        .filter(|part| (start..=end).contains(&(part.first_line as usize)))
+        .map(|part| part.label.as_str())
+        .collect();
+    let gaps: Vec<_> = doc
+        .gaps
+        .iter()
+        .filter(|gap| {
+            gap.place
+                .as_deref()
+                .is_some_and(|place| places.contains(place))
+        })
+        .cloned()
+        .collect();
+    if !gaps.is_empty() {
+        notices.push(gaps_line(&gaps).trim_start().to_owned());
+        response.data["gaps"] = json!(gaps);
+    }
+    if !notices.is_empty() {
+        response.data["document_notice"] = notices.join("\n").into();
     }
     response
 }

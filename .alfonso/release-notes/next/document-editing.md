@@ -1,1 +1,1 @@
-Edit Word and Excel files using the same text AFT shows when it reads them. Change a paragraph or cell with edit or patch, including edits that refer to tagged lines from a read. AFT leaves the rest of the document in place and saves the original for undo when local history is on.
+Edit Excel and Word files with `edit`, `patch`, or the tagged lines from `read`. Undo restores the original file bytes when local history is on.

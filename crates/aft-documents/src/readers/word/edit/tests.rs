@@ -237,35 +237,96 @@ fn word_edit_interop_generate() {
         time::{Duration, Instant},
     };
 
-    let directory = PathBuf::from(std::env::var_os("AFT_WORD_INTEROP_DIR").unwrap());
-    for path in fs::read_dir(&directory).unwrap() {
+    let input = PathBuf::from(std::env::var_os("AFT_WORD_INTEROP_INPUT_DIR").unwrap());
+    let output = PathBuf::from(std::env::var_os("AFT_WORD_INTEROP_OUTPUT_DIR").unwrap());
+    assert!(
+        input.is_absolute() && output.is_absolute(),
+        "pass absolute paths to the fixture runner"
+    );
+    fs::create_dir_all(&output).unwrap();
+    let (mut cases, mut failures) = (0, Vec::new());
+    for path in fs::read_dir(&input).unwrap() {
         let path = path.unwrap().path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("replace") {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(case) = name.strip_suffix(".plan.json") else {
+            continue;
+        };
+        let before = format!("{case}.before.docx");
+        let after = format!("{case}.after.docx");
+        let mut plan: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(plan["before"], before);
+        assert_eq!(plan["after"], after);
+        let old = plan["old"].as_str().unwrap();
+        let new = plan["new"].as_str().unwrap();
+        let bytes = fs::read(input.join(&before)).unwrap();
+        cases += 1;
+        let text = match crate::read(Format::Word, &bytes, &Limits::default()) {
+            Ok(result) => result.text,
+            Err(error) => {
+                failures.push(format!("{case}: initial read failed: {error}"));
+                continue;
+            }
+        };
+        if text.matches(old).count() != 1 {
+            failures.push(format!(
+                "{case}: expected one occurrence of {old:?}, read {text:?}"
+            ));
             continue;
         }
-        let instructions = fs::read_to_string(&path).unwrap();
-        let lines: Vec<_> = instructions.lines().collect();
-        let [old, new] = lines.as_slice() else {
-            panic!("invalid made-up fixture instructions");
+        let is_list = plan["edit"] == "list-before";
+        let edited = if is_list {
+            let line = text
+                .split_inclusive('\n')
+                .find(|line| line.trim_end_matches('\n').ends_with(old))
+                .unwrap();
+            let mark = line.trim_end_matches('\n').strip_suffix(old).unwrap();
+            assert!(!mark.is_empty(), "the target must be an item in a list");
+            text.replace(line, &format!("{mark}{new}\n{line}"))
+        } else {
+            text.replace(old, new)
         };
-        let bytes = fs::read(path.with_extension("docx")).unwrap();
-        let text = crate::read(Format::Word, &bytes, &Limits::default())
-            .unwrap()
-            .text;
-        let edited = text.replace(old, new);
         assert_ne!(text, edited);
-        let result = crate::DocumentReader::global()
-            .edit(
-                Format::Word,
-                bytes,
-                EditRequest {
-                    old: &text,
-                    new: &edited,
-                },
-                Instant::now() + Duration::from_secs(8),
-            )
-            .unwrap()
-            .unwrap();
-        fs::write(path.with_extension("edited.docx"), result.bytes).unwrap();
+        fs::write(output.join(before), &bytes).unwrap();
+        let result = crate::DocumentReader::global().edit(
+            Format::Word,
+            bytes,
+            EditRequest {
+                old: &text,
+                new: &edited,
+            },
+            Instant::now() + Duration::from_secs(8),
+        );
+        let result = match result {
+            Ok(Some(edited)) => edited,
+            Ok(None) => {
+                failures.push(format!("{case}: edit timed out"));
+                continue;
+            }
+            Err(error) => {
+                failures.push(format!(
+                    "{case}: edit refused: {error:?}; requested {edited:?} from {text:?}"
+                ));
+                continue;
+            }
+        };
+        if is_list {
+            assert_eq!(
+                result.notes,
+                [crate::EditNote::ListNumbersChanged { count: 2 }]
+            );
+        } else {
+            assert_eq!(result.text.text, edited);
+        }
+        plan["aft_original"] = text.into();
+        plan["aft_planned"] = edited.into();
+        plan["aft_actual"] = result.text.text.into();
+        fs::write(output.join(after), result.bytes).unwrap();
+        fs::write(output.join(name), serde_json::to_vec_pretty(&plan).unwrap()).unwrap();
     }
+    assert!(cases > 0, "no made-up interchange fixtures were found");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    println!("Prepared {cases} before/after Word file pairs and their edit plans");
 }

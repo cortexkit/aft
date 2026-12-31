@@ -170,6 +170,22 @@ pub(super) fn patch(
     Ok(())
 }
 
+/// Word calls a header or footer without any paragraph damaged. Its words can
+/// still be cleared, which leaves an empty paragraph.
+pub(super) fn keeps_a_paragraph(root: &Node, edits: &[BlockEdit<'_>]) -> Result<()> {
+    let removed = edits
+        .iter()
+        .filter(|edit| matches!(edit.action, Action::Remove))
+        .count();
+    if removed > 0 && (root.is(W, "hdr") || root.is(W, "ftr")) {
+        let blocks = root.elements().filter(|node| node.is(W, "p")).count();
+        if blocks <= removed {
+            return Err(EditRefusal::LastParagraph);
+        }
+    }
+    Ok(())
+}
+
 fn removable(node: &Node) -> Result<()> {
     for child in node.descendants() {
         if child.is(Ns::Mc, "AlternateContent") {
