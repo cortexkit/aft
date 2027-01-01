@@ -32,10 +32,12 @@ use crate::github_read::{
 use crate::protocol::{RawRequest, Response};
 use crate::response_finalize::{DispatchOutcome, PendingResponse};
 
-#[cfg(test)]
-use aft_documents::process::resized_picture_dimensions as resized_dimensions;
 #[cfg(all(test, target_os = "macos"))]
 use aft_documents::process::INLINE_PICTURE_SIDE as MAX_INLINE_IMAGE_DIMENSION;
+#[cfg(test)]
+use aft_documents::process::{
+    picture_is_opaque as image_is_opaque, resized_picture_dimensions as resized_dimensions,
+};
 use image_encode::caller_is_broca;
 #[cfg(test)]
 use image_encode::encode_jpeg;
