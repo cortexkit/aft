@@ -482,7 +482,7 @@ impl GapAttempt {
         let paths = heard
             .iter()
             .filter_map(|path| relative_to(&root, path))
-            // A name that is not text has no path the checkout can record.
+            // A name that index bytes can't hold has no path the checkout can record.
             .collect::<Option<BTreeSet<_>>>()
             .map(|mut paths| {
                 paths.extend(work.checkout.unread_paths());
@@ -538,7 +538,7 @@ fn canonical_root(checkout: &Checkout) -> PathBuf {
 }
 
 /// `path` as the checkout under `root` records it. Outer `None` when it lies
-/// outside, inner `None` when its name is not text.
+/// outside, inner `None` when index bytes can't hold its name.
 fn relative_to(root: &Path, path: &Path) -> Option<Option<Vec<u8>>> {
     let relative = path.strip_prefix(root).ok()?;
     if relative.as_os_str().is_empty() {

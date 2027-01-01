@@ -373,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn document_grep_reports_the_matching_sheet_cell_and_never_its_marker() {
+    fn document_grep_reports_the_matching_sheet_cell_and_a_sheet_by_its_name() {
         let mut builder = TextBuilder::new(4096);
         builder.begin(
             PartKind::Sheet,
@@ -390,7 +390,12 @@ mod tests {
         builder.line("|---|---|---|---|");
         builder.line("| 12 | Water \\| power | Fu\u{308}r | Für |");
         let text = builder.finish(Format::Excel, None);
-        assert!(grep("Budget", &text).is_empty());
+        let named = grep("Budget", &text);
+        assert_eq!(named.len(), 1, "{named:?}");
+        assert_eq!(named[0].line, 1);
+        assert_eq!(named[0].place.as_deref(), Some("Budget"));
+        // Only the name counts, not the words that AFT puts around it.
+        assert!(grep("sheet", &text).is_empty());
         for pattern in ["Für", "Fu\u{308}r", "Für \\| Für"] {
             let rows = grep(pattern, &text);
             assert_eq!(rows.len(), 1, "{pattern}: {rows:?}");
