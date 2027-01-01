@@ -283,13 +283,13 @@ impl Piece {
                 offset,
                 len,
                 kind,
-                blocked,
+                ref blocked,
             } if self.display.len() == len => Origin::Run {
                 span,
                 offset: offset + range.start - self.display.start,
                 len: range.len(),
                 kind,
-                blocked,
+                blocked: blocked.clone(),
             },
             _ => self.origin.clone(),
         }

@@ -39,17 +39,24 @@ impl Span {
     }
 }
 
-pub(crate) struct Positions(HashMap<*const Node, Span>);
+pub(crate) struct Positions {
+    root: Span,
+    children: HashMap<*const Node, Span>,
+}
 
 impl Positions {
     pub(crate) fn get(&self, node: &Node) -> Option<Span> {
-        self.0.get(&std::ptr::from_ref(node)).copied()
+        self.children.get(&std::ptr::from_ref(node)).copied()
     }
 }
 
 impl Tree {
     pub(crate) fn positions(&self) -> Option<&Positions> {
         self.positions.as_ref()
+    }
+
+    pub(crate) fn root_span(&self) -> Option<Span> {
+        self.positions.as_ref().map(|positions| positions.root)
     }
 }
 
@@ -77,6 +84,7 @@ pub(crate) enum Ns {
     Rel,
     Dc,
     Word,
+    Sheet,
     Presentation,
     Drawing,
     Chart,
@@ -109,6 +117,8 @@ impl Ns {
             b"http://purl.org/dc/elements/1.1/" => Self::Dc,
             b"http://schemas.openxmlformats.org/wordprocessingml/2006/main"
             | b"http://purl.oclc.org/ooxml/wordprocessingml/main" => Self::Word,
+            b"http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+            | b"http://purl.oclc.org/ooxml/spreadsheetml/main" => Self::Sheet,
             b"http://schemas.openxmlformats.org/presentationml/2006/main"
             | b"http://purl.oclc.org/ooxml/presentationml/main" => Self::Presentation,
             b"http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -360,15 +370,15 @@ fn parse_inner<const POSITIONED: bool>(
             }
             Event::Eof if stack.is_empty() => {
                 let root = root.ok_or_else(|| damaged("XML has no root element"))?;
-                // Child elements live in heap allocations and don't move when
-                // the tree is returned. Its root, which is not edited, does.
-                let positions = POSITIONED.then(|| {
-                    Positions(
-                        root.descendants()
-                            .map(std::ptr::from_ref)
-                            .zip(spans.into_iter().skip(1))
-                            .collect(),
-                    )
+                // Child elements don't move when the tree is returned. Keep
+                // the root's byte range separately because its address changes.
+                let positions = POSITIONED.then(|| Positions {
+                    root: spans[0],
+                    children: root
+                        .descendants()
+                        .map(std::ptr::from_ref)
+                        .zip(spans.into_iter().skip(1))
+                        .collect(),
                 });
                 let cost = remaining.replace(budget) - budget;
                 return Ok(Tree {
@@ -524,6 +534,19 @@ impl<R: BufRead> Read for TokenInput<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn positioned_root_has_its_own_byte_range() {
+        let xml = b"<!--lead--><root><child/></root>".as_slice();
+        let remaining = Rc::new(Cell::new(TREE_BUDGET));
+        let tree = parse_positioned(xml, &remaining).unwrap();
+        let span = tree.root_span().unwrap();
+        assert_eq!(&xml[span.start as usize..span.open as usize], b"<root>");
+        assert_eq!(&xml[span.close as usize..span.end as usize], b"</root>");
+        let child = tree.elements().next().unwrap();
+        let span = tree.positions().unwrap().get(child).unwrap();
+        assert_eq!(&xml[span.start as usize..span.end as usize], b"<child/>");
+    }
 
     #[test]
     fn package_xml_budget_covers_all_live_trees() {

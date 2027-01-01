@@ -73,7 +73,7 @@ pub(super) fn locations<'a>(
     ) {
         for child in node.elements() {
             let Location {
-                restriction,
+                ref restriction,
                 mut alternate,
                 mut paragraph,
                 mut insertion,
@@ -91,7 +91,7 @@ pub(super) fn locations<'a>(
                 insertion = Some(child);
             }
             moved |= child.is(W, "moveTo");
-            let restriction = restriction.or_else(|| {
+            let restriction = restriction.clone().or_else(|| {
                 if child.is(Ns::Mc, "AlternateContent") {
                     Some(EditRefusal::AlternateContent)
                 } else if computed(child) {
@@ -153,8 +153,8 @@ pub(super) fn patch(
     patches: &mut Patches,
     tracking: Option<Tracking<'_>>,
 ) -> Result<()> {
-    if let Some(reason) = location.restriction {
-        return Err(reason);
+    if let Some(reason) = &location.restriction {
+        return Err(reason.clone());
     }
     let node = location.node;
     let parent = location.parent;

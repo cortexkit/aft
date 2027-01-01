@@ -3,6 +3,8 @@ use std::fmt::Write;
 
 use calamine::{DataRef, ExcelDateTime, ExcelDateTimeType};
 
+pub(super) mod input;
+
 pub(super) fn display<'a>(
     value: &'a DataRef<'_>,
     style: Option<&str>,
@@ -108,7 +110,10 @@ fn locale(code: &str) -> Option<(String, bool)> {
             if !symbol.is_empty() {
                 write!(pattern, "\"{symbol}\"").ok()?;
             }
-        } else if matches!(directive.to_ascii_lowercase().as_str(), "h" | "m" | "s") {
+        } else if matches!(
+            directive.to_ascii_lowercase().as_str(),
+            "h" | "hh" | "m" | "mm" | "s" | "ss"
+        ) {
             write!(pattern, "[{directive}]").ok()?;
         } else if !matches!(
             directive.to_ascii_lowercase().as_str(),
@@ -122,7 +127,7 @@ fn locale(code: &str) -> Option<(String, bool)> {
     Some((pattern, german))
 }
 
-fn number(n: f64, code: &str, german: bool) -> Option<String> {
+fn digit_pattern(code: &str) -> Option<(&str, &str, &str)> {
     let mut literal = false;
     let mut escaped = false;
     let mut places = code.char_indices().filter_map(|(i, ch)| {
@@ -138,11 +143,15 @@ fn number(n: f64, code: &str, german: bool) -> Option<String> {
         }
         None
     });
-    let Some(first) = places.next() else {
+    let first = places.next()?;
+    let last = places.last().unwrap_or(first);
+    Some((&code[..first], &code[first..=last], &code[last + 1..]))
+}
+
+fn number(n: f64, code: &str, german: bool) -> Option<String> {
+    let Some((prefix, digits, suffix)) = digit_pattern(code) else {
         return affix(code);
     };
-    let last = places.last().unwrap_or(first);
-    let (prefix, digits, suffix) = (&code[..first], &code[first..=last], &code[last + 1..]);
     if !digits
         .bytes()
         .all(|b| matches!(b, b'0' | b'#' | b'.' | b','))
@@ -250,6 +259,11 @@ fn date_format(n: f64, pattern: &str, epoch: bool, german: bool) -> Option<Strin
     }
     let (year, month, day, hour, minute, second, millis) =
         ExcelDateTime::new(n, ExcelDateTimeType::DateTime, epoch).to_ymd_hms_milli();
+    let (year, month, day) = if !epoch && n.trunc() == 60.0 {
+        (1900, 2, 29)
+    } else {
+        (year, month, day)
+    };
     let meridiem = pattern.to_ascii_lowercase().contains("am/pm");
     let mut out = String::new();
     let mut chars = pattern.chars().peekable();
@@ -264,6 +278,11 @@ fn date_format(n: f64, pattern: &str, epoch: bool, german: bool) -> Option<Strin
             '\\' => out.push(chars.next()?),
             '[' => {
                 let unit = chars.next()?.to_ascii_lowercase();
+                let width = 1 + usize::from(
+                    chars
+                        .next_if(|next| next.eq_ignore_ascii_case(&unit))
+                        .is_some(),
+                );
                 if chars.next()? != ']' {
                     return None;
                 }
@@ -273,7 +292,7 @@ fn date_format(n: f64, pattern: &str, epoch: bool, german: bool) -> Option<Strin
                     's' => 86400.0,
                     _ => return None,
                 };
-                write!(out, "{}", (n * time + 1e-8).floor() as u64).ok()?;
+                write!(out, "{:0width$}", (n * time + 1e-8).floor() as u64).ok()?;
                 prior = unit;
                 has_field = true;
             }
@@ -405,6 +424,7 @@ pub(super) fn builtin(id: u32) -> Option<&'static str> {
         45 => "mm:ss",
         46 => "[h]:mm:ss",
         47 => "mm:ss.0",
+        49 => "@",
         _ => return None,
     })
 }

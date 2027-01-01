@@ -30,8 +30,8 @@ pub(super) fn patch(
     let mut groups = BTreeMap::new();
     for (span, edit) in runs {
         let location = locations.get(&span).ok_or(EditRefusal::ProofStructure)?;
-        if let Some(reason) = location.restriction {
-            return Err(reason);
+        if let Some(reason) = &location.restriction {
+            return Err(reason.clone());
         }
         if location.moved || !location.parent.is(W, "r") {
             return Err(EditRefusal::UnsupportedStructure);

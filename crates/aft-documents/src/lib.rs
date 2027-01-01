@@ -20,7 +20,10 @@ pub mod process;
 pub mod readers;
 mod text;
 
-pub use edit::{lock_file_beside, EditAuthor, EditNote, EditRefusal, EditRequest, EditedDocument};
+pub use edit::{
+    lock_file_beside, EditAuthor, EditNote, EditRefusal, EditRequest, EditedDocument,
+    FormulaRefusal,
+};
 pub use error::DocumentError;
 pub use format::{Format, HEAD_BYTES};
 pub use normalize::nfc;

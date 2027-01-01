@@ -8,6 +8,8 @@ mod legacy;
 mod number;
 mod xlsx;
 
+pub(crate) use xlsx::edit;
+
 const MAX_ROWS: usize = 20_000;
 const MAX_COLS: usize = 200;
 const MAX_CELLS: usize = 2_000_000;
@@ -102,41 +104,7 @@ impl Sheet {
             return;
         }
         self.buffered += added + 24;
-        let mut cell = String::new();
-        escape_cell(value, &mut cell);
-        if !formula.is_empty() {
-            if !value.is_empty() {
-                cell.push_str(" (");
-            }
-            escape_cell("=", &mut cell);
-            escape_cell(
-                formula
-                    .strip_prefix("of:=")
-                    .or_else(|| formula.strip_prefix('='))
-                    .unwrap_or(formula),
-                &mut cell,
-            );
-            if !value.is_empty() {
-                cell.push(')');
-            }
-        }
-        if let Some(address) = link.filter(|address| *address != value) {
-            if !cell.is_empty() {
-                cell.push_str(" (");
-            }
-            escape_cell(address, &mut cell);
-            if !value.is_empty() || !formula.is_empty() {
-                cell.push(')');
-            }
-        }
-        if let Some(comment) = comment {
-            if !cell.is_empty() {
-                cell.push(' ');
-            }
-            cell.push_str("[Comment: ");
-            escape_cell(comment, &mut cell);
-            cell.push(']');
-        }
+        let cell = cell_text(value, formula, link, comment);
         self.columns.insert(pos.1);
         if !self.represented {
             self.rows.push(Row {
@@ -209,6 +177,45 @@ impl Sheet {
             text.cut();
         }
     }
+}
+
+fn cell_text(value: &str, formula: &str, link: Option<&str>, comment: Option<&str>) -> String {
+    let mut cell = String::new();
+    escape_cell(value, &mut cell);
+    if !formula.is_empty() {
+        if !value.is_empty() {
+            cell.push_str(" (");
+        }
+        cell.push('=');
+        escape_cell(
+            formula
+                .strip_prefix("of:=")
+                .or_else(|| formula.strip_prefix('='))
+                .unwrap_or(formula),
+            &mut cell,
+        );
+        if !value.is_empty() {
+            cell.push(')');
+        }
+    }
+    if let Some(address) = link.filter(|address| *address != value) {
+        if !cell.is_empty() {
+            cell.push_str(" (");
+        }
+        escape_cell(address, &mut cell);
+        if !value.is_empty() || !formula.is_empty() {
+            cell.push(')');
+        }
+    }
+    if let Some(comment) = comment {
+        if !cell.is_empty() {
+            cell.push(' ');
+        }
+        cell.push_str("[Comment: ");
+        escape_cell(comment, &mut cell);
+        cell.push(']');
+    }
+    cell
 }
 
 fn escape_cell(value: &str, cell: &mut String) {

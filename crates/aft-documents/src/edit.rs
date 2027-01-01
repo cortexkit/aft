@@ -60,8 +60,24 @@ pub struct EditedDocument {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EditNote {
-    ListNumbersChanged { count: usize },
-    NoteNumbersChanged { count: usize },
+    ListNumbersChanged {
+        count: usize,
+    },
+    NoteNumbersChanged {
+        count: usize,
+    },
+    CellChanged {
+        cell: String,
+        old: String,
+        new: String,
+        stored: String,
+    },
+    MoreCellsChanged {
+        count: usize,
+    },
+    FormulasRecalculated {
+        count: usize,
+    },
 }
 
 impl fmt::Display for EditNote {
@@ -79,12 +95,30 @@ impl fmt::Display for EditNote {
             Self::NoteNumbersChanged { count } => {
                 write!(out, "The numbers of {count} later notes changed.")
             }
+            Self::CellChanged {
+                cell,
+                old,
+                new,
+                stored,
+            } => {
+                write!(out, "{cell}: {old} → {new} ({stored})")
+            }
+            Self::MoreCellsChanged { count } => write!(out, "and {count} more"),
+            Self::FormulasRecalculated { count: 1 } => {
+                out.write_str("1 formula is calculated when Excel opens the file.")
+            }
+            Self::FormulasRecalculated { count } => {
+                write!(
+                    out,
+                    "{count} formulas are calculated when Excel opens the file."
+                )
+            }
         }
     }
 }
 
-/// Why no replacement was produced. Variants carry no document text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Why no replacement was produced.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EditRefusal {
     ReadOnlyFormat,
     Signed,
@@ -118,10 +152,63 @@ pub enum EditRefusal {
     ProofRead,
     ProofText,
     ProofStructure,
+    ArrayFormula,
+    DataTable,
+    SharedFormulaAnchor,
+    SheetTableHeader,
+    SheetTableTotal,
+    SheetTableTotalFormula,
+    LockedCell,
+    OutsideSheetPreview,
+    SheetRows,
+    RichCell,
+    AmbiguousNumber { first_bits: u64, second_bits: u64 },
+    InvalidFormula(Box<FormulaRefusal>),
+    FormulaShape,
+    DateEntry,
+    TimeEntry,
+    DurationEntry,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormulaRefusal {
+    formula: String,
+    problem: String,
+}
+
+impl fmt::Debug for FormulaRefusal {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The rejected entry goes to the editing caller, not into debug logs.
+        out.debug_struct("FormulaRefusal").finish_non_exhaustive()
+    }
+}
+
+impl EditRefusal {
+    pub(crate) fn invalid_formula(formula: &str, problem: impl Into<String>) -> Self {
+        Self::InvalidFormula(Box::new(FormulaRefusal {
+            formula: formula.into(),
+            problem: problem.into(),
+        }))
+    }
 }
 
 impl fmt::Display for EditRefusal {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Self::AmbiguousNumber {
+            first_bits,
+            second_bits,
+        } = self
+        {
+            return write!(
+                out,
+                "This could mean {} or {}. Enter the number without a thousands separator.",
+                f64::from_bits(*first_bits),
+                f64::from_bits(*second_bits)
+            );
+        }
+        if let Self::InvalidFormula(detail) = self {
+            return write!(out, "`{}` isn't a formula that Excel can store: {}. Write function names in English and put commas between arguments, e.g. `=SUM(A1,B1)`.", detail.formula, detail.problem);
+        }
         out.write_str(match self {
             Self::ReadOnlyFormat => "AFT can read this file, but not change it yet.",
             Self::Signed => "AFT can't change a file with a digital signature.",
@@ -153,6 +240,21 @@ impl fmt::Display for EditRefusal {
             Self::GeneratedText => "AFT can't change text that only appears in its preview.",
             Self::UnsupportedStructure => "AFT can't make this change to the way the file is laid out yet.",
             Self::ProofRead | Self::ProofText | Self::ProofStructure => "AFT couldn't make the file read back as requested, so it wasn't changed.",
+            Self::ArrayFormula => "AFT can't change a cell that belongs to an array formula.",
+            Self::DataTable => "AFT can't change a cell that belongs to a what-if data table.",
+            Self::SharedFormulaAnchor => "AFT can't change the first cell of a shared formula.",
+            Self::SheetTableHeader => "AFT can't change the heading of an Excel table.",
+            Self::SheetTableTotal => "AFT can't append rows where an Excel table has a totals row.",
+            Self::SheetTableTotalFormula => "AFT can change a totals row label, but not a total stored in the table settings.",
+            Self::LockedCell => "This cell is locked on a protected sheet.",
+            Self::OutsideSheetPreview => "AFT can't change cells outside the rows and columns shown.",
+            Self::SheetRows => "AFT can add rows only at the end and can't remove existing rows.",
+            Self::RichCell => "AFT can't keep the different text styles in this cell for that change.",
+            Self::FormulaShape => "This formula fills or reads several cells at once. AFT can't write that kind yet; SUMPRODUCT or one formula per cell works.",
+            Self::DateEntry => "This cell holds a date. Write it like 2027-04-03, or like 2027-04-03 10:30 with a time.",
+            Self::TimeEntry => "This cell holds a time. Write it like 10:30.",
+            Self::DurationEntry => "This cell holds a duration. Write it like 36:15.",
+            Self::AmbiguousNumber { .. } | Self::InvalidFormula(_) => unreachable!(),
         })
     }
 }
@@ -205,7 +307,7 @@ pub(crate) fn check_request(
     request: EditRequest<'_>,
     limits: &Limits,
 ) -> Result<(), EditRefusal> {
-    if format != Format::Word {
+    if !matches!(format, Format::Word | Format::Excel) {
         return Err(EditRefusal::ReadOnlyFormat);
     }
     if file_size as u64 > limits.file_bytes
@@ -262,5 +364,9 @@ pub(crate) fn run(
             },
         );
     }
-    crate::readers::word::edit(bytes, request, limits)
+    if format == Format::Excel {
+        crate::readers::sheets::edit::run(bytes, request, limits)
+    } else {
+        crate::readers::word::edit(bytes, request, limits)
+    }
 }

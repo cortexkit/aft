@@ -28,8 +28,8 @@ pub(super) fn patch(
         let location = locations
             .get(&edit.span)
             .ok_or(EditRefusal::ProofStructure)?;
-        if let Some(reason) = location.restriction {
-            return Err(reason);
+        if let Some(reason) = &location.restriction {
+            return Err(reason.clone());
         }
         if location.moved || location.insertion.is_some() {
             return Err(EditRefusal::UnsupportedStructure);

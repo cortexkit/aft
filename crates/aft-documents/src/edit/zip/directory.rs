@@ -87,6 +87,7 @@ impl Directory {
 
     pub(super) fn finish(self, original: &[u8], out: &mut Vec<u8>, limit: u64) -> Result<()> {
         let start = out.len();
+        let count = self.records.len();
         for record in self.records {
             append(out, &record.raw, limit)?;
         }
@@ -95,11 +96,19 @@ impl Directory {
         append(out, &original[self.records_end..], limit)?;
         if let Some((zip64, locator)) = self.zip64 {
             let at = footer_at + (zip64 - self.records_end);
+            put_size(out, at + 24, count, 8)?;
+            put_size(out, at + 32, count, 8)?;
             put_size(out, at + 40, size, 8)?;
             put_size(out, at + 48, start, 8)?;
             put_size(out, footer_at + (locator - self.records_end) + 8, at, 8)?;
         }
         let eocd = footer_at + (self.eocd - self.records_end);
+        for at in [eocd + 8, eocd + 10] {
+            if self.zip64.is_none() || at16(out, at)? != u16::MAX {
+                let count = u16::try_from(count).map_err(|_| EditRefusal::Limit)?;
+                put(out, at, &count.to_le_bytes())?;
+            }
+        }
         for (at, value) in [(eocd + 12, size), (eocd + 16, start)] {
             if at32(out, at)? != u32::MAX {
                 put_size(out, at, value, 4)?;

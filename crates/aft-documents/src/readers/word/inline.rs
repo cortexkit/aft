@@ -158,6 +158,7 @@ impl<'a, 'notes> Inline<'a, 'notes> {
         if let Some(span) = self.positions.and_then(|positions| positions.get(node)) {
             let blocked = self
                 .blocked
+                .clone()
                 .or_else(|| (!self.field.is_empty()).then_some(EditRefusal::Computed));
             line.push_origin(
                 text,
