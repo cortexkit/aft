@@ -155,8 +155,8 @@ impl RawEventSender {
             signal: Box::new(signal),
             ended: AtomicBool::new(false),
         });
-        // Either registration sees the request, or the requester sees the
-        // registration. The native stop signal tolerates both calling it.
+        // Pick up a stop requested during attachment. The finishing turn
+        // also retries the signal in case shutdown raced this registration.
         if state.stopping.load(Ordering::SeqCst) {
             (stop.signal)();
         }
@@ -290,10 +290,9 @@ impl RawInboxWaker {
 
     #[cfg(any(test, target_os = "macos", windows))]
     pub(super) fn request_native_stop(&self) {
-        if !self.0.stopping.swap(true, Ordering::SeqCst) {
-            if let Some(native) = self.0.native.get() {
-                (native.signal)();
-            }
+        self.0.stopping.store(true, Ordering::SeqCst);
+        if let Some(native) = self.0.native.get() {
+            (native.signal)();
         }
     }
 
@@ -356,9 +355,9 @@ impl RawEventReceiver {
         self.state.attachment_root.get().map(PathBuf::as_path)
     }
 
-    pub(super) fn is_caught_up(&self) -> bool {
+    pub(super) fn has_untaken_loss(&self) -> bool {
         let queue = self.state.queue.lock();
-        queue.events.is_empty() && !queue.overflowed && queue.terminal_error.is_none()
+        queue.overflowed || queue.terminal_error.is_some()
     }
 
     #[must_use]
@@ -475,6 +474,16 @@ impl RawEventReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repeated_native_stop_request_reissues_the_signal() {
+        let (tx, rx) = raw_event_channel();
+        let (signal, requested) = mpsc::channel();
+        let _exit = tx.register_native_stop(move || signal.send(()).unwrap());
+        rx.waker().request_native_stop();
+        rx.waker().request_native_stop();
+        assert_eq!(requested.try_iter().count(), 2);
+    }
 
     #[test]
     fn empty_inbox_has_no_retained_storage() {

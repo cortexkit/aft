@@ -26,10 +26,10 @@ impl WatcherFilterThread {
     }
 
     pub(super) fn publish_cookie(&mut self, raw_rx: &RawEventReceiver) -> Option<FilterTurn> {
-        if self.pending_cookies.is_empty()
-            || !self.raw_paths.is_empty()
-            || !self.backlog.is_empty()
-            || !raw_rx.is_caught_up()
+        // A cookie covers only its predecessors. A later ordinary event may
+        // still be queued or waiting for debounce; a pending loss can invalidate
+        // even the prefix we already read.
+        if self.pending_cookies.is_empty() || !self.backlog.is_empty() || raw_rx.has_untaken_loss()
         {
             return None;
         }

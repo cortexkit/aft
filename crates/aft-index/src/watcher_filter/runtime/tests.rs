@@ -10,18 +10,25 @@ pub(in crate::watcher_filter) enum IntakeHook {
         crossbeam_channel::Sender<()>,
         crossbeam_channel::Receiver<()>,
     ),
+    HoldOn(
+        &'static str,
+        crossbeam_channel::Sender<()>,
+        crossbeam_channel::Receiver<()>,
+    ),
     Panic,
 }
 
 impl IntakeHook {
-    pub(in crate::watcher_filter) fn run(self) {
+    pub(in crate::watcher_filter) fn run(self, event: &Event) -> Option<Self> {
         match self {
-            Self::Hold(entered, release) => {
+            Self::HoldOn(info, ..) if event.info() != Some(info) => return Some(self),
+            Self::Hold(entered, release) | Self::HoldOn(_, entered, release) => {
                 let _ = entered.send(());
                 let _ = release.recv();
             }
             Self::Panic => panic!("injected filter panic"),
         }
+        None
     }
 }
 
@@ -247,6 +254,62 @@ fn full_raw_inbox_fences_a_retained_marker_before_the_quiet_root_delivers() {
     assert_no_cookie(&events);
     hot_runtime.shutdown_and_join();
     quiet_runtime.shutdown_and_join();
+}
+
+#[test]
+fn a_marker_is_delivered_before_later_events_in_a_busy_inbox() {
+    let root = Root::new();
+    let edit = root.write("earlier.rs");
+    let cookie = root.cookie(7);
+    let (dispatch, events) = watcher_dispatch_channel();
+    let (entered, reading_later_event) = crossbeam_channel::bounded(1);
+    let (release, proceed) = crossbeam_channel::bounded(0);
+    let (stop, keep_sending) = mpsc::channel::<()>();
+    let (producer, created) = mpsc::channel();
+    let earlier = edit.clone();
+    let marker = cookie.clone();
+    let runtime = start(
+        &root,
+        Some(IntakeHook::HoldOn("later", entered, proceed)),
+        dispatch,
+        move |_, _, raw| {
+            // Seed a suffix before the first turn can run. When the first
+            // later event is being read, another is still in the inbox.
+            raw.send(Ok(make_event(earlier))).unwrap();
+            raw.send(Ok(make_event(marker))).unwrap();
+            raw.send(Ok(Event::new(EventKind::Other).set_info("later")))
+                .unwrap();
+            raw.send(Ok(Event::new(EventKind::Other))).unwrap();
+            producer
+                .send(thread::spawn(move || {
+                    while keep_sending.recv_timeout(Duration::from_millis(5))
+                        == Err(mpsc::RecvTimeoutError::Timeout)
+                    {
+                        if raw.send(Ok(Event::new(EventKind::Other))).is_err() {
+                            break;
+                        }
+                    }
+                }))
+                .unwrap();
+            Ok(())
+        },
+    );
+    let producer = created.recv_timeout(TIMEOUT).unwrap();
+    reading_later_event.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(
+        events.recv_timeout(TIMEOUT).unwrap(),
+        WatcherDispatchEvent::Paths(vec![edit]),
+    );
+    assert_eq!(
+        events
+            .recv_timeout(TIMEOUT)
+            .expect("marker covered the earlier edit"),
+        WatcherDispatchEvent::CookieObserved(cookie),
+    );
+    drop(stop);
+    producer.join().unwrap();
+    drop(release);
+    runtime.shutdown_and_join();
 }
 
 #[test]

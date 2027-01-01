@@ -2748,16 +2748,15 @@ impl WatcherFilterThread {
         if self.stop_for_deleted_root(root_missing) {
             return FilterTurn::Stopped;
         }
+        if let Some(turn) = self.publish_cookie(raw_rx) {
+            return turn;
+        }
         if self.flush_deadline_reached() {
             if !self.flush_pending() {
                 return FilterTurn::Stopped;
             }
             return FilterTurn::Ready;
         }
-        if let Some(turn) = self.publish_cookie(raw_rx) {
-            return turn;
-        }
-
         let received = match drive {
             FilterDrive::Thread => raw_rx.recv_timeout_for_filter(self.next_recv_timeout()),
             FilterDrive::Shared(wake_at) => {
@@ -2780,7 +2779,7 @@ impl WatcherFilterThread {
             Ok(Ok(mut event)) => {
                 #[cfg(test)]
                 if let Some(hook) = self.config.intake_hook.take() {
-                    hook.run();
+                    self.config.intake_hook = hook.run(&event);
                 }
                 #[cfg(feature = "test-timing-hooks")]
                 hold_watcher_intake_for_test(&self.shutdown);
@@ -2898,7 +2897,9 @@ impl WatcherFilterThread {
                     if !self.flush_pending() {
                         return FilterTurn::Stopped;
                     }
-                    self.hold_cookie(cookie, true);
+                    // A timed-out matcher rebuild can keep the earlier paths
+                    // pending and ask for a rescan instead of dispatching them.
+                    self.hold_cookie(cookie, self.raw_paths.is_empty());
                 }
             }
             Ok(Err(error)) => {
