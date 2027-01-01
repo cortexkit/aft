@@ -4414,7 +4414,10 @@ pub(crate) mod tests {
     fn a_request_is_not_lost_behind_a_queued_build_that_nobody_wants_any_more() {
         let (_project, _storage, checkout, hold) = held_cold_checkout();
         assert!(checkout.first_text_building());
-        checkout.set_background_refresh(false);
+        checkout
+            .work
+            .background_refresh
+            .store(false, Ordering::Release);
         checkout.request_refresh();
         drop(hold);
         wait_until(|| checkout.view().is_some());
@@ -4423,7 +4426,10 @@ pub(crate) mod tests {
     #[test]
     fn a_queued_build_that_nobody_wants_any_more_does_not_run() {
         let (_project, _storage, checkout, hold) = held_cold_checkout();
-        checkout.set_background_refresh(false);
+        checkout
+            .work
+            .background_refresh
+            .store(false, Ordering::Release);
         drop(hold);
         wait_until(|| !checkout.first_text_building());
         assert!(checkout.view().is_none());
