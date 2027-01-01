@@ -337,7 +337,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
                 &compiled,
                 super::document::deadline(),
                 documents::stamp,
-                documents::read,
+                documents::read_with_batch,
             )
         })
         .flatten();

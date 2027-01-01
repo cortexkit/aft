@@ -31,6 +31,8 @@ pub enum Reply {
     Response(Value),
     #[cfg(test)]
     RecordedResponse(Vec<u8>),
+    #[cfg(all(test, unix))]
+    Withhold,
     Error(Value),
     EngineDisconnected,
 }
@@ -131,20 +133,32 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn start(query_group: usize, disconnect_first_group: bool) -> Self {
-        Self::start_inner(query_group, disconnect_first_group, None, None, None)
+        Self::start_inner(query_group, disconnect_first_group, None, None, None, false)
     }
 
     pub fn with_held_consent_open(scope: Value) -> Self {
-        Self::start_inner(1, false, Some(scope), None, None)
+        Self::start_inner(1, false, Some(scope), None, None, false)
     }
 
     pub fn with_computer(computer: Arc<Mutex<Computer>>) -> Self {
-        Self::start_inner(1, false, None, None, Some(computer))
+        Self::start_inner(1, false, None, None, Some(computer), false)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_local_computer(computer: Computer) -> Self {
+        Self::start_inner(
+            1,
+            false,
+            None,
+            None,
+            Some(Arc::new(Mutex::new(computer))),
+            true,
+        )
     }
 
     #[cfg(test)]
     pub(super) fn with_catalog_state(state: Option<&'static str>) -> Self {
-        Self::start_inner(1, false, None, state, None)
+        Self::start_inner(1, false, None, state, None, false)
     }
 
     /// A daemon that ignores the module a `catalog.list` request names.
@@ -161,6 +175,7 @@ impl Daemon {
         held_open_scope: Option<Value>,
         state: Option<&'static str>,
         computer: Option<Arc<Mutex<Computer>>>,
+        _use_local_socket: bool,
     ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("connection.json");
@@ -168,7 +183,21 @@ impl Daemon {
         listener.set_nonblocking(true).unwrap();
         let key = vec![0x42; subc_transport::KEY_LEN];
         let daemon_id = [0x24; subc_transport::DAEMON_ID_LEN];
-        connection_file::write_atomic(
+        #[cfg(unix)]
+        let (local_endpoint, local_listener) = if _use_local_socket {
+            let path = directory.path().join("test.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            (
+                Some(connection_file::LocalEndpoint::Unix { path }),
+                Some(listener),
+            )
+        } else {
+            (None, None)
+        };
+        #[cfg(not(unix))]
+        let local_endpoint = None;
+        connection_file::write_atomic_with_local_endpoint(
             &path,
             &ConnectionInfo {
                 schema: SCHEMA_VERSION,
@@ -182,6 +211,7 @@ impl Daemon {
                 pid: std::process::id(),
                 daemon_ver: FAKE_DAEMON_VERSION.into(),
             },
+            local_endpoint.as_ref(),
         )
         .unwrap();
         let counts = Arc::new((Mutex::new(Counts::default()), Condvar::new()));
@@ -195,13 +225,20 @@ impl Daemon {
         let server = std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                #[cfg(unix)]
+                let local_listener = local_listener.map(|listener| tokio::net::UnixListener::from_std(listener).unwrap());
                 let mut tasks = tokio::task::JoinSet::new();
                 tokio::pin!(stopped);
                 loop {
                     tokio::select! {
                         _ = &mut stopped => break,
-                        accepted = listener.accept() => {
-                            let (mut stream, _) = accepted.unwrap();
+                        mut stream = async {
+                            #[cfg(unix)]
+                            if let Some(listener) = &local_listener {
+                                return Box::new(listener.accept().await.unwrap().0) as Box<dyn TestSocket>;
+                            }
+                            Box::new(listener.accept().await.unwrap().0) as Box<dyn TestSocket>
+                        } => {
                             let key = key.clone();
                             let counts = recorded.clone();
                             let mut released = released.clone();
@@ -268,6 +305,8 @@ impl Daemon {
                                             Reply::Response(body) => respond(&mut stream, &request, body, false).await,
                                             #[cfg(test)]
                                             Reply::RecordedResponse(body) => respond_bytes(&mut stream, &request, body, false).await,
+                                            #[cfg(all(test, unix))]
+                                            Reply::Withhold => {},
                                             Reply::Error(body) => respond(&mut stream, &request, body, true).await,
                                             Reply::EngineDisconnected => {
                                                 let push = Frame::build_with_version(request.header.ver, FrameType::Push, Flags(0), 0, 0, 0,
@@ -503,12 +542,15 @@ fn query_reply(value: &Value) -> Value {
     json!({"fingerprint":"pinned","table_epoch":1,"vectors":[{"id":value["params"]["id"],"content_sha256":value["params"]["content_sha256"],"vector":[1.0,0.0]}]})
 }
 
-async fn respond(stream: &mut tokio::net::TcpStream, request: &Frame, value: Value, error: bool) {
+trait TestSocket: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> TestSocket for T {}
+
+async fn respond(stream: &mut Box<dyn TestSocket>, request: &Frame, value: Value, error: bool) {
     respond_bytes(stream, request, serde_json::to_vec(&value).unwrap(), error).await;
 }
 
 async fn respond_bytes(
-    stream: &mut tokio::net::TcpStream,
+    stream: &mut Box<dyn TestSocket>,
     request: &Frame,
     body: Vec<u8>,
     error: bool,

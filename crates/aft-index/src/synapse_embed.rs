@@ -2066,6 +2066,13 @@ impl SynapseState {
     }
 
     async fn ensure_route(&self) -> Result<Arc<ActiveConnection>, SynapseEmbeddingError> {
+        self.ensure_route_with_socket(false).await
+    }
+
+    async fn ensure_route_with_socket(
+        &self,
+        local_socket_only: bool,
+    ) -> Result<Arc<ActiveConnection>, SynapseEmbeddingError> {
         let mut active = self.connection.active.lock().await;
         if let Some(connection) = active.as_ref() {
             return Ok(Arc::clone(connection));
@@ -2086,10 +2093,19 @@ impl SynapseState {
         } else {
             "synapse_embed"
         };
-        let consumer =
-            aft_base::registration::connect_consumer(owner, &self.connection_file, options)
-                .await
-                .map_err(|error| classify_transport_failure("route setup", &error))?;
+        let consumer = if local_socket_only {
+            #[cfg(windows)]
+            page_transport::require_local_pipe(&self.connection_file)?;
+            aft_base::registration::connect_local_consumer(
+                "synapse_page",
+                &self.connection_file,
+                options,
+            )
+            .await
+        } else {
+            aft_base::registration::connect_consumer(owner, &self.connection_file, options).await
+        }
+        .map_err(|error| classify_transport_failure("route setup", &error))?;
         let listed = aft_base::protocol::module_list::listed_module(&consumer, SYNAPSE_MODULE_ID)
             .await
             .map_err(|error| classify_call_failure("route setup", &error))?;
@@ -3967,6 +3983,11 @@ mod tests {
 
 /// The Synapse operations a reranker needs; also part of its shared-connection key.
 const RERANK_OPERATIONS: &[&str] = &[MODELS_LIST_OPERATION, RERANK_OPERATION];
+
+#[path = "synapse_page_transport.rs"]
+pub(crate) mod page_transport;
+#[path = "scan_page_model/mod.rs"]
+pub mod scan_page_model;
 
 const RERANK_OPERATION: &str = "rerank.score";
 

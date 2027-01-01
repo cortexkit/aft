@@ -54,12 +54,13 @@ pub fn scan(
     reuse_walk: bool,
     open: impl Fn(&Path, Instant) -> std::io::Result<Option<NativeStat>> + Sync,
     read: impl Fn(
-        &Path,
-        &Path,
-        Instant,
-        bool,
-        Option<PictureRead<'_>>,
-    ) -> std::io::Result<source::ReadOutcome>,
+            &Path,
+            &Path,
+            Instant,
+            bool,
+            Option<PictureRead<'_>>,
+        ) -> std::io::Result<source::ReadOutcome>
+        + Sync,
     may_match: impl Fn(&Path, &DocumentIdentity) -> bool + Sync,
     visit: impl Fn(&Path, &DocumentText) + Sync,
 ) -> Option<DocumentReport> {
@@ -96,15 +97,63 @@ pub fn scan_with_notes(
     reuse_walk: bool,
     open: impl Fn(&Path, Instant) -> std::io::Result<Option<NativeStat>> + Sync,
     read: impl Fn(
-        &Path,
-        &Path,
-        Instant,
-        bool,
-        Option<PictureRead<'_>>,
-    ) -> std::io::Result<source::ReadOutcome>,
+            &Path,
+            &Path,
+            Instant,
+            bool,
+            Option<PictureRead<'_>>,
+        ) -> std::io::Result<source::ReadOutcome>
+        + Sync,
     may_match: impl Fn(&Path, &DocumentIdentity) -> bool + Sync,
     visit: impl Fn(&Path, &DocumentText) + Sync,
     note: Option<impl Fn(&Path, &str) + Sync>,
+) -> Option<DocumentReport> {
+    scan_documents(
+        ctx,
+        scope,
+        project,
+        filters,
+        params,
+        named_files,
+        named_formats,
+        pictures,
+        deadline,
+        reuse_walk,
+        open,
+        |path, cache, at, scans, _, picture| read(path, cache, at, scans, picture),
+        may_match,
+        visit,
+        note,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scan_documents(
+    ctx: &impl IndexHost,
+    scope: &mut GrepScope,
+    project: &Path,
+    filters: &PathFilters,
+    params: &GrepParams,
+    named_files: &[PathBuf],
+    named_formats: &[Format],
+    pictures: &PictureSelection,
+    deadline: Instant,
+    reuse_walk: bool,
+    open: impl Fn(&Path, Instant) -> std::io::Result<Option<NativeStat>> + Sync,
+    read: impl Fn(
+            &Path,
+            &Path,
+            Instant,
+            bool,
+            Option<&source::SearchBatch>,
+            Option<PictureRead<'_>>,
+        ) -> std::io::Result<source::ReadOutcome>
+        + Sync,
+    may_match: impl Fn(&Path, &DocumentIdentity) -> bool + Sync,
+    visit: impl Fn(&Path, &DocumentText) + Sync,
+    note: Option<impl Fn(&Path, &str) + Sync>,
+    parallel_mail: bool,
 ) -> Option<DocumentReport> {
     let scans = aft_documents::SCANS_SUPPORTED && ctx.config().documents_scans;
     let candidates = scope::candidates(
@@ -238,6 +287,39 @@ pub fn scan_with_notes(
             })
         })
         .collect();
+    let read_cold =
+        |path: &Path, batch: Option<&source::SearchBatch>, picture: Option<PictureRead<'_>>| {
+            if stopped() {
+                return (Lookup::Outcome(source::Outcome::Pending), None);
+            }
+            match read(path, &cache, deadline, scans, batch, picture) {
+                Ok(source::ReadOutcome { answer, remembered }) => {
+                    (looked_up(answer, path, &stopped, &visit), remembered)
+                }
+                Err(error) => (Lookup::Error(error), None),
+            }
+        };
+    let mut parallel = if parallel_mail && !stopped() {
+        read_email_batch(
+            candidates
+                .files
+                .iter()
+                .map(|candidate| candidate.path.as_path()),
+            &warm,
+            |path, batch| {
+                let _io = crate::bounded_io::enter(io.clone());
+                crate::data_layer::read_fence::inherit(fence.clone(), || {
+                    read_cold(path, Some(batch), None)
+                })
+            },
+            cancellation.clone(),
+            email_workers(),
+        )
+    } else {
+        Vec::new()
+    }
+    .into_iter()
+    .peekable();
     let mut result = DocumentReport {
         handled_paths: candidates.excess_mail.into_iter().collect(),
         pending: 0,
@@ -252,38 +334,34 @@ pub fn scan_with_notes(
     };
     let storage = ctx.storage_dir();
     let mut remaining = PICTURES_PER_CALL;
-    for (candidate, lookup) in candidates.files.into_iter().zip(warm) {
+    for (index, (candidate, lookup)) in candidates.files.into_iter().zip(warm).enumerate() {
         let is_picture = candidate.picture;
         let recognize_picture = candidate.recognize_picture;
         let path = candidate.path;
-        let lookup = match lookup {
-            Lookup::Cold if stopped() || (recognize_picture && remaining == 0) => {
-                Lookup::Outcome(source::Outcome::Pending)
+        let (lookup, remembered) = match lookup {
+            Lookup::Cold if parallel.peek().is_some_and(|(next, _)| *next == index) => {
+                parallel.next().unwrap().1
             }
-            Lookup::Cold => match read(
+            Lookup::Cold if recognize_picture && remaining == 0 => {
+                (Lookup::Outcome(source::Outcome::Pending), None)
+            }
+            Lookup::Cold => read_cold(
                 &path,
-                &cache,
-                deadline,
-                scans,
+                None,
                 recognize_picture.then_some(PictureRead {
                     model_storage: &storage,
                     remaining: &mut remaining,
                 }),
-            ) {
-                Ok(source::ReadOutcome { answer, remembered }) => {
-                    if let Some((stamp, identity)) = remembered {
-                        if let Ok(relative) = path.strip_prefix(&candidate.list_root) {
-                            let (list, changed) = lists.get_mut(&candidate.list_root).unwrap();
-                            list.insert(relative.to_path_buf(), stamp, identity);
-                            *changed = true;
-                        }
-                    }
-                    looked_up(answer, &path, &stopped, &visit)
-                }
-                Err(error) => Lookup::Error(error),
-            },
-            other => other,
+            ),
+            other => (other, None),
         };
+        if let Some((stamp, identity)) = remembered {
+            if let Ok(relative) = path.strip_prefix(&candidate.list_root) {
+                let (list, changed) = lists.get_mut(&candidate.list_root).unwrap();
+                list.insert(relative.to_path_buf(), stamp, identity);
+                *changed = true;
+            }
+        }
         let mut note_pending = || {
             if !is_picture {
                 result.pending += 1;
@@ -337,6 +415,94 @@ pub fn scan_with_notes(
         }
     }
     Some(result)
+}
+
+type CheckedLookup = (Lookup, Option<(NativeStat, DocumentIdentity)>);
+
+fn email_workers() -> usize {
+    std::thread::available_parallelism().map_or(0, |cpus| (cpus.get() / 2).min(4))
+}
+
+fn read_email_batch<'a>(
+    paths: impl Iterator<Item = &'a Path>,
+    warm: &[Lookup],
+    read: impl Fn(&Path, &source::SearchBatch) -> CheckedLookup + Sync,
+    cancellation: Option<crate::executor::JobCancellation>,
+    workers: usize,
+) -> Vec<(usize, CheckedLookup)> {
+    if workers < 2 {
+        return Vec::new();
+    }
+    let mail: Vec<_> = paths
+        .zip(warm)
+        .enumerate()
+        .filter_map(|(index, (path, lookup))| {
+            (matches!(lookup, Lookup::Cold) && Format::from_name(path) == Some(Format::Email))
+                .then_some((index, path))
+        })
+        .collect();
+    // A few checked opens finish sooner than creating a pool for them. Do not
+    // start extra threads for a lone mailbox or a folder of office documents.
+    if mail.len() < 32 {
+        return Vec::new();
+    }
+    let Ok(pool) = rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .thread_name(|n| format!("grep-mail-{n}"))
+        .build()
+    else {
+        return Vec::new();
+    };
+    let batch = source::SearchBatch::new(cancellation);
+    pool.install(|| {
+        mail.par_iter()
+            .map(|&(index, path)| (index, read(path, &batch)))
+            .collect()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn document_grep_batches_cold_email_across_other_candidates_in_result_order() {
+        let files = (0..40)
+            .map(|i| PathBuf::from(format!("{i:02}.{}", if i == 19 { "pdf" } else { "eml" })))
+            .collect::<Vec<_>>();
+        let warm = (0..40)
+            .map(|i| {
+                if i == 20 {
+                    Lookup::Filtered(false)
+                } else {
+                    Lookup::Cold
+                }
+            })
+            .collect::<Vec<_>>();
+        let results = read_email_batch(
+            files.iter().map(PathBuf::as_path),
+            &warm,
+            |path, _| {
+                assert_eq!(Format::from_name(path), Some(Format::Email));
+                assert!(std::thread::current()
+                    .name()
+                    .unwrap()
+                    .starts_with("grep-mail-"));
+                (Lookup::Filtered(false), None)
+            },
+            None,
+            2,
+        );
+        assert_eq!(
+            results
+                .into_iter()
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>(),
+            (0..40)
+                .filter(|i| !matches!(i, 19 | 20))
+                .collect::<Vec<_>>()
+        );
+    }
 }
 
 enum Lookup {

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use aft_base::atomic_replace::{atomic_replace_with_hooks, NoReplaceHooks, ReplaceSync};
@@ -75,10 +75,6 @@ impl Key {
             Format::Email => "email",
             Format::Mailbox => "mailbox",
             Format::Pdf => "pdf",
-            Format::Jpeg => "jpeg",
-            Format::Png => "png",
-            Format::Webp => "webp",
-            Format::Tiff => "tiff",
             Format::Unsupported(probe) => probe.cache_key(),
         };
         (
@@ -121,7 +117,26 @@ impl Key {
         }
     }
 
+    pub(crate) fn put_shared(&self, result: &Cached, writes: &Mutex<Writes>) {
+        if is_cacheable(result) {
+            let _ = self.write_and_trim(result, MAX_CACHE_BYTES, |written| {
+                writes.lock().unwrap().should_trim(&self.root, written)
+            });
+        }
+    }
+
     fn write(&self, result: &Cached, budget: u64, writes: &mut Writes) -> io::Result<()> {
+        self.write_and_trim(result, budget, |written| {
+            writes.should_trim(&self.root, written)
+        })
+    }
+
+    fn write_and_trim(
+        &self,
+        result: &Cached,
+        budget: u64,
+        should_trim: impl FnOnce(u64) -> bool,
+    ) -> io::Result<()> {
         let bytes = encode(&result.as_ref().map(Arc::as_ref))?;
         if bytes.len() as u64 > budget {
             return Ok(());
@@ -129,7 +144,7 @@ impl Key {
 
         let (shard, name) = self.location();
         self.lock_shard(&shard, |root, dir| {
-            self.publish(root, dir, OsStr::new(&name), &bytes, budget, writes)
+            Self::publish(root, dir, OsStr::new(&name), &bytes, budget, should_trim)
         })
     }
 
@@ -205,26 +220,75 @@ impl Key {
                 } else {
                     ScanPage::Unreadable
                 });
-                if let Some(merged) = layer.apply(base) {
-                    // Keep the text and its filter in one atomic publication.
-                    // Search can read the small header without expanding OCR.
-                    let header = serde_json::to_vec(&ScanSummary::new(&merged))?;
-                    if header.len() > MAX_SCAN_HEADER {
-                        return Err(io::Error::other(
-                            "document scan metadata exceeded its limit",
-                        ));
-                    }
-                    let mut bytes = (header.len() as u16).to_le_bytes().to_vec();
-                    bytes.extend_from_slice(ContentKey::of(&header).digest().as_bytes());
-                    bytes.extend_from_slice(&header);
-                    bytes.extend_from_slice(&encode(&layer)?);
-                    if bytes.len() as u64 <= MAX_CACHE_BYTES {
-                        self.publish(root, dir, name, &bytes, MAX_CACHE_BYTES, writes)?;
-                    }
-                }
+                layer.1.0.remove(&page);
+                self.publish_scan(root, dir, name, &layer, base, writes)?;
             }
             Ok(layer)
         })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+    pub(crate) fn keep_page_model(
+        &self,
+        recogniser: &str,
+        page: u32,
+        result: crate::page_model::SavedPage,
+        base: &DocumentText,
+    ) -> io::Result<()> {
+        let (shard, name) = self.scan_location(&format!("{recogniser}-geometry-1"));
+        let name = OsStr::new(&name);
+        self.lock_shard(&shard, |root, dir| {
+            let mut layer = dir
+                .open_file(name, false)
+                .ok()
+                .and_then(scan_payload)
+                .unwrap_or_default();
+            if layer.0.contains_key(&page) {
+                layer.1 .0.insert(page, result);
+                self.publish_scan(root, dir, name, &layer, base, &mut Writes::default())?;
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+    fn publish_scan(
+        &self,
+        root: &PinnedDir,
+        dir: &PinnedDir,
+        name: &OsStr,
+        layer: &ScanLayer,
+        base: &DocumentText,
+        writes: &mut Writes,
+    ) -> io::Result<()> {
+        let Some(merged) = layer.apply(base) else {
+            return Ok(());
+        };
+        // Keep the text and its filter in one atomic publication. Search can
+        // read the small header without expanding either OCR layer.
+        let header = serde_json::to_vec(&ScanSummary::new(&merged))?;
+        if header.len() > MAX_SCAN_HEADER {
+            return Err(io::Error::other(
+                "document scan metadata exceeded its limit",
+            ));
+        }
+        let mut bytes = (header.len() as u16).to_le_bytes().to_vec();
+        bytes.extend_from_slice(ContentKey::of(&header).digest().as_bytes());
+        bytes.extend_from_slice(&header);
+        if layer.1 .0.is_empty() {
+            bytes.extend_from_slice(&encode(&layer.0)?);
+        } else {
+            bytes.extend_from_slice(&encode(&ScanArchive {
+                scan: &layer.0,
+                model: &layer.1,
+            })?);
+        }
+        if bytes.len() as u64 <= MAX_CACHE_BYTES {
+            Self::publish(root, dir, name, &bytes, MAX_CACHE_BYTES, |written| {
+                writes.should_trim(&self.root, written)
+            })?;
+        }
+        Ok(())
     }
 
     fn lock_shard<T>(
@@ -251,18 +315,17 @@ impl Key {
     }
 
     fn publish(
-        &self,
         root: &PinnedDir,
         dir: &PinnedDir,
         name: &OsStr,
         bytes: &[u8],
         budget: u64,
-        writes: &mut Writes,
+        should_trim: impl FnOnce(u64) -> bool,
     ) -> io::Result<()> {
         atomic_replace_with_hooks(dir, name, bytes, ReplaceSync::None, &mut NoReplaceHooks)?;
         // A little overshoot is cheaper than scanning the entire cache after
         // every document, especially when small results arrive together.
-        if writes.should_trim(&self.root, bytes.len() as u64) {
+        if should_trim(bytes.len() as u64) {
             trim(root, budget)?;
         }
         Ok(())
@@ -283,9 +346,24 @@ fn scan_header(mut file: impl Read) -> Option<Vec<u8>> {
     (ContentKey::of(&header).digest().as_bytes() == &digest).then_some(header)
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ScanArchive<Scans, Model> {
+    scan: Scans,
+    model: Model,
+}
+
 fn scan_payload(mut file: impl Read) -> Option<ScanLayer> {
     scan_header(&mut file)?;
-    decode(file)
+    let value: serde_json::Value = decode(file)?;
+    if value.get("scan").is_some() {
+        let archive: ScanArchive<_, _> = serde_json::from_value(value).ok()?;
+        Some(ScanLayer(archive.scan, archive.model))
+    } else {
+        Some(ScanLayer(
+            serde_json::from_value(value).ok()?,
+            Default::default(),
+        ))
+    }
 }
 
 fn decode<T: DeserializeOwned>(file: impl Read) -> Option<T> {
@@ -570,6 +648,26 @@ mod tests {
         );
         assert!(new_path.exists());
         assert_eq!(std::fs::read(old_path).unwrap(), legacy_bytes);
+
+        key.keep_page_model("macos-sample-1", 1, crate::page_model::SavedPage {
+            fingerprint: "page-model-v1".into(), blocks_version: 1,
+            rendered: Some("[table, read by a model]\n| Orchard | Count |\n| --- | --- |\n| quince | 437 |".into()),
+            blocks: vec![crate::page_model::Rect([3, 5, 120, 110])],
+        }, &base).unwrap();
+        let layered = key.scans("macos-sample-1").unwrap();
+        assert_eq!(layered.1 .0[&1].fingerprint, "page-model-v1");
+        assert_eq!(
+            layered.1 .0[&1].blocks,
+            [crate::page_model::Rect([3, 5, 120, 110])]
+        );
+        assert!(
+            matches!(&layered.0[&1], ScanPage::Text { text, .. } if text == "peculiar zebras 437")
+        );
+        let merged = layered.apply(&base).unwrap();
+        assert!(merged.text.contains("| quince | 437 |"));
+        let summary = key.scan_summary("macos-sample-1").unwrap();
+        assert_eq!(summary.trigrams, crate::trigrams::of_document(&merged));
+        assert_eq!(key.get(), Some(Ok(Arc::clone(&base))));
     }
 
     #[test]

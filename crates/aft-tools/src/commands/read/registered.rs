@@ -60,6 +60,7 @@ pub(super) fn read_with_capture(
                 &ctx.storage_dir(),
                 input,
                 config.documents_scans,
+                ctx.app().subc_connection_file(),
                 None,
             ));
         }

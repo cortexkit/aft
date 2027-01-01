@@ -278,42 +278,7 @@ impl Work {
             return None;
         }
         let deadline = Instant::now() + super::super::DOCUMENT_TIMEOUT;
-        let request = wire::Request {
-            format: base.format,
-            limits: Limits::default(),
-            scan: Some(wire::ScanRequest {
-                page,
-                idle: idle_epoch.is_some(),
-            }),
-        };
-        let (answer, pixels) = mpsc::channel();
-        let (pending, send) = reader;
-        {
-            let mut queue = pending.wait_for_room(
-                bytes.len(),
-                super::super::MAX_QUEUED_BYTES,
-                deadline,
-                |_| false,
-            );
-            if !queue.has_room(bytes.len(), super::super::MAX_QUEUED_BYTES)
-                || (idle_epoch.is_some() && queue.bytes != 0)
-            {
-                return None;
-            }
-            let size = bytes.len();
-            send.send(Job::Scan(RasterJob {
-                request,
-                bytes,
-                deadline,
-                idle_epoch,
-                answer,
-            }))
-            .ok()?;
-            queue.bytes += size;
-        }
-        let picture = pixels
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .ok()??;
+        let picture = request_raster(reader, bytes, base.format, page, deadline, idle_epoch)?;
         let page_result = match picture {
             Picture::Blank => ScanPage::Blank,
             Picture::Unreadable => ScanPage::Unreadable,
@@ -374,6 +339,52 @@ impl Work {
             .apply(&base)
             .map(Arc::new)
     }
+}
+
+pub(super) fn request_raster(
+    reader: (Pending, mpsc::Sender<Job>),
+    bytes: Vec<u8>,
+    format: Format,
+    page: u32,
+    deadline: Instant,
+    idle_epoch: Option<u64>,
+) -> Option<Picture> {
+    let request = wire::Request {
+        format,
+        limits: Limits::default(),
+        scan: Some(wire::ScanRequest {
+            page,
+            idle: idle_epoch.is_some(),
+        }),
+    };
+    let (answer, pixels) = mpsc::channel();
+    let (pending, send) = reader;
+    {
+        let mut queue = pending.wait_for_room(
+            bytes.len(),
+            super::super::MAX_QUEUED_BYTES,
+            deadline,
+            |_| false,
+        );
+        if !queue.has_room(bytes.len(), super::super::MAX_QUEUED_BYTES)
+            || (idle_epoch.is_some() && queue.bytes != 0)
+        {
+            return None;
+        }
+        let size = bytes.len();
+        send.send(Job::Scan(RasterJob {
+            request,
+            bytes,
+            deadline,
+            idle_epoch,
+            answer,
+        }))
+        .ok()?;
+        queue.bytes += size;
+    }
+    pixels
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()?
 }
 
 fn idle_check(epoch: Option<u64>) -> impl Fn() -> bool {

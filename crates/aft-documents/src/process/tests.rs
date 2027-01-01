@@ -148,6 +148,54 @@ fn document_process_keeps_work_after_deadline_and_reuses_one_child() {
     assert_eq!(child_pid(&first), child_pid(&cached));
 }
 
+#[test]
+fn document_process_foreground_publishes_separate_readings_even_if_a_caller_leaves() {
+    let directory =
+        aft_base::private_storage::create_temp_dir_in(&std::env::temp_dir(), "aft-doc-reader")
+            .unwrap();
+    let root = directory.path();
+    let reader = DocumentReader::new(IDLE_TIMEOUT, DOCUMENT_TIMEOUT);
+    let search = |bytes: &[u8], at| {
+        reader.read_for_search(
+            root,
+            Format::Email,
+            ContentKey::of(bytes),
+            bytes.to_vec(),
+            at,
+            true,
+        )
+    };
+    let first = b"made-up:first";
+    let ready = search(first, deadline()).unwrap().unwrap().unwrap();
+    assert_eq!(
+        reader.known(root, Format::Email, &ContentKey::of(first)),
+        Some(Ok(Arc::clone(&ready)))
+    );
+
+    let slow = b"made-up:slow";
+    assert!(search(slow, Instant::now() + Duration::from_millis(15))
+        .unwrap()
+        .is_none());
+    let after = b"made-up:next-one";
+    let next = search(after, deadline()).unwrap().unwrap().unwrap();
+    let late = reader
+        .known(root, Format::Email, &ContentKey::of(slow))
+        .unwrap()
+        .unwrap();
+    assert_eq!(child_pid(&ready), child_pid(&next));
+    assert_eq!(child_pid(&ready), child_pid(&late));
+    for (text, bytes) in [
+        (&ready, first.as_slice()),
+        (&late, slow.as_slice()),
+        (&next, after.as_slice()),
+    ] {
+        assert_eq!(
+            text.text.split_once(':').unwrap().1,
+            bytes.len().to_string()
+        );
+    }
+}
+
 /// Callers that gave up leave their documents in the queue. It takes only so
 /// many bytes of them; who comes later waits for room, or gets no answer yet.
 #[test]

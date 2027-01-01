@@ -131,7 +131,7 @@ pub(super) fn selected_pages(
         }
         _ => return Vec::new(),
     };
-    text.scan_candidates()
+    text.scan_open_candidates()
         .filter(|page| {
             ranges.iter().any(|&(first, last)| {
                 page.first_line as usize <= last && page.last_line as usize >= first

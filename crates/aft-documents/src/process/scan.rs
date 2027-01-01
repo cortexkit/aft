@@ -10,6 +10,7 @@ use crate::DocumentText;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod job;
+mod model_source;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(super) mod picture;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

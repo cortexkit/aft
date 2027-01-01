@@ -423,6 +423,7 @@ dependencies = [
  "aft-parse",
  "aft-store",
  "aho-corasick",
+ "base64 0.22.1",
  "blake3",
  "bytes",
  "content_inspector",

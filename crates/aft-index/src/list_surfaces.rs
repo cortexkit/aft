@@ -510,6 +510,12 @@ pub struct ExclusionEntry {
 /// use their own exact counted sites; no entry in this inventory exempts a cut.
 pub static EXCLUSIONS: &[ExclusionEntry] = &[
     ExclusionEntry {
+        file: "crates/aft-documents/src/page_model/mod.rs",
+        enclosing_item: "select_blocks",
+        location_or_primitive: "truncate(MAX_BLOCKS)",
+        reason: "Bounds on-device inference for a foreground scan. Unselected blocks retain their simple reading; no block list is returned to the caller.",
+    },
+    ExclusionEntry {
         file: "inspect/scoped_diagnostics_sweep.rs",
         enclosing_item: "sweep_scoped_files_in_pass",
         location_or_primitive: ".take(SCOPED_SWEEP_FILE_CAP)",

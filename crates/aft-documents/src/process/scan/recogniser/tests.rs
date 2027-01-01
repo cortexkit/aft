@@ -326,7 +326,7 @@ fn scan_recogniser_keeps_good_lines_and_checks_page_wide_confidence_coverage_and
         text,
         partial: true,
         metrics,
-        ..
+        geometry: Some(geometry),
     })) = read(5)
     else {
         panic!("a low-confidence smudge erased a readable scan")
@@ -334,6 +334,8 @@ fn scan_recogniser_keeps_good_lines_and_checks_page_wide_confidence_coverage_and
     assert_eq!(text, "Alder lanterns 7352");
     assert_eq!(metrics.lines, 2);
     assert_eq!(metrics.lowest, Some(0.2));
+    assert_eq!(geometry.turns, 0);
+    assert_eq!(geometry.boxes.len(), 1);
     assert!(
         matches!(read(6), Ok(Some(ScanPage::Rejected(_)))),
         "one third reliable did not reach 70%"
@@ -371,10 +373,16 @@ fn scan_recogniser_rejects_rotated_noise_and_chooses_the_more_confident_upside_d
     };
     assert_eq!(metrics.lowest, Some(0.3));
     assert_eq!(metrics.covered, Some(0.63));
-    let Ok(Some(ScanPage::Text { text, .. })) = read(12) else {
+    let Ok(Some(ScanPage::Text {
+        text,
+        geometry: Some(geometry),
+        ..
+    })) = read(12)
+    else {
         panic!("upside-down text should have been readable")
     };
     assert_eq!(text, "Alder lanterns 7352");
+    assert_eq!(geometry.turns, 2);
 }
 
 #[test]

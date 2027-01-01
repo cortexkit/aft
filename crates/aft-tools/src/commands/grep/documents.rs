@@ -93,6 +93,17 @@ pub(in crate::commands) fn read(
     scans: bool,
     picture: Option<PictureRead<'_>>,
 ) -> io::Result<ReadOutcome> {
+    read_with_batch(path, cache, deadline, scans, None, picture)
+}
+
+pub(in crate::commands) fn read_with_batch(
+    path: &Path,
+    cache: &Path,
+    deadline: Instant,
+    scans: bool,
+    batch: Option<&source::SearchBatch>,
+    picture: Option<PictureRead<'_>>,
+) -> io::Result<ReadOutcome> {
     let format = Format::candidate(path, scans);
     let photo = format.is_some_and(Format::is_picture);
     if photo && picture.is_none() {
@@ -104,32 +115,31 @@ pub(in crate::commands) fn read(
     if photo || format.is_some_and(Format::is_mail) {
         // A timeout opening or loading one file leaves it pending. Neither
         // step should replace the matches already found with an I/O error.
-        let (stamp, prepared) = optional(crate::bounded_io::with_optional_read(|| {
+        let (stamp, prepared, _bytes) = optional(crate::bounded_io::with_optional_read(|| {
             let open = crate::bounded_io::run(path, Some(deadline), |path| {
                 let (file, _) = checked_file(&path)?;
                 source::OpenDocument::from_open_file(file, &path)
             })?;
+            let bytes = batch
+                .map(|batch| batch.reserve(&open, deadline))
+                .transpose()?;
             let stamp = open.stamp.clone();
             #[cfg(test)]
             tests::pause_mail_reader(path, deadline);
-            Ok((stamp, open.prepare(path, cache, deadline)?))
+            let prepared = if batch.is_some() || photo {
+                open.prepare(path, cache, deadline)?
+            } else {
+                open.prepare_for_search(path, deadline)?
+            };
+            Ok((stamp, prepared, bytes))
         }))?;
-        if photo {
-            let PictureRead {
-                model_storage: storage,
+        let (answer, identity) = match picture {
+            Some(PictureRead {
+                model_storage,
                 remaining,
-            } = picture.expect("picture was selected for recognition");
-            let (answer, identity) = prepared.search_picture(cache, deadline, storage, remaining);
-            return Ok(ReadOutcome {
-                answer,
-                remembered: stamp.zip(identity),
-            });
-        }
-        let identity = prepared.extract(cache, deadline);
-        let answer = identity
-            .as_ref()
-            .and_then(|identity| source::known(cache, identity, scans))
-            .unwrap_or(Outcome::Pending);
+            }) if photo => prepared.search_picture(cache, deadline, model_storage, remaining),
+            _ => prepared.search(cache, deadline, scans, batch),
+        };
         return Ok(ReadOutcome {
             answer,
             remembered: stamp.zip(identity),
