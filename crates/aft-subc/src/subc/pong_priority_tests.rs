@@ -136,6 +136,7 @@ async fn pong_and_bulk_writer_lanes_alternate_and_both_drain_after_close() {
 
 #[tokio::test]
 async fn pong_overtakes_saturated_bulk_without_losing_any_terminal() {
+    let _storage = crate::test_env::without_storage_override();
     let storage = tempfile::tempdir().unwrap();
     let storage_path = storage.path().to_path_buf();
     let executor = Arc::new(Executor::new());

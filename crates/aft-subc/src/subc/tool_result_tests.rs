@@ -1267,6 +1267,7 @@ fn tool_result_catalog_switch_preserves_schemas_digests_and_pins() {
 
 #[tokio::test]
 async fn tool_result_capability_is_selected_per_bind_not_per_call() {
+    let _storage = crate::test_env::without_storage_override();
     let _watcher_disabled = crate::test_env::without_project_watcher();
     // Storage admission deliberately rejects directory links; the Cargo cache may use one.
     let project = tempfile::tempdir().unwrap();
