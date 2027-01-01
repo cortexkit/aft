@@ -75,6 +75,7 @@ impl Request {
             return (words, Reply::default());
         }
         let mut reply = Reply::new(self.checkout.document_progress());
+        reply.word_baseline(&words);
         if Instant::now() >= deadline {
             return (words, reply);
         }

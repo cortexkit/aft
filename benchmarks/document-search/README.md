@@ -37,4 +37,6 @@ python3 benchmarks/document-search/meaning.py --scores returned-scores.jsonl
 
 Keep the trials and candidate files out of the repository. They contain excerpts of the downloaded benchmark corpus.
 
+Use `--cross-limit 33` for all 8,360 same-language questions and a cross-language sample of up to 792 questions: 33 per dataset in each of the 12 directions. The script reports AFT's word lane alone on the same passages, then the combined results, then the reranked results when scores are available.
+
 For fill and latency measurements, add `--latency-passages 40000` or `--latency-passages 100000` and choose `--wait` to suit the processor. This uses synthetic notes rather than downloading a corpus. It measures AFT's fill and both the time before ranking and the full tool call.

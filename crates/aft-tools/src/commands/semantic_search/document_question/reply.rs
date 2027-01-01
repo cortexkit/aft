@@ -3,6 +3,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use aft_index::data_layer::runtime::DocumentProgress;
+use aft_index::grep_executor::documents::rank::Hit;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
@@ -27,6 +28,8 @@ pub(in super::super) struct Reply {
     measurement: Option<Value>,
     #[cfg(feature = "test-hooks")]
     best: Option<f32>,
+    #[cfg(feature = "test-hooks")]
+    words: Option<Value>,
 }
 
 impl Reply {
@@ -50,6 +53,25 @@ impl Reply {
 
     pub(super) fn ranking_skipped(&mut self, note: &'static str) {
         self.rerank_note = Some(note);
+    }
+
+    pub(super) fn word_baseline(&mut self, hits: &[Hit]) {
+        #[cfg(feature = "test-hooks")]
+        if aft_base::environment::non_empty_os_var("AFT_MEASURE_DOCUMENT_SEARCH").is_some() {
+            // Compare the same passages the combined search sees, including
+            // notes that the word-only setting would still search as code files.
+            let rows = hits[..hits.len().min(20)]
+                .iter()
+                .map(|hit| {
+                    json!({
+                        "file": hit.file, "first_line": hit.first_line, "last_line": hit.last_line,
+                    })
+                })
+                .collect::<Vec<_>>();
+            self.words = Some(json!(rows));
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        let _ = hits;
     }
 
     pub(super) fn candidates(
@@ -119,6 +141,13 @@ impl Reply {
         if let Some(measurement) = &self.measurement {
             data["document_measurement"] = measurement.clone();
             data["document_measurement"]["best_cosine"] = json!(self.best);
+        }
+        #[cfg(feature = "test-hooks")]
+        if let Some(words) = &self.words {
+            if !data["document_measurement"].is_object() {
+                data["document_measurement"] = json!({});
+            }
+            data["document_measurement"]["words"] = words.clone();
         }
     }
 }

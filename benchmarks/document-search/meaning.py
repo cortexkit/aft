@@ -90,9 +90,12 @@ def evaluate(args, root, connection, dataset, target, catalog, pairs, trials):
         print(f"{dataset}/{target}: {total} documents prepared in {seconds:.1f}s", flush=True)
         for source in args.language:
             ids = sorted(questions.keys() & catalog[source].keys())
-            if args.limit:
+            limit = args.limit
+            if source != target and args.cross_limit is not None:
+                limit = args.cross_limit if limit is None else min(limit, args.cross_limit)
+            if limit is not None:
                 random.Random(31).shuffle(ids)
-                ids = ids[:args.limit]
+                ids = ids[:limit]
             for serial, ident in enumerate(ids, 1):
                 text, _ = questions[ident]
                 question = catalog[source][ident][1]
@@ -108,12 +111,13 @@ def evaluate(args, root, connection, dataset, target, catalog, pairs, trials):
                 results = [address(row) for row in document_rows]
                 exact = [address(row) for row in document_rows if row.get("exact")]
                 coords = [address(row) for row in measurement.get("addresses", [])]
+                words = [address(row) for row in measurement["words"]] if "words" in measurement else None
                 if coords:
                     pairs.write(json.dumps({"id": trial_id, "query": question,
                                             "candidates": measurement["candidates"]}, ensure_ascii=False) + "\n")
                 trials.write(json.dumps({"id": trial_id, "dataset": dataset, "source": source,
                                          "target": target, "answer": known.get(text), "result": results, "exact": exact,
-                                         "candidates": coords, "best_cosine": measurement.get("best_cosine"),
+                                         "candidates": coords, "words": words, "best_cosine": measurement.get("best_cosine"),
                                          "before_ranking_ms": measurement.get("before_ranking_ms"),
                                          "ms": latency}, ensure_ascii=False) + "\n")
                 if serial % 200 == 0:
@@ -149,6 +153,10 @@ def score(trials, ranked):
         stat["questions"] += 1
         stat["first"] += bool(actual and good(actual[0]))
         stat["five"] += any(map(good, actual[:5]))
+        if (words := row.get("words")) is not None:
+            stat["word_questions"] += 1
+            stat["word_first"] += bool(words and good(words[0]))
+            stat["word_five"] += any(map(good, words[:5]))
         if row["id"] in ranked or not candidates:
             scores = ranked.get(row["id"], [])
             if len(scores) != len(candidates) or not all(map(math.isfinite, scores)):
@@ -161,7 +169,9 @@ def score(trials, ranked):
     for (source, target), stat in sorted(stats.items()):
         def report(first, five, count):
             return f"{stat[first] / count:.1%} first, {stat[five] / count:.1%} top five ({count} questions)"
-        output = report("first", "five", stat["questions"])
+        output = "words + meaning: " + report("first", "five", stat["questions"])
+        if stat["word_questions"]:
+            output = "words: " + report("word_first", "word_five", stat["word_questions"]) + "; " + output
         if ranked and stat["ranked_questions"]:
             output += "; ranked: " + report("ranked_first", "ranked_five", stat["ranked_questions"])
         print(f"{source}->{target}: {output}")
@@ -220,6 +230,7 @@ def main():
     parser.add_argument("--language", nargs="+", choices=list(LANGUAGES), default=list(LANGUAGES))
     parser.add_argument("--target", nargs="+", choices=list(LANGUAGES), default=list(LANGUAGES))
     parser.add_argument("--limit", type=int, help="maximum questions for each source and target language pair")
+    parser.add_argument("--cross-limit", type=int, help="limit only cross-language pairs, per dataset and direction")
     parser.add_argument("--holdout", type=float, default=0, help="fraction of answer passages to omit for calibration")
     parser.add_argument("--latency-passages", type=int, help="measure fill and search on a synthetic folder of this size")
     parser.add_argument("--wait", type=float, default=3600, help="maximum seconds to wait for each folder to be prepared")
@@ -228,6 +239,8 @@ def main():
     parser.add_argument("--trials", type=Path, default=Path("document-search-trials.jsonl"))
     parser.add_argument("--scores", type=Path, help="score the saved trials with SYNAPSE's returned rankings")
     args = parser.parse_args()
+    if args.cross_limit is not None and args.cross_limit < 0:
+        parser.error("--cross-limit must be nonnegative")
     if args.scores:
         ranking = {}
         for row in read_lines(args.scores):
@@ -236,8 +249,10 @@ def main():
             ranking[row["id"]] = row["scores"]
         score(read_lines(args.trials), ranking)
         return
-    if not (args.host_dir or args.connection) or not args.run_id:
-        parser.error("recording requires --run-id and --host-dir or --connection")
+    if not (args.host_dir or args.connection):
+        parser.error("measurement requires --host-dir or --connection")
+    if args.latency_passages is None and not args.run_id:
+        parser.error("ranking export requires a unique --run-id")
     if args.workers < 1 or not 0 <= args.holdout < 1 or args.limit is not None and args.limit < 1:
         parser.error("workers and limit must be positive; holdout must be in [0, 1)")
     workdir = args.workdir.resolve(strict=True)
