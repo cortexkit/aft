@@ -55,7 +55,7 @@ pub use crate::search_state::waits;
 #[cfg(test)]
 use reply_hints::RANK0_FULL_SYMBOL_NOTICE;
 use reply_hints::{append_rank0_full_symbol_notice, unindexed_scan_text};
-use trailer::fallback_search_envelope;
+use trailer::{fallback_search_envelope, semantic_status_label};
 
 pub use comparator::{r3_cmp, score_free_r3_cmp, CandidateResult, RankedTuple, SymbolOffsetRange};
 pub use evidence_descriptor::{
@@ -1162,7 +1162,7 @@ fn file_cosines(
 fn split_reply_status(semantic_status: &str, lexical_ready: bool) -> &'static str {
     match semantic_status {
         "building" => "building",
-        "refreshing" => "partial",
+        "refreshing" | aft_base::semantic_status::BATTERY_PAUSE_STATE => "partial",
         _ if !lexical_ready => "partial",
         _ => "ready",
     }
@@ -1579,31 +1579,7 @@ impl SearchLaneStatus {
                     let status = crate::commands::data_search::DataSemantic::probe(ctx)
                         .map(|data| data.status())
                         .or_else(|| snapshot.try_read().ok().map(|status| status.clone()));
-                    match status.as_ref() {
-                        Some(SemanticIndexStatus::Ready { refreshing, .. })
-                            if !refreshing.is_empty() && lane.is_ready() && !lane.disk_paused() =>
-                        {
-                            "refreshing (previous generation serving)".to_string()
-                        }
-                        Some(SemanticIndexStatus::Building {
-                            stage,
-                            entries_done,
-                            entries_total,
-                            ..
-                        }) if lane.effective == IndexEffective::Building => {
-                            match (stage.as_str(), entries_done, entries_total) {
-                                ("waiting_for_onnx_runtime_download", _, _) => {
-                                    "waiting for ONNX Runtime download".to_string()
-                                }
-                                (_, Some(done), Some(total)) if *total > 0 => {
-                                    format!("building {}%", done.saturating_mul(100) / total)
-                                }
-                                ("loading_artifacts", _, _) => "loading".to_string(),
-                                _ => state,
-                            }
-                        }
-                        _ => state,
-                    }
+                    trailer::semantic_progress_label(status.as_ref(), lane).unwrap_or(state)
                 } else {
                     state
                 };
@@ -1712,7 +1688,7 @@ impl SearchLaneStatus {
             meaning_off::attach(data, req.session(), off, &labels);
         } else if let Some(text) = data.get_mut("text") {
             if let Some(current) = text.as_str() {
-                *text = serde_json::json!(format!("{current}\n{}", labels.join("\n")));
+                *text = serde_json::json!(trailer::append_lane_labels(current, &labels));
             }
         }
         data.insert("lanes".to_string(), lanes.lanes_json());
@@ -2538,12 +2514,13 @@ fn handle_grep_search(
     };
     let interpreted_as = interpreted_as_label(effective_mode);
     let bounded_walk = ranked_total.is_none() && regex_route::walk_hit_limit(&result);
-    let building_fallback = semantic_status == "building"
-        && matches!(
-            result.index_status,
-            IndexStatus::Building | IndexStatus::Fallback
-        )
-        && (!explicit_pattern || bounded_walk);
+    let building_fallback = matches!(
+        semantic_status,
+        "building" | aft_base::semantic_status::BATTERY_PAUSE_STATE
+    ) && matches!(
+        result.index_status,
+        IndexStatus::Building | IndexStatus::Fallback
+    ) && (!explicit_pattern || bounded_walk);
     let mut text = regex_route::format_search_page(
         ranked_page.as_deref(),
         &result,
@@ -5295,11 +5272,7 @@ fn handle_engine_only_search(
             },
             query_kind: query_kind_label(shape.kind),
             semantic_status,
-            status: if semantic_status == "building" {
-                "building"
-            } else {
-                "ready"
-            },
+            status: split_reply_status(semantic_status, true),
             complete: matches!(semantic_status, "ready" | meaning_off::STATUS),
             text,
             results: ranked.results.iter().map(result_to_json).collect(),
@@ -7615,6 +7588,9 @@ fn semantic_lane_state(
     snapshot: &SemanticIndexStatus,
     exact_match_files: usize,
 ) -> SemanticLaneState {
+    if semantic_status == aft_base::semantic_status::BATTERY_PAUSE_STATE {
+        return trailer::battery_paused_lane();
+    }
     if matches!(semantic_status, "ready" | meaning_off::STATUS) {
         return SemanticLaneState {
             semantic_status,
@@ -8901,19 +8877,6 @@ fn grep_match_to_json(grep_match: &GrepMatch, source: &'static str) -> serde_jso
 
 fn display_line_number(line: u32) -> u32 {
     line.saturating_add(1)
-}
-
-fn semantic_status_label(status: &SemanticIndexStatus) -> &'static str {
-    match status {
-        SemanticIndexStatus::Ready { .. } => "ready",
-        SemanticIndexStatus::Building { .. } => "building",
-        SemanticIndexStatus::Disabled => "disabled",
-        SemanticIndexStatus::Off(_) => meaning_off::STATUS,
-        // A failed index needs an install, a reconfigure, or a restart; no word
-        // here should suggest an attempt is under way. `unavailable` is the
-        // existing search-reply word for "this lane will not serve your query".
-        SemanticIndexStatus::Failed(_) => "unavailable",
-    }
 }
 
 fn interpreted_as_label(mode: SearchMode) -> &'static str {

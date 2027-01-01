@@ -28,6 +28,8 @@ const DISK_CHECK: Duration = Duration::from_secs(60 * 60);
 const BATCH_FAILED: &str = "document_embedding_failed";
 const STORE_UNAVAILABLE: &str = "document_vector_store_unavailable";
 const ON_BATTERY: &str = "on_battery";
+const URGENT_DOCUMENTS: usize = 20;
+const URGENT_WINDOW: Duration = Duration::from_secs(60 * 60);
 
 #[cfg(test)]
 #[path = "document_vectors/tests.rs"]
@@ -48,6 +50,60 @@ pub struct DocumentProgress {
 pub(super) struct Fill {
     running: Arc<AtomicBool>,
     state: Mutex<State>,
+    edits: Mutex<DocumentEdits>,
+}
+
+#[derive(Default)]
+struct DocumentEdits {
+    pending: std::collections::BTreeSet<Vec<u8>>,
+    admitted: HashMap<PathBuf, Instant>,
+}
+
+impl Fill {
+    pub(super) fn note_paths(&self, paths: &[Vec<u8>]) {
+        if self.state.lock().settings.is_some() {
+            self.edits.lock().pending.extend(paths.iter().cloned());
+        }
+    }
+}
+
+impl DocumentEdits {
+    fn urgent<'a>(
+        &mut self,
+        paths: impl IntoIterator<Item = &'a Path>,
+        root: &Path,
+        now: Instant,
+    ) -> HashSet<PathBuf> {
+        self.admitted
+            .retain(|_, at| now.duration_since(*at) < URGENT_WINDOW);
+        let changed = std::mem::take(&mut self.pending);
+        paths
+            .into_iter()
+            .filter_map(|path| {
+                let just_changed = || {
+                    !changed.is_empty()
+                        && path
+                            .strip_prefix(root)
+                            .ok()
+                            .and_then(|path| aft_store::scan::path_bytes(path).ok())
+                            .is_some_and(|relative| {
+                                super::super::vectors::path_was_changed(&changed, &relative)
+                            })
+                };
+                if let Some(at) = self.admitted.get_mut(path) {
+                    if just_changed() {
+                        *at = now;
+                    }
+                    return Some(path.to_path_buf());
+                }
+                if self.admitted.len() == URGENT_DOCUMENTS || !just_changed() {
+                    return None;
+                }
+                self.admitted.insert(path.to_path_buf(), now);
+                Some(path.to_path_buf())
+            })
+            .collect()
+    }
 }
 
 #[derive(Default)]
@@ -68,6 +124,7 @@ struct State {
     notes_ready: bool,
     checked_disk: Option<Instant>,
     retry: Option<crate::shared_timer::Timer>,
+    battery_until: Option<Instant>,
     backoff: Option<(&'static str, Duration)>,
     waiting_for_code: bool,
     probing: bool,
@@ -83,7 +140,14 @@ impl State {
     }
 
     fn can_retry_round(&self) -> bool {
-        self.model.is_some() && self.progress.cause != Some(ON_BATTERY) && self.needs_round()
+        self.model.is_some()
+            && (self.progress.cause != Some(ON_BATTERY)
+                || (self.battery_until.is_some() && !self.engine_paused()))
+            && self.needs_round()
+    }
+
+    fn engine_paused(&self) -> bool {
+        self.battery_until.is_some_and(|at| Instant::now() < at)
     }
 
     fn retry_after(&mut self) -> Duration {
@@ -112,6 +176,7 @@ struct Settings {
 
 struct Round {
     files: VecDeque<PathBuf>,
+    urgent: HashSet<PathBuf>,
     priority: HashMap<PathBuf, usize>,
     total: usize,
     ready: usize,
@@ -122,6 +187,12 @@ struct Round {
 }
 
 impl Round {
+    fn urgent_next(&self) -> bool {
+        self.files
+            .front()
+            .is_some_and(|path| self.urgent.contains(path))
+    }
+
     fn rewind(&mut self, files: Vec<PathBuf>, before: (usize, usize, usize)) {
         (self.ready, self.passages, self.excess) = before;
         for path in files.into_iter().rev() {
@@ -371,6 +442,7 @@ impl Work {
                     state.dirty = true;
                     state.vectors = None;
                     state.ready_files = Arc::default();
+                    state.battery_until = None;
                 }
                 // A restart can change the engine's model table epoch without changing
                 // the vector format. Reconnect for queries but keep published rows.
@@ -378,7 +450,7 @@ impl Work {
                     state.query = None;
                     state.ranking = None;
                 }
-                if model.waits_on_battery() {
+                if model.waits_on_battery() || state.engine_paused() {
                     state.dirty |= state.fill_failed() && state.round.is_none();
                     state.progress.cause = Some(ON_BATTERY);
                 } else if changed || !state.fill_failed() {
@@ -433,6 +505,9 @@ impl Work {
             }
             state.dirty |= dirty;
             if !state.needs_round()
+                || (state.engine_paused()
+                    && !state.dirty
+                    && !state.round.as_ref().is_some_and(Round::urgent_next))
                 || state.waiting_for_code
                 || self.filling.load(Ordering::Acquire)
                 || self.documents_stopped()
@@ -451,7 +526,7 @@ impl Work {
                 drop(flag);
                 let new_change = {
                     let state = work.document_vectors.state.lock();
-                    state.dirty && state.can_retry_round() && !state.fill_failed()
+                    state.dirty && state.model.is_some() && !state.fill_failed()
                 };
                 if more || new_change {
                     work.start_document_vectors(false);
@@ -467,8 +542,12 @@ impl Work {
         if state.settings.is_none() || state.retry.is_some() {
             return;
         }
-        let delay = state.retry_after();
-        state.retry = self.checkout_retry_timer(Instant::now() + delay, |work| {
+        let now = Instant::now();
+        let at = state
+            .battery_until
+            .filter(|at| *at > now)
+            .unwrap_or_else(|| now + state.retry_after());
+        state.retry = self.checkout_retry_timer(at, |work| {
             work.document_vectors.state.lock().retry.take();
             let work = Arc::clone(work);
             let run = Arc::clone(&work);
@@ -505,7 +584,7 @@ impl Work {
 
     fn document_vector_round(self: &Arc<Self>) -> bool {
         self.probe_document_model(false);
-        let (settings, model, mut round, notes, dirty, ready_files) = {
+        let (settings, model, mut round, notes, dirty, ready_files, engine_paused) = {
             let mut state = self.document_vectors.state.lock();
             let (Some(settings), Some(model)) = (state.settings.clone(), state.model.clone())
             else {
@@ -520,6 +599,7 @@ impl Work {
                 state.notes_ready,
                 dirty,
                 state.ready_files.clone(),
+                state.engine_paused(),
             )
         };
         let mut model = model.lock();
@@ -549,11 +629,17 @@ impl Work {
             self.document_vector_failure(&settings, round, dirty);
             return false;
         };
-        if model.waits_on_battery() {
-            let total = round.as_ref().map(|round| round.total).or_else(|| {
-                self.survey_document_vectors(&membership, notes, settings.scans)
-                    .map(|round| round.total)
-            });
+        let legacy_paused = model.waits_on_battery();
+        let paused = legacy_paused || engine_paused;
+        let Some(mut round) = round
+            .take()
+            .or_else(|| self.survey_document_vectors(&membership, notes, settings.scans))
+        else {
+            return false;
+        };
+        let urgent = round.urgent_next();
+        if paused && !urgent {
+            // A published generation still answers queries while idle work waits.
             let ready = membership.ready_files();
             let view = store.vectors(membership).ok().flatten();
             drop(model);
@@ -561,23 +647,15 @@ impl Work {
             if current(&state, &settings) {
                 state.vectors = view.map(Arc::new);
                 state.progress.bytes = state.vectors.as_ref().map_or(0, |view| view.bytes());
-                if let Some(total) = total {
-                    state.progress.total = total;
-                    state.progress.ready = ready.min(total);
-                }
-                state.round = round;
-                state.dirty |= dirty;
+                state.progress.total = round.total;
+                state.progress.ready = ready.min(round.total);
+                state.progress.cause = Some(ON_BATTERY);
+                state.round = Some(round);
             }
             drop(state);
             self.prepare_document_query(&settings);
             return false;
         }
-        let Some(mut round) = round
-            .take()
-            .or_else(|| self.survey_document_vectors(&membership, notes, settings.scans))
-        else {
-            return false;
-        };
         {
             let mut state = self.document_vectors.state.lock();
             if current(&state, &settings) {
@@ -600,6 +678,10 @@ impl Work {
         for _ in 0..FILES_PER_ROUND {
             if self.documents_stopped() || !aft_base::read_deny::may_send() {
                 return false;
+            }
+            // A batch must never mix recently edited files with idle inputs.
+            if round.urgent_next() != urgent {
+                break;
             }
             let Some(path) = round.files.pop_front() else {
                 break;
@@ -677,6 +759,7 @@ impl Work {
         }
         let mut vectors = HashMap::new();
         let mut backend_failed = false;
+        let mut battery_wait = None;
         for batch in inputs.chunks_mut(model.batch_size()) {
             if self.documents_stopped() || !aft_base::read_deny::may_send() {
                 return false;
@@ -685,7 +768,7 @@ impl Work {
                 .iter_mut()
                 .map(|(_, text)| std::mem::take(text))
                 .collect();
-            match model.batch(settings.semantic.documents, texts) {
+            match model.batch_with_priority(settings.semantic.documents, texts, !urgent) {
                 Ok(rows) if rows.len() == batch.len() => {
                     backend_failed |= rows.iter().any(Option::is_none);
                     vectors.extend(
@@ -694,6 +777,10 @@ impl Work {
                             .zip(rows)
                             .filter_map(|((key, _), row)| row.map(|vector| (*key, vector))),
                     );
+                }
+                Err(Unavailable::OnBattery { retry_after_ms }) => {
+                    battery_wait = Some(Duration::from_millis(retry_after_ms));
+                    break;
                 }
                 _ => {
                     backend_failed = true;
@@ -727,7 +814,8 @@ impl Work {
         if !aft_base::read_deny::may_send() {
             return false;
         }
-        let done = round.files.is_empty();
+        let retry = backend_failed || battery_wait.is_some();
+        let done = round.files.is_empty() && !retry;
         let next = if !updates.is_empty() || (done && membership.visit_due()) {
             let Ok(saved) = store.publish(
                 root,
@@ -757,6 +845,13 @@ impl Work {
         if !current(&state, &settings) {
             return false;
         }
+        if let Some(wait) = battery_wait {
+            self.log_battery_pause("documents", wait);
+            state.battery_until = Some(Instant::now() + wait);
+        } else if !engine_paused {
+            state.battery_until = None;
+        }
+        let waiting_for_power = battery_wait.is_some() || (paused && !done && !round.urgent_next());
         let clean = done
             && !backend_failed
             && state
@@ -771,7 +866,11 @@ impl Work {
             total: round.total,
             passages_over_limit: round.excess,
             bytes: state.vectors.as_ref().map_or(0, |view| view.bytes()),
-            cause: backend_failed.then_some(BATCH_FAILED),
+            cause: if waiting_for_power {
+                Some(ON_BATTERY)
+            } else {
+                backend_failed.then_some(BATCH_FAILED)
+            },
             download_bytes: None,
         };
         let ready_files = Arc::make_mut(&mut state.ready_files);
@@ -786,20 +885,20 @@ impl Work {
                 ready_files.remove(&path);
             }
         }
-        if backend_failed {
+        if retry {
             // Retry this slice against the newly published rows, without
             // throwing away the listing or repeating earlier slices.
             round.rewind(visited, before);
         } else {
             state.backoff = None;
         }
-        state.round = (!done || backend_failed).then_some(round);
+        state.round = (!done).then_some(round);
         drop(state);
         self.prepare_document_query(&settings);
         if clean {
             let _ = store.clean(settings.checkout_retention);
         }
-        !done && !backend_failed
+        !done && !retry && !waiting_for_power
     }
 
     fn prepare_document_query(&self, settings: &Arc<Settings>) {
@@ -868,6 +967,11 @@ impl Work {
             })
             .map(|path| (path.to_path_buf(), None))
             .collect();
+        let urgent = self.document_vectors.edits.lock().urgent(
+            files.iter().map(|(path, _)| path.as_path()),
+            root,
+            Instant::now(),
+        );
         Some(Round {
             total: files.len(),
             priority: files
@@ -879,7 +983,18 @@ impl Work {
                         .map(|path| (path.to_path_buf(), at))
                 })
                 .collect(),
-            files: files.into_iter().map(|(path, _)| path).collect(),
+            files: files
+                .iter()
+                .filter(|(path, _)| urgent.contains(path))
+                .map(|(path, _)| path.clone())
+                .chain(
+                    files
+                        .iter()
+                        .filter(|(path, _)| !urgent.contains(path))
+                        .map(|(path, _)| path.clone()),
+                )
+                .collect(),
+            urgent,
             ready: 0,
             passages: 0,
             excess: 0,

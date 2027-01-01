@@ -1394,6 +1394,8 @@ pub struct FillReport {
     /// holding its lock, and stopped before reading any file.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub blocked_by_other_fill: bool,
+    #[serde(skip)]
+    pub(super) waiting_for_power: bool,
 }
 
 fn no_files(value: &usize) -> bool {
@@ -1518,6 +1520,19 @@ impl Drop for CoverageRebuild {
 
 fn elapsed_ms(started: Instant) -> f64 {
     started.elapsed().as_secs_f64() * 1000.0
+}
+
+pub(super) struct FillPriority<'a> {
+    pub(super) changed: &'a std::collections::BTreeSet<Vec<u8>>,
+    pub(super) battery_paused: bool,
+}
+
+pub(super) fn path_was_changed(changed: &std::collections::BTreeSet<Vec<u8>>, path: &[u8]) -> bool {
+    changed.contains(path)
+        || path
+            .iter()
+            .enumerate()
+            .any(|(at, byte)| *byte == b'/' && changed.contains(&path[..at]))
 }
 
 impl VectorPlane {
@@ -2088,7 +2103,14 @@ impl VectorPlane {
         rounds: usize,
         progress: &mut dyn FnMut(FillProgress),
     ) -> Result<FillReport, DataError> {
-        self.fill_rounds_with(embed, budget, rounds, true, progress)
+        self.fill_rounds_with(
+            &mut |texts, _| embed(texts),
+            budget,
+            rounds,
+            true,
+            None,
+            progress,
+        )
     }
 
     /// One round of [`Self::fill_rounds`] that never waits for another fill
@@ -2103,34 +2125,37 @@ impl VectorPlane {
     /// As [`Self::fill`].
     pub(super) fn fill_round_unless_blocked(
         &self,
-        embed: &mut dyn FnMut(Vec<String>) -> Result<Vec<Vec<f32>>, String>,
+        embed: &mut dyn FnMut(Vec<String>, bool) -> Result<Vec<Vec<f32>>, String>,
         budget: FillBudget,
+        priority: Option<FillPriority<'_>>,
         progress: &mut dyn FnMut(FillProgress),
     ) -> Result<FillReport, DataError> {
-        self.fill_rounds_with(embed, budget, 1, false, progress)
+        self.fill_rounds_with(embed, budget, 1, false, priority, progress)
     }
 
     fn fill_rounds_with(
         &self,
-        embed: &mut dyn FnMut(Vec<String>) -> Result<Vec<Vec<f32>>, String>,
+        embed: &mut dyn FnMut(Vec<String>, bool) -> Result<Vec<Vec<f32>>, String>,
         budget: FillBudget,
         rounds: usize,
         wait: bool,
+        priority: Option<FillPriority<'_>>,
         progress: &mut dyn FnMut(FillProgress),
     ) -> Result<FillReport, DataError> {
         self.checkout
             .disk_write_attempt(WriteClass::Large, |attempt| {
-                self.fill_rounds_inner(attempt, embed, budget, rounds, wait, progress)
+                self.fill_rounds_inner(attempt, embed, budget, rounds, wait, priority, progress)
             })
     }
 
     fn fill_rounds_inner(
         &self,
         attempt: &mut DiskWrite<'_>,
-        embed: &mut dyn FnMut(Vec<String>) -> Result<Vec<Vec<f32>>, String>,
+        embed: &mut dyn FnMut(Vec<String>, bool) -> Result<Vec<Vec<f32>>, String>,
         budget: FillBudget,
         rounds: usize,
         wait: bool,
+        priority: Option<FillPriority<'_>>,
         progress: &mut dyn FnMut(FillProgress),
     ) -> Result<FillReport, DataError> {
         check_cancelled()?;
@@ -2175,7 +2200,23 @@ impl VectorPlane {
         ))]
         super::test_gates::arrive(view.root(), super::test_gates::Point::FillSurvey);
         let per_vector = VectorSectionsBuilder::bytes_per_vector(dimensions);
-        let mut embed_rows = |texts: Vec<String>| embed(texts);
+        let overlay: std::collections::BTreeSet<_> =
+            priority.as_ref().map_or_else(Default::default, |_| {
+                view.changed_paths().into_iter().collect()
+            });
+        let urgent = |path: &[u8]| {
+            priority.as_ref().is_some_and(|policy| {
+                path_was_changed(policy.changed, path) || path_was_changed(&overlay, path)
+            })
+        };
+        if priority
+            .as_ref()
+            .is_some_and(|policy| !policy.changed.is_empty() || !overlay.is_empty())
+        {
+            // The queue is consumed from the end. Move changed files there
+            // without changing their order within either group.
+            queue.pending.sort_by_cached_key(|(path, _)| urgent(path));
+        }
         let mut files_done = 0;
         let mut rounds_run = 0;
         let mut reusable = rounds == 1;
@@ -2184,6 +2225,17 @@ impl VectorPlane {
             reusable &= report.merges == 0;
         }
         while !queue.pending.is_empty() {
+            let urgent_round = queue.pending.last().is_some_and(|(path, _)| urgent(path));
+            let can_wait = priority.is_some() && !urgent_round;
+            if can_wait
+                && priority
+                    .as_ref()
+                    .is_some_and(|policy| policy.battery_paused)
+            {
+                report.waiting_for_power = true;
+                report.files_left += queue.pending.len();
+                break;
+            }
             if rounds_run == rounds {
                 report.files_left += queue.pending.len();
                 break;
@@ -2227,6 +2279,10 @@ impl VectorPlane {
                 let mut seen = HashSet::new();
                 while round.len() < budget.files_per_round.max(1)
                     && (wanted.len() + imported.len()).saturating_mul(per_vector) < ROUND_BYTES
+                    && queue
+                        .pending
+                        .last()
+                        .is_some_and(|(path, _)| urgent(path) == urgent_round)
                 {
                     check_cancelled()?;
                     let Some((path, content)) = queue.pending.pop() else {
@@ -2403,7 +2459,7 @@ impl VectorPlane {
                                 notes.load(std::sync::atomic::Ordering::Acquire)
                             })
                     });
-                    execute_build_embedding_batch(texts, &mut embed_rows)
+                    execute_build_embedding_batch(texts, &mut |texts| embed(texts, can_wait))
                 };
                 let rows = match embedded {
                     Ok(rows) => rows,
@@ -3733,7 +3789,12 @@ mod tests {
             files_per_round: 100,
         };
         let blocked = plane
-            .fill_round_unless_blocked(&mut |texts| recorder.embed(texts), budget, &mut |_| {})
+            .fill_round_unless_blocked(
+                &mut |texts, _| recorder.embed(texts),
+                budget,
+                None,
+                &mut |_| {},
+            )
             .unwrap();
         assert!(blocked.blocked_by_other_fill, "{blocked:?}");
         assert!(blocked.files_left > 0, "{blocked:?}");
@@ -3742,7 +3803,12 @@ mod tests {
 
         drop(other);
         let filled = plane
-            .fill_round_unless_blocked(&mut |texts| recorder.embed(texts), budget, &mut |_| {})
+            .fill_round_unless_blocked(
+                &mut |texts, _| recorder.embed(texts),
+                budget,
+                None,
+                &mut |_| {},
+            )
             .unwrap();
         assert!(!filled.blocked_by_other_fill, "{filled:?}");
         assert!(filled.files_filled > 0, "{filled:?}");

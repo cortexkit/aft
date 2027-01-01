@@ -47,7 +47,10 @@ impl StatusCounts {
     ) {
         let (bucket, progress) = match status {
             Some("ready" | "refreshing") => (&mut self.ready, true),
-            Some("building") => (&mut self.building, true),
+            // A planned wait is not an index outage; the root detail names it.
+            Some("building" | aft_base::semantic_status::BATTERY_PAUSE_STATE) => {
+                (&mut self.building, true)
+            }
             Some("off" | crate::semantic_admission::NOT_OPENED_LABEL) => (&mut self.off, false),
             Some("disabled") => (&mut self.disabled, false),
             // A failed or unobserved plane still accounts for one held root.

@@ -645,6 +645,7 @@ struct Work {
     /// Every publication requests a newer fill. A counter avoids losing a
     /// wakeup between claiming the running flag and surveying the publication.
     fill_requested: std::sync::atomic::AtomicU64,
+    battery_fill: parking_lot::Mutex<battery_fill::CodeFill>,
     #[cfg(feature = "wasm-grammars")]
     grammar_driving: Arc<AtomicBool>,
     /// When a failed fill is tried again.
@@ -1641,7 +1642,7 @@ impl Work {
         if !self.meaning.enabled() || self.meaning.reads_only() {
             return;
         }
-        if self.park_for_lane_pause() {
+        if self.park_for_lane_pause() || self.park_for_battery() {
             return;
         }
         {
@@ -1669,7 +1670,7 @@ impl Work {
             }
             // Another root may have learned of the pause while this job
             // waited for a place in the process-wide fill pool.
-            if work.park_for_lane_pause() {
+            if work.park_for_lane_pause() || work.park_for_battery() {
                 drop(flag);
                 // If the pause ended just as this job parked, its wakeup
                 // may have seen the running flag. Recheck after releasing it.
@@ -1680,7 +1681,7 @@ impl Work {
             let round = if work.meaning.empty_before_fill(&work.checkout) {
                 Round::Idle
             } else {
-                work.meaning.round(&work.checkout)
+                work.code_fill_round()
             };
             let more = matches!(round, Round::More);
             drop(flag);
@@ -1703,7 +1704,7 @@ impl Work {
                         totals.chunks_embedded
                     );
                 }
-                Round::Idle => {}
+                Round::Idle | Round::OnBattery(_) | Round::BatteryWaiting => {}
                 Round::Waiting => work.wake_fill_when_family_free(),
                 Round::DiskFullWaiting => work.defer_fill_retry(None),
                 Round::Failed(failure) => work.retry_fill_later(failure.message()),
@@ -2213,6 +2214,7 @@ impl DataCheckout {
             meaning: Meaning::new(storage),
             filling: Arc::new(AtomicBool::new(false)),
             fill_requested: std::sync::atomic::AtomicU64::new(0),
+            battery_fill: parking_lot::Mutex::default(),
             #[cfg(feature = "wasm-grammars")]
             grammar_driving: Arc::new(AtomicBool::new(false)),
             fill_retry: std::sync::Mutex::default(),
@@ -2856,6 +2858,10 @@ fn record(work: &Arc<Work>, root: &Path, paths: &[PathBuf]) -> usize {
     if relative_paths.is_empty() {
         return 0;
     }
+    if work.meaning.enabled() {
+        work.battery_fill.lock().note_paths(&relative_paths);
+    }
+    work.document_vectors.note_paths(&relative_paths);
     if let Err(error) = record_paths(&work.checkout, &relative_paths) {
         crate::slog_warn!(
             "data layer could not record changes under {}: {error}",
@@ -3155,6 +3161,10 @@ impl DataCheckout {
             .with_disk_pause(self.work.checkout.disk_paused(WriteClass::Large))
     }
 
+    pub(super) fn meaning_battery_pause_until_ms(&self) -> Option<u64> {
+        self.work.battery_pause_until_ms()
+    }
+
     /// Scheduling hint only. The handler samples readiness again when it runs.
     #[doc(hidden)]
     pub fn search_views_are_warm(&self, semantic_enabled: bool) -> bool {
@@ -3406,6 +3416,7 @@ pub fn memory_figure_walks_for_test() -> usize {
 #[doc(hidden)]
 pub mod publication_fixture;
 
+mod battery_fill;
 mod busy_retry;
 #[path = "runtime/document_vectors.rs"]
 mod document_vectors;

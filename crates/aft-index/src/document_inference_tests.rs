@@ -22,6 +22,69 @@ fn never_connected(listener: &TcpListener) {
 }
 
 #[test]
+fn on_battery_document_clients_leave_modern_policy_to_the_engine() {
+    use crate::synapse_embed::route_fixture::{Computer, Daemon, Reply};
+    use std::sync::Mutex;
+
+    for (module_version, legacy) in [("0.1.0-alpha.12", true), ("0.1.0-alpha.13", false)] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let requests = Arc::clone(&seen);
+        let daemon = Daemon::with_computer(Arc::new(Mutex::new(Computer {
+            module_version,
+            models: json!({"table_epoch":1, "on_battery":true, "models":[{
+                "model_id":"fixture-document-model", "task":"embed", "suited_for":["text"],
+                "fingerprint":"pinned", "dims":2, "device_class":"cpu",
+                "recommended_batch":{"rows":8,"token_budget":3072}
+            }]}),
+            replies: Some(Arc::new(move |request| {
+                let method = request["method"].as_str()?;
+                if matches!(method, "embed.query" | "embed.batch") {
+                    requests.lock().unwrap().push(request.clone());
+                }
+                (method == "embed.batch" && request["params"]["can_wait"] == true && !legacy).then(
+                    || {
+                        Reply::Error(json!({"code":"on_battery", "message":"CPU on battery",
+                        "detail":{"class":"transient", "details":{"retry_after_ms":12}}}))
+                    },
+                )
+            })),
+            ..Computer::with_model()
+        })));
+        let config = daemon.config(0);
+        let mode = DocumentMeaning::OnDevice;
+        let mut model = DocumentEmbedding::discover(&config).unwrap();
+        assert_eq!(model.waits_on_battery(), legacy, "{module_version}");
+        let batch = model.batch_with_priority(mode, vec!["passage".into()], true);
+        if legacy {
+            assert!(batch.is_ok(), "a legacy engine ignores the flag");
+        } else {
+            assert_eq!(
+                batch,
+                Err(Unavailable::OnBattery {
+                    retry_after_ms: 60_000
+                })
+            );
+        }
+        model
+            .batch_with_priority(mode, vec!["passage".into()], false)
+            .unwrap();
+        model
+            .query(mode, "question", QueryBudget::from_config(&config))
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0]["params"]["can_wait"], true);
+        assert!(seen[1]["params"].get("can_wait").is_none());
+        assert_ne!(
+            seen[0]["params"]["request_key"],
+            seen[1]["params"]["request_key"]
+        );
+        assert_eq!(seen[2]["method"], "embed.query");
+        assert!(seen[2]["params"].get("can_wait").is_none());
+    }
+}
+
+#[test]
 fn document_inference_on_device_embeds_only_through_the_engine_for_every_backend() {
     for backend in [
         SemanticBackend::Fastembed,
