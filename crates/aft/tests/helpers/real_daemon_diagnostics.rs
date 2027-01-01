@@ -16,6 +16,7 @@ fn directory() -> Option<PathBuf> {
     std::env::var_os("AFT_REAL_DAEMON_CASE_DIR").map(PathBuf::from)
 }
 
+#[cfg(all(target_os = "linux", feature = "test-scope-owner"))]
 pub fn enabled() -> bool {
     directory().is_some()
 }
