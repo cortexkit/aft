@@ -104,7 +104,7 @@ class BM25:
 
 
 @contextmanager
-def aft(binary, project, storage, settings=None, env=None):
+def aft(binary, project, storage, settings=None, env=None, on_start=None):
     proc = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              text=True, encoding="utf-8", bufsize=1, env=env)
     serial = 0
@@ -127,6 +127,8 @@ def aft(binary, project, storage, settings=None, env=None):
         call("configure", harness="opencode", project_root=str(project), storage_dir=str(storage),
              config=[{"tier": "user", "source": "<document-search-bench>", "doc": json.dumps(
                  settings or {"indexes": {"trigram": True, "semantic": False, "callgraph": False}})}])
+        if on_start is not None:
+            on_start(proc.pid)
         yield call
     finally:
         if proc.poll() is None:

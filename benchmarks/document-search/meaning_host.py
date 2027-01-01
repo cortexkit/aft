@@ -25,18 +25,8 @@ class Handler(socketserver.StreamRequestHandler):
 
 
 @contextmanager
-def bridge(program, host_dir, scratch, workers):
-    sys.path.insert(0, str(host_dir))
-    from engine import BEKKO, Engine
-
-    with ExitStack() as stack:
-        engines = queue.Queue()
-        for i in range(workers):
-            host = stack.enter_context(Engine(str(host_dir / "ckdev-synapse-certify"),
-                                              str(host_dir / "assets"), str(scratch / f"engine-{i}")))
-            host.download(BEKKO)
-            engines.put(host)
-        server = stack.enter_context(socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler))
+def local_bridge(program, scratch, engines):
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler) as server:
         server.daemon_threads = True
         server.engines = engines
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -57,3 +47,18 @@ def bridge(program, host_dir, scratch, workers):
                 process.wait(timeout=10)
                 server.shutdown()
                 thread.join()
+
+
+@contextmanager
+def bridge(program, host_dir, scratch, workers):
+    sys.path.insert(0, str(host_dir))
+    from engine import BEKKO, Engine
+
+    with ExitStack() as stack:
+        engines = queue.Queue()
+        for i in range(workers):
+            host = stack.enter_context(Engine(str(host_dir / "ckdev-synapse-certify"),
+                                              str(host_dir / "assets"), str(scratch / f"engine-{i}")))
+            host.download(BEKKO)
+            engines.put(host)
+        yield stack.enter_context(local_bridge(program, scratch, engines))
