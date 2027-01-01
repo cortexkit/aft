@@ -720,7 +720,8 @@ impl LiveOwners {
 #[cfg(unix)]
 pub(super) fn seed_worker(source: &Path, worker: &Path) -> io::Result<()> {
     match for_root(source).view().encode() {
-        Some(bytes) => files::write_new(&worker.join(FILE_NAME), &bytes),
+        // The copy ends with the command it was made for.
+        Some(bytes) => files::create_new(&worker.join(FILE_NAME), &bytes).map(drop),
         None => Ok(()),
     }
 }
