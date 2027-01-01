@@ -51,6 +51,15 @@ pub(super) struct Document {
 /// The caller has already authorized the named write. This open uses the same
 /// content guard as read, but must not ask about outside access a second time.
 pub(super) fn read(ctx: &AppContext, path: &Path) -> Result<Source, ReadError> {
+    read_checked(ctx, path, |_| Ok(()))
+}
+
+/// A patch can require the reopened bytes to match what its previous hunk installed.
+pub(super) fn read_checked(
+    ctx: &AppContext,
+    path: &Path,
+    check_bytes: impl FnOnce(&[u8]) -> Result<(), AftError>,
+) -> Result<Source, ReadError> {
     let input = if Format::from_name(path).is_some() {
         crate::bounded_io::run(path, None, |path| {
             let opened = Opened::open(&path, true, |_| Ok(()))?;
@@ -66,6 +75,7 @@ pub(super) fn read(ctx: &AppContext, path: &Path) -> Result<Source, ReadError> {
         None
     };
     if let Some((input, metadata, identity)) = input {
+        check_bytes(&input.bytes).map_err(ReadError::Refused)?;
         check_editable(input.format, path).map_err(ReadError::Refused)?;
         if input.oversized {
             return Err(ReadError::Refused(refused(EditRefusal::Limit)));
@@ -83,6 +93,7 @@ pub(super) fn read(ctx: &AppContext, path: &Path) -> Result<Source, ReadError> {
         });
     }
     let (bytes, observation) = edit::read_edit_bytes(path).map_err(ReadError::Io)?;
+    check_bytes(&bytes).map_err(ReadError::Refused)?;
     if let Some(format) = Format::detect(path, &bytes[..bytes.len().min(aft_documents::HEAD_BYTES)])
     {
         check_editable(format, path).map_err(ReadError::Refused)?;
@@ -161,30 +172,11 @@ fn check_editable(format: Format, path: &Path) -> Result<(), AftError> {
     if !matches!(format, Format::Word | Format::Excel) {
         return Err(refused(EditRefusal::ReadOnlyFormat));
     }
-    check_office_lock(format, path)
+    check_office_lock(path)
 }
 
-pub(super) fn check_office_lock(format: Format, path: &Path) -> Result<(), AftError> {
-    if let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) {
-        for lock in aft_documents::lock_file_beside(leaf) {
-            let program = if lock.to_string_lossy().starts_with(".~lock.") {
-                "LibreOffice"
-            } else if format == Format::Word {
-                "Word"
-            } else {
-                "Excel"
-            };
-            match std::fs::symlink_metadata(parent.join(lock)) {
-                Ok(_) => return Err(refused(format!(
-                    "{} is open in {program}. Close it there first; otherwise {program} would overwrite the change.",
-                    leaf.to_string_lossy(),
-                ))),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(refused(format!("Couldn't check whether {} is open: {error}", leaf.to_string_lossy()))),
-            }
-        }
-    }
-    Ok(())
+pub(super) fn check_office_lock(path: &Path) -> Result<(), AftError> {
+    aft_base::office_lock::check_office_lock(path, aft_base::office_lock::OfficeWrite::Edit)
 }
 
 impl Document {
@@ -200,7 +192,7 @@ impl Document {
     }
 
     pub(super) fn prepare(&self, path: &Path, new: &str) -> Result<EditedDocument, AftError> {
-        check_office_lock(self.reading.format, path)?;
+        check_office_lock(path)?;
         // The reader ends the last paragraph or table row with a newline,
         // even when an append body did not include that display separator.
         let terminated;
@@ -236,15 +228,14 @@ pub(super) fn write_admitted(
     edited: &EditedDocument,
     snapshot: impl FnOnce() -> Result<(), AftError>,
 ) -> Result<Vec<String>, AftError> {
-    let format = edited.text.format;
     observation.check(path)?;
-    check_office_lock(format, path)?;
+    check_office_lock(path)?;
     crate::backup::with_expected_content(&edited.bytes, snapshot)?;
 
     let mut mutation = crate::runtime_drain::record_leaf_file_mutation(ctx, [path]);
     let _intent = crate::write_intent::record_paths([path]);
     let write = edit::guarded::replace_bytes_seen(path, &edited.bytes, observation.seen(), || {
-        check_office_lock(format, path)
+        check_office_lock(path)
     })
     .map_err(|error| match error {
         edit::guarded::ReplaceError::Changed(error) => error,

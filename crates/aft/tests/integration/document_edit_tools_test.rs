@@ -227,6 +227,101 @@ fn assert_grouped_restore_refuses_open_word(command: &str, lock_name: &str, app:
     assert_eq!(fs::read_to_string(&side).unwrap(), "before\n");
 }
 
+#[test]
+fn document_edit_undo_refuses_an_owner_file_at_install() {
+    assert_restore_checks_lock_at_install(false);
+}
+
+#[test]
+fn document_edit_checkpoint_refuses_an_owner_file_at_install() {
+    assert_restore_checks_lock_at_install(true);
+}
+
+fn assert_restore_checks_lock_at_install(checkpoint: bool) {
+    use aft::commands::{
+        checkpoint::handle_checkpoint, restore_checkpoint::handle_restore_checkpoint,
+        undo::handle_undo,
+    };
+    use aft::protocol::{RawRequest, DEFAULT_SESSION_ID};
+    use aft_engine::test_bridge::search_misc::BackupStoreTestExt as _;
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    let document = root_path.join(NAME);
+    let original = word();
+    let newer = super::word_with_body("Newer text");
+    fs::write(&document, &original).unwrap();
+    let ctx = aft::context::AppContext::new(
+        Box::new(aft::parser::TreeSitterProvider::new()),
+        crate::context_storage::isolate(aft::config::Config {
+            project_root: Some(root_path.clone()),
+            ..Default::default()
+        }),
+    )
+    .with_test_checkpoint_store();
+    let request = |json| serde_json::from_value::<RawRequest>(json).unwrap();
+    if checkpoint {
+        let response = handle_checkpoint(
+            &request(json!({
+                "id":"checkpoint-document", "command":"checkpoint", "name":"document", "files":[document],
+            })),
+            &ctx,
+        );
+        assert!(response.success, "{response:?}");
+        fs::write(&document, &newer).unwrap();
+    } else {
+        let steps = aft::run_tool_call::FinishUndoSteps(&ctx);
+        {
+            let mut store = ctx.backup().lock();
+            store.permit_temp_path_snapshots_for_test();
+            assert!(store
+                .snapshot(DEFAULT_SESSION_ID, &document, "word edit")
+                .unwrap()
+                .is_some());
+        }
+        aft::edit::atomic_write_source(&document, &newer).unwrap();
+        drop(steps);
+    }
+
+    let restore = || {
+        if checkpoint {
+            handle_restore_checkpoint(
+                &request(json!({
+                    "id":"restore-document", "command":"restore_checkpoint", "name":"document",
+                })),
+                &ctx,
+            )
+        } else {
+            handle_undo(
+                &request(json!({"id":"undo-document", "command":"undo", "file":NAME})),
+                &ctx,
+            )
+        }
+    };
+    let lock = root_path.join("~$notes.docx");
+    let owner = lock.clone();
+    aft::edit::mutation::set_before_last_look(
+        &document,
+        Some(Arc::new(move || fs::write(&owner, "").unwrap())),
+    );
+    let refused = restore();
+    aft::edit::mutation::set_before_last_look(&document, None);
+    assert!(!refused.success, "{refused:?}");
+    assert!(
+        refused
+            .data
+            .to_string()
+            .contains("notes.docx is open in Word"),
+        "{refused:?}"
+    );
+    assert_eq!(fs::read(&document).unwrap(), newer);
+    fs::remove_file(lock).unwrap();
+    let restored = restore();
+    assert!(restored.success, "{restored:?}");
+    assert_eq!(fs::read(document).unwrap(), original);
+}
+
 #[cfg(unix)]
 #[test]
 fn document_edit_conflict_patch_keeps_external_word_save() {
@@ -258,15 +353,15 @@ fn assert_repeated_patch_keeps_save(name: &str, original: &[u8], installed: &str
     let root = crate::helpers::thread_scratch_dir();
     let path = root.join(name);
     let side = root.join("side.ts");
-    let started = root.join("checker-started");
-    let release = root.join("checker-release");
-    let stub = root.join("node_modules/.bin/tsc");
+    let started = root.join("formatter-started");
+    let release = root.join("formatter-release");
+    let stub = root.join("node_modules/.bin/oxfmt");
     fs::create_dir_all(stub.parent().unwrap()).unwrap();
-    fs::write(root.join("tsconfig.json"), "{}\n").unwrap();
-    // The middle hunk's checker holds the patch after its first write and
+    fs::write(root.join(".oxfmtrc.json"), "{}\n").unwrap();
+    // The middle hunk's formatter holds the patch after its first write and
     // before it reopens the same path. No timing assumption about DOCX edits.
     let script = format!(
-        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'Version 5.0.0'; exit 0; fi\n: > '{started}'\ni=0\nwhile [ ! -f '{release}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done\n",
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'oxfmt 0.24.0'; exit 0; fi\n: > '{started}'\ni=0\nwhile [ ! -f '{release}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done\ncat\n",
         started = started.display(),
         release = release.display(),
     );
@@ -274,11 +369,12 @@ fn assert_repeated_patch_keeps_save(name: &str, original: &[u8], installed: &str
     crate::helpers::warm_executable(&stub, &["--version"]);
     fs::write(&path, original).unwrap();
     fs::write(&side, "const n = 1;\n").unwrap();
-    let mut aft = AftProcess::spawn();
+    let path_env = crate::helpers::prepend_path(&[stub.parent().unwrap().to_path_buf()]);
+    let mut aft = AftProcess::spawn_with_env(&[("PATH", path_env.as_os_str())]);
     ok(
         &mut aft,
         json!({"id":"configure-patch", "command":"configure", "harness":"opencode", "project_root":root,
-            "config":crate::test_helpers::user_config(json!({"validate_on_edit":"full", "checker":{"typescript":"tsc"}}))}),
+            "config":crate::test_helpers::user_config(json!({"format_on_edit":true,"formatter_timeout_secs":30}))}),
     );
     let patch = format!(
         "*** Begin Patch\n*** Update File: {name}\n@@\n-January and February\n+{installed}\n*** Update File: side.ts\n@@\n-const n = 1;\n+const n = 2;\n*** Update File: {name}\n@@\n-{installed}\n+April and May\n*** End Patch"
@@ -290,7 +386,7 @@ fn assert_repeated_patch_keeps_save(name: &str, original: &[u8], installed: &str
     while !started.exists() {
         assert!(
             Instant::now() < deadline,
-            "middle hunk's checker did not start"
+            "middle hunk's formatter did not start"
         );
         std::thread::sleep(Duration::from_millis(10));
     }

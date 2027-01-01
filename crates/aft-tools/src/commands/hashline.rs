@@ -313,7 +313,7 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
         let envelope = if preview {
             preview_transaction(plan)
         } else {
-            let check_ready = |path: &Path| edit_target::check_office_lock(replacements[path].text.format, path);
+            let check_ready = edit_target::check_office_lock;
             execute_with_replacements(plan, &mut execute,
                 &|path| !documents.contains_key(path) && defer_tag(path),
                 &|path| {

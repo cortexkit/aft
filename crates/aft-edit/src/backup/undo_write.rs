@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use aft_base::file_identity::FileIdentity;
 use aft_base::held_entry::{EntryKind, HeldEntry};
+use aft_base::office_lock::{check_office_lock, OfficeWrite};
 use aft_base::settings_approval::{before_link, before_remove};
 
 use super::undo_versions::{changed, io_error, read_file, State, Version};
@@ -60,10 +61,16 @@ impl Write {
     }
 }
 
+pub(super) fn check_undo_target(path: &Path) -> Result<(), AftError> {
+    refuse_storage_path(path)?;
+    check_office_lock(path, OfficeWrite::Restore)
+}
+
 pub(super) fn restore_entry(
     entry: &HeldEntry,
     backup: &BackupEntry,
     look: &dyn Fn() -> Result<(), AftError>,
+    check_ready: &dyn Fn() -> Result<(), AftError>,
     write: &mut Write,
 ) -> Result<(), AftError> {
     let path = entry.shown();
@@ -89,7 +96,7 @@ pub(super) fn restore_entry(
                 .ok_or_else(|| io_error(path, "hard-link backup entry missing link_to"))?,
         ),
     };
-    apply(entry, value, look, write, false)
+    apply(entry, value, look, check_ready, write, false)
 }
 
 pub(super) fn put_back(
@@ -105,22 +112,31 @@ pub(super) fn put_back(
         State::Symlink { target } => Value::Symlink(target),
         State::Directory | State::Other => return Err(changed(entry.shown())),
     };
-    apply(entry, value, look, write, unlink_first)
+    apply(entry, value, look, &|| Ok(()), write, unlink_first)
 }
 
 fn apply(
     entry: &HeldEntry,
     value: Value<'_>,
     look: &dyn Fn() -> Result<(), AftError>,
+    check_ready: &dyn Fn() -> Result<(), AftError>,
     write: &mut Write,
     unlink_first: bool,
 ) -> Result<(), AftError> {
     let path = entry.shown();
     let failure = |error| io_error(path, error);
+    let unchanged = || {
+        look()?;
+        check_ready()
+    };
+    let look = &unchanged;
     mutation::before_check(path);
     look()?;
     let current = Version::read(entry).map_err(failure)?;
-    let missing = || check_missing(entry);
+    let missing = || {
+        check_missing(entry)?;
+        check_ready()
+    };
     match value {
         Value::Bytes(bytes, mode) => {
             let look = if current
@@ -181,6 +197,7 @@ fn apply(
         Value::Symlink(target) => {
             remove(entry, current.as_ref(), look, write, "path is a directory")?;
             before_link(path).map_err(failure)?;
+            check_ready()?;
             // Windows distinguishes links to folders. A relative target is
             // looked up from the working folder, as in the original restore.
             entry
@@ -196,6 +213,7 @@ fn apply(
                 .ok_or_else(|| failure(io::ErrorKind::NotFound.into()))?;
             remove(entry, current.as_ref(), look, write, "path is a directory")?;
             before_link(path).map_err(failure)?;
+            check_ready()?;
             source
                 .hard_link(entry)
                 .map_err(|error| create_error(entry, true, error))?;
