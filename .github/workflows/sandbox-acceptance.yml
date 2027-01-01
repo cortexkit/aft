@@ -204,7 +204,8 @@ jobs:
   macos:
     name: Sandbox acceptance (macOS Seatbelt)
     runs-on: macos-26
-    timeout-minutes: 45
+    # Three builds with different features take about 45 minutes on this machine.
+    timeout-minutes: 80
     # Leave the optional Git osxkeychain probe off: it needs a user login session.
     # If gh cannot see the fixture in its search list, the security CLI still
     # tests the disposable keychain by path.

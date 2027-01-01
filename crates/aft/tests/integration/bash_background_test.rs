@@ -129,7 +129,9 @@ fn spawn_bg_params(aft: &mut AftProcess, id: &str, params: Value) -> String {
     assert_eq!(response["success"], true, "spawn failed: {response:?}");
     let observed = response["status"].as_str().unwrap_or_default();
     assert!(
-        observed == "running" || is_terminal_status(observed),
+        // A short timeout can already be ending the command when its start is
+        // answered on a busy machine.
+        matches!(observed, "running" | "killing") || is_terminal_status(observed),
         "unexpected spawn status: {response:?}"
     );
     response["task_id"]
