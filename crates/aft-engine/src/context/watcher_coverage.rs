@@ -1,11 +1,30 @@
 //! When the root's watcher reports every change of the index store's files.
 
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use crate::context::AppContext;
 use crate::data_layer::host::WatcherCoverage;
 
 impl AppContext {
+    /// Unlike `watcher_coverage`, this only checks if an expected watcher is
+    /// running. A live watcher can temporarily lose coverage during recovery.
+    #[doc(hidden)]
+    pub fn watcher_unavailable_for_query(&self) -> bool {
+        if self.config().project_root.is_none()
+            || self.root_too_broad()
+            || self.subc_unbound_quiesced()
+            || crate::watcher_filter::file_watcher_disabled_for_test()
+        {
+            return false;
+        }
+        let _runtime = self.watcher_runtime_lock.lock();
+        let not_running = self.watcher_thread.lock().as_ref().is_none_or(|runtime| {
+            runtime.is_finished() || runtime.attachment_timed_out(Instant::now())
+        });
+        not_running || self.watcher_rx.lock().is_none()
+    }
+
     /// How the watcher covers the root now, or `None` when a change can go
     /// unreported: file watching is off or has not started yet, events were
     /// lost and the disk has not been compared since, or no route holds the

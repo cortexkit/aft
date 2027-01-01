@@ -14,9 +14,22 @@ fn attach(
     mpsc::Receiver<Event>,
     mpsc::Receiver<notify::Error>,
 ) {
+    attach_with_init(slot, root, panic_on_event, open_inotify)
+}
+
+fn attach_with_init(
+    slot: &'static ReaderSlot,
+    root: &Path,
+    panic_on_event: bool,
+    init: impl FnOnce() -> io::Result<OwnedFd>,
+) -> (
+    NativeWatcher,
+    mpsc::Receiver<Event>,
+    mpsc::Receiver<notify::Error>,
+) {
     let (events, rx) = mpsc::channel();
     let (failure, failed) = mpsc::channel();
-    let mut watch = NativeWatcher::new_in(
+    let mut watch = NativeWatcher::new_with_init(
         slot,
         move |event| {
             assert!(!panic_on_event, "test delivery callback panicked");
@@ -25,6 +38,7 @@ fn attach(
         move |error| {
             let _ = failure.send(error);
         },
+        init,
     )
     .unwrap();
     watch.watch(root, RecursiveMode::NonRecursive).unwrap();
@@ -34,13 +48,24 @@ fn attach(
 fn check_edit(root: &Path, rx: &mpsc::Receiver<Event>, file: &str) {
     let path = root.join(file);
     std::fs::write(&path, "updated").unwrap();
+    expect_edit(&path, rx);
+}
+
+fn expect_edit(path: &Path, rx: &mpsc::Receiver<Event>) {
     let end = Instant::now() + WAIT;
-    while !rx
-        .recv_timeout(end.saturating_duration_since(Instant::now()))
-        .unwrap()
-        .paths
-        .contains(&path)
-    {}
+    loop {
+        let event = rx
+            .recv_timeout(end.saturating_duration_since(Instant::now()))
+            .unwrap();
+        if event
+            .paths
+            .iter()
+            .any(|seen| seen.file_name() == path.file_name())
+        {
+            assert_eq!(event.paths, [path]);
+            return;
+        }
+    }
 }
 
 #[test]
@@ -93,4 +118,100 @@ fn reader_exit_reports_all_sources_and_an_old_drop_cannot_unpublish_the_replacem
     assert!(Arc::ptr_eq(&live_c.reader, &live_d.reader));
     check_edit(c.path(), &events_c, "continued.txt");
     check_edit(d.path(), &events_d, "new-attachment.txt");
+}
+
+fn limit_instances_to(count: usize) -> impl FnMut() -> io::Result<OwnedFd> {
+    let mut remaining = count;
+    move || {
+        if remaining == 0 {
+            return Err(io::Error::from_raw_os_error(libc::EMFILE));
+        }
+        remaining -= 1;
+        open_inotify()
+    }
+}
+
+#[test]
+fn exhausted_instances_share_the_least_loaded_queue() {
+    static SLOT: ReaderSlot = parking_lot::const_mutex(None);
+    let mut init = limit_instances_to(2);
+    let dirs = (0..4)
+        .map(|_| tempfile::tempdir().unwrap())
+        .collect::<Vec<_>>();
+    let (a, a_events, _) = attach_with_init(&SLOT, dirs[0].path(), false, &mut init);
+    let (b, _, _) = attach_with_init(&SLOT, dirs[1].path(), false, &mut init);
+    let (c, c_events, _) = attach_with_init(&SLOT, dirs[2].path(), false, &mut init);
+    let (d, d_events, _) = attach_with_init(&SLOT, dirs[3].path(), false, &mut init);
+    assert!(
+        !Arc::ptr_eq(&a.source, &b.source),
+        "projects normally get private queues"
+    );
+    assert!(Arc::ptr_eq(&a.source, &c.source));
+    assert!(
+        Arc::ptr_eq(&b.source, &d.source),
+        "choose the less loaded queue"
+    );
+    check_edit(dirs[2].path(), &c_events, "third.txt");
+    check_edit(dirs[0].path(), &a_events, "first.txt");
+    check_edit(dirs[3].path(), &d_events, "fourth.txt");
+}
+
+#[test]
+fn overlapping_projects_both_see_edits_and_survive_detaching_the_first_subscriber() {
+    static SLOT: ReaderSlot = parking_lot::const_mutex(None);
+    let mut init = limit_instances_to(1);
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("nested");
+    let alias = dir.path().join("alias");
+    std::fs::create_dir(&nested).unwrap();
+    std::os::unix::fs::symlink(&nested, &alias).unwrap();
+    let (mut parent, parent_events, _) = attach_with_init(&SLOT, dir.path(), false, &mut init);
+    parent.watch(&nested, RecursiveMode::NonRecursive).unwrap();
+    let (child, child_events, _) = attach_with_init(&SLOT, &alias, false, &mut init);
+
+    check_edit(&nested, &parent_events, "both.txt");
+    expect_edit(&alias.join("both.txt"), &child_events);
+    // Releasing either kind of subscription must leave the other path live.
+    parent.unwatch(&nested).unwrap();
+    check_edit(&alias, &child_events, "only-child.txt");
+    parent.watch(&nested, RecursiveMode::NonRecursive).unwrap();
+    let queue = Arc::downgrade(&parent.source);
+    drop(parent);
+    check_edit(&alias, &child_events, "after-drop.txt");
+    drop(child);
+    assert!(SLOT.lock().is_none());
+    assert!(queue.upgrade().is_none(), "the last drop closes the queue");
+}
+
+#[test]
+fn a_kernel_overflow_is_reported_to_every_project_on_the_queue() {
+    static SLOT: ReaderSlot = parking_lot::const_mutex(None);
+    let mut init = limit_instances_to(2);
+    let hot_dir = tempfile::tempdir().unwrap();
+    let quiet_dir = tempfile::tempdir().unwrap();
+    let shared_dir = tempfile::tempdir().unwrap();
+    let (hot, hot_events, _) = attach_with_init(&SLOT, hot_dir.path(), false, &mut init);
+    let (_quiet, quiet_events, _) = attach_with_init(&SLOT, quiet_dir.path(), false, &mut init);
+    let (_shared, shared_events, _) = attach_with_init(&SLOT, shared_dir.path(), false, &mut init);
+    let (paused, overflows) = hot.pause_reads();
+    let limit: usize = std::fs::read_to_string("/proc/sys/fs/inotify/max_queued_events")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    for index in 0..=limit {
+        std::fs::File::create(hot_dir.path().join(format!("burst-{index}"))).unwrap();
+    }
+    drop(paused);
+
+    let end = Instant::now() + WAIT;
+    assert!(shared_events.recv_timeout(WAIT).unwrap().need_rescan());
+    while !hot_events
+        .recv_timeout(end.saturating_duration_since(Instant::now()))
+        .unwrap()
+        .need_rescan()
+    {}
+    assert_eq!(overflows.load(Ordering::Relaxed), 1);
+    check_edit(quiet_dir.path(), &quiet_events, "unshared.txt");
+    assert!(quiet_events.try_iter().all(|event| !event.need_rescan()));
 }

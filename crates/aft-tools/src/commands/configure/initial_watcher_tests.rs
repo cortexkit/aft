@@ -115,6 +115,7 @@ fn initial_standalone_watcher_spawn_refusal_leaves_text_ready() {
     assert_eq!(result, Some(false));
     assert!(!ctx.watcher_runtime_active());
     assert!(matches!(IndexHost::text_view(&ctx), TextView::Ready(_)));
+    assert_unwatched_index_answer(&ctx);
 }
 
 #[test]
@@ -150,6 +151,25 @@ fn initial_standalone_watcher_native_attach_failure_leaves_text_ready() {
     }
     assert!(!ctx.watcher_runtime_active());
     assert!(matches!(IndexHost::text_view(&ctx), TextView::Ready(_)));
+    assert_unwatched_index_answer(&ctx);
+}
+
+fn assert_unwatched_index_answer(ctx: &AppContext) {
+    use crate::response_finalize::{attach_watcher_query_gap, query_pending};
+    use serde_json::json;
+
+    for command in ["search", "grep", "call_tree"] {
+        let (gap, _) = query_pending(ctx, command);
+        let mut response =
+            Response::success("unwatched", json!({"text": "No matches", "complete": true}));
+        attach_watcher_query_gap(&mut response, gap);
+        assert_eq!(response.data["complete"], false, "{command}: {response:?}");
+        assert_eq!(response.data["gaps"][0]["kind"], "watcher_unavailable");
+        assert!(response.data["text"].as_str().unwrap().ends_with(
+            "AFT can't watch this folder right now, so changes made outside AFT may be missing here."
+        ));
+    }
+    assert!(query_pending(ctx, "read").0.is_none());
 }
 
 #[test]

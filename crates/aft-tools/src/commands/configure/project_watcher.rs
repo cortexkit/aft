@@ -320,7 +320,7 @@ where
         start,
     };
     if sync_start {
-        let ready = match start_rx.recv_timeout(Duration::from_secs(5)) {
+        let ready = match start_rx.recv_timeout(watcher_filter::WATCHER_STARTUP_GRACE) {
             Ok(Ok(())) => true,
             Ok(Err(error)) => {
                 slog_warn!("{error}");
