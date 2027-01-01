@@ -14,7 +14,7 @@ use subc_protocol::{
 use subc_transport::{
     authenticate_server,
     connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VERSION},
-    read_frame, write_frame,
+    read_frame, write_frame, FrameIoError,
 };
 use tokio::{net::TcpListener, sync::mpsc};
 
@@ -345,6 +345,24 @@ impl Daemon {
         corr: u64,
         value: Option<Value>,
     ) {
+        self.write(ty, channel, epoch, corr, value).await.unwrap();
+    }
+    /// Answers what the module asked on its own. A request read after the
+    /// module ended has nobody left to take the answer.
+    async fn answer(&mut self, ty: FrameType, corr: u64, value: Option<Value>) {
+        let written = self.write(ty, 0, 0, corr, value).await;
+        if self.child.try_wait().unwrap().is_none() {
+            written.unwrap();
+        }
+    }
+    async fn write(
+        &mut self,
+        ty: FrameType,
+        channel: u16,
+        epoch: u32,
+        corr: u64,
+        value: Option<Value>,
+    ) -> Result<(), FrameIoError> {
         let bytes = value
             .map(|value| serde_json::to_vec(&value).unwrap())
             .unwrap_or_default();
@@ -358,7 +376,6 @@ impl Daemon {
             &Frame::build(ty, flags(), channel, epoch, corr, bytes).unwrap(),
         )
         .await
-        .unwrap();
     }
     async fn next_matching(
         &mut self,
@@ -383,8 +400,7 @@ impl Daemon {
                 String::from_utf8_lossy(&frame.body)
             ));
             if frame.header.ty == FrameType::Ping {
-                self.send(FrameType::Pong, 0, 0, frame.header.corr, None)
-                    .await;
+                self.answer(FrameType::Pong, frame.header.corr, None).await;
                 continue;
             }
             if frame.header.ty == FrameType::Push {
@@ -396,10 +412,8 @@ impl Daemon {
                 if op == "scope.watch" {
                     // This fixture isolates describe and polling. A refused
                     // watch exercises polling without pretending the op is absent.
-                    self.send(
+                    self.answer(
                         FrameType::Error,
-                        0,
-                        0,
                         frame.header.corr,
                         Some(json!({"code":"busy","message":"watch temporarily unavailable"})),
                     )
@@ -412,7 +426,7 @@ impl Daemon {
                     } else {
                         json!({"op":"catalog.update"})
                     };
-                    self.send(FrameType::Response, 0, 0, frame.header.corr, Some(response))
+                    self.answer(FrameType::Response, frame.header.corr, Some(response))
                         .await;
                     continue;
                 }

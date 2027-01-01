@@ -229,9 +229,12 @@ fn personal_read_rules_survive_the_deferred_service_search_and_inspect() {
             .await
             .expect("the deferred search must wait for the first index build");
             drop(hold);
-            let (replies, _) = answers(&mut stream, &[480]).await;
+            let (replies, asks) = answers(&mut stream, &[480]).await;
             let text = tool_result_text(&replies[0]);
-            assert!(!tool_result_is_error(&replies[0]), "{text}");
+            assert!(
+                !tool_result_is_error(&replies[0]),
+                "{text}; questions to the host: {asks:?}"
+            );
             assert!(
                 text.contains("open.rs") && !text.contains("closed.rs"),
                 "{text}"
