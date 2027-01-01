@@ -1,1 +1,0 @@
-- **Open a scanned bill, statement or form** to see its tables and Greek or Cyrillic text. This needs PaddleOCR-VL 1.8 in Local AI Engine and a graphics card.

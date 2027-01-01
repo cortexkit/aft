@@ -1,1 +1,0 @@
-- **On Windows, `doctor` finds the program that it has just installed.** Since 0.75.0 it called it missing, `doctor --fix` didn't check old settings, and commands such as `index` didn't start (#2384). Thanks to @NineLEL for the exact report.
