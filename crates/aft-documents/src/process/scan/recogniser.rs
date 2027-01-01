@@ -150,6 +150,8 @@ pub(in crate::process) struct Recogniser {
     root: PathBuf,
     background: bool,
     child: Child,
+    #[cfg(all(feature = "test-support", target_os = "linux"))]
+    reaped_for_measurement: bool,
     #[cfg(windows)]
     job: Option<std::os::windows::io::OwnedHandle>,
     sender: Option<mpsc::Sender<Transfer>>,
@@ -190,10 +192,11 @@ impl Recogniser {
         keep_running: impl Fn() -> bool,
     ) -> io::Result<Self> {
         #[cfg(target_os = "macos")]
-        let (command, _listener) = super::macos::recogniser_command(root)?;
+        let (mut command, _listener) = super::macos::recogniser_command(root)?;
         #[cfg(any(target_os = "linux", windows))]
-        let (command, _listener) =
+        let (mut command, _listener) =
             super::portable::recogniser_command(&aft_base::pinned_executable::path()?, paths)?;
+        command.stderr(Stdio::null());
         Self::start_command(root, background, command, deadline, keep_running)
     }
 
@@ -204,10 +207,7 @@ impl Recogniser {
         deadline: Instant,
         keep_running: impl Fn() -> bool,
     ) -> io::Result<Self> {
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
         let parent = std::process::id().to_string();
         let priority = if background { "idle" } else { "open" };
         #[cfg(not(test))]
@@ -228,6 +228,8 @@ impl Recogniser {
             root: root.into(),
             background,
             child,
+            #[cfg(all(feature = "test-support", target_os = "linux"))]
+            reaped_for_measurement: false,
             #[cfg(windows)]
             job: None,
             sender: None,
@@ -257,31 +259,28 @@ impl Recogniser {
     }
 
     #[cfg(all(feature = "test-support", target_os = "linux"))]
-    pub(super) fn peak_bytes(&self) -> Option<u64> {
-        // A build container's /proc can report different numeric PIDs from
-        // child.id(). The spawning thread's only child is the recogniser.
-        let children = std::fs::read_to_string("/proc/thread-self/children").ok();
-        let pid = children
-            .as_deref()
-            .and_then(|list| {
-                let mut ids = list.split_whitespace();
-                let pid = ids.next()?.parse::<u32>().ok()?;
-                ids.next().is_none().then_some(pid)
-            })
-            .unwrap_or_else(|| self.child.id());
-        std::fs::read_to_string(format!("/proc/{pid}/status"))
-            .ok()?
-            .lines()
-            .find_map(|line| line.strip_prefix("VmHWM:"))?
-            .split_whitespace()
-            .next()?
-            .parse::<u64>()
-            .ok()?
-            .checked_mul(1024)
+    pub(super) fn peak_bytes(mut self) -> Option<u64> {
+        // A runner's /proc can show a different set of process IDs. Reap only
+        // this child to get its own peak resident-set size from the kernel.
+        self.sender = None;
+        let _ = self.child.kill();
+        let pid = self.child.id() as libc::pid_t;
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        loop {
+            let result = unsafe { libc::wait4(pid, std::ptr::null_mut(), 0, usage.as_mut_ptr()) };
+            if result == pid {
+                self.reaped_for_measurement = true;
+                let peak_kib = unsafe { usage.assume_init() }.ru_maxrss;
+                return u64::try_from(peak_kib).ok()?.checked_mul(1024);
+            }
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return None;
+            }
+        }
     }
 
     #[cfg(all(feature = "test-support", windows))]
-    pub(super) fn peak_bytes(&self) -> Option<u64> {
+    pub(super) fn peak_bytes(self) -> Option<u64> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::JobObjects::*;
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -374,8 +373,14 @@ impl Recogniser {
 impl Drop for Recogniser {
     fn drop(&mut self) {
         self.sender = None;
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        #[cfg(not(all(feature = "test-support", target_os = "linux")))]
+        let reaped = false;
+        #[cfg(all(feature = "test-support", target_os = "linux"))]
+        let reaped = self.reaped_for_measurement;
+        if !reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
         if let Some(pipe) = self.pipe.take() {
             let _ = pipe.join();
         }

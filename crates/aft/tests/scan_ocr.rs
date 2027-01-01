@@ -48,6 +48,7 @@ fn scan_ocr_real_child_measures_two_and_four_threads() {
         assert_eq!(failed, 0);
         return;
     }
+    let mut measurements_passed = true;
     for (idle, threads) in [(true, 2), (false, 4)] {
         println!("starting the real scan child with {threads} threads");
         let report =
@@ -65,19 +66,25 @@ fn scan_ocr_real_child_measures_two_and_four_threads() {
             serde_json::to_vec(&report).unwrap(),
         )
         .unwrap();
-        assert!(
-            rows.iter()
-                .any(|row| row["text"].as_str().is_some_and(|text| !text.is_empty())),
-            "no page returned text"
-        );
-        assert!(
-            rows.iter().all(|row| row.get("error").is_none()),
-            "the scan child did not finish every inference"
-        );
+        if !rows
+            .iter()
+            .any(|row| row["text"].as_str().is_some_and(|text| !text.is_empty()))
+        {
+            eprintln!("{threads} threads: no page returned text");
+            measurements_passed = false;
+        }
         for row in rows {
             let file = row["file"].as_str().unwrap();
-            if file.starts_with("blank-") || file.starts_with("el-") {
-                assert_eq!(row["text"], "", "unexpected text from {file}");
+            if row.get("error").is_some() {
+                eprintln!(
+                    "{threads} threads: inference failed on {file}: {}",
+                    row["error"]
+                );
+                measurements_passed = false;
+            }
+            if (file.starts_with("blank-") || file.starts_with("el-")) && row["text"] != "" {
+                eprintln!("{threads} threads: unexpected text from {file}");
+                measurements_passed = false;
             }
         }
     }
@@ -92,4 +99,8 @@ fn scan_ocr_real_child_measures_two_and_four_threads() {
         )
         .unwrap();
     }
+    assert!(
+        measurements_passed,
+        "one or more recogniser measurements failed"
+    );
 }
