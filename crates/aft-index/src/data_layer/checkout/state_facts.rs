@@ -159,6 +159,7 @@ impl StateFacts {
             && !(newer && (self.many_missing || !self.missing.is_empty()))
     }
 
+    #[cfg(test)]
     pub(super) fn heap_bytes(&self) -> usize {
         self.reads
             .iter()
@@ -374,5 +375,70 @@ impl FactStore {
             Err(error) if error.is_unusable_file() => Ok(None),
             Err(error) => Err(DataError::store(error)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aft_store::checkout::StatEvidence;
+
+    fn state(contents: impl IntoIterator<Item = (usize, usize)>) -> CheckoutState {
+        let paths = contents
+            .into_iter()
+            .map(|(path, content)| PathRecord {
+                path: format!("{path:06}.txt").as_bytes().into(),
+                kind: PathKind::Text,
+                content: ContentKey::of(&content.to_le_bytes()),
+                mode: 0,
+                link: Default::default(),
+                stat: StatEvidence::default().into(),
+                language: Default::default(),
+            })
+            .collect();
+        CheckoutState::new(Vec::new(), Digest128::of(b""), paths).unwrap()
+    }
+
+    /// A tree of `files` files, `changed` of them with another content.
+    fn tree(files: usize, changed: usize) -> Sketch {
+        Sketch::of(&state((0..files).map(|path| {
+            (path, if path < changed { path + files } else { path })
+        })))
+    }
+
+    #[test]
+    fn a_sketch_of_few_files_counts_the_differing_ones_exactly() {
+        let base = tree(100, 0);
+        for changed in [0, 1, 40, 100] {
+            assert_eq!(base.differing(&tree(100, changed)), 2 * changed);
+            assert_eq!(tree(100, changed).differing(&base), 2 * changed);
+        }
+        let empty = tree(0, 0);
+        assert_eq!(empty.differing(&empty), 0);
+        assert_eq!(empty.differing(&base), 100);
+    }
+
+    #[test]
+    fn a_sketch_of_many_files_orders_trees_by_how_far_they_are() {
+        let base = tree(20_000, 0);
+        let far =
+            [200, 2_000, 10_000, 20_000].map(|changed| base.differing(&tree(20_000, changed)));
+        assert!(far.is_sorted(), "{far:?}");
+        assert!(far[0] < far[2] && far[1] < far[3], "{far:?}");
+        assert_eq!(far[3], 40_000);
+    }
+
+    #[test]
+    fn units_are_only_given_out_for_the_segment_they_were_numbered_in() {
+        let entry = |id, len| SegmentEntry {
+            id: SegmentId::new(id),
+            len,
+        };
+        let held = [2, 3, 4];
+        let read = ReadFrom::new(entry(7, 100), UnitBits::none_of(held));
+        assert!(read.units_in(&entry(7, 100), held).is_some());
+        assert!(read.units_in(&entry(8, 100), held).is_none());
+        assert!(read.units_in(&entry(7, 101), held).is_none());
+        assert!(read.units_in(&entry(7, 100), [3, 2, 4]).is_none());
     }
 }

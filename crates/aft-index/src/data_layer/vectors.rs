@@ -2750,7 +2750,8 @@ fn is_vector_section(section: &aft_store::segment::SectionInfo) -> bool {
         .any(|known| known.kind == section.id.kind)
 }
 
-fn merge_now_ms() -> u64 {
+/// The time that vector segments' ages are measured at.
+pub(super) fn merge_now_ms() -> u64 {
     #[cfg(test)]
     if let Some(now) = MERGE_NOW_MS.with(std::cell::Cell::get) {
         return now;
@@ -3143,6 +3144,12 @@ fn merge_vector_segments(
     check.finish_phase();
     check.committed(&report);
     Ok(Some(report))
+}
+
+/// Sets the time [`merge_now_ms`] tells on this thread.
+#[cfg(test)]
+pub(crate) fn set_clock_for_test(now: Option<u64>) {
+    MERGE_NOW_MS.with(|clock| clock.set(now));
 }
 
 #[cfg(test)]

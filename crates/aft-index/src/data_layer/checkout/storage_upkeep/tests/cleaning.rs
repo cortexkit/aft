@@ -248,6 +248,33 @@ fn cleaning_preserves_different_units_read_by_two_checkouts_and_matches_cold_bui
     assert_eq!(fixture.generation(), generation);
 }
 
+/// The state of a checkout at `root`, whose folder this makes, with a single
+/// binary file: the first of a run of contents that only count up. A segment
+/// with a unit for each of them is mostly unread, and one that nobody reads
+/// at all would be retired instead of cleaned.
+fn reader_of_first_unit(root: &Path) -> CheckoutState {
+    use aft_store::checkout::StatEvidence;
+
+    std::fs::create_dir_all(root).unwrap();
+    std::fs::write(root.join("first.bin"), 0u32.to_le_bytes()).unwrap();
+    let first = PathRecord {
+        path: b"first.bin".as_slice().into(),
+        kind: PathKind::Binary,
+        content: ContentKey::of(&0u32.to_le_bytes()),
+        mode: 0,
+        link: Default::default(),
+        stat: StatEvidence {
+            size: 4,
+            ..StatEvidence::default()
+        }
+        .into(),
+        language: Default::default(),
+    };
+    CheckoutState::new(Vec::new(), Digest128::of(b""), vec![first])
+        .unwrap()
+        .with_root(root)
+}
+
 /// Publishes one segment of which the checkout at `root` reads a quarter, and
 /// returns the segment's length.
 fn publish_quarter_live(family: &Family, root: &Path) -> u64 {
@@ -489,16 +516,9 @@ fn cleaning_does_not_spend_survey_slots_on_small_or_remembered_families() {
 #[test]
 fn cleaning_caps_deep_surveys_and_resumes_with_the_unseen_families() {
     let mut store = Store::new();
-    let root = store.indexed("sample");
+    let root = store.dir.path().join("sample");
     let checkout = checkout_id(&root);
-    let sample = store
-        .family()
-        .snapshot()
-        .unwrap()
-        .checkout_state(checkout)
-        .unwrap()
-        .unwrap()
-        .encode();
+    let sample = reader_of_first_unit(&root).encode();
     // Keep only the test families in this pass's storage directory.
     let storage = store.dir.path().join("survey-storage");
     store.upkeep.limits.min_segment = 16 << 10;
@@ -1048,9 +1068,14 @@ fn cleaning_leaves_a_damaged_victim_and_logs_once() {
     }
     text.write(pending.writer()).unwrap();
     let id = writer.finish_segment(pending).unwrap();
+    let reader = reader_of_first_unit(&store.dir.path().join("reader"));
+    let state = writer
+        .write_state(checkout_id(reader.root().unwrap()), &reader.encode())
+        .unwrap();
     let installed = writer
         .publish(&Publication {
             add_segments: vec![id],
+            states: vec![state],
             ..Publication::default()
         })
         .unwrap();
@@ -1061,7 +1086,7 @@ fn cleaning_leaves_a_damaged_victim_and_logs_once() {
         .write(true)
         .open(&victim)
         .unwrap();
-    // Break the checksum on the last block of this unreferenced segment.
+    // Break the checksum on the last block of this mostly unread segment.
     let mut byte = [0];
     file.seek(SeekFrom::End(-1)).unwrap();
     file.read_exact(&mut byte).unwrap();
@@ -1076,19 +1101,10 @@ fn cleaning_leaves_a_damaged_victim_and_logs_once() {
         grace: Duration::ZERO,
     };
     let count = Arc::new(AtomicUsize::new(0));
+    let in_use = [root.clone(), reader.root().unwrap().to_path_buf()];
     tracing::subscriber::with_default(SkipEvents(Arc::clone(&count)), || {
-        assert_eq!(
-            store
-                .pass(SystemTime::now(), std::slice::from_ref(&root))
-                .cleaned,
-            0
-        );
-        assert_eq!(
-            store
-                .pass(SystemTime::now(), std::slice::from_ref(&root))
-                .cleaned,
-            0
-        );
+        assert_eq!(store.pass(SystemTime::now(), &in_use).cleaned, 0);
+        assert_eq!(store.pass(SystemTime::now(), &in_use).cleaned, 0);
     });
     assert_eq!(count.load(Ordering::Relaxed), 1);
     assert_eq!(

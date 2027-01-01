@@ -144,6 +144,7 @@ impl UnitBits {
             })
     }
 
+    #[cfg(test)]
     pub(super) fn heap_bytes(&self) -> usize {
         std::mem::size_of_val(&*self.words)
     }
@@ -547,10 +548,6 @@ impl SharedWith {
         self.0.insert(unit, place);
     }
 
-    pub(super) fn holder(&self, unit: ReadUnit) -> Option<usize> {
-        self.0.get(&unit).copied()
-    }
-
     pub(super) fn holds(&self, unit: ReadUnit) -> bool {
         self.0.contains_key(&unit)
     }
@@ -616,4 +613,44 @@ pub(super) fn units_of(sections: &mut SectionsWriter<'_>) -> Vec<ReadUnit> {
     );
     units.append(&mut fragments);
     units
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every unit gets a bit of its own, also where the kinds meet inside one
+    /// word and where a kind has no unit at all.
+    #[test]
+    fn units_of_each_kind_keep_their_numbers() {
+        for held in [[3, 70, 5], [0, 64, 1], [64, 0, 64], [1, 1, 0]] {
+            let every = (0..PLANES)
+                .flat_map(|plane| (0..held[plane]).map(move |number| (plane, number)))
+                .collect::<Vec<_>>();
+            let mut bits = UnitBits::none_of(held);
+            assert!(bits.is_empty());
+            for &(plane, number) in &every {
+                assert!(!bits.contains(plane, number));
+                bits.insert(plane, number);
+                assert!(bits.contains(plane, number));
+            }
+            assert_eq!(bits.iter().collect::<Vec<_>>(), every);
+            assert_eq!(bits.counts(), held);
+
+            let mut records = UnitBits::none_of(held);
+            records.insert_all(1);
+            assert_eq!(records.counts(), [0, held[1], 0]);
+            let left = bits.without(&records);
+            assert_eq!(left.counts(), [held[0], 0, held[2]]);
+            assert!(!left.meets(&records));
+            records.add(&left);
+            assert_eq!(records, bits);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "units of two segments")]
+    fn units_of_two_segments_are_never_put_together() {
+        UnitBits::none_of([1, 2, 3]).add(&UnitBits::none_of([3, 2, 1]));
+    }
 }

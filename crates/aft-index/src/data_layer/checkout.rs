@@ -27,7 +27,7 @@ use aft_store::ids::{CheckoutId, ContentKey, Digest128, FamilyId, SegmentId};
 use aft_store::scan::{ContentKind, ContentSink, PathScan, Scan, ScanError, ScanPolicy};
 use aft_store::segment::{KnownSection, Segment};
 use aft_store::text::{
-    ContentTrigrams, Located, OverlayEntry, PathText, Query, Scope, TextLocator, TextMembership,
+    ContentTrigrams, OverlayEntry, PathText, Query, Scope, TextLocator, TextMembership,
     TextOverlay, TextSections, TextSectionsBuilder, TextSegment, TextStatus,
 };
 

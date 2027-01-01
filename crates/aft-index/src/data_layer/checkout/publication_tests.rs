@@ -305,5 +305,5 @@ pub(super) fn publish_vector(checkout: &Checkout, text: &[u8]) {
 }
 
 mod others;
-pub(super) use others::retire_as_older_versions_do;
+pub(super) use others::{retire_as_older_versions_do, unread_by_newest_holder};
 mod encode_once;

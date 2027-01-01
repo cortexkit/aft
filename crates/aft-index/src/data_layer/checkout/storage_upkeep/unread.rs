@@ -314,7 +314,7 @@ impl<'a> Family<'a> {
         segments: &OpenSegments,
         besides: &dyn Fn(CheckoutId) -> bool,
     ) -> Result<Option<(HashSet<usize>, Option<u64>)>, DataError> {
-        let now = vectors::unix_ms();
+        let now = vectors::merge_now_ms();
         let places = vector_places(segments);
         let mut unread = places.iter().copied().collect::<HashSet<_>>();
         let manifest = self.snapshot.manifest();
@@ -423,6 +423,6 @@ fn open_reach<'s>(
         places
             .iter()
             .map(|&place| segments.opened[place].as_deref().expect("it has vectors")),
-        vectors::unix_ms(),
+        vectors::merge_now_ms(),
     )
 }
