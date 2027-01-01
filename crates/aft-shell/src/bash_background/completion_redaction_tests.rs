@@ -52,7 +52,7 @@ fn bash_background_recovered_reply_masks_output_without_unmasking_notices() {
         assert!(!notice.output_preview.contains(OUTPUT.trim_end()));
         let (matched, context) = registry.render_watch_preview(TASK, OUTPUT.as_bytes(), 0..7);
         assert_eq!(matched, SECRET_PLACEHOLDER);
-        assert!(context.starts_with(completion_preview::RESTART_WATCH_PREVIEW_WITHHELD));
+        assert!(context.starts_with(completion_preview::RESTART_PREVIEW_WITHHELD));
     }
 }
 
@@ -99,7 +99,7 @@ fn restart_placeholder_preview(command: &str, legacy: bool) -> BgCompletion {
     let (matched, context) =
         restarted.render_watch_preview(&id, b"opaque-placeholder-result\n", 0..6);
     assert_eq!(matched, SECRET_PLACEHOLDER);
-    assert!(context.starts_with(completion_preview::RESTART_WATCH_PREVIEW_WITHHELD));
+    assert!(context.starts_with(completion_preview::RESTART_PREVIEW_WITHHELD));
     restarted.completion_snapshot_for_task(&reloaded).unwrap()
 }
 
@@ -1365,7 +1365,7 @@ fn bash_background_restart_watch_withholds_output_of_a_task_launched_with_secret
         matched.context,
         format!(
             "{}\nOutput file: {}",
-            completion_preview::RESTART_WATCH_PREVIEW_WITHHELD,
+            completion_preview::RESTART_PREVIEW_WITHHELD,
             paths.stdout.display()
         )
     );
@@ -1383,7 +1383,7 @@ fn bash_background_restart_watch_withholds_output_of_a_task_launched_with_secret
     assert_eq!(matched.match_text, "failed");
     assert!(matched
         .context
-        .starts_with(completion_preview::RESTART_WATCH_PREVIEW_WITHHELD));
+        .starts_with(completion_preview::RESTART_PREVIEW_WITHHELD));
 }
 
 #[test]
