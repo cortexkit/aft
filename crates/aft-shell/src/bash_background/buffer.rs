@@ -11,7 +11,7 @@ use super::persistence::{
 #[cfg(test)]
 static TAIL_READS: OnceLock<Mutex<std::collections::HashMap<PathBuf, usize>>> = OnceLock::new();
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 thread_local! {
     pub(crate) static ARTIFACT_OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -132,7 +132,7 @@ impl ArtifactSource {
     }
 
     fn open_once(&self) -> io::Result<ValidatedArtifact> {
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         ARTIFACT_OPENS.with(|count| count.set(count.get() + 1));
         #[cfg(feature = "test-timing-hooks")]
         if matches!(
@@ -392,15 +392,15 @@ impl BgBuffer {
 
     pub(super) fn stderr_reader(&self) -> Option<impl io::BufRead> {
         let source = self.source(StreamKind::Stderr)?;
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         record_stderr_scan(source.path(), 0, true);
-        source.open().ok().map(|file| {
-            io::BufReader::new(ScanReader {
-                inner: file,
-                #[cfg(any(test, feature = "test-support"))]
-                path: source.path().to_path_buf(),
-            })
-        })
+        let file = source.open().ok()?;
+        #[cfg(feature = "test-support")]
+        let file = ScanReader {
+            inner: file,
+            path: source.path().to_path_buf(),
+        };
+        Some(io::BufReader::new(file))
     }
 
     /// Notice redaction needs contiguous input: a head/tail join could cut an
@@ -575,27 +575,27 @@ pub(crate) fn tail_read_count(path: &Path) -> usize {
 
 /// A stderr capture opened for a whole-stream scan. Tests count its opens and
 /// the bytes read through it.
+#[cfg(feature = "test-support")]
 struct ScanReader<R> {
     inner: R,
-    #[cfg(any(test, feature = "test-support"))]
     path: PathBuf,
 }
 
+#[cfg(feature = "test-support")]
 impl<R: io::Read> io::Read for ScanReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let read = self.inner.read(buf)?;
-        #[cfg(any(test, feature = "test-support"))]
         record_stderr_scan(&self.path, read as u64, false);
         Ok(read)
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 static STDERR_SCANS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<PathBuf, (usize, u64)>>,
 > = std::sync::OnceLock::new();
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 fn record_stderr_scan(path: &Path, bytes: u64, opened: bool) {
     if let Ok(mut scans) = STDERR_SCANS.get_or_init(Default::default).lock() {
         let entry = scans.entry(path.to_path_buf()).or_default();
@@ -605,7 +605,7 @@ fn record_stderr_scan(path: &Path, bytes: u64, opened: bool) {
 }
 
 /// Opens of `path` for a stderr scan, and the bytes read through them.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub(crate) fn take_stderr_scans(path: &Path) -> (usize, u64) {
     STDERR_SCANS
         .get_or_init(Default::default)

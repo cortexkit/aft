@@ -229,7 +229,7 @@ impl Drop for BootstrapGateGuard<'_> {
 
 impl BgTaskRegistry {
     #[cfg(all(
-        any(test, feature = "test-support"),
+        feature = "test-support",
         debug_assertions,
         any(target_os = "linux", target_os = "macos", windows)
     ))]
