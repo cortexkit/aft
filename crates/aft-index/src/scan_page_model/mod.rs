@@ -22,7 +22,6 @@ use aft_documents::{
 use aft_store::ContentKey;
 
 use self::engine::{Availability, Engine};
-use crate::synapse_embed::page_transport::Fault;
 
 const PAGE_DEADLINE: Duration = Duration::from_secs(90);
 const QUEUED_PAGES: usize = 2;
