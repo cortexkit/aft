@@ -13,6 +13,17 @@ use crate::{Format, Limits};
 
 use super::pixels::Picture;
 
+/// The app that holds `executable`. Outside an app it's the executable itself,
+/// so the profile opens nothing more there.
+pub(super) fn app_folder(executable: &Path) -> &Path {
+    executable
+        .parent()
+        .filter(|folder| folder.ends_with("Contents/MacOS"))
+        .and_then(|folder| folder.ancestors().nth(2))
+        .filter(|app| app.extension().is_some_and(|ending| ending == "app"))
+        .unwrap_or(executable)
+}
+
 pub(super) fn recogniser_command(root: &Path) -> io::Result<(Command, TcpListener)> {
     let failed = || io::Error::other("scan recogniser home is unavailable");
     let home = root.join("documents/recogniser-home");
@@ -46,6 +57,7 @@ pub(super) fn recogniser_command(root: &Path) -> io::Result<(Command, TcpListene
     for (name, value) in [
         ("AFT_EXECUTABLE", executable.as_path()),
         ("AFT_EXECUTABLE_DIR", executable_dir),
+        ("AFT_APP_FOLDER", app_folder(&executable)),
         ("AFT_HOME", home.as_path()),
         ("AFT_HOME_PARENT", parent),
         ("AFT_CALLER_HOME", caller_home.as_path()),
