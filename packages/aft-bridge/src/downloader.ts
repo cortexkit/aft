@@ -30,7 +30,7 @@ import {
   recordBinaryIdentity,
   writeBinaryIdentitySidecar,
 } from "./binary-identity.js";
-import { getAftBinaryCacheDir } from "./cache-paths.js";
+import { getAftBinaryCacheDir, versionedBinaryPath } from "./cache-paths.js";
 import { spawnSync } from "./child-process.js";
 import { MAX_BINARY_BYTES, MAX_DOWNLOAD_BYTES, writeVerifiedAsset } from "./download-asset.js";
 import {
@@ -126,9 +126,7 @@ export function getBinaryName(): string {
  *  because it can be overwritten by other instances, corrupting running processes. */
 export function getCachedBinaryPath(version?: string): string | null {
   if (!version) return null;
-  const arch = process.platform === "win32" ? PLATFORM_ARCH_MAP.win32?.[process.arch] : "";
-  if (arch === undefined) return null;
-  const binaryPath = join(getAftBinaryCacheDir(), version, arch, getBinaryName());
+  const binaryPath = versionedBinaryPath(getAftBinaryCacheDir(), version);
   return existsSync(binaryPath) ? binaryPath : null;
 }
 
@@ -169,12 +167,11 @@ async function downloadBinaryIntoCache(cacheDir: string, version?: string): Prom
   // URLs (404) and split the cache layout.
   const tag = rawTag.startsWith("v") ? rawTag : `v${rawTag}`;
 
-  // Windows uses the same architecture-scoped directory as the npm resolver.
   const launcherAsset = process.platform === "win32" ? `aft-mxc-launch-${platformKey}.exe` : null;
   const versionedCacheDir = join(cacheDir, tag);
-  const binaryDir = launcherAsset ? join(versionedCacheDir, platformKey) : versionedCacheDir;
   const binaryName = getBinaryName();
-  const binaryPath = join(binaryDir, binaryName);
+  const binaryPath = versionedBinaryPath(cacheDir, tag);
+  const binaryDir = dirname(binaryPath);
 
   // Already cached for this version. Probe the binary itself before trusting
   // the cache directory name; stale hot-swap entries can otherwise shadow a

@@ -2,10 +2,10 @@ import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { versionedBinaryPath } from "@cortexkit/aft-bridge";
 import { CLI_LEVELS } from "../lib/argv.js";
-import { getAftBinaryName } from "../lib/paths.js";
 import { getSelfVersion } from "../lib/self-version.js";
 
 function run(args: readonly string[], native?: { command: string; body: string }) {
@@ -13,9 +13,9 @@ function run(args: readonly string[], native?: { command: string; body: string }
   try {
     const cache = join(home, "cache");
     if (native) {
-      const bin = join(cache, "bin", `v${getSelfVersion()}`);
-      mkdirSync(bin, { recursive: true });
-      copyFileSync(process.execPath, join(bin, getAftBinaryName()));
+      const binary = versionedBinaryPath(join(cache, "bin"), getSelfVersion());
+      mkdirSync(dirname(binary), { recursive: true });
+      copyFileSync(process.execPath, binary);
       writeFileSync(join(home, native.command), native.body);
     }
     const result = spawnSync(

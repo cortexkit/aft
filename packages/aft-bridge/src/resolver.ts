@@ -18,7 +18,7 @@ import {
   sha256File,
   writeBinaryIdentitySidecar,
 } from "./binary-identity.js";
-import { getAftBinaryCacheDir } from "./cache-paths.js";
+import { getAftBinaryCacheDir, versionedBinaryPath } from "./cache-paths.js";
 import { acquireDownloadLock, DOWNLOAD_LOCK_NAME } from "./download-lock.js";
 import { ensureBinary, readBinaryVersion } from "./downloader.js";
 import { MXC_LAUNCHER_NAME, PLATFORM_ARCH_MAP } from "./platform.js";
@@ -178,16 +178,6 @@ function normalizeBareVersion(version: string): string {
 
 function homeDirFromEnv(env: ResolverEnv): string {
   return (process.platform === "win32" ? env.USERPROFILE || env.HOME : env.HOME) || homedir();
-}
-
-function versionedBinaryPath(
-  version: string,
-  env: ResolverEnv,
-  ext: string,
-  platform = "",
-): string {
-  const tag = version.startsWith("v") ? version : `v${version}`;
-  return join(getAftBinaryCacheDir(env), tag, platform, `aft${ext}`);
 }
 
 /**
@@ -434,7 +424,7 @@ function findTrustedBinarySync(
 
   // 1. Versioned cache, vouched for by its identity sidecar.
   if (pluginVersion && (!ext || windowsPlatform)) {
-    const cached = versionedBinaryPath(pluginVersion, env, ext, windowsPlatform);
+    const cached = versionedBinaryPath(getAftBinaryCacheDir(env), pluginVersion);
     if (isTrustedVersionedBinary(cached, pluginVersion, !!ext)) {
       return { path: cached, source: "versioned cache" };
     }
@@ -459,7 +449,7 @@ function findTrustedBinarySync(
       if (launcher && (!windowsPlatform || !existsSync(launcher))) {
         return { path: npm.binaryPath, source: "npm platform package" };
       }
-      const cached = versionedBinaryPath(npm.version, env, ext, windowsPlatform);
+      const cached = versionedBinaryPath(getAftBinaryCacheDir(env), npm.version);
       const copy = copyToVersionedCache(npm.binaryPath, npm.version, cached, launcher);
       if ("cachedPath" in copy) return { path: copy.cachedPath, source: "npm platform package" };
       return {
@@ -493,7 +483,7 @@ async function findProbedBinary(
   // bridge resolves its own release by default, so old flat entries for releases
   // that shipped without a launcher are not needed to boot the new bridge offline.
   if (pluginVersion && !ext) {
-    const cached = versionedBinaryPath(pluginVersion, env, ext);
+    const cached = versionedBinaryPath(getAftBinaryCacheDir(env), pluginVersion);
     if (existsSync(cached)) {
       const usable = await probeBinaryCandidateOffThread(cached, "Cached", pluginVersion, true);
       if (usable) {

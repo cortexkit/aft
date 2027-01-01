@@ -4,8 +4,9 @@ import { describe, expect, test } from "bun:test";
 import { type SpawnSyncReturns, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { versionedBinaryPath } from "@cortexkit/aft-bridge";
 import { linkCachedExecutable } from "../../../aft-bridge/src/__tests__/test-utils/cached-executable.js";
 import { getAftBinaryName } from "../lib/paths.js";
 import { getSelfVersion } from "../lib/self-version.js";
@@ -38,9 +39,8 @@ interface CacheOnlyInstall {
 }
 
 /**
- * Reproduce the reported container: a binary only under
- * `<cache>/v<semver>/<name>`, with no `aft` on PATH, no npm platform package
- * and no cargo install.
+ * Reproduce the reported container: a binary only in the versioned cache, with
+ * no `aft` on PATH, no npm platform package and no cargo install.
  */
 function cacheOnlyInstall(prefix: string, versionDir: string | null): CacheOnlyInstall {
   const root = mkdtempSync(join(tmpdir(), prefix));
@@ -53,9 +53,8 @@ function cacheOnlyInstall(prefix: string, versionDir: string | null): CacheOnlyI
   mkdirSync(emptyPathDir, { recursive: true });
 
   if (versionDir) {
-    const versionedDir = join(cacheBinDir, versionDir);
-    mkdirSync(versionedDir, { recursive: true });
-    const binary = join(versionedDir, getAftBinaryName());
+    const binary = versionedBinaryPath(cacheBinDir, versionDir);
+    mkdirSync(dirname(binary), { recursive: true });
     linkCachedExecutable(binary, `#!/bin/sh\nexit ${FIXTURE_EXIT_CODE}\n`);
   }
 
@@ -70,9 +69,10 @@ describe("commands that need the native binary", () => {
   test("aft cache clean-old forwards the command and confirmation flags unchanged", () => {
     const version = `v${getSelfVersion()}`;
     const install = cacheOnlyInstall("aft-cli-clean-old-", version);
-    rmSync(join(install.cacheBinDir, version, getAftBinaryName()));
+    const binary = versionedBinaryPath(install.cacheBinDir, version);
+    rmSync(binary);
     linkCachedExecutable(
-      join(install.cacheBinDir, version, getAftBinaryName()),
+      binary,
       `#!/bin/sh\nprintf '%s\\n' "$@"\nexit ${FIXTURE_EXIT_CODE}\n`,
     );
     for (const flags of [[], ["--yes"]]) {
@@ -91,7 +91,7 @@ describe("commands that need the native binary", () => {
   test("aft cache clean-local-model forwards confirmation, JSON and native status", () => {
     const version = `v${getSelfVersion()}`;
     const install = cacheOnlyInstall("aft-cli-clean-local-model-", version);
-    const binary = join(install.cacheBinDir, version, getAftBinaryName());
+    const binary = versionedBinaryPath(install.cacheBinDir, version);
     rmSync(binary);
     linkCachedExecutable(binary, `#!/bin/sh\nprintf '%s\\n' "$@"\nexit ${FIXTURE_EXIT_CODE}\n`);
     const args = ["cache", "clean-local-model", "--json", "--yes"];

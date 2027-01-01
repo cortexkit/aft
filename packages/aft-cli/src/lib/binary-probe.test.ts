@@ -3,9 +3,11 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
+import { versionedBinaryPath } from "@cortexkit/aft-bridge";
 import { linkCachedExecutable } from "../../../aft-bridge/src/__tests__/test-utils/cached-executable.js";
 import { withEnv } from "../../../aft-bridge/src/__tests__/test-utils/env-guard.js";
+import { cachedBinaryFor } from "./binary-install.js";
 import {
   findAftBinary,
   missingAftBinaryMessage,
@@ -48,9 +50,9 @@ function isolatedInstall(prefix: string, versionDirs: string[]): IsolatedInstall
   mkdirSync(cacheBinDir, { recursive: true });
   mkdirSync(emptyPathDir, { recursive: true });
 
-  const cached = (versionDir: string) => join(cacheBinDir, versionDir, getAftBinaryName());
+  const cached = (versionDir: string) => versionedBinaryPath(cacheBinDir, versionDir);
   for (const versionDir of versionDirs) {
-    mkdirSync(join(cacheBinDir, versionDir), { recursive: true });
+    mkdirSync(dirname(cached(versionDir)), { recursive: true });
     // The cache candidate path is constructed by us (never the CLI shim), so it
     // is resolved without the native-executable guard; a shell script stands in.
     writeFakeAft(cached(versionDir), `printf "aft ${versionDir.replace(/^v/, "")}\\n"`);
@@ -75,12 +77,12 @@ describe("binary probe version validation", () => {
 
   test("reports a version-mismatched cache candidate as unmatched", async () => {
     const root = mkdtempSync(join(tmpdir(), "aft-cli-binary-probe-audit-"));
-    const cacheDir = join(root, "cache", "bin", "v9.8.7");
-    mkdirSync(cacheDir, { recursive: true });
+    const cached = versionedBinaryPath(join(root, "cache", "bin"), "9.8.7");
+    mkdirSync(dirname(cached), { recursive: true });
     // The cache candidate path is constructed by us (never the CLI shim), so it
     // is probed without the native-executable guard; a fake shell binary is a
     // valid stand-in here.
-    writeFakeAft(join(cacheDir, getAftBinaryName()), 'printf "aft 8.0.0\\n"');
+    writeFakeAft(cached, 'printf "aft 8.0.0\\n"');
 
     await withEnv(
       {
@@ -100,9 +102,9 @@ describe("binary probe version validation", () => {
 
   test("reports a non-semver cache candidate as invalid instead of healthy", async () => {
     const root = mkdtempSync(join(tmpdir(), "aft-cli-binary-probe-invalid-"));
-    const cacheDir = join(root, "cache", "bin", "v7.7.7");
-    mkdirSync(cacheDir, { recursive: true });
-    writeFakeAft(join(cacheDir, getAftBinaryName()), 'printf "definitely not aft\\n"');
+    const cached = versionedBinaryPath(join(root, "cache", "bin"), "7.7.7");
+    mkdirSync(dirname(cached), { recursive: true });
+    writeFakeAft(cached, 'printf "definitely not aft\\n"');
 
     await withEnv(
       {
@@ -194,6 +196,35 @@ describe("binary resolution without a preferred version", () => {
         expect(findAftBinary()).not.toBe(shim);
       },
     );
+  });
+});
+
+describe("the cache of a Windows computer", () => {
+  const real = { platform: process.platform, arch: process.arch };
+  const pretend = (values: { platform: string; arch: string }) => {
+    for (const [name, value] of Object.entries(values)) {
+      Object.defineProperty(process, name, { value, configurable: true });
+    }
+  };
+
+  // The downloader writes into a folder per processor there. The doctor looked
+  // one folder higher and called a fresh install missing (#2384).
+  test.each(["x64", "arm64"])("finds the program in its %s folder", async (arch) => {
+    const install = isolatedInstall("aft-cli-cache-windows-", []);
+    const program = join(install.cacheBinDir, "v0.88.0", `win32-${arch}`, "aft.exe");
+    mkdirSync(dirname(program), { recursive: true });
+    writeFakeAft(program, "exit 0");
+
+    await withEnv(install.env, () => {
+      pretend({ platform: "win32", arch });
+      try {
+        expect(findAftBinary("0.88.0")).toBe(program);
+        expect(findAftBinary()).toBe(program);
+        expect(cachedBinaryFor("0.88.0")).toBe(program);
+      } finally {
+        pretend(real);
+      }
+    });
   });
 });
 
