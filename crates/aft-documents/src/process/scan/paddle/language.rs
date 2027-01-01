@@ -1,4 +1,4 @@
-use icu_properties::{props::Script, CodePointMapData};
+use icu_properties::{props::Script, CodePointMapData, CodePointMapDataBorrowed};
 
 use crate::scans::quality::{Observation, Selected};
 
@@ -9,7 +9,7 @@ struct Letters {
 }
 
 impl Letters {
-    fn count(text: &str, scripts: &CodePointMapData<Script>) -> Self {
+    fn count(text: &str, scripts: &CodePointMapDataBorrowed<'_, Script>) -> Self {
         let mut count = Self::default();
         for ch in text.chars().filter(|ch| ch.is_alphabetic()) {
             match scripts.get(ch) {
