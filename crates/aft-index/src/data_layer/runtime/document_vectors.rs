@@ -851,7 +851,7 @@ impl Work {
         let mut files: Vec<_> = listing
             .listing_rows()
             .filter(|(path, _)| {
-                (Format::from_name(path).is_some_and(|format| !format.is_picture() || scans)
+                (Format::candidate(path, scans).is_some()
                     || (notes && document_plane::is_note(path)))
                     && !crate::data_layer::read_fence::refuses(path)
                     && !aft_base::project_content::is_in_closed_cortexkit_data(path)

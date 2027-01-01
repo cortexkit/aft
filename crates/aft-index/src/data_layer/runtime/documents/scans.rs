@@ -20,7 +20,15 @@ pub(super) fn idle_picture(path: &Path) -> bool {
                 .any(|ending| name.ends_with(ending))
                 || matches!(
                     name.as_str(),
-                    "applications" | "appdata" | "cache" | "caches" | ".cache"
+                    "applications"
+                        | "application support"
+                        | "appdata"
+                        | "program files"
+                        | "program files (x86)"
+                        | "windowsapps"
+                        | "cache"
+                        | "caches"
+                        | ".cache"
                 )
         });
     !excluded
@@ -28,6 +36,27 @@ pub(super) fn idle_picture(path: &Path) -> bool {
             meta.is_file() && (MIN_BYTES..=aft_documents::PICTURE_FILE_BYTES).contains(&meta.len())
         })
         && aft_base::cloud_files::require_local(path).is_ok()
+}
+
+#[cfg(test)]
+#[test]
+fn pictures_idle_skips_small_files_and_library_application_and_cache_trees() {
+    let root = tempfile::tempdir().unwrap();
+    for (name, bytes, expected) in [
+        ("mail.jpg", MIN_BYTES, true),
+        ("tiny.jpg", MIN_BYTES - 1, false),
+        ("Family.PhotosLibrary/mail.jpg", MIN_BYTES, false),
+        ("Catalog.lrdata/mail.jpg", MIN_BYTES, false),
+        ("Mail.aplibrary/mail.jpg", MIN_BYTES, false),
+        ("Suite.app/Contents/mail.jpg", MIN_BYTES, false),
+        ("AppData/Local/mail.jpg", MIN_BYTES, false),
+        (".cache/mail.jpg", MIN_BYTES, false),
+    ] {
+        let path = root.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, vec![0; bytes as usize]).unwrap();
+        assert_eq!(idle_picture(&path), expected, "{name}");
+    }
 }
 
 pub(super) struct Round {
@@ -76,7 +105,7 @@ impl Work {
             let Ok(relative) = path.strip_prefix(root) else {
                 continue;
             };
-            let picture = Format::from_name(&path).is_some_and(Format::is_picture);
+            let picture = Format::candidate(&path, true).is_some_and(Format::is_picture);
             let identity = NativeStat::read(&path)
                 .ok()
                 .and_then(|stamp| round.list.known(relative, &stamp));

@@ -50,7 +50,7 @@ impl OpenDocument {
             (&mut self.file)
                 .take(HEAD_BYTES as u64)
                 .read_to_end(&mut bytes)?;
-            let Some(format) = Format::detect(&path, &bytes) else {
+            let Some(format) = Format::detect_candidate(&path, &bytes, true) else {
                 return Ok(Prepared::NotDocument);
             };
             let limit = format.file_limit();

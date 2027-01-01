@@ -32,7 +32,7 @@ pub(super) fn include_formats(include: &[String]) -> Vec<Format> {
 }
 
 pub(super) fn picture_glob(glob: &str) -> bool {
-    Format::from_name(Path::new(glob)).is_some_and(Format::is_picture)
+    Format::candidate(Path::new(glob), true).is_some_and(Format::is_picture)
 }
 
 pub(super) fn picture_selection(
@@ -93,7 +93,7 @@ pub(in crate::commands) fn read(
     scans: bool,
     picture: Option<PictureRead<'_>>,
 ) -> io::Result<ReadOutcome> {
-    let format = Format::from_name(path);
+    let format = Format::candidate(path, scans);
     let photo = format.is_some_and(Format::is_picture);
     if photo && !scans {
         return Ok(ReadOutcome {
@@ -245,7 +245,10 @@ fn shows_scan_place(value: &Value) -> bool {
         .and_then(Value::as_str)
         .is_some_and(|place| {
             if place == "photo" {
-                return true;
+                return value
+                    .get("file")
+                    .and_then(Value::as_str)
+                    .is_some_and(picture_glob);
             }
             let Some(page) = place
                 .strip_prefix("page ")

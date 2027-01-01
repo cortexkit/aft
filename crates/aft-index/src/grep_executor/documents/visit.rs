@@ -170,7 +170,8 @@ pub fn scan_with_notes(
                     Err(error) => return Lookup::Error(error),
                 };
                 let identity = stamp.as_ref().and_then(|stamp| list.known(relative, stamp));
-                let picture_pending = Format::from_name(path).is_some_and(Format::is_picture)
+                let picture_pending = Format::candidate(path, scans)
+                    .is_some_and(Format::is_picture)
                     && identity.is_some_and(|identity| identity.might_have_scans(&cache));
                 if picture_pending && candidate.recognize_picture {
                     return Lookup::Cold;

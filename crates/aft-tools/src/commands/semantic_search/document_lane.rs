@@ -98,8 +98,8 @@ impl Scope {
         let folder = folder_scope::folder();
         let named_document = file
             .as_deref()
-            .and_then(Format::from_name)
-            .is_some_and(|format| !format.is_picture() || ctx.config().documents_scans);
+            .and_then(|path| Format::candidate(path, ctx.config().documents_scans))
+            .is_some();
         let mut scope = Self {
             named: named_document,
             documents: None,

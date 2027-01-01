@@ -136,6 +136,14 @@ impl std::fmt::Display for ScanDiagnostic {
 }
 
 impl ScanPage {
+    pub(crate) fn without_character_count(mut self) -> Self {
+        match &mut self {
+            Self::Text { metrics, .. } | Self::Rejected(metrics) => metrics.alphanumeric = None,
+            Self::Blank | Self::Unreadable => {}
+        }
+        self
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn for_picture(self) -> Self {
         // Isolated marks on photographs can look like letters. Keep four
@@ -257,6 +265,31 @@ impl ScanLayer {
 mod tests {
     use super::*;
     use crate::{Part, TextBuilder};
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn pictures_keep_a_short_reference_but_ignore_isolated_letters() {
+        let recognized = |text: &str| {
+            ScanPage::Text {
+                text: text.into(),
+                partial: false,
+                metrics: ScanMetrics::default(),
+            }
+            .for_picture()
+        };
+        assert!(matches!(recognized("f / ı ! ü"), ScanPage::Blank));
+        assert!(matches!(recognized("7316"), ScanPage::Text { .. }));
+        assert!(matches!(recognized("Fünf"), ScanPage::Text { .. }));
+        assert!(matches!(recognized("Işık"), ScanPage::Text { .. }));
+        assert!(matches!(
+            ScanPage::Rejected(ScanMetrics {
+                alphanumeric: Some(0),
+                ..ScanMetrics::default()
+            })
+            .for_picture(),
+            ScanPage::Blank
+        ));
+    }
 
     fn add_page(builder: &mut TextBuilder, number: u32) {
         builder.begin(

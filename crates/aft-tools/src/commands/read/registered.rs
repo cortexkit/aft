@@ -78,6 +78,14 @@ pub(super) fn read_with_capture(
     if let Some(media) = sniff_media(&buffer[..filled.min(MEDIA_MAGIC_BYTES)]) {
         return read_media(req, media, file, buffer, filled, document);
     }
+    let photo = document.and_then(|(path, ctx)| {
+        (ctx.config().documents_scans
+            && file_size.is_none_or(|size| size <= aft_documents::PICTURE_FILE_BYTES))
+        .then(|| super::picture::format(path, &buffer[..filled]))
+        .flatten()
+        .map(|format| (format, ctx))
+    });
+    let mut photo_bytes = photo.map(|_| Vec::new());
     let selection = match read_window(req) {
         Ok(selection) => selection,
         Err(response) => return Ok(response),
@@ -88,6 +96,11 @@ pub(super) fn read_with_capture(
     let mut byte_size = 0;
     while filled > 0 {
         byte_size += filled;
+        if byte_size as u64 > aft_documents::PICTURE_FILE_BYTES {
+            photo_bytes = None;
+        } else if let Some(bytes) = &mut photo_bytes {
+            bytes.extend_from_slice(&buffer[..filled]);
+        }
         gaps.push(&buffer[..filled], |part| push(&mut window, part));
         if gaps.saw_gaps()
             || raw
@@ -123,7 +136,7 @@ pub(super) fn read_with_capture(
         } else {
             format!("Binary file ({byte_size} bytes), not valid UTF-8")
         };
-        return Ok(Response::success(
+        let response = Response::success(
             &req.id,
             serde_json::json!({
                 "binary": true,
@@ -131,7 +144,13 @@ pub(super) fn read_with_capture(
                 "byte_size": byte_size,
                 "message": message,
             }),
-        ));
+        );
+        return Ok(match photo.zip(photo_bytes) {
+            Some(((format, ctx), bytes)) => {
+                super::picture::start(ctx, format, &bytes).finish(response)
+            }
+            None => response,
+        });
     }
     if gaps.saw_gaps() {
         *captured_source = Some(CapturedRead::ZeroGaps);

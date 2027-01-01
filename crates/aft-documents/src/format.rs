@@ -32,6 +32,10 @@ pub enum Format {
 impl Format {
     /// An ending can nominate a document for discovery but does not prove its format.
     pub fn from_extension(ending: &str) -> Option<Self> {
+        Self::candidate_extension(ending, false)
+    }
+
+    pub fn candidate_extension(ending: &str, scans: bool) -> Option<Self> {
         let lower;
         let ending = if ending.bytes().any(|byte| byte.is_ascii_uppercase()) {
             lower = ending.to_ascii_lowercase();
@@ -39,6 +43,7 @@ impl Format {
         } else {
             ending
         };
+        let pictures = scans && crate::SCANS_SUPPORTED;
         match ending {
             "docx" | "docm" | "dotx" => Some(Self::Word),
             "xlsx" | "xlsm" | "xltx" => Some(Self::Excel),
@@ -51,10 +56,10 @@ impl Format {
             "eml" => Some(Self::Email),
             "mbox" => Some(Self::Mailbox),
             "pdf" => Some(Self::Pdf),
-            "jpg" | "jpeg" if crate::SCANS_SUPPORTED => Some(Self::Jpeg),
-            "png" if crate::SCANS_SUPPORTED => Some(Self::Png),
-            "webp" if crate::SCANS_SUPPORTED => Some(Self::Webp),
-            "tif" | "tiff" if crate::SCANS_SUPPORTED => Some(Self::Tiff),
+            "jpg" | "jpeg" if pictures => Some(Self::Jpeg),
+            "png" if pictures => Some(Self::Png),
+            "webp" if pictures => Some(Self::Webp),
+            "tif" | "tiff" if pictures => Some(Self::Tiff),
             _ => None,
         }
     }
@@ -63,16 +68,24 @@ impl Format {
         Self::from_extension(name.extension()?.to_str()?)
     }
 
+    pub fn candidate(name: &Path, scans: bool) -> Option<Self> {
+        Self::candidate_extension(name.extension()?.to_str()?, scans)
+    }
+
     /// The format of a file by its name and its first bytes. A PDF or a ZIP with
     /// the standard OpenDocument mimetype header can identify itself by content.
     pub fn detect(name: &Path, head: &[u8]) -> Option<Self> {
+        Self::detect_candidate(name, head, false)
+    }
+
+    pub fn detect_candidate(name: &Path, head: &[u8], scans: bool) -> Option<Self> {
         if head.starts_with(b"%PDF-") {
             return Some(Self::Pdf);
         }
         if let Some(format) = open_document_header(head) {
             return Some(format);
         }
-        let format = Self::from_name(name)?;
+        let format = Self::candidate(name, scans)?;
         let zip = head.starts_with(b"PK\x03\x04");
         // Encrypted Office Open XML uses a compound file, not ZIP. Its directory
         // can be past the header read here, so `read` checks the stream itself.

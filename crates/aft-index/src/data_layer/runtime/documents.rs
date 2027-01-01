@@ -277,13 +277,13 @@ impl Work {
         let root = self.checkout.root();
         let plain = crate::grep_executor::documents::is_plain(root);
         let view = self.checkout.view()?;
-        let scope = ViewScope::for_documents(view, root)?;
+        let scope = ViewScope::for_documents(view, root, settings.scans)?;
         let mut files = Vec::new();
         let mut pictures = Vec::new();
         let mut photo_members = HashSet::new();
         let mut parents = HashMap::new();
-        for (path, modified) in scope.document_rows() {
-            let Some(format) = Format::from_name(&path) else {
+        for (path, modified) in scope.document_rows(settings.scans) {
+            let Some(format) = Format::candidate(&path, settings.scans) else {
                 continue;
             };
             if format.is_picture() {

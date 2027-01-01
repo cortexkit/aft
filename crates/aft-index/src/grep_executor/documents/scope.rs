@@ -80,7 +80,7 @@ pub(super) fn candidates(
     for root in &mut scope.roots {
         let named_file = named_files.contains(&root.search_root);
         if named_file
-            && Format::from_name(&root.search_root).is_none()
+            && Format::candidate(&root.search_root, scans).is_none()
             && !(notes && crate::document_plane::is_note(&root.search_root))
         {
             continue;
@@ -90,6 +90,7 @@ pub(super) fn candidates(
             continue;
         }
         let filters = root.path_filters(filters, named_file);
+        let photo_includes = root.path_filters(&pictures.includes, named_file);
         let check = root
             .external_read_request
             .as_ref()
@@ -100,25 +101,15 @@ pub(super) fn candidates(
                             time: Option<SystemTime>,
                             single_name,
                             can_note_omission| {
-            let format = Format::from_name(path);
+            let format = Format::candidate(path, scans);
             let picture = format.is_some_and(Format::is_picture);
             let named_picture = picture
                 && (named_file
-                    || pictures
-                        .includes
-                        .matches_include_name(&root.filter_root, path)
+                    || photo_includes.matches_include_name(&root.filter_root, path)
                     || pictures
                         .paths
                         .as_ref()
                         .is_some_and(|paths| paths.matches(&root.filter_root, path)));
-            if picture
-                && (!scans
-                    || (!named_picture
-                        && (!plain
-                            || !crate::document_plane::plain_parent(path, &mut picture_folders))))
-            {
-                return;
-            }
             if format.is_none() && !(notes && plain && crate::document_plane::is_note(path)) {
                 return;
             }
@@ -130,6 +121,12 @@ pub(super) fn candidates(
                 || check
                     .as_ref()
                     .is_some_and(|check| !check(path, single_name))
+            {
+                return;
+            }
+            if picture
+                && !named_picture
+                && (!plain || !crate::document_plane::plain_parent(path, &mut picture_folders))
             {
                 return;
             }
@@ -201,11 +198,11 @@ pub(super) fn candidates(
                     }
                     continue;
                 }
-            } else if let Some(listing) = source
-                .and_then(|source| ViewScope::for_documents(source.view.clone(), &root.search_root))
-            {
+            } else if let Some(listing) = source.and_then(|source| {
+                ViewScope::for_documents(source.view.clone(), &root.search_root, scans)
+            }) {
                 if listing.covers_directory() {
-                    for (path, modified) in listing.document_rows() {
+                    for (path, modified) in listing.document_rows(scans) {
                         if filters.matches(&root.filter_root, &path) {
                             consider(&path, Some(modified), false, true);
                         }

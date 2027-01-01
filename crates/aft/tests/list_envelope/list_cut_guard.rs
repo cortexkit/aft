@@ -87,6 +87,8 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
     files_to_scan.push(index_dir.join("data_layer/callgraph_store_adapter.rs"));
     files_to_scan.push(index_dir.join("document_plane/disk.rs"));
     files_to_scan.push(index_dir.join("data_layer/runtime/document_vectors.rs"));
+    files_to_scan.push(index_dir.join("data_layer/runtime/documents.rs"));
+    files_to_scan.push(index_dir.join("grep_executor/documents/visit.rs"));
     files_to_scan.push(shell_dir.join("bash_background/scoped_tasks.rs"));
     files_to_scan.push(shell_dir.join("bash_changed_files.rs"));
     files_to_scan.push(shell_dir.join("bash_background/registry/wake_sessions.rs"));
@@ -135,6 +137,7 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
         "position < request.interval_end()",
         "by_word.len() == HEAD",
         "by_meaning.len() == HEAD",
+        "remaining = PICTURES_PER_CALL",
     ];
 
     let mut discovered = Vec::new();
@@ -171,6 +174,12 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
             }
             if rel_path == "data_layer/runtime/document_vectors.rs"
                 && !trimmed.contains("files.truncate(")
+            {
+                continue;
+            }
+            if rel_path == "data_layer/runtime/documents.rs"
+                && !(trimmed.starts_with("files.truncate(")
+                    || trimmed.starts_with("pictures.truncate("))
             {
                 continue;
             }

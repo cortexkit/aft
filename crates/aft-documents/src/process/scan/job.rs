@@ -344,6 +344,9 @@ impl Work {
         } else {
             page_result
         };
+        // The character count helps classify pictures but is not part of the
+        // saved scan format.
+        let page_result = page_result.without_character_count();
         key.keep_scan(version(), page, page_result.clone(), &base, writes)
             .unwrap_or_else(|_| {
                 current.0.insert(page, page_result);

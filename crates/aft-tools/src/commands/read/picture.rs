@@ -10,14 +10,21 @@ use aft_store::ContentKey;
 use crate::context::AppContext;
 use crate::protocol::Response;
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+mod tests;
+
 const MAX_WAIT: Duration = Duration::from_millis(300);
 const MAX_TEXT: usize = 8 * 1024;
 const MAX_PAGES: usize = 5;
 static PENDING: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) fn format(path: &Path, bytes: &[u8]) -> Option<Format> {
-    Format::detect(path, &bytes[..bytes.len().min(aft_documents::HEAD_BYTES)])
-        .filter(|format| format.is_picture())
+    Format::detect_candidate(
+        path,
+        &bytes[..bytes.len().min(aft_documents::HEAD_BYTES)],
+        true,
+    )
+    .filter(|format| format.is_picture())
 }
 
 pub(super) fn media(
@@ -101,8 +108,8 @@ pub(super) fn start(ctx: &AppContext, format: Format, bytes: &[u8]) -> Reading {
             let already_shown = publish(Arc::clone(&saved));
             for page in saved
                 .scan_candidates()
-                .zip(0..MAX_PAGES)
-                .map(|(page, _)| page.number)
+                .take(MAX_PAGES)
+                .map(|page| page.number)
             {
                 let Some(text) = reader.read_scan(ScanInput {
                     root: &cache,
