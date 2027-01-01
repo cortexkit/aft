@@ -37,10 +37,17 @@ extern "C" {
         index: usize,
         options: Option<&Dictionary>,
     ) -> Option<NonNull<CGImage>>;
+    fn CGImageSourceCreateThumbnailAtIndex(
+        source: &CFType,
+        index: usize,
+        options: Option<&Dictionary>,
+    ) -> Option<NonNull<CGImage>>;
     static kCGImagePropertyPixelWidth: &'static CFString;
     static kCGImagePropertyPixelHeight: &'static CFString;
     static kCGImagePropertyOrientation: &'static CFString;
     static kCGImageSourceShouldCacheImmediately: &'static CFString;
+    static kCGImageSourceCreateThumbnailFromImageAlways: &'static CFString;
+    static kCGImageSourceThumbnailMaxPixelSize: &'static CFString;
 }
 
 pub(super) fn decode(bytes: &[u8], mode: Mode) -> Option<Reply> {
@@ -82,17 +89,49 @@ pub(super) fn decode(bytes: &[u8], mode: Mode) -> Option<Reply> {
         });
     }
 
-    let options = Dictionary::from_slices(
-        &[unsafe { kCGImageSourceShouldCacheImmediately }],
-        &[CFBoolean::new(true)],
-    );
-    let image = unsafe {
-        CGImageSourceCreateImageAtIndex(&source, index, Some(&options))
-            .map(|p| CFRetained::from_raw(p))
+    let (width, height) = header.target(mode);
+    let shrunk = (width, height) != (header.width, header.height);
+    let image = if shrunk {
+        // Ask ImageIO to scale during decode, instead of keeping a full color
+        // image and a full copy of its provider data just to produce a raster.
+        let long_side = CFNumber::new_i64(i64::from(width.max(height)));
+        let options = Dictionary::from_slices(
+            &unsafe {
+                [
+                    kCGImageSourceShouldCacheImmediately,
+                    kCGImageSourceCreateThumbnailFromImageAlways,
+                    kCGImageSourceThumbnailMaxPixelSize,
+                ]
+            },
+            &[CFBoolean::new(true), CFBoolean::new(true), &long_side],
+        );
+        unsafe {
+            CGImageSourceCreateThumbnailAtIndex(&source, index, Some(&options))
+                .map(|p| CFRetained::from_raw(p))
+        }
+    } else {
+        let options = Dictionary::from_slices(
+            &[unsafe { kCGImageSourceShouldCacheImmediately }],
+            &[CFBoolean::new(true)],
+        );
+        unsafe {
+            CGImageSourceCreateImageAtIndex(&source, index, Some(&options))
+                .map(|p| CFRetained::from_raw(p))
+        }
     }?;
-    if CGImage::width(Some(&image)) != header.width as usize
-        || CGImage::height(Some(&image)) != header.height as usize
-        || CGImage::bytes_per_row(Some(&image)).checked_mul(header.height as usize)? as u64
+    let image_width = CGImage::width(Some(&image));
+    let image_height = CGImage::height(Some(&image));
+    let dimensions_match = if shrunk {
+        // Thumbnail dimensions may be rounded differently. The final gray
+        // raster still uses the size we computed from the header.
+        image_width.max(image_height) <= width.max(height) as usize
+    } else {
+        (image_width, image_height) == (header.width as usize, header.height as usize)
+    };
+    if !dimensions_match
+        || image_width == 0
+        || image_height == 0
+        || CGImage::bytes_per_row(Some(&image)).checked_mul(image_height)? as u64
             > super::picture::MAX_SOURCE_BYTES
     {
         return None;
@@ -103,7 +142,6 @@ pub(super) fn decode(bytes: &[u8], mode: Mode) -> Option<Reply> {
     if CGDataProvider::data(Some(&provider))?.length() <= 0 {
         return None;
     }
-    let (width, height) = header.target(mode);
     let pixels = draw(
         &image,
         width,

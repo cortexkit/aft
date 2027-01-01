@@ -167,13 +167,6 @@ pub fn decode_media(bytes: Vec<u8>, deadline: Instant) -> io::Result<DecodedHeic
 }
 
 pub fn run_entry(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    entry(args, image_io::decode)
-}
-
-fn entry(
-    args: &[impl AsRef<OsStr>],
-    decode: impl FnOnce(&[u8], Mode) -> Option<Reply>,
-) -> ExitCode {
     let [parent, priority] = args else {
         return ExitCode::FAILURE;
     };
@@ -196,7 +189,7 @@ fn entry(
     if idle && !super::macos::background_priority() {
         return ExitCode::FAILURE;
     }
-    let result = serve(io::stdin().lock(), io::stdout().lock(), decode);
+    let result = serve(io::stdin().lock(), io::stdout().lock());
     if result.is_ok() {
         ExitCode::SUCCESS
     } else {
@@ -204,11 +197,7 @@ fn entry(
     }
 }
 
-fn serve(
-    mut input: impl Read,
-    mut output: impl Write,
-    decode: impl FnOnce(&[u8], Mode) -> Option<Reply>,
-) -> io::Result<()> {
+fn serve(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
     output.write_all(&READY)?;
     output.flush()?;
     let mut request = [0; 5];
@@ -220,7 +209,7 @@ fn serve(
     }
     let mut bytes = vec![0; len as usize];
     input.read_exact(&mut bytes)?;
-    match decode(&bytes, mode) {
+    match image_io::decode(&bytes, mode) {
         None => output.write_all(&[0])?,
         Some(reply) => {
             let header = reply.header;

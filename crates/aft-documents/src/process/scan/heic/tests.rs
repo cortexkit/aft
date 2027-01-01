@@ -4,6 +4,7 @@ use std::time::Duration;
 use super::*;
 
 const CARD: &[u8] = include_bytes!("../../../../tests/fixtures/heic/card.heic");
+const LARGE_CARD: &[u8] = include_bytes!("../../../../tests/fixtures/heic/card-large.heic");
 const FIXTURE: &str = "process::scan::heic::tests::decoder_fixture";
 
 #[test]
@@ -11,32 +12,7 @@ fn decoder_fixture() {
     let Some(parent) = std::env::var_os("AFT_HEIC_TEST_PARENT") else {
         return;
     };
-    let args = [parent, "open".into()];
-    let code = if std::env::var_os("AFT_TEST_HEIC_STAND_IN").is_some() {
-        entry(&args, |bytes, mode| {
-            if bytes != CARD {
-                return None;
-            }
-            let header = Header {
-                width: 720,
-                height: 480,
-                orientation: 1,
-            };
-            let pixels = (!matches!(mode, Mode::Header)).then(|| {
-                let (width, height) = header.target(mode);
-                let mut gray = vec![255; Raster::pixel_count(width, height).unwrap()];
-                gray[..90].fill(0);
-                Raster {
-                    width,
-                    height,
-                    gray,
-                }
-            });
-            Some(Reply { header, pixels })
-        })
-    } else {
-        run_entry(&args)
-    };
+    let code = run_entry(&[parent, "open".into()]);
     std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 3 });
 }
 
@@ -44,9 +20,6 @@ fn launch(mut command: Command, bytes: Vec<u8>, mode: Mode) -> io::Result<Option
     command
         .args(["--exact", FIXTURE, "--nocapture"])
         .env("AFT_HEIC_TEST_PARENT", std::process::id().to_string());
-    if std::env::var_os("AFT_TEST_HEIC_STAND_IN").is_some() {
-        command.env("AFT_TEST_HEIC_STAND_IN", "1");
-    }
     transport::run(
         command,
         bytes,
@@ -78,19 +51,23 @@ fn heic_decoder_reads_bounded_pixels_but_not_a_cut_off_picture() {
     let header = sandboxed(CARD.into(), Mode::Header).expect("synthetic HEIC header");
     assert_eq!((header.header.width, header.header.height), (720, 480));
     assert!(header.pixels.is_none());
-    if std::env::var_os("AFT_TEST_HEIC_STAND_IN").is_some() {
-        eprintln!(
-            "HEIC decoder service not exercised: using a stand-in under the decoder's sandbox"
-        );
-    }
     let pixels = sandboxed(CARD.into(), Mode::Scan)
-        .expect("HEIC decode failed; use a stand-in only when a separate probe shows no decoder service")
-        .pixels.unwrap();
+        .expect("ImageIO should decode the invented HEIC in the restricted profile")
+        .pixels
+        .unwrap();
     assert_eq!((pixels.width, pixels.height), (720, 480));
     assert!(!pixels.is_blank());
     assert!(pixels.gray[15] < 30, "upper-left marker should be dark");
     assert!(pixels.gray[500] > 230, "upper field should be light");
     assert!(sandboxed(CARD[..CARD.len() / 2].into(), Mode::Scan).is_none());
+
+    let scaled = sandboxed(LARGE_CARD.into(), Mode::Media)
+        .expect("ImageIO should decode a large HEIC as a thumbnail");
+    assert_eq!((scaled.header.width, scaled.header.height), (1440, 960));
+    let pixels = scaled.pixels.unwrap();
+    assert_eq!((pixels.width, pixels.height), (1024, 683));
+    assert!(!pixels.is_blank());
+    assert!(sandboxed(LARGE_CARD[..LARGE_CARD.len() / 2].into(), Mode::Media).is_none());
 }
 
 #[test]
