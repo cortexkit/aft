@@ -114,10 +114,11 @@ fn provision(
     Ok(root)
 }
 
-pub fn prepare(storage: &Path) -> Result<PortablePaths, ScanUnavailable> {
+pub fn prepare(storage: &Path) -> Result<Option<PortablePaths>, ScanUnavailable> {
     // Check before spending any network or disk on models this AFT can't use.
-    let runtime =
-        crate::ort_install::pinned_scan_runtime(storage).ok_or(ScanUnavailable::Runtime)?;
+    let Some(runtime) = crate::ort_install::pinned_scan_runtime(storage)? else {
+        return Ok(None);
+    };
     // Put these snapshots beside AFT's own search model, so the existing local
     // model cleanup removes both, even if document text uses a separate volume.
     let cache = storage.join("semantic/models");
@@ -149,7 +150,7 @@ pub fn prepare(storage: &Path) -> Result<PortablePaths, ScanUnavailable> {
     if let Err(reason) = result.as_ref() {
         *LAST_DOWNLOAD_FAILURE.lock().unwrap() = Some((cache, Instant::now(), *reason));
     }
-    result
+    result.map(Some)
 }
 
 /// Called by the child itself. It must load the same opened library the pin

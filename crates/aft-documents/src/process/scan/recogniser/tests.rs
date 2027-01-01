@@ -244,6 +244,22 @@ fn start_fixture(root: &Path) -> Recogniser {
 
 #[cfg(any(target_os = "linux", windows))]
 #[test]
+fn scan_pending_runtime_leaves_the_page_for_the_next_read() {
+    let dir =
+        aft_base::private_storage::create_temp_dir_in(&std::env::temp_dir(), "aft-scan-pending")
+            .unwrap();
+    let mut supervisor = Supervisor::default();
+    let mut read = |ready| supervisor.read(dir.path(), false, || Ok(ready), raster(0), || true);
+    assert!(matches!(read(None), Ok(None)));
+    assert!(matches!(read(None), Ok(None)));
+    assert!(matches!(
+        read(Some(unused_paths())),
+        Ok(Some(ScanPage::Text { .. }))
+    ));
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
 fn scan_inference_failure_leaves_the_page_unreadable_and_starts_fresh() {
     let dir =
         aft_base::private_storage::create_temp_dir_in(&std::env::temp_dir(), "aft-scan-recovery")
@@ -256,7 +272,7 @@ fn scan_inference_failure_leaves_the_page_unreadable_and_starts_fresh() {
             false,
             || {
                 starts += 1;
-                Ok(unused_paths())
+                Ok(Some(unused_paths()))
             },
             raster(case),
             || true,
@@ -373,7 +389,7 @@ fn scan_recogniser_restarts_after_one_death_and_stops_after_two_consecutive_deat
         supervisor.read(
             dir.path(),
             false,
-            || Ok(unused_paths()),
+            || Ok(Some(unused_paths())),
             raster(case),
             || true,
         )

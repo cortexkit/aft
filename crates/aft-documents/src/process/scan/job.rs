@@ -66,7 +66,7 @@ struct Work {
     reader: (Pending, mpsc::Sender<Job>),
     answer: Arc<Flight>,
     #[cfg(any(target_os = "linux", windows))]
-    prepare: fn(&std::path::Path) -> Result<PortablePaths, ScanUnavailable>,
+    prepare: fn(&std::path::Path) -> Result<Option<PortablePaths>, ScanUnavailable>,
     #[cfg(any(target_os = "linux", windows))]
     model_storage: PathBuf,
 }
@@ -311,7 +311,18 @@ impl Work {
                 let result = recogniser.read(&root, idle_epoch.is_some(), pixels, &keep_running);
                 match result {
                     Ok(Some(result)) => result,
-                    Ok(None) => return None,
+                    Ok(None) => {
+                        #[cfg(any(target_os = "linux", windows))]
+                        {
+                            // A pending retry must not show an earlier provisioning error.
+                            let mut last = LAST_ENDED.lock().unwrap();
+                            if matches!(last.as_ref(), Some(((old, number), Ended::Unavailable(_))) if old == &key && *number == page)
+                            {
+                                *last = None;
+                            }
+                        }
+                        return None;
+                    }
                     Err(reason) => {
                         *LAST_ENDED.lock().unwrap() = Some(((key, page), reason));
                         if !recogniser.disabled() {

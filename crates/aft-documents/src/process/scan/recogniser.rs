@@ -75,7 +75,7 @@ impl Supervisor {
         root: &Path,
         background: bool,
         #[cfg(any(target_os = "linux", windows))] paths: impl FnOnce() -> Result<
-            PortablePaths,
+            Option<PortablePaths>,
             ScanUnavailable,
         >,
         pixels: Raster,
@@ -91,24 +91,16 @@ impl Supervisor {
         {
             self.retire();
         }
-        let seconds = if self.reader.is_none() { 90 } else { 15 };
-        #[cfg(any(target_os = "linux", windows))]
-        let paths = self
-            .reader
-            .is_none()
-            .then(paths)
-            .transpose()
-            .map_err(Ended::Unavailable)?;
-        let deadline = Instant::now() + Duration::from_secs(seconds);
+        let deadline;
         if self.reader.is_none() {
             #[cfg(any(target_os = "linux", windows))]
-            let started = Recogniser::start(
-                root,
-                background,
-                paths.as_ref().unwrap(),
-                deadline,
-                &keep_running,
-            );
+            let Some(paths) = paths().map_err(Ended::Unavailable)?
+            else {
+                return Ok(None);
+            };
+            deadline = Instant::now() + Duration::from_secs(90);
+            #[cfg(any(target_os = "linux", windows))]
+            let started = Recogniser::start(root, background, &paths, deadline, &keep_running);
             #[cfg(target_os = "macos")]
             let started = Recogniser::start(root, background, deadline, &keep_running);
             match started {
@@ -119,6 +111,8 @@ impl Supervisor {
                     return Err(Ended::NoReply);
                 }
             }
+        } else {
+            deadline = Instant::now() + Duration::from_secs(15);
         }
         match self
             .reader

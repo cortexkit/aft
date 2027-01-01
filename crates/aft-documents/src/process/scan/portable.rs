@@ -199,24 +199,69 @@ fn background_priority() -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 pub fn scans_can_fill() -> bool {
-    let Ok(supplies) = std::fs::read_dir("/sys/class/power_supply") else {
+    on_external_power(Path::new("/sys/class/power_supply"))
+}
+
+#[cfg(target_os = "linux")]
+fn on_external_power(root: &Path) -> bool {
+    let Ok(supplies) = std::fs::read_dir(root) else {
         return false;
     };
     let (mut battery, mut plugged_in) = (false, false);
     for supply in supplies {
         let Ok(supply) = supply else { return false };
-        let Ok(kind) = std::fs::read_to_string(supply.path().join("type")) else {
+        let path = supply.path();
+        // A wireless peripheral's battery says nothing about the computer's power.
+        if std::fs::read_to_string(path.join("scope")).is_ok_and(|value| value.trim() == "Device") {
+            continue;
+        }
+        let Ok(kind) = std::fs::read_to_string(path.join("type")) else {
             return false;
         };
         if kind.trim() == "Battery" {
             battery = true;
-        } else if std::fs::read_to_string(supply.path().join("online"))
+        } else if std::fs::read_to_string(path.join("online"))
             .is_ok_and(|value| value.trim() == "1")
         {
             plugged_in = true;
         }
     }
     !battery || plugged_in
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn scan_idle_power_depends_on_the_computer_not_its_peripherals() {
+    fn supply(root: &Path, name: &str, fields: &[(&str, &str)]) {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, value) in fields {
+            std::fs::write(dir.join(file), value).unwrap();
+        }
+    }
+
+    let dir =
+        aft_base::private_storage::create_temp_dir_in(&std::env::temp_dir(), "aft-scan-power")
+            .unwrap();
+    let root = dir.path();
+    assert!(on_external_power(root), "desktop without entries");
+    supply(
+        root,
+        "mouse",
+        &[("type", "Battery\n"), ("scope", "Device\n")],
+    );
+    assert!(on_external_power(root), "desktop with a wireless mouse");
+    supply(
+        root,
+        "BAT0",
+        &[("type", "Battery\n"), ("scope", "System\n")],
+    );
+    supply(root, "AC", &[("type", "Mains\n"), ("online", "1\n")]);
+    assert!(on_external_power(root), "laptop on mains");
+    supply(root, "AC", &[("online", "0\n")]);
+    assert!(!on_external_power(root), "laptop on battery");
+    supply(root, "USB-C", &[("type", "USB\n"), ("online", "1\n")]);
+    assert!(on_external_power(root), "laptop charging over USB-C");
 }
 
 #[cfg(windows)]

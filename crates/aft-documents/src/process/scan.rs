@@ -51,6 +51,7 @@ pub struct PortablePaths {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ScanUnavailable {
     Runtime,
+    ForeignRuntime,
     Disk,
     Network,
     Cache,
@@ -60,8 +61,9 @@ impl ScanUnavailable {
     pub fn message(self) -> &'static str {
         match self {
             Self::Runtime => "Reading scans needs AFT's own ONNX Runtime.",
+            Self::ForeignRuntime => "Reading scans needs AFT's own ONNX Runtime, but ORT_DYLIB_PATH names another one.",
             Self::Disk => "There isn't enough disk space for AFT's scan-reading models.",
-            Self::Network => "AFT couldn't download its scan-reading models. Check the network connection or proxy settings.",
+            Self::Network => "AFT couldn't download what it needs to read scans. Check the network connection or proxy settings.",
             Self::Cache => "AFT couldn't prepare its scan-reading models. Check that its model cache is writable.",
         }
     }
@@ -78,8 +80,9 @@ pub struct ScanInput<'a> {
     pub deadline: Instant,
     /// Called only once the PDF reader has found nonblank pixels, and off the
     /// caller's thread so a model download cannot block the tool's reply.
+    /// `Ok(None)` leaves the page pending while assets are being installed.
     #[cfg(any(target_os = "linux", windows))]
-    pub prepare: fn(&Path) -> Result<PortablePaths, ScanUnavailable>,
+    pub prepare: fn(&Path) -> Result<Option<PortablePaths>, ScanUnavailable>,
     #[cfg(any(target_os = "linux", windows))]
     pub model_storage: &'a Path,
 }

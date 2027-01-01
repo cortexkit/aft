@@ -15,7 +15,8 @@ fn scan_ocr_real_child_measures_two_and_four_threads() {
     let output = path("AFT_TEST_SCAN_OUTPUT");
     std::fs::create_dir_all(&output).unwrap();
     let models = aft_index::scan_models::prepare(&storage)
-        .unwrap_or_else(|reason| panic!("{}", reason.message()));
+        .unwrap_or_else(|reason| panic!("{}", reason.message()))
+        .expect("install the pinned ONNX Runtime in AFT_TEST_SCAN_STORAGE before measuring");
     let executable = PathBuf::from(env!("CARGO_BIN_EXE_aft"));
     if std::env::var_os("AFT_TEST_SCAN_STRESS_STARTUP").is_some() {
         let mut retries = 0;

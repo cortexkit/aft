@@ -294,19 +294,20 @@ mod tests {
 
     #[test]
     fn document_scan_download_failure_is_not_reported_as_pending() {
+        use aft_documents::process::ScanUnavailable;
+
         let doc = TextBuilder::new(1_000).finish(Format::Pdf, None);
-        let notice = Notice {
-            unavailable: Some(aft_documents::process::ScanUnavailable::Runtime),
-            ..Notice::default()
-        };
-        let mut reply = json!({});
-        notice.append(&mut reply, "content", &doc);
-        assert_eq!(
-            reply["content"],
-            "Reading scans needs AFT's own ONNX Runtime."
-        );
-        assert!(reply.get("document_scan_pages_pending").is_none());
-        assert!(!notice.waits());
+        for (reason, sentence) in [
+            (ScanUnavailable::Network, "AFT couldn't download what it needs to read scans. Check the network connection or proxy settings."),
+            (ScanUnavailable::ForeignRuntime, "Reading scans needs AFT's own ONNX Runtime, but ORT_DYLIB_PATH names another one."),
+        ] {
+            let notice = Notice { unavailable: Some(reason), ..Notice::default() };
+            let mut reply = json!({});
+            notice.append(&mut reply, "content", &doc);
+            assert_eq!(reply["content"], sentence);
+            assert!(reply.get("document_scan_pages_pending").is_none());
+            assert!(!notice.waits());
+        }
     }
 
     #[test]
