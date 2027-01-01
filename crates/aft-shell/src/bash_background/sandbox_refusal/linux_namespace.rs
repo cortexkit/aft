@@ -19,12 +19,12 @@ impl LinuxNamespaceRefusal {
         max_bytes: usize,
     ) -> Option<Self> {
         let matches = |stream| {
+            // A build prints a lot, so a cut output counts as well. The matches look at
+            // the end of a line, which a cut at its beginning doesn't change.
             let read = buffer.read_stream_bounded(stream, max_bytes);
-            // A cut can make part of a longer message look like a diagnostic.
-            !read.truncated
-                && crate::compress::generic::strip_ansi(&read.text)
-                    .lines()
-                    .any(is_namespace_limit)
+            crate::compress::generic::strip_ansi(&read.text)
+                .lines()
+                .any(is_namespace_limit)
         };
         if !matches(StreamKind::Stdout)
             && !(buffer.stderr_path().is_some() && matches(StreamKind::Stderr))
@@ -49,23 +49,45 @@ impl LinuxNamespaceRefusal {
     }
 }
 
+/// Whether a line says that a namespace could not be created because of a limit. The
+/// kernel reports that limit as a full disk, so the line has to name the namespace call.
+/// Tools put their own name in front of it ("Error: unshare: …"), and log it in quotes.
 fn is_namespace_limit(line: &str) -> bool {
-    const BWRAP: &str = "Creating new namespace failed: nesting depth or /proc/sys/user/max_*_namespaces exceeded (ENOSPC)";
-    const CHROMIUM: &str = "Failed to move to new namespace: PID namespaces supported,";
-    const CHROMIUM_ERRNO: &str = " but failed: errno = No space left on device";
-    matches!(
-        line,
-        "unshare: unshare failed: No space left on device"
-            | "unshare: No space left on device"
-            | "cannot clone: No space left on device"
-            | "Error during unshare(CLONE_NEWUSER): No space left on device"
-            | "user namespaces are not enabled in /proc/sys/user/max_user_namespaces"
-            | "User namespaces are not enabled in /proc/sys/user/max_user_namespaces."
-    ) || line.strip_prefix("bwrap: ").unwrap_or(line) == BWRAP
-        || line.strip_prefix(CHROMIUM).is_some_and(|rest| {
-            rest.strip_prefix(" Network namespace supported,")
-                .unwrap_or(rest)
-                == CHROMIUM_ERRNO
+    const ENDINGS: [&str; 8] = [
+        "unshare: no space left on device",
+        "unshare failed: no space left on device",
+        "unshare(clone_newuser): no space left on device",
+        "user namespaces are not enabled in /proc/sys/user/max_user_namespaces",
+        "user namespaces are not enabled in /proc/sys/user/max_user_namespaces.",
+        "creating new namespace failed: nesting depth or /proc/sys/user/max_*_namespaces exceeded (enospc)",
+        "failed to move to new namespace: pid namespaces supported, but failed: errno = no space left on device",
+        "failed to move to new namespace: pid namespaces supported, network namespace supported, but failed: errno = no space left on device",
+    ];
+    let line = line.trim().to_ascii_lowercase();
+    let line = line.strip_suffix('"').unwrap_or(&line);
+    // Rust adds the number of the error.
+    let line = line.strip_suffix(" (os error 28)").unwrap_or(line);
+    let starts_a_message = |before: &str| {
+        before
+            .chars()
+            .next_back()
+            .is_none_or(|last| last.is_whitespace() || matches!(last, '"' | '\'' | '(' | '['))
+    };
+    // Other tools use these words for copying a repository, so nothing may stand in front.
+    line == "cannot clone: no space left on device"
+        || ENDINGS
+            .iter()
+            .any(|ending| line.strip_suffix(ending).is_some_and(starts_a_message))
+        || is_go_start_failure(line, starts_a_message)
+}
+
+/// Go's message for a program that it could not start. Neither fork nor execve knows
+/// this error (see their manual pages), only a clone that asks for a new namespace.
+fn is_go_start_failure(line: &str, starts_a_message: impl Fn(&str) -> bool) -> bool {
+    line.strip_suffix(": no space left on device")
+        .and_then(|line| line.rsplit_once("fork/exec "))
+        .is_some_and(|(before, program)| {
+            starts_a_message(before) && program.starts_with('/') && !program.contains(": ")
         })
 }
 
@@ -94,6 +116,13 @@ mod tests {
             // https://chromium.googlesource.com/chromium/src/+/main/sandbox/linux/suid/sandbox.c (MoveToNewNamespaces)
             "Failed to move to new namespace: PID namespaces supported, Network namespace supported, but failed: errno = No space left on device",
             "Failed to move to new namespace: PID namespaces supported, but failed: errno = No space left on device",
+            // Go: os/exec_posix.go names the call, and the errno text is in small letters.
+            "fork/exec /proc/self/exe: no space left on device",
+            "[rootlesskit:parent] error: failed to start the child: fork/exec /proc/self/exe: no space left on device",
+            r#"time="2027-01-01T20:27:46Z" level=error msg="unshare: no space left on device""#,
+            // Rust's io::Error, and a tool's own name in front.
+            "Error: unshare: No space left on device (os error 28)",
+            "basil: unshare failed: No space left on device",
         ] {
             assert!(is_namespace_limit(line), "{line}");
         }
@@ -108,6 +137,10 @@ mod tests {
             "write /var/lib/containers/storage/image: no space left on device",
             "cannot clone: error writing blob: No space left on device",
             "unshare: write failed: No space left on device",
+            "git: cannot clone: No space left on device",
+            "fork/exec /tmp/go-build/a.out: write /tmp/x: no space left on device",
+            "open /tmp/fork/exec/x: no space left on device",
+            "myunshare: No space left on device",
             "unshare: unshare failed: Operation not permitted",
             "Error during unshare(CLONE_NEWUSER): Permission denied",
             "Failed to move to new namespace: PID namespaces supported, but failed: errno = Operation not permitted",

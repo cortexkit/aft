@@ -297,6 +297,14 @@ fn linux_namespace_refusal_requires_failed_local_bubblewrap_command() {
     assert!(!found(&metadata, None, Some(true)));
     assert!(!found(&metadata, Some(1), Some(false)));
     assert!(!found(&metadata, Some(1), None));
+    // A build prints more than AFT searches before it reaches the container step.
+    let mut long = "Compiling another part\n".repeat(200_000);
+    long.push_str("basil: fork/exec /proc/self/exe: no space left on device\n");
+    std::fs::write(&task.paths.stderr, long).unwrap();
+    assert_eq!(
+        found(&metadata, Some(1), Some(true)),
+        cfg!(target_os = "linux")
+    );
     metadata.remote = Some(
         serde_json::from_value(serde_json::json!({
             "harness":"h", "session":"s", "stdout_len":0, "stderr_len":0,
