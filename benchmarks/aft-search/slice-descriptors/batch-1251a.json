@@ -3,7 +3,10 @@
   "targeted_mechanism": "none",
   "kind": "harness",
   "fixtures": [
-    "crates/aft/tests/integration/document_search_test.rs"
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "crates/aft/tests/integration/document_search_test.rs",
+    "crates/aft-tools/src/commands/semantic_search/regex_route.rs",
+    "crates/aft-tools/src/commands/semantic_search/trailer.rs"
   ],
   "note": "A pattern search that also matches a document lists every matching line of each text file and the count, as it does without a document; the files, their order and what is searched stay the same. Pictures join the document list and are searched by grep and search like scanned pages; rows for code and other text files are untouched. On battery the first meaning index can wait when the engine asks for it: queries still embed and rank as before, and the reply names the pause."
 }
