@@ -484,6 +484,45 @@ fn a_family_a_newer_build_wrote_is_left_alone() {
 }
 
 #[test]
+fn upkeep_reclaims_a_state_left_by_an_interrupted_publication() {
+    const FAMILY_DIR: &str = "AFT_TEST_INTERRUPTED_STATE_FAMILY";
+    if let Some(dir) = std::env::var_os(FAMILY_DIR) {
+        let family = Family::open(Path::new(&dir), family()).unwrap();
+        let snapshot = family.snapshot().unwrap();
+        let main = snapshot.manifest().checkouts()[0].checkout;
+        let state = snapshot.checkout_state(main).unwrap().unwrap();
+        let mut writer = family.try_write().unwrap().unwrap();
+        writer
+            .write_checkout_state(checkout_id(Path::new("sibling")), &state)
+            .unwrap();
+        // The state has its final filename; no manifest was committed and
+        // dropping the writer normally would clean up the staged file.
+        std::process::exit(73);
+    }
+
+    let mut store = Store::new();
+    let root = store.indexed("main");
+    let family = store.family();
+    family.try_write().unwrap().unwrap().reclaim().unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["upkeep_reclaims_a_state_left_by_an_interrupted_publication"])
+        .env(FAMILY_DIR, store.family_dir())
+        .status()
+        .unwrap();
+    assert_eq!(child.code(), Some(73));
+    let orphan = store.family_dir().join(format!(
+        "checkouts/{}/STATE-1",
+        checkout_id(Path::new("sibling"))
+    ));
+    assert!(orphan.is_file());
+
+    let report = store.pass(SystemTime::now(), std::slice::from_ref(&root));
+    assert_eq!(report.families, 1);
+    assert!(!orphan.exists(), "upkeep left the uncommitted state behind");
+    assert!(store.holds(&root));
+}
+
+#[test]
 fn what_a_finished_reader_kept_goes_without_another_publication() {
     let mut store = Store::new();
     let root = store.indexed("main");

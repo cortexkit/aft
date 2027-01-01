@@ -11,7 +11,9 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-use super::{Family, FamilyError, Layout, MANIFEST_PREFIX, Manifest, StateRef, numbered_desc};
+use super::{
+    Family, FamilyError, Layout, MANIFEST_PREFIX, Manifest, STATE_PREFIX, StateRef, numbered_desc,
+};
 use crate::ids::{CheckoutId, Digest128, SegmentId};
 
 /// How old a checkout's mark gets before a use renews it.
@@ -136,7 +138,7 @@ impl Family {
         }
     }
 
-    /// Whether the folder holds a manifest or a segment besides `newest`,
+    /// Whether the folder holds a manifest, segment or state besides `newest`,
     /// the family's newest generation, or files from an unfinished write.
     /// A reclamation removes them unless a reader still needs them. A publication reclaims
     /// before the readers of the generation it replaced have moved on, so
@@ -153,12 +155,38 @@ impl Family {
             return Ok(true);
         }
         let segments = self.layout.segments_dir();
-        Ok(super::names_with_suffix(&segments, ".seg")?
+        if super::names_with_suffix(&segments, ".seg")?
             .iter()
             .any(|(name, _)| {
                 super::canonical_number(name)
                     .is_some_and(|id| newest.segment(SegmentId::new(id)).is_none())
-            }))
+            })
+        {
+            return Ok(true);
+        }
+        // A state-only publication can leave no stray segment after a crash.
+        // This walk only asks for reclamation; the writer and leases decide
+        // which states may actually be removed.
+        let checkouts = self.layout.checkouts_dir();
+        for dir in fs::read_dir(&checkouts).map_err(FamilyError::io(&checkouts))? {
+            let dir = dir.map_err(FamilyError::io(&checkouts))?.path();
+            let Some(checkout) = super::writer::checkout_id_of(&dir) else {
+                continue;
+            };
+            let named = newest.checkout(checkout).map(|state| state.number);
+            for entry in fs::read_dir(&dir).map_err(FamilyError::io(&dir))? {
+                let entry = entry.map_err(FamilyError::io(&dir))?;
+                let name = entry.file_name();
+                let number = name
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(STATE_PREFIX))
+                    .and_then(super::canonical_number);
+                if number.is_some() && number != named {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 }
 
