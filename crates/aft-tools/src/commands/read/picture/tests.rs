@@ -173,8 +173,10 @@ fn pictures_scaled_for_vision_get_scan_text_bounded_at_a_line() {
     let (_, clipped) = text.split_once(aft_documents::SCAN_TEXT_WARNING).unwrap();
     assert!(clipped.trim().len() <= MAX_TEXT);
     let lines: Vec<_> = clipped.trim().lines().collect();
-    assert_eq!(lines.last(), Some(&MORE_TEXT));
-    assert!(lines.len() > 1 && lines[..lines.len() - 1].iter().all(|s| *s == line));
+    assert_eq!(
+        lines,
+        ["── photo ──", &line, &line, &line, &line, &line, MORE_TEXT]
+    );
 }
 
 #[test]
@@ -277,12 +279,15 @@ fn pictures_broad_grep_does_not_open_unknown_pictures_or_displace_documents() {
     );
     assert!(found.success, "{found:?}");
     assert_eq!(found.data["pictures_without_text"], 300, "{found:?}");
+    let paths = opens.paths();
+    let pictures: Vec<_> = paths
+        .iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "png"))
+        .collect();
     assert!(
-        opens
-            .paths()
-            .iter()
-            .all(|path| path.extension().is_some_and(|ext| ext != "png")),
-        "{:?}",
-        opens.paths()
+        pictures.is_empty(),
+        "search opened {} pictures; first: {:?}",
+        pictures.len(),
+        pictures.first()
     );
 }

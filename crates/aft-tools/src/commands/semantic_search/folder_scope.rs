@@ -517,7 +517,7 @@ pub(super) fn grep(
     scope: &GrepScope,
     params: &GrepParams,
 ) -> crate::search_index::GrepResult {
-    if folder().is_none() {
+    if folder().is_none() && super::document_lane::active().is_none() {
         return grep_executor::execute(ctx, compiled, scope, params);
     }
     let _io_scope = crate::bounded_io::enter_if_absent(grep_executor::FALLBACK_WALK_BUDGET);
