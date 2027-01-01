@@ -1160,7 +1160,7 @@ impl BgTaskRegistry {
                 }
                 settle_killed_process_group(&task.task_id, pgid);
                 #[cfg(target_os = "macos")]
-                let cleanup = ancestry.observe(escaped_signal_sent);
+                let cleanup = ancestry.observe(escaped_signal_sent, &task.task_id);
 
                 let mut db = DeferredDbWrites::new(self, &task);
                 let mut state = task
@@ -1359,7 +1359,7 @@ impl BgTaskRegistry {
                 // Saved with the exit, which waits for this kill to finish.
                 #[cfg(target_os = "macos")]
                 if let Some(ancestry) = ancestry {
-                    let cleanup = ancestry.observe(escaped_signal_sent);
+                    let cleanup = ancestry.observe(escaped_signal_sent, &task.task_id);
                     if let Ok(mut state) = task.lock_state() {
                         state.metadata.timeout_cleanup = Some(cleanup);
                     }
