@@ -209,16 +209,6 @@ fn personal_read_rules_survive_the_deferred_service_search_and_inspect() {
                 checkout.checkout().planes().text,
             );
 
-            // Opening the project can wait for the index as well. Its wait has to
-            // end first, or it would pass for the search's own.
-            tokio::time::timeout(Duration::from_secs(30), async {
-                while checkout.checkout().index_build_demanded_for_test() {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .expect("nobody may wait for the index before the search");
-
             let list = rules(&[("closed.rs", "deny")]);
             submit(
                 &mut stream,
@@ -229,15 +219,18 @@ fn personal_read_rules_survive_the_deferred_service_search_and_inspect() {
                 Some(list.clone()),
             )
             .await;
-            // Let the first build publish only after the search has begun
-            // waiting for it, so the ordinary ready-index path can't answer.
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while !checkout.checkout().index_build_demanded_for_test() {
+            // The search leaves for its own thread once the host has allowed it.
+            // Publish the first build only then, or the ready index answers.
+            let (corr, ask) = question(&mut stream).await;
+            assert_eq!(ask["permission"], "aft_search", "{ask}");
+            allow(&mut stream, corr).await;
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !aft::commands::semantic_search::deferred_search_started_for_test(&root) {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
             .await
-            .expect("the deferred search must wait for the first index build");
+            .expect("the search must wait for the first index build");
             drop(hold);
             let (replies, asks) = answers(&mut stream, &[480]).await;
             let text = tool_result_text(&replies[0]);

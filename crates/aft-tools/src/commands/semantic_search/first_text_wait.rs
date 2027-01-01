@@ -12,6 +12,21 @@ use super::{extensions::ReadinessWait, search_cancellation_requested, waits, Sea
 
 const FIRST_TEXT_INDEX_WAIT: Duration = Duration::from_secs(8);
 
+#[cfg(feature = "test-hooks")]
+static DEFERRED_FOR_TEST: std::sync::Mutex<Vec<crate::path_identity::ProjectRootId>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Whether a search of this project was handed to the deferred handler. Other
+/// readers wait for the first index too, so a waiting reader doesn't prove it.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn deferred_search_started_for_test(root: &crate::path_identity::ProjectRootId) -> bool {
+    DEFERRED_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(root)
+}
+
 /// The cold-search continuation uses the existing pending-response transport,
 /// leaving the executor free to publish the index it is waiting for.
 /// Prepare a search that may wait for the initial index within the reply deadline.
@@ -30,6 +45,18 @@ pub fn handle_first_index_search_deferred(
         if let Some(response) = super::folder_scope::access_request(req, &ctx) {
             return DispatchOutcome::Immediate(response);
         }
+    }
+    #[cfg(feature = "test-hooks")]
+    if let Some(root) = ctx
+        .config()
+        .project_root
+        .as_ref()
+        .and_then(|root| crate::path_identity::ProjectRootId::from_path(root).ok())
+    {
+        DEFERRED_FOR_TEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(root);
     }
     let request = req.clone();
     let cancellation = crate::executor::current_job_cancellation()

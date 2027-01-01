@@ -41,12 +41,6 @@ impl Checkout {
         self.resolver_waiters.enter()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    #[doc(hidden)]
-    pub fn index_build_demanded_for_test(&self) -> bool {
-        self.resolver_waiters.any()
-    }
-
     /// Capture the generation before checking readiness, then wait with no
     /// checkout or writer lock held. A publication between the check and this
     /// wait changes the generation, so its wake cannot be lost.
