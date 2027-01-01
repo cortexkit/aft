@@ -2994,15 +2994,6 @@ fn merge_vector_segments(
         }
     }
     // What the readers reach, by holder.
-    let mut states = Vec::new();
-    for state_ref in snapshot.manifest().checkouts() {
-        match snapshot.checkout_state(state_ref.checkout) {
-            Ok(Some(state)) => states.push(state),
-            Ok(None) => {}
-            Err(error) if error.is_unusable_file() => return Ok(None),
-            Err(error) => return Err(store_error(error)),
-        }
-    }
     let mut reached_maps = HashMap::<usize, Vec<(ContentKey, Vec<u8>)>>::new();
     let mut reached_texts = HashMap::<usize, HashSet<TextDigest>>::new();
     let mut reach_text = |text| {
@@ -3020,7 +3011,7 @@ fn merge_vector_segments(
         )?;
     }
     let mut asked = HashSet::new();
-    for state in states.iter().chain(bound) {
+    let mut reach = |state: &CheckoutState| {
         for record in state.paths() {
             if !record.kind.has_content() {
                 continue;
@@ -3044,6 +3035,20 @@ fn merge_vector_segments(
                 reach_text(chunk.text);
             }
         }
+        Ok::<_, DataError>(())
+    };
+    // One state at a time: a repository can have hundreds of checkouts, and
+    // the states of a large one take gigabytes together.
+    for state_ref in snapshot.manifest().checkouts() {
+        match snapshot.checkout_state(state_ref.checkout) {
+            Ok(Some(state)) => reach(&state)?,
+            Ok(None) => {}
+            Err(error) if error.is_unusable_file() => return Ok(None),
+            Err(error) => return Err(store_error(error)),
+        }
+    }
+    for state in bound {
+        reach(state)?;
     }
 
     let per_vector = VectorSectionsBuilder::bytes_per_vector(model.dimensions as usize);
