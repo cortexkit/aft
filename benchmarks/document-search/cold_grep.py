@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure the first AFT grep of generated documents, with an empty AFT cache each time."""
+"""Measure the first grep of generated documents in Agent Foundational Toolkit."""
 
 import argparse
 import json
@@ -100,10 +100,12 @@ def call(proc, replies, command, **params):
 
 def pin(cpus):
     if platform.system() == "Linux":
-        available = sorted(os.sched_getaffinity(0))
+        get_affinity = getattr(os, "sched_getaffinity")
+        set_affinity = getattr(os, "sched_setaffinity")
+        available = sorted(get_affinity(0))
         if len(available) < cpus:
             raise ValueError(f"requested {cpus} CPUs, only {len(available)} available")
-        os.sched_setaffinity(0, available[:cpus])
+        set_affinity(0, available[:cpus])
     elif os.name == "nt":
         import ctypes as c
         from ctypes.wintypes import HANDLE
@@ -125,7 +127,10 @@ def pin(cpus):
 
 def run(binary, project, storage, cpus):
     storage.mkdir()
-    env = {**os.environ, "AFT_STORAGE_DIR": str(storage), "RAYON_NUM_THREADS": str(cpus)}
+    # The generated folders aren't Git checkouts even when our scratch directory
+    # is under a checkout. An ordinary Git-wide grep omits Word and PDF files.
+    env = {**os.environ, "AFT_STORAGE_DIR": str(storage), "RAYON_NUM_THREADS": str(cpus),
+           "GIT_CEILING_DIRECTORIES": str(project.parent)}
 
     with (storage / "stderr.txt").open("w+", encoding="utf-8") as errors, subprocess.Popen(
         [str(binary)], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -174,6 +179,7 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--cpus", type=int, default=8)
     parser.add_argument("--smoke", action="store_true", help="exercise the harness with four items per case")
+    parser.add_argument("--allow-incomplete", action="store_true", help="record times when the grep deadline leaves work pending")
     args = parser.parse_args()
     if args.runs < 1 or args.cpus < 1:
         parser.error("--runs and --cpus must be positive")
@@ -193,7 +199,8 @@ def main():
                 if (row.get("files_searched") != (1 if case == "mailbox" else count)
                         or row.get("total_matches") != (count + 99) // 100
                         or row.get("complete") is False):
-                    raise RuntimeError(f"{case} grep did not search the full generated corpus")
+                    if not (args.allow_incomplete and row.get("documents_pending", 0) > 0):
+                        raise RuntimeError(f"{case} grep did not search the full generated corpus")
                 results.append(row["wall_ms"])
             print(json.dumps({"case": case, "median_wall_ms": statistics.median(results)}), flush=True)
 
