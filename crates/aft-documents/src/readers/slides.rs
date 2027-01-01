@@ -107,7 +107,7 @@ fn render_slide(
 ) -> String {
     let shapes = shapes(slide, layout);
     let label = format!("slide {number}");
-    let mut detail = Line::new(limit);
+    let mut title_line = Line::new(limit);
     let title = shapes
         .first()
         .filter(|shape| is_title(shape.role))
@@ -118,31 +118,30 @@ fn render_slide(
             let line = paragraph(node, limit);
             if !line.text().trim().is_empty() || line.is_cut() {
                 if !first {
-                    detail.push(" / ");
+                    title_line.push(" / ");
                 }
-                detail.append(&line);
+                title_line.append(&line);
                 first = false;
             }
         }
     }
-    if matches!(slide.attr(Ns::None, "show"), Some("0" | "false")) {
-        detail.push(if detail.text().is_empty() {
-            "hidden"
-        } else {
-            " (hidden)"
-        });
-    }
+    let hidden = matches!(slide.attr(Ns::None, "show"), Some("0" | "false"));
+    let locator = Locator::Slide {
+        number,
+        entry: entry.to_owned(),
+    };
     out.begin(
         PartKind::Slide,
         &label,
-        (!detail.text().is_empty()).then_some(detail.text()),
+        hidden.then_some("hidden"),
         1,
-        Locator::Slide {
-            number,
-            entry: entry.to_owned(),
-        },
+        locator.clone(),
     );
-    if detail.is_cut() {
+    if !title_line.text().is_empty() {
+        out.begin(PartKind::Heading, title_line.text(), None, 1, locator);
+        out.line(&format!("# {}", title_line.text()));
+    }
+    if title_line.is_cut() {
         out.cut();
     }
     for shape in shapes.iter().skip(usize::from(title.is_some())) {

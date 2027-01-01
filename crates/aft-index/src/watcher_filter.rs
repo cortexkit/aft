@@ -519,7 +519,8 @@ fn watcher_path_is_file_named_like_infra(
         && fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_dir())
 }
 
-fn watcher_path_is_ignore_file(path: &Path) -> bool {
+#[doc(hidden)]
+pub fn watcher_path_is_ignore_file(path: &Path) -> bool {
     path.file_name()
         .map(|n| n == ".gitignore" || n == ".ignore" || n == ".aftignore")
         .unwrap_or(false)

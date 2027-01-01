@@ -191,6 +191,10 @@ impl DocumentList {
         disk::publish(self, cache, root)
     }
 
+    pub(crate) fn has_path(&self, relative: &Path) -> bool {
+        self.entries.contains_key(relative)
+    }
+
     pub fn known(&self, relative: &Path, current: &NativeStat) -> Option<&DocumentIdentity> {
         let entry = self.entries.get(relative)?;
         if let DocumentIdentity::Document {
@@ -287,11 +291,16 @@ mod tests {
 
         list.publish(temp.path(), &root).unwrap();
         let bytes = std::fs::read(&path).unwrap();
-        assert!(bytes.starts_with(b"AFT Document List 2\n"));
+        let frame = bytes.strip_prefix(b"AFT Document List 3\n").unwrap();
         // The 0.87.0 reader checks the old prefix before checking the root or
         // any entry, so the new list is as unusable to it as an absent list.
         assert!(!bytes.starts_with(OLD_MAGIC));
         assert_eq!(DocumentList::load(temp.path(), &root).entries.len(), 1);
+
+        // A list with the previous passage counts must be rebuilt too.
+        let prior = [b"AFT Document List 2\n".as_slice(), frame].concat();
+        std::fs::write(&path, prior).unwrap();
+        assert!(DocumentList::load(temp.path(), &root).entries.is_empty());
     }
 
     #[test]

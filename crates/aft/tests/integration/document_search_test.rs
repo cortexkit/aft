@@ -1,4 +1,7 @@
-use super::{configure_grep, word_with_body, xlsx_with_omitted_tail, AftProcess};
+use super::{
+    configure_grep, grep, office, slides, word_with_body, xlsx_with_omitted_tail, xlsx_with_rows,
+    zip, AftProcess, W,
+};
 use serde_json::{json, Value};
 use std::fs;
 
@@ -116,6 +119,135 @@ fn document_search_includes_a_named_external_folder_without_a_borrowed_index() {
         assert_eq!(reply["result_count"], 2, "{reply}");
         assert_eq!(reply["results"][1]["lane"], "document", "{reply}");
     }
+}
+
+#[test]
+fn document_search_finds_slide_title_and_keeps_the_slide_location() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("deck.pptx");
+    fs::write(&path, slides()).unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, dir.path(), false, &[]);
+    let literal = grep(&mut aft, "Milestones", json!({"path":path}));
+    assert_eq!(literal["total_matches"], 1, "{literal}");
+    assert_eq!(literal["matches"][0]["line"], 2, "{literal}");
+    assert_eq!(literal["matches"][0]["place"], "slide 1", "{literal}");
+    let literal = grep(&mut aft, "slide 1", json!({"path":path}));
+    assert_eq!(literal["total_matches"], 0, "{literal}");
+    for query in ["Milestones", "astrolabe"] {
+        let ranked = search(&mut aft, json!({"path":path, "query":query}));
+        assert_eq!(ranked["result_count"], 1, "{ranked}");
+        assert_eq!(ranked["results"][0]["start_line"], 3, "{ranked}");
+        assert_eq!(ranked["results"][0]["place"], "slide 1", "{ranked}");
+    }
+}
+
+#[test]
+fn document_search_finds_consecutive_empty_headings_once_each() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.docx");
+    let heading = |text| {
+        format!(
+            r#"<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#
+        )
+    };
+    let main = format!(
+        r#"<w:document xmlns:w="{W}"><w:body>{}<w:p><w:r><w:t>Summary</w:t></w:r></w:p>{}{}</w:body></w:document>"#,
+        heading("Overview"),
+        heading("Appendix"),
+        heading("Bibliography"),
+    );
+    fs::write(&path, office("wordprocessingml.document", &main, &[])).unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, dir.path(), false, &[]);
+    for (query, line) in [("Overview", 2), ("Appendix", 3), ("Bibliography", 4)] {
+        let reply = search(&mut aft, json!({"path":path, "query":query}));
+        assert_eq!(reply["result_count"], 1, "{reply}");
+        let hit = &reply["results"][0];
+        assert_eq!(hit["start_line"], line, "{reply}");
+        assert_eq!(hit["end_line"], line, "{reply}");
+        assert_eq!(hit["place"], query, "{reply}");
+    }
+}
+
+#[test]
+fn document_search_finds_empty_sheet_and_epub_navigation_titles() {
+    let dir = tempfile::tempdir().unwrap();
+    let sheet = dir.path().join("workbook.xlsx");
+    fs::write(&sheet, xlsx_with_rows("")).unwrap();
+    let book = dir.path().join("book.epub");
+    fs::write(&book, zip(&[
+        ("mimetype", "application/epub+zip"),
+        ("META-INF/container.xml", r#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#),
+        ("book.opf", r#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0"><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="one" href="one.xhtml" media-type="application/xhtml+xml"/><item id="two" href="two.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="one"/><itemref idref="two"/></spine></package>"#),
+        ("nav.xhtml", r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><a href="one.xhtml">North Harbor</a></li></ol></nav></body></html>"#),
+        ("one.xhtml", r#"<html xmlns="http://www.w3.org/1999/xhtml"><body></body></html>"#),
+        ("two.xhtml", r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Ocean currents</p></body></html>"#),
+    ])).unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, dir.path(), false, &[]);
+    for (path, query) in [(&sheet, "Budget"), (&book, "North Harbor")] {
+        let literal = grep(&mut aft, query, json!({"path":path}));
+        assert_eq!(literal["total_matches"], 1, "{literal}");
+        assert_eq!(literal["matches"][0]["line"], 1, "{literal}");
+        let ranked = search(&mut aft, json!({"path":path, "query":query}));
+        assert_eq!(ranked["result_count"], 1, "{ranked}");
+        assert_eq!(ranked["results"][0]["start_line"], 1, "{ranked}");
+        assert_eq!(ranked["results"][0]["end_line"], 1, "{ranked}");
+    }
+    let synthetic = grep(&mut aft, "chapter 2", json!({"path":book}));
+    assert_eq!(synthetic["total_matches"], 0, "{synthetic}");
+}
+
+#[test]
+fn document_search_and_grep_find_distinct_inline_mail_bodies() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dispatch.eml");
+    fs::write(&path, concat!(
+        "Subject: Accounts\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=report\r\n\r\n",
+        "--report\r\nContent-Type: text/plain\r\n\r\nNotes below.\r\n",
+        "--report\r\nContent-Type: text/html\r\n\r\n<p>Remaining balance: 200.</p>\r\n--report--\r\n",
+    )).unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, dir.path(), false, &[]);
+    for query in ["Accounts", "Notes below", "Remaining balance"] {
+        let literal = grep(&mut aft, query, json!({"path":path}));
+        assert_eq!(literal["total_matches"], 1, "{literal}");
+        assert_eq!(literal["complete"], true, "{literal}");
+        let ranked = search(&mut aft, json!({"path":path, "query":query}));
+        assert_eq!(ranked["result_count"], 1, "{ranked}");
+        assert_eq!(ranked["results"][0]["place"], "message", "{ranked}");
+        assert_eq!(ranked["complete"], true, "{ranked}");
+    }
+}
+
+#[test]
+fn document_search_degraded_folder_does_not_read_email_as_plain_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let mail = dir.path().join("mail");
+    fs::create_dir(&mail).unwrap();
+    fs::write(mail.join("receipt.eml"), "From: admin@example.org\nTo: info@example.org\nSubject: March accounts\n\nInvoice issued backlogitem.\n").unwrap();
+    fs::write(
+        mail.join("plain.eml"),
+        "Not an email; another backlogitem.\n",
+    )
+    .unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, dir.path(), false, &[]);
+    let reply = search(&mut aft, json!({"path":mail, "query":"backlogitem"}));
+    assert_eq!(reply["result_count"], 2, "{reply}");
+    let rows = reply["results"].as_array().unwrap();
+    assert!(
+        rows.iter().any(|hit| hit["lane"] == "document"
+            && hit["file"].as_str().unwrap().ends_with("receipt.eml")
+            && hit["snippet"] == "6: Invoice issued backlogitem."),
+        "{reply}"
+    );
+    assert!(
+        rows.iter()
+            .any(|hit| hit["line"] == 1 && hit["file"].as_str().unwrap().ends_with("plain.eml")),
+        "{reply}"
+    );
 }
 
 #[test]

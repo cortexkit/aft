@@ -211,6 +211,41 @@ mod tests {
     }
 
     #[test]
+    fn document_grep_opens_unlisted_email_once_with_saved_text() {
+        use aft_documents::{read, DocumentReader, Limits};
+        use aft_store::ContentKey;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::policy_path::policy_path(dir.path());
+        let mail = root.join("receipt.eml");
+        let bytes = b"Subject: Invoice\n\nInvoice issued backlogitem.\n";
+        std::fs::write(&mail, bytes).unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = crate::test_context(
+            crate::context::default_language_provider_factory(),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                storage_dir: Some(storage.path().to_path_buf()),
+                ..Default::default()
+            },
+        );
+        DocumentReader::global().keep_for_test(
+            &crate::root_cache::cache_root(&ctx.config()),
+            ContentKey::of(bytes),
+            read(Format::Email, bytes, &Limits::default()).unwrap(),
+        );
+        let req = serde_json::from_value(json!({
+            "id": "unlisted-mail-grep", "command": "grep", "path": root, "pattern": "backlogitem"
+        }))
+        .unwrap();
+        let opens = crate::project_content::Probe::new(&root);
+        let result = super::super::handle_grep(&req, &ctx);
+        assert!(result.success, "{result:?}");
+        assert_eq!(result.data["total_matches"], 1, "{result:?}");
+        assert_eq!(opens.paths(), [mail]);
+    }
+
+    #[test]
     fn document_grep_counts_but_never_opens_a_cloud_document_even_when_named() {
         let dir = tempfile::tempdir().unwrap();
         let root = crate::policy_path::policy_path(dir.path());

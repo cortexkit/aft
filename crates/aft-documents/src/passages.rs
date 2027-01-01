@@ -50,14 +50,17 @@ pub fn totals(document: &DocumentText) -> Totals {
 }
 
 /// Visit passages in source order. The visitor can stop the scan after any
-/// passage by returning false. Part labels and headings are fields, not body
-/// lines. Only an overlong table row can exceed the character ceiling.
+/// passage by returning false. Headings and authored labels are fields unless
+/// there is no body to carry them. Standalone headings and table rows stay
+/// whole, even if a line exceeds the character ceiling.
 pub fn for_each<'a>(document: &'a DocumentText, mut visit: impl FnMut(Passage<'a>) -> bool) {
     let mut parts = document.parts.iter().peekable();
     let mut physical = None;
     let mut heading_part = None;
     let mut headings = Vec::<(usize, &str)>::new();
     let mut pending = None;
+    let mut alone = None;
+    let mut empty_part = None;
     let mut offset = 0;
     for (index, line) in document.text.split_inclusive('\n').enumerate() {
         let start = offset;
@@ -68,16 +71,24 @@ pub fn for_each<'a>(document: &'a DocumentText, mut visit: impl FnMut(Passage<'a
         let mut named_heading = false;
         let md_heading = markdown_heading(line);
         let boundary = md_heading.is_some() || parts.peek().is_some_and(|p| p.first_line == number);
-        if boundary
-            && !flush(
+        if boundary {
+            if !flush(
                 document,
                 &mut pending,
                 physical.or(heading_part),
                 &headings,
                 &mut visit,
-            )
-        {
-            return;
+            ) || !flush(
+                document,
+                &mut alone,
+                physical.or(heading_part),
+                // Only the heading on this line gets its own hit; an outer
+                // heading isn't a second match on an empty inner heading.
+                &[],
+                &mut visit,
+            ) {
+                return;
+            }
         }
         while let Some(part) = parts.next_if(|p| p.first_line == number) {
             if part.kind == PartKind::Heading {
@@ -85,6 +96,9 @@ pub fn for_each<'a>(document: &'a DocumentText, mut visit: impl FnMut(Passage<'a
                 heading_part = Some(part);
                 named_heading = true;
             } else {
+                if !flush(document, &mut empty_part, physical, &[], &mut visit) {
+                    return;
+                }
                 // PDF bookmarks span physical pages; headings written within a
                 // sheet, slide or other part belong only to that part.
                 if part.kind != PartKind::Page {
@@ -95,11 +109,28 @@ pub fn for_each<'a>(document: &'a DocumentText, mut visit: impl FnMut(Passage<'a
                 synthetic_label = true;
             }
         }
-        if synthetic_label || named_heading {
+        if synthetic_label {
+            empty_part = physical
+                .and_then(|part| part.marker_label(line))
+                .map(|label| {
+                    let at = start + (label.as_ptr() as usize - line.as_ptr() as usize);
+                    Span::single(at, label, number, character_count(label))
+                });
             continue;
         }
+        if !line.trim().is_empty() {
+            empty_part = None;
+        }
         if let Some((level, label)) = md_heading {
-            push_heading(&mut headings, level, label);
+            if !named_heading {
+                push_heading(&mut headings, level, label);
+            }
+            if !label.is_empty() {
+                alone = Some(Span::single(start, line, number, character_count(line)));
+            }
+            continue;
+        }
+        if named_heading {
             continue;
         }
         let part = physical.or(heading_part);
@@ -113,6 +144,7 @@ pub fn for_each<'a>(document: &'a DocumentText, mut visit: impl FnMut(Passage<'a
             }
             continue;
         }
+        alone = None;
         let chars = character_count(line);
         if pending.as_ref().is_some_and(|span| {
             let joined = span.chars + (start - span.end) + chars;
@@ -135,22 +167,15 @@ pub fn for_each<'a>(document: &'a DocumentText, mut visit: impl FnMut(Passage<'a
             span.end = start + line.len();
             span.last = number;
         } else {
-            pending = Some(Span {
-                start,
-                end: start + line.len(),
-                first: number,
-                last: number,
-                chars,
-            });
+            pending = Some(Span::single(start, line, number, chars));
         }
     }
-    flush(
-        document,
-        &mut pending,
-        physical.or(heading_part),
-        &headings,
-        &mut visit,
-    );
+    let part = physical.or(heading_part);
+    if flush(document, &mut pending, part, &headings, &mut visit)
+        && flush(document, &mut alone, part, &[], &mut visit)
+    {
+        flush(document, &mut empty_part, physical, &[], &mut visit);
+    }
 }
 
 struct Span {
@@ -159,6 +184,18 @@ struct Span {
     first: u32,
     last: u32,
     chars: usize,
+}
+
+impl Span {
+    fn single(start: usize, line: &str, number: u32, chars: usize) -> Self {
+        Self {
+            start,
+            end: start + line.len(),
+            first: number,
+            last: number,
+            chars,
+        }
+    }
 }
 
 fn flush<'a>(

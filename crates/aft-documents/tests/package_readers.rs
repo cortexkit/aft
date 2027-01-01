@@ -329,7 +329,7 @@ fn powerpoint_spine_title_groups_tables_notes_and_gaps() {
     let text = read(Format::PowerPoint, &bytes, &Limits::default()).unwrap();
     assert!(
         text.text
-            .starts_with("── slide 1: Milestones (hidden) ──\ngrouped\nleft\nright\n"),
+            .starts_with("── slide 1: hidden ──\n# Milestones\ngrouped\nleft\nright\n"),
         "{}",
         text.text
     );

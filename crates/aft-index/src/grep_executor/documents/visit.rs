@@ -66,21 +66,26 @@ pub fn scan(
         .files
         .par_iter()
         .map(|candidate| {
+            if stopped() {
+                return Lookup::Outcome(source::Outcome::Pending);
+            }
+            let path = &candidate.path;
+            let Some(relative) = path
+                .strip_prefix(&canonical_root)
+                .ok()
+                .filter(|relative| list.has_path(relative))
+            else {
+                // There is no saved stamp to validate. The checked read will
+                // get its metadata and bytes from the same handle.
+                return Lookup::Cold;
+            };
             let _io = crate::bounded_io::enter(io.clone());
             crate::data_layer::read_fence::inherit(fence.clone(), || {
-                if stopped() {
-                    return Lookup::Outcome(source::Outcome::Pending);
-                }
-                let path = &candidate.path;
                 let stamp = match open(path, deadline) {
                     Ok(stamp) => stamp,
                     Err(error) => return Lookup::Error(error),
                 };
-                let identity = path
-                    .strip_prefix(&canonical_root)
-                    .ok()
-                    .zip(stamp.as_ref())
-                    .and_then(|(relative, stamp)| list.known(relative, stamp));
+                let identity = stamp.as_ref().and_then(|stamp| list.known(relative, stamp));
                 let updated = if scans {
                     identity.and_then(|identity| identity.with_scan_metadata(&cache))
                 } else {
