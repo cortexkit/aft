@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use super::*;
-use crate::search_index::exact_lane::ExactFileQuery;
+use crate::search_index::exact_lane::{ExactFileQuery, PreparedExactText};
+
+const FALLBACK_BATCH_WALL_BUDGET: Duration = Duration::from_secs(10);
 
 impl ExactLane {
     /// Keep a separate memo entry and evidence set for each pass. On a miss,
@@ -33,6 +35,7 @@ impl ExactLane {
         let mut prepared: Vec<Option<VerifiedExactSet>> =
             (0..queries.len()).map(|_| None).collect();
         let mut answers = Vec::with_capacity(queries.len());
+        let mut fallback_deadline = None;
         for (i, key) in keys.iter().enumerate() {
             answers.push(self.memo.get_or_verify(key, 0, usize::MAX, || {
                 if prepared[i].is_none() {
@@ -43,7 +46,15 @@ impl ExactLane {
                             prepared[j].is_none() && (i == j || !self.memo.has_live_entry(&keys[j]))
                         })
                         .collect::<Vec<_>>();
-                    self.verify_batch(index, root, include_tests, queries, &pending, &mut prepared);
+                    self.verify_batch(
+                        index,
+                        root,
+                        include_tests,
+                        queries,
+                        &pending,
+                        &mut prepared,
+                        &mut fallback_deadline,
+                    );
                 }
                 Ok(prepared[i]
                     .take()
@@ -63,6 +74,7 @@ impl ExactLane {
         queries: &[(&str, ExactEvidenceScope)],
         pending: &[usize],
         output: &mut [Option<VerifiedExactSet>],
+        fallback_deadline: &mut Option<Instant>,
     ) {
         let mut fallback = Vec::new();
         let mut by_path: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
@@ -94,21 +106,17 @@ impl ExactLane {
             .collect::<Vec<_>>();
         let request = request_files::current();
         for (path, checks) in by_path {
-            let mut sets = Vec::with_capacity(checks.len());
-            // The checks are inserted in pass order; walk disjoint slots in
-            // that order without allocating or cloning their evidence sets.
-            let mut next = 0;
-            let mut tail = &mut *output;
+            let Some(mut file) = ExactFile::read(&path, request.as_deref(), max_file_size) else {
+                continue;
+            };
             for i in checks {
-                let (slot, rest) = tail[i - next..].split_first_mut().expect("valid pass slot");
-                sets.push((&verifiers[i], slot.as_mut().expect("indexed pass")));
-                next = i + 1;
-                tail = rest;
+                file.verify(&verifiers[i], output[i].as_mut().expect("indexed pass"));
             }
-            verify_file(&path, request.as_deref(), max_file_size, sets);
         }
         if !fallback.is_empty() {
-            self.verify_batch_fallback(root, include_tests, &verifiers, fallback, output);
+            let deadline = *fallback_deadline
+                .get_or_insert_with(|| Instant::now() + FALLBACK_BATCH_WALL_BUDGET);
+            self.verify_batch_fallback(root, include_tests, &verifiers, fallback, output, deadline);
         }
         for &i in pending {
             if let Some(set) = &mut output[i] {
@@ -124,58 +132,69 @@ impl ExactLane {
         verifiers: &[ExactFileQuery<'_>],
         fallback: Vec<(usize, Option<std::io::Error>)>,
         output: &mut [Option<VerifiedExactSet>],
+        wall_deadline: Instant,
     ) {
-        let budget = crate::grep_executor::FALLBACK_WALK_BUDGET;
-        let deadline = Instant::now() + budget;
+        let allowance = crate::grep_executor::FALLBACK_WALK_BUDGET;
+        let started = Instant::now();
+        let walk_deadline = (started + allowance).min(wall_deadline);
         let walk = fallback_files::collect_fallback_files(
             root,
             include_tests,
             self.fallback_file_limit,
-            budget,
-            deadline,
+            walk_deadline.saturating_duration_since(started),
+            walk_deadline,
             false,
         );
+        let walk_time = started.elapsed();
         let request = request_files::current();
         let mut passes = fallback
             .into_iter()
-            .map(|(i, error)| WalkPass {
-                i,
-                error,
-                set: empty_set(),
-                visited: 0,
-                reason: (Instant::now() >= deadline).then_some("time limit"),
+            .enumerate()
+            .map(|(position, (i, error))| {
+                // In the serial fallback the first pass does the walk and
+                // subsequent passes reuse its file list.
+                let remaining = if position == 0 {
+                    allowance.saturating_sub(walk_time)
+                } else {
+                    allowance
+                };
+                WalkPass::new(i, error, remaining)
             })
             .collect::<Vec<_>>();
         for path in &*walk.files {
+            let wall_expired = Instant::now() >= wall_deadline;
             for pass in &mut passes {
-                if pass.reason.is_none() {
-                    pass.reason = if Instant::now() >= deadline {
-                        Some("time limit")
-                    } else if pass.visited >= self.fallback_file_limit {
-                        Some("file limit")
-                    } else if pass.set.results.len() >= self.fallback_result_limit {
-                        Some("result limit")
-                    } else {
-                        None
-                    };
-                }
+                pass.before_file(
+                    wall_expired,
+                    self.fallback_file_limit,
+                    self.fallback_result_limit,
+                );
             }
             if passes.iter().all(|pass| pass.reason.is_some()) {
                 break;
             }
-            let checks = passes
-                .iter_mut()
-                .filter(|pass| pass.reason.is_none())
-                .map(|pass| (&verifiers[pass.i], &mut pass.set));
-            if verify_file(path, request.as_deref(), DEFAULT_MAX_FILE_SIZE, checks) {
-                for pass in passes.iter_mut().filter(|pass| pass.reason.is_none()) {
+            let read_started = Instant::now();
+            let mut file = ExactFile::read(path, request.as_deref(), DEFAULT_MAX_FILE_SIZE);
+            let read_time = read_started.elapsed();
+            for pass in passes.iter_mut().filter(|pass| pass.reason.is_none()) {
+                pass.charge(read_time);
+                if Instant::now() >= wall_deadline {
+                    pass.reason = Some("time limit");
+                } else if let Some(file) = &mut file {
                     pass.visited += 1;
+                    let checked_at = Instant::now();
+                    file.verify(&verifiers[pass.i], &mut pass.set);
+                    pass.charge(checked_at.elapsed());
                 }
             }
         }
         for mut pass in passes {
-            if pass.reason.is_none() && (walk.walk_truncated || walk.skipped_foreign_mounts > 0) {
-                pass.reason = Some("enumeration limit or filesystem boundary");
+            if pass.reason.is_none() {
+                if Instant::now() >= wall_deadline {
+                    pass.reason = Some("time limit");
+                } else if walk.walk_truncated || walk.skipped_foreign_mounts > 0 {
+                    pass.reason = Some("enumeration limit or filesystem boundary");
+                }
             }
             pass.set.stability_void = matches!(
                 pass.reason,
@@ -212,6 +231,38 @@ struct WalkPass {
     set: VerifiedExactSet,
     visited: usize,
     reason: Option<&'static str>,
+    remaining: Duration,
+}
+
+impl WalkPass {
+    fn new(i: usize, error: Option<std::io::Error>, remaining: Duration) -> Self {
+        Self {
+            i,
+            error,
+            set: empty_set(),
+            visited: 0,
+            reason: remaining.is_zero().then_some("time limit"),
+            remaining,
+        }
+    }
+
+    fn before_file(&mut self, wall_expired: bool, file_limit: usize, result_limit: usize) {
+        if self.reason.is_none() {
+            self.reason = if wall_expired || self.remaining.is_zero() {
+                Some("time limit")
+            } else if self.visited >= file_limit {
+                Some("file limit")
+            } else if self.set.results.len() >= result_limit {
+                Some("result limit")
+            } else {
+                None
+            };
+        }
+    }
+
+    fn charge(&mut self, elapsed: Duration) {
+        self.remaining = self.remaining.saturating_sub(elapsed);
+    }
 }
 
 fn empty_set() -> VerifiedExactSet {
@@ -223,52 +274,77 @@ fn empty_set() -> VerifiedExactSet {
     }
 }
 
-fn verify_file<'a, 'q>(
-    path: &Path,
-    request: Option<&request_files::RequestFiles>,
-    max_file_size: u64,
-    checks: impl IntoIterator<Item = (&'a ExactFileQuery<'q>, &'a mut VerifiedExactSet)>,
-) -> bool
-where
-    'q: 'a,
-{
-    let RequestCorpusFile::Eligible {
-        file,
-        generated,
-        fresh,
-    } = waits::timed(SearchWait::FileRead, || {
-        read_request_corpus_file(request, path, max_file_size)
-    })
-    else {
-        return false;
-    };
-    let text = file.lossy_text();
-    let prepared = OnceCell::new();
-    let digest = OnceCell::new();
-    let mut matched = false;
-    for (verifier, set) in checks {
-        if let Some(mut found) = verifier.verify(path, text, || {
-            Arc::clone(prepared.get_or_init(|| prepare_exact_text(text, file.digest())))
+/// The bytes and query-independent work shared by all checks of this path.
+struct ExactFile<'a> {
+    path: &'a Path,
+    request: Option<&'a request_files::RequestFiles>,
+    file: Arc<request_files::RequestFile>,
+    generated: bool,
+    fresh: bool,
+    matched: bool,
+    prepared: OnceCell<Arc<PreparedExactText>>,
+    digest: OnceCell<String>,
+}
+
+impl<'a> ExactFile<'a> {
+    fn read(
+        path: &'a Path,
+        request: Option<&'a request_files::RequestFiles>,
+        max_file_size: u64,
+    ) -> Option<Self> {
+        let RequestCorpusFile::Eligible {
+            file,
+            generated,
+            fresh,
+        } = waits::timed(SearchWait::FileRead, || {
+            read_request_corpus_file(request, path, max_file_size)
+        })
+        else {
+            return None;
+        };
+        Some(Self {
+            path,
+            request,
+            file,
+            generated,
+            fresh,
+            matched: false,
+            prepared: OnceCell::new(),
+            digest: OnceCell::new(),
+        })
+    }
+
+    fn verify(&mut self, verifier: &ExactFileQuery<'_>, set: &mut VerifiedExactSet) {
+        let text = self.file.lossy_text();
+        if let Some(mut found) = verifier.verify(self.path, text, || {
+            Arc::clone(
+                self.prepared
+                    .get_or_init(|| prepare_exact_text(text, self.file.digest())),
+            )
         }) {
-            matched = true;
+            self.matched = true;
             set.file_digests.insert(
-                path.to_path_buf(),
-                digest
-                    .get_or_init(|| file.digest().to_hex().to_string())
+                self.path.to_path_buf(),
+                self.digest
+                    .get_or_init(|| self.file.digest().to_hex().to_string())
                     .clone(),
             );
             for candidate in &mut found {
-                candidate.evidence.generated = generated;
+                candidate.evidence.generated = self.generated;
             }
             set.results.extend(found);
         }
     }
-    if fresh && !matched {
-        if let Some(request) = request {
-            request.release(path);
+}
+
+impl Drop for ExactFile<'_> {
+    fn drop(&mut self) {
+        if self.fresh && !self.matched {
+            if let Some(request) = self.request {
+                request.release(self.path);
+            }
         }
     }
-    true
 }
 
 #[cfg(test)]
@@ -284,6 +360,31 @@ mod tests {
         "LotusEdge",
         "JadeLoop",
     ];
+
+    #[test]
+    fn search_reads_once_fallback_watchdogs_keep_separate_allowances_under_one_wall_bound() {
+        let start = Instant::now();
+        let wall_deadline = start + FALLBACK_BATCH_WALL_BUDGET;
+        let mut first = WalkPass::new(0, None, Duration::from_secs(5));
+        let mut second = WalkPass::new(1, None, Duration::from_secs(5));
+        let shared_read = Duration::from_secs(2);
+        for pass in [&mut first, &mut second] {
+            pass.charge(shared_read);
+        }
+        first.charge(Duration::from_secs(3));
+        second.charge(Duration::from_secs(1));
+
+        let prior = start + Duration::from_secs(9);
+        first.before_file(prior >= wall_deadline, usize::MAX, usize::MAX);
+        second.before_file(prior >= wall_deadline, usize::MAX, usize::MAX);
+        assert_eq!(first.reason, Some("time limit"));
+        assert_eq!(second.reason, None);
+        assert_eq!(second.remaining, Duration::from_secs(2));
+
+        let at_bound = start + Duration::from_secs(10);
+        second.before_file(at_bound >= wall_deadline, usize::MAX, usize::MAX);
+        assert_eq!(second.reason, Some("time limit"));
+    }
 
     #[test]
     fn search_reads_once_seven_overlapping_passes_past_the_file_cache_budget() {
