@@ -311,6 +311,10 @@ pub(super) fn run_process() -> std::process::ExitCode {
         return aft_documents::process::run_entry(&args.collect::<Vec<_>>());
     }
     #[cfg(target_os = "macos")]
+    if first.as_deref() == Some(OsStr::new(aft_documents::process::HEIC_DECODER_ENTRY_ARG)) {
+        return aft_documents::process::run_heic_decoder_entry(&args.collect::<Vec<_>>());
+    }
+    #[cfg(target_os = "macos")]
     if first.as_deref() == Some(OsStr::new(aft_documents::process::RECOGNISER_ENTRY_ARG)) {
         return aft_documents::process::run_recogniser_entry(&args.collect::<Vec<_>>());
     }

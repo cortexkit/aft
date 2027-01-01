@@ -313,6 +313,8 @@ fn place(
         Format::Excel | Format::OldExcel | Format::OpenSheet => PartKind::Sheet,
         Format::PowerPoint | Format::OpenPresentation => PartKind::Slide,
         Format::Pdf | Format::Jpeg | Format::Png | Format::Webp | Format::Tiff => PartKind::Page,
+        #[cfg(target_os = "macos")]
+        Format::Heic => PartKind::Page,
         Format::Epub => PartKind::Chapter,
         Format::Email | Format::Mailbox => PartKind::Message,
         Format::Unsupported(_) => return "document".into(),

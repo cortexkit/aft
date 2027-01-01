@@ -189,7 +189,12 @@ pub(in crate::commands) fn disclose(body: &mut Value, documents: &DocumentReport
             } else {
                 ("pictures", "matches there aren't listed")
             };
-            append(body, &format!("The text in {count} {pictures} isn't known yet, so {matches}. Search with include \"*.{{jpg,jpeg,png,webp,tif,tiff}}\" to read them, newest first."));
+            let heic = if cfg!(target_os = "macos") {
+                ",heic,heif"
+            } else {
+                ""
+            };
+            append(body, &format!("The text in {count} {pictures} isn't known yet, so {matches}. Search with include \"*.{{jpg,jpeg,png,webp,tif,tiff{heic}}}\" to read them, newest first."));
         }
         if documents.pictures_to_continue > 0 {
             let count = documents.pictures_to_continue;
@@ -409,7 +414,12 @@ mod tests {
         assert_eq!(body["pictures_without_text"], 1);
         assert_eq!(body["complete"], false);
         assert!(body.get("documents_pending").is_none());
-        assert!(body["text"].as_str().unwrap().ends_with("The text in 1 picture isn't known yet, so a match there isn't listed. Search with include \"*.{jpg,jpeg,png,webp,tif,tiff}\" to read them, newest first."));
+        let expected = if cfg!(target_os = "macos") {
+            "The text in 1 picture isn't known yet, so a match there isn't listed. Search with include \"*.{jpg,jpeg,png,webp,tif,tiff,heic,heif}\" to read them, newest first."
+        } else {
+            "The text in 1 picture isn't known yet, so a match there isn't listed. Search with include \"*.{jpg,jpeg,png,webp,tif,tiff}\" to read them, newest first."
+        };
+        assert!(body["text"].as_str().unwrap().ends_with(expected));
 
         let mut body = json!({"text": "Some matches"});
         report.pictures_without_text = 0;

@@ -22,6 +22,8 @@ pub(in crate::commands) fn format_name(format: Format) -> &'static str {
         Format::Mailbox => "Mailbox",
         Format::Pdf => "PDF",
         Format::Jpeg | Format::Png | Format::Webp | Format::Tiff => "Picture",
+        #[cfg(target_os = "macos")]
+        Format::Heic => "Picture",
         Format::Unsupported(_) => "Unsupported document",
     }
 }
@@ -36,6 +38,8 @@ fn main_part(format: Format) -> (PartKind, &'static str) {
         Format::Pdf | Format::Jpeg | Format::Png | Format::Webp | Format::Tiff => {
             (PartKind::Page, "page")
         }
+        #[cfg(target_os = "macos")]
+        Format::Heic => (PartKind::Page, "page"),
         Format::Unsupported(_) => (PartKind::Heading, "heading"),
     }
 }

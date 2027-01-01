@@ -71,23 +71,22 @@ pub(in crate::process) fn draw_page(
     scan: ScanRequest,
     limits: Limits,
 ) -> io::Result<Picture> {
-    if scan.idle {
+    if scan.idle && !background_priority() {
         // Only this reader thread is lowered. The supervisor retires this
         // reader after the response, so a call can't inherit background QoS.
-        let status = unsafe {
-            libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_BACKGROUND, 0)
-        };
-        if status != 0 {
-            return Err(io::Error::other(
-                "could not give scan recognition background priority",
-            ));
-        }
+        return Err(io::Error::other(
+            "could not give scan recognition background priority",
+        ));
     }
     if format.is_picture() {
         Ok(super::picture::raster(&bytes, format, scan.page))
     } else {
         Ok(raster::picture(bytes, scan.page, limits.unpacked_bytes))
     }
+}
+
+pub(super) fn background_priority() -> bool {
+    unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_BACKGROUND, 0) == 0 }
 }
 
 pub(super) fn version() -> &'static str {

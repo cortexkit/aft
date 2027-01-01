@@ -30,6 +30,12 @@ pub use child::probe_confinement;
 pub(crate) use child::recover_pdf;
 pub use child::{run_entry, ENTRY_ARG};
 #[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use scan::heic::{
+    decode_media, run_entry as run_heic_decoder_entry, DecodedHeic,
+    ENTRY_ARG as HEIC_DECODER_ENTRY_ARG,
+};
+#[cfg(target_os = "macos")]
 pub use scan::verify_recogniser_box;
 pub use scan::SUPPORTED as SCANS_SUPPORTED;
 #[cfg(all(feature = "test-support", any(target_os = "linux", windows)))]
@@ -657,6 +663,11 @@ fn read_in_child(
         Err(DocumentError::FileTooLarge { limit: file_limit })
     } else {
         let deadline = Instant::now() + timeout;
+        #[cfg(target_os = "macos")]
+        if request.format == Format::Heic {
+            return scan::heic::describe(bytes, request.limits, deadline)
+                .map(|result| result.map(Arc::new));
+        }
         // A setup failure says nothing about these bytes. Unlike a reader
         // lost during extraction, it must not poison the document cache.
         let result = ready_child(child, deadline)?.read(request, bytes, deadline);

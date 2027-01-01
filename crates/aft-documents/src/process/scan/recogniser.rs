@@ -542,11 +542,7 @@ pub fn run_entry(args: &[impl AsRef<OsStr>]) -> ExitCode {
         eprintln!("scan recogniser could not prove file and network denial");
         return ExitCode::from(3);
     }
-    if idle
-        && unsafe {
-            libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_BACKGROUND, 0)
-        } != 0
-    {
+    if idle && !super::macos::background_priority() {
         return ExitCode::FAILURE;
     }
     if serve(|pixels| match crate::scans::vision::recognize(pixels) {

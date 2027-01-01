@@ -92,6 +92,8 @@ pub fn read(format: Format, bytes: &[u8], limits: &Limits) -> Result<DocumentTex
         Format::Jpeg | Format::Png | Format::Webp | Format::Tiff => {
             Err(DocumentError::NotSupported)
         }
+        #[cfg(target_os = "macos")]
+        Format::Heic => Err(DocumentError::NotSupported),
         Format::Unsupported(probe) => Err(probe
             .identify(bytes)
             .map_or(DocumentError::NotSupported, |format| {
