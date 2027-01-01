@@ -12,6 +12,8 @@ mod measure;
 #[path = "document_search_test.rs"]
 mod search;
 
+#[path = "document_diagnostics_test.rs"]
+mod diagnostics;
 #[path = "document_edit_tools_test.rs"]
 mod edit_tools;
 
@@ -88,6 +90,13 @@ fn grep(aft: &mut AftProcess, pattern: &str, extra: serde_json::Value) -> serde_
     let response = aft.send(&request.to_string());
     assert_eq!(response["success"], true, "{response}");
     response
+}
+
+fn tool(aft: &mut AftProcess, name: &str, arguments: serde_json::Value) -> serde_json::Value {
+    aft.send(
+        &json!({"id":"document-tool", "command":"tool_call", "name":name, "arguments":arguments})
+            .to_string(),
+    )
 }
 
 #[test]
