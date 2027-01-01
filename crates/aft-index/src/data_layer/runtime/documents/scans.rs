@@ -6,59 +6,6 @@ pub(super) const MAX_PICTURES: usize = if cfg!(target_os = "macos") {
 } else {
     1000
 };
-const MIN_BYTES: u64 = 30 * 1024;
-
-pub(super) fn idle_picture(path: &Path) -> bool {
-    let excluded = path
-        .parent()
-        .into_iter()
-        .flat_map(Path::components)
-        .any(|component| {
-            let name = component.as_os_str().to_string_lossy().to_ascii_lowercase();
-            [".photoslibrary", ".lrdata", ".aplibrary", ".app"]
-                .iter()
-                .any(|ending| name.ends_with(ending))
-                || matches!(
-                    name.as_str(),
-                    "applications"
-                        | "application support"
-                        | "appdata"
-                        | "program files"
-                        | "program files (x86)"
-                        | "windowsapps"
-                        | "cache"
-                        | "caches"
-                        | ".cache"
-                )
-        });
-    !excluded
-        && std::fs::symlink_metadata(path).is_ok_and(|meta| {
-            meta.is_file() && (MIN_BYTES..=aft_documents::PICTURE_FILE_BYTES).contains(&meta.len())
-        })
-        && aft_base::cloud_files::require_local(path).is_ok()
-}
-
-#[cfg(test)]
-#[test]
-fn pictures_idle_skips_small_files_and_library_application_and_cache_trees() {
-    let root = tempfile::tempdir().unwrap();
-    for (name, bytes, expected) in [
-        ("mail.jpg", MIN_BYTES, true),
-        ("tiny.jpg", MIN_BYTES - 1, false),
-        ("Family.PhotosLibrary/mail.jpg", MIN_BYTES, false),
-        ("Catalog.lrdata/mail.jpg", MIN_BYTES, false),
-        ("Mail.aplibrary/mail.jpg", MIN_BYTES, false),
-        ("Suite.app/Contents/mail.jpg", MIN_BYTES, false),
-        ("AppData/Local/mail.jpg", MIN_BYTES, false),
-        (".cache/mail.jpg", MIN_BYTES, false),
-    ] {
-        let path = root.path().join(name);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, vec![0; bytes as usize]).unwrap();
-        assert_eq!(idle_picture(&path), expected, "{name}");
-    }
-}
-
 pub(super) struct Round {
     pub remaining: VecDeque<PathBuf>,
     pub list: DocumentList,
@@ -111,7 +58,7 @@ impl Work {
                 .and_then(|stamp| round.list.known(relative, &stamp));
             if aft_base::read_deny::holds_target(&path)
                 || (if picture {
-                    !idle_picture(&path)
+                    !crate::document_plane::picture_can_fill(root, &path)
                         || identity
                             .is_some_and(|identity| !identity.might_have_scans(&settings.cache))
                 } else {

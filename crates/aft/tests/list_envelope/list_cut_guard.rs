@@ -89,6 +89,7 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
     files_to_scan.push(index_dir.join("data_layer/runtime/document_vectors.rs"));
     files_to_scan.push(index_dir.join("data_layer/runtime/documents.rs"));
     files_to_scan.push(index_dir.join("grep_executor/documents/visit.rs"));
+    files_to_scan.push(index_dir.join("grep_executor/documents/scope.rs"));
     files_to_scan.push(shell_dir.join("bash_background/scoped_tasks.rs"));
     files_to_scan.push(shell_dir.join("bash_changed_files.rs"));
     files_to_scan.push(shell_dir.join("bash_background/registry/wake_sessions.rs"));
@@ -138,6 +139,7 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
         "by_word.len() == HEAD",
         "by_meaning.len() == HEAD",
         "remaining = PICTURES_PER_CALL",
+        "documents <= MAX_DOCUMENTS",
     ];
 
     let mut discovered = Vec::new();

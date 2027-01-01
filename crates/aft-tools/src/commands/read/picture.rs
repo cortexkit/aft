@@ -1,20 +1,22 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use aft_base::native_stat::NativeStat;
 use aft_documents::{process::ScanInput, DocumentReader, DocumentText, Format, PartSource};
 use aft_store::ContentKey;
 
 use crate::context::AppContext;
-use crate::protocol::Response;
+use crate::protocol::{RawRequest, Response};
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod tests;
 
 const MAX_WAIT: Duration = Duration::from_millis(300);
-const MAX_TEXT: usize = 8 * 1024;
+const MAX_TEXT: usize = 4 * 1024;
+const MORE_TEXT: &str = "More scan text is available with zoom.";
 const MAX_PAGES: usize = 5;
 static PENDING: AtomicUsize = AtomicUsize::new(0);
 
@@ -29,16 +31,37 @@ pub(super) fn format(path: &Path, bytes: &[u8]) -> Option<Format> {
 
 pub(super) fn media(
     ctx: &AppContext,
-    id: &str,
+    req: &RawRequest,
     bytes: Vec<u8>,
     kind: super::ImageKind,
     format: Option<Format>,
+    stamp: Option<Stamp>,
 ) -> Response {
-    let text = format.map(|format| start(ctx, format, &bytes));
-    let answer = super::handle_image_media(id, bytes, kind);
+    let text = format.map(|format| start(ctx, format, &bytes, stamp));
+    let answer = super::handle_image_media(&req.id, bytes, kind);
     match text {
-        Some(text) => text.finish(answer),
+        Some(text) => text.finish(req, answer),
         None => answer,
+    }
+}
+
+pub(super) struct Stamp {
+    path: PathBuf,
+    stat: NativeStat,
+}
+
+impl Stamp {
+    pub(super) fn verified(
+        path: &Path,
+        file: &std::fs::File,
+        before: Option<NativeStat>,
+        size: u64,
+    ) -> Option<Self> {
+        let stat = before.filter(|stat| stat.size == size)?;
+        (NativeStat::read_open_file(file, path).ok().as_ref() == Some(&stat)).then(|| Self {
+            path: path.to_path_buf(),
+            stat,
+        })
     }
 }
 
@@ -70,7 +93,12 @@ impl Drop for Slot {
     }
 }
 
-pub(super) fn start(ctx: &AppContext, format: Format, bytes: &[u8]) -> Reading {
+pub(super) fn start(
+    ctx: &AppContext,
+    format: Format,
+    bytes: &[u8],
+    stamp: Option<Stamp>,
+) -> Reading {
     let end = (Instant::now() + MAX_WAIT).min(crate::commands::document::deadline());
     let config = ctx.config();
     if bytes.is_empty() || bytes.len() as u64 > format.file_limit() || !config.documents_scans {
@@ -80,6 +108,10 @@ pub(super) fn start(ctx: &AppContext, format: Format, bytes: &[u8]) -> Reading {
         return Reading(None);
     };
     let cache = crate::root_cache::cache_root(&config);
+    let root = stamp.as_ref().and_then(|_| {
+        ctx.canonical_cache_root_opt()
+            .or_else(|| config.project_root.clone())
+    });
     #[cfg(any(target_os = "linux", windows))]
     let storage = ctx.storage_dir();
     let bytes = bytes.to_vec();
@@ -99,6 +131,16 @@ pub(super) fn start(ctx: &AppContext, format: Format, bytes: &[u8]) -> Reading {
                     _ => return,
                 },
             };
+            if let Some((stamp, root)) = stamp.zip(root) {
+                aft_index::document_list::DocumentList::remember_picture(
+                    &cache,
+                    &root,
+                    &stamp.path,
+                    stamp.stat,
+                    content,
+                    &base,
+                );
+            }
             let saved = reader.with_saved_scans(&cache, content, Arc::clone(&base));
             let publish = |text: Arc<DocumentText>| {
                 if text
@@ -143,8 +185,11 @@ pub(super) fn start(ctx: &AppContext, format: Format, bytes: &[u8]) -> Reading {
 }
 
 impl Reading {
-    pub(super) fn finish(self, mut response: Response) -> Response {
-        if response.success {
+    pub(super) fn finish(self, req: &RawRequest, mut response: Response) -> Response {
+        let visible_full_size = req.params["vision_capability"].as_bool() != Some(false)
+            && response.data["attachments"][0]["data"].is_string()
+            && response.data["attachments"][0]["resized"] == false;
+        if response.success && !visible_full_size {
             if let Some((end, receiver)) = self.0 {
                 if let Ok(doc) =
                     receiver.recv_timeout(end.saturating_duration_since(Instant::now()))
@@ -166,11 +211,8 @@ fn append(response: &mut Response, doc: &DocumentText) {
             scanned = part.source == Some(PartSource::Scan);
         }
         if scanned {
-            if text.len() + line.len() + 1 > MAX_TEXT {
-                if text.is_empty() {
-                    return;
-                }
-                text.push_str("More scan text is available with zoom.\n");
+            if text.len() + line.len() + 1 > MAX_TEXT - MORE_TEXT.len() {
+                text.push_str(MORE_TEXT);
                 break;
             }
             text.push_str(line);

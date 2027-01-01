@@ -161,7 +161,7 @@ def test_grep(aft):
     start = time.monotonic()
     reply = aft.call("grep", pattern="7316")
     return dict(seconds=time.monotonic() - start, matches=reply.get("total_matches"),
-                pending=reply.get("documents_pending", 0), complete=reply.get("complete"))
+                pending=reply.get("pictures_without_text", 0), complete=reply.get("complete"))
 
 
 def alignment(expected, seen):
@@ -194,7 +194,7 @@ def recognize(aft, truth):
             timeout = time.monotonic() + 150
             while True:
                 reply = aft.call("grep", pattern=r"\S.*", include=f"{prefix}*.png", max_results=500)
-                if reply.get("documents_pending", 0) == 0:
+                if reply.get("pictures_without_text", 0) == 0:
                     break
                 if time.monotonic() >= timeout:
                     raise RuntimeError(f"batch {batch} remained unread: {reply.get('text')}")

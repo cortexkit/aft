@@ -147,7 +147,7 @@ pub(super) fn read_with_capture(
         );
         return Ok(match photo.zip(photo_bytes) {
             Some(((format, ctx), bytes)) => {
-                super::picture::start(ctx, format, &bytes).finish(response)
+                super::picture::start(ctx, format, &bytes, None).finish(req, response)
             }
             None => response,
         });
@@ -161,7 +161,9 @@ pub(super) fn read_with_capture(
         raw_text::attach_lines(req, raw, &mut response);
     }
     Ok(match photo.zip(photo_bytes) {
-        Some(((format, ctx), bytes)) => super::picture::start(ctx, format, &bytes).finish(response),
+        Some(((format, ctx), bytes)) => {
+            super::picture::start(ctx, format, &bytes, None).finish(req, response)
+        }
         None => response,
     })
 }
@@ -218,7 +220,7 @@ fn read_media(
         SniffedMedia::Image(kind) => match document {
             Some((path, ctx)) => {
                 let format = super::picture::format(path, &bytes);
-                super::picture::media(ctx, &req.id, bytes, kind, format)
+                super::picture::media(ctx, req, bytes, kind, format, None)
             }
             None => handle_image_media(&req.id, bytes, kind),
         },

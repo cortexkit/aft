@@ -295,7 +295,7 @@ impl Work {
                     if let Ok(relative) = path.strip_prefix(root) {
                         photo_members.insert(relative.to_path_buf());
                     }
-                    if scans::idle_picture(&path) {
+                    if crate::document_plane::picture_can_fill(root, &path) {
                         pictures.push((path, modified));
                     }
                 }

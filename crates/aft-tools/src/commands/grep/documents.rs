@@ -95,6 +95,12 @@ pub(in crate::commands) fn read(
 ) -> io::Result<ReadOutcome> {
     let format = Format::candidate(path, scans);
     let photo = format.is_some_and(Format::is_picture);
+    if photo && picture.is_none() {
+        return Ok(ReadOutcome {
+            answer: Outcome::Pending,
+            remembered: None,
+        });
+    }
     if photo || format.is_some_and(Format::is_mail) {
         // A timeout opening or loading one file leaves it pending. Neither
         // step should replace the matches already found with an I/O error.
@@ -109,11 +115,10 @@ pub(in crate::commands) fn read(
             Ok((stamp, open.prepare(path, cache, deadline)?))
         }))?;
         if photo {
-            let mut no_budget = 0;
-            let (storage, remaining) = match picture {
-                Some(input) => (input.model_storage, input.remaining),
-                None => (Path::new(""), &mut no_budget),
-            };
+            let PictureRead {
+                model_storage: storage,
+                remaining,
+            } = picture.expect("picture was selected for recognition");
             let (answer, identity) = prepared.search_picture(cache, deadline, storage, remaining);
             return Ok(ReadOutcome {
                 answer,
@@ -165,6 +170,23 @@ pub(in crate::commands) fn disclose(body: &mut Value, documents: &DocumentReport
             ),
         );
     }
+    if documents.unknown_pictures() > 0 {
+        body["pictures_without_text"] = json!(documents.unknown_pictures());
+        if documents.pictures_without_text > 0 {
+            let count = documents.pictures_without_text;
+            let (pictures, matches) = if count == 1 {
+                ("picture", "a match there isn't listed")
+            } else {
+                ("pictures", "matches there aren't listed")
+            };
+            append(body, &format!("The text in {count} {pictures} isn't known yet, so {matches}. Search with include \"*.{{jpg,jpeg,png,webp,tif,tiff}}\" to read them, newest first."));
+        }
+        if documents.pictures_to_continue > 0 {
+            let count = documents.pictures_to_continue;
+            let pictures = if count == 1 { "picture" } else { "pictures" };
+            append(body, &format!("The text in {count} more {pictures} isn't known yet. Repeat the search to go on."));
+        }
+    }
     if documents.excess > 0 {
         body["documents_over_limit"] = json!(documents.excess);
         append(body, &format!("{} documents over the {}-document limit weren't searched. Narrow with `path` or `include`.",
@@ -195,6 +217,7 @@ pub(in crate::commands) fn disclose(body: &mut Value, documents: &DocumentReport
         append(body, &note);
     }
     if documents.pending > 0
+        || documents.unknown_pictures() > 0
         || documents.excess > 0
         || !documents.partly_searched.is_empty()
         || documents.incomplete_walk
@@ -364,6 +387,37 @@ mod tests {
         ));
         assert!(!shows_scan_place(
             &json!({"results":[{"text":"[page 4, scan]","place":"page 4"}]})
+        ));
+    }
+
+    #[test]
+    fn pictures_disclose_unknown_text_separately_and_offer_a_useful_next_call() {
+        let mut body = json!({"text": "No matches", "complete": true});
+        disclose(
+            &mut body,
+            &DocumentReport {
+                pictures_without_text: 1,
+                ..Default::default()
+            },
+            Path::new("."),
+        );
+        assert_eq!(body["pictures_without_text"], 1);
+        assert_eq!(body["complete"], false);
+        assert!(body.get("documents_pending").is_none());
+        assert!(body["text"].as_str().unwrap().ends_with("The text in 1 picture isn't known yet, so a match there isn't listed. Search with include \"*.{jpg,jpeg,png,webp,tif,tiff}\" to read them, newest first."));
+
+        let mut body = json!({"text": "Some matches"});
+        disclose(
+            &mut body,
+            &DocumentReport {
+                pictures_to_continue: 40,
+                ..Default::default()
+            },
+            Path::new("."),
+        );
+        assert_eq!(body["pictures_without_text"], 40);
+        assert!(body["text"].as_str().unwrap().ends_with(
+            "The text in 40 more pictures isn't known yet. Repeat the search to go on."
         ));
     }
 

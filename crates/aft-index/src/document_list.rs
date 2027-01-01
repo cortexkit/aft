@@ -189,6 +189,28 @@ impl DocumentIdentity {
 }
 
 impl DocumentList {
+    /// Remember the file stamp from a read that supplied the picture's bytes.
+    /// Future broad searches can use the sidecar without rereading the image.
+    pub fn remember_picture(
+        cache: &Path,
+        root: &Path,
+        path: &Path,
+        stamp: NativeStat,
+        content: ContentKey,
+        base: &DocumentText,
+    ) {
+        let Ok(relative) = path.strip_prefix(root) else {
+            return;
+        };
+        let mut list = Self::load(cache, root);
+        if list.known(relative, &stamp).is_none() {
+            let identity =
+                DocumentIdentity::from_content(base.format, content, None).with_text(base);
+            list.insert(relative.to_path_buf(), stamp, identity);
+            let _ = list.publish(cache, root);
+        }
+    }
+
     /// Missing, damaged and older lists all start with no trusted stamps.
     pub fn load(cache: &Path, root: &Path) -> Self {
         disk::load(cache, root).unwrap_or_default()
