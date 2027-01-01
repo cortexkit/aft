@@ -71,10 +71,7 @@ describe("commands that need the native binary", () => {
     const install = cacheOnlyInstall("aft-cli-clean-old-", version);
     const binary = versionedBinaryPath(install.cacheBinDir, version);
     rmSync(binary);
-    linkCachedExecutable(
-      binary,
-      `#!/bin/sh\nprintf '%s\\n' "$@"\nexit ${FIXTURE_EXIT_CODE}\n`,
-    );
+    linkCachedExecutable(binary, `#!/bin/sh\nprintf '%s\\n' "$@"\nexit ${FIXTURE_EXIT_CODE}\n`);
     for (const flags of [[], ["--yes"]]) {
       const result = runCli(["cache", "clean-old", ...flags], install.env);
       expect(result.status).toBe(FIXTURE_EXIT_CODE);
