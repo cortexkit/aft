@@ -144,6 +144,7 @@ impl Session {
     }
 
     /// The last lines that AFT logged, for a failure that only says what is missing.
+    #[cfg(unix)]
     fn log_tail(&self) -> String {
         let logs = fs::read_dir(self._home.path().join("storage/logs"));
         let text: String = logs
