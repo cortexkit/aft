@@ -5,6 +5,7 @@ Run once before building; build both the parent and its document reader from
 this checkout. The extra protocol bytes are for measurement, not production.
 """
 
+import argparse
 from pathlib import Path
 
 
@@ -26,7 +27,7 @@ class Source:
         self.path.write_text(self.text, encoding="utf-8", newline="\n")
 
 
-def instrument():
+def instrument(long_request):
     documents = "aft-documents/src/"
     index = "aft-index/src/"
     tools = "aft-tools/src/commands/"
@@ -129,6 +130,14 @@ def instrument():
     for file in (lib, transport, child, cache, source, identities, opened, visit):
         file.write()
     Path("crates", documents, "grep_profile.rs").write_text(PROFILE, encoding="utf-8", newline="\n")
+    if long_request:
+        Source("aft-tools/src/bounded_io_command.rs").replace(
+            'let duration = if req.command == "grep" {\n        FALLBACK_WALK_BUDGET',
+            'let duration = if req.command == "grep" {\n        FALLBACK_WALK_BUDGET.max(std::time::Duration::from_secs(90))',
+        ).write()
+        Source(tools + "document.rs").replace(
+            "let ceiling = now + Duration::from_secs(20);", "let ceiling = now + Duration::from_secs(90);",
+        ).write()
 
 
 PROFILE = """\
@@ -185,4 +194,6 @@ impl Drop for Timer {
 
 
 if __name__ == "__main__":
-    instrument()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--long-request", action="store_true", help="measure a full cold batch with a 90-second request budget; reader limits stay in force")
+    instrument(parser.parse_args().long_request)

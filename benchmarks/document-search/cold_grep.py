@@ -82,7 +82,7 @@ def generate(root, case, count):
                 pdf(name.with_suffix(".pdf"), index)
 
 
-def call(proc, replies, command, **params):
+def call(proc, replies, command, *, allow_timeout=False, **params):
     assert proc.stdin is not None
     proc.stdin.write(json.dumps({"id": command, "command": command, **params}) + "\n")
     proc.stdin.flush()
@@ -93,7 +93,7 @@ def call(proc, replies, command, **params):
             raise RuntimeError(f"AFT exited during {command}")
         reply = json.loads(line)
         if reply.get("id") == command:
-            if not reply.get("success"):
+            if not reply.get("success") and not (allow_timeout and reply.get("code") == "read_deadline_exceeded"):
                 raise RuntimeError(reply)
             return reply
 
@@ -125,11 +125,11 @@ def pin(cpus):
             raise c.WinError()
 
 
-def run(binary, project, storage, cpus):
+def run(binary, project, storage, cpus, allow_incomplete):
     storage.mkdir()
     # The generated folders aren't Git checkouts even when our scratch directory
     # is under a checkout. An ordinary Git-wide grep omits Word and PDF files.
-    env = {**os.environ, "AFT_STORAGE_DIR": str(storage), "RAYON_NUM_THREADS": str(cpus),
+    env = {**os.environ, "AFT_STORAGE_DIR": str(storage), "RAYON_NUM_THREADS": str(cpus), "RUST_LOG": "warn",
            "GIT_CEILING_DIRECTORIES": str(project.parent)}
 
     with (storage / "stderr.txt").open("w+", encoding="utf-8") as errors, subprocess.Popen(
@@ -152,7 +152,7 @@ def run(binary, project, storage, cpus):
                 "doc": json.dumps({"indexes": {"trigram": False, "semantic": False, "callgraph": False}}),
             }])
             started = time.monotonic()
-            reply = call(proc, replies, "grep", pattern=NEEDLE, max_results=3)
+            reply = call(proc, replies, "grep", allow_timeout=allow_incomplete, pattern=NEEDLE, max_results=3)
             wall = time.monotonic() - started
         finally:
             proc.stdin.close()
@@ -165,7 +165,7 @@ def run(binary, project, storage, cpus):
             stderr = errors.read()
             if stderr:
                 print(stderr.rstrip(), flush=True)
-    fields = ("search_ms", "files_searched", "total_matches", "documents_pending", "documents_unreadable",
+    fields = ("code", "search_ms", "files_searched", "total_matches", "documents_pending", "documents_unreadable",
               "document_walk_incomplete", "documents_partly_searched", "complete")
     result = {key: reply[key] for key in fields if key in reply}
     return {"wall_ms": round(1000 * wall, 2), **result}
@@ -194,12 +194,13 @@ def main():
             generate(project, case, count)
             results = []
             for i in range(args.runs):
-                row = run(args.binary.resolve(strict=True), project, root / f"{case}-cache-{i}", args.cpus)
+                row = run(args.binary.resolve(strict=True), project, root / f"{case}-cache-{i}", args.cpus, args.allow_incomplete)
                 print(json.dumps({"case": case, "run": i + 1, **row}), flush=True)
                 if (row.get("files_searched") != (1 if case == "mailbox" else count)
                         or row.get("total_matches") != (count + 99) // 100
                         or row.get("complete") is False):
-                    if not (args.allow_incomplete and row.get("documents_pending", 0) > 0):
+                    incomplete = row.get("documents_pending", 0) > 0 or row.get("code") == "read_deadline_exceeded"
+                    if not (args.allow_incomplete and incomplete):
                         raise RuntimeError(f"{case} grep did not search the full generated corpus")
                 results.append(row["wall_ms"])
             print(json.dumps({"case": case, "median_wall_ms": statistics.median(results)}), flush=True)
