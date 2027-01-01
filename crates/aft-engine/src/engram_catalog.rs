@@ -1017,6 +1017,12 @@ pub mod tests {
                 "filetree",
                 "diagnostics",
             ),
+            (
+                "aft/excluded-document-vectors-v1",
+                "excluded",
+                "filetree",
+                "document-vectors-v1",
+            ),
             ("aft/excluded-dsym", "excluded", "filetree", "dsym"),
             (
                 "aft/excluded-git-hooks",
