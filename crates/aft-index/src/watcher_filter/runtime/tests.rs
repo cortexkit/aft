@@ -216,7 +216,7 @@ fn full_raw_inbox_fences_a_retained_marker_before_the_quiet_root_delivers() {
         &hot,
         Some(IntakeHook::Hold(entered, proceed)),
         dispatch,
-        |_, _, raw| {
+        move |_, _, raw| {
             raw_sender.send(raw).unwrap();
             Ok(())
         },
@@ -256,7 +256,7 @@ fn a_marker_waits_for_dispatch_backlog_to_be_delivered() {
     let first = WatcherDispatchEvent::Paths(vec![root.path.join("earlier.rs")]);
     dispatch.send(first.clone()).unwrap();
     let (raw_sender, attached) = mpsc::channel();
-    let runtime = start(&root, None, dispatch, |_, _, raw| {
+    let runtime = start(&root, None, dispatch, move |_, _, raw| {
         raw_sender.send(raw).unwrap();
         Ok(())
     });
@@ -296,7 +296,7 @@ fn a_final_error_waits_for_full_dispatch_and_keeps_retained_edits() {
     let first = WatcherDispatchEvent::Paths(vec![root.path.join("earlier.rs")]);
     dispatch.send(first.clone()).unwrap();
     let (raw_sender, attached) = mpsc::channel();
-    let runtime = start(&root, None, dispatch, |_, _, raw| {
+    let runtime = start(&root, None, dispatch, move |_, _, raw| {
         raw_sender.send(raw).unwrap();
         Ok(())
     });
@@ -332,7 +332,7 @@ fn native_loss_fences_later_events_and_preserves_its_reason() {
     let root = Root::new();
     let (dispatch, events) = watcher_dispatch_channel();
     let (raw_sender, attached) = mpsc::channel();
-    let runtime = start(&root, None, dispatch, |_, _, raw| {
+    let runtime = start(&root, None, dispatch, move |_, _, raw| {
         raw_sender.send(raw).unwrap();
         Ok(())
     });
@@ -373,7 +373,7 @@ fn terminal_error_rechecks_the_root_even_with_full_dispatch() {
         &root,
         Some(IntakeHook::Hold(entered, proceed)),
         dispatch,
-        |_, _, raw| {
+        move |_, _, raw| {
             raw_sender.send(raw).unwrap();
             Ok(())
         },
@@ -420,7 +420,7 @@ fn native_stop_is_signaled_without_waiting_for_a_filter_or_native_join() {
     let (entered, running) = crossbeam_channel::bounded(1);
     let (release, proceed) = crossbeam_channel::bounded(0);
     let (stop_native, native_stop) = crossbeam_channel::bounded(1);
-    let (native_release, native_proceed) = crossbeam_channel::bounded(0);
+    let (native_release, native_proceed) = crossbeam_channel::bounded::<()>(0);
     let (report, stopped) = crossbeam_channel::bounded(1);
     let runtime = start(
         &watched,

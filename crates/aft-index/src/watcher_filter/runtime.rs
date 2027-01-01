@@ -198,7 +198,7 @@ fn shutdown_wakers() -> &'static Mutex<ShutdownWakers> {
 
 /// Removes a filter thread's waker when the thread ends. It holds the flag so
 /// the flag's address, the key, cannot be reused meanwhile.
-struct ShutdownWakerRegistration(Arc<AtomicBool>);
+pub(super) struct ShutdownWakerRegistration(Arc<AtomicBool>);
 
 impl Drop for ShutdownWakerRegistration {
     fn drop(&mut self) {
@@ -212,7 +212,7 @@ impl Drop for ShutdownWakerRegistration {
 /// Registered before the filter loop first reads the flag: a shutdown
 /// requested before registration is seen by that read, and one requested
 /// after it finds the waker.
-fn register_shutdown_waker(
+pub(super) fn register_shutdown_waker(
     shutdown: &Arc<AtomicBool>,
     waker: RawInboxWaker,
 ) -> ShutdownWakerRegistration {
@@ -223,7 +223,7 @@ fn register_shutdown_waker(
     ShutdownWakerRegistration(Arc::clone(shutdown))
 }
 
-fn wake_for_shutdown(shutdown: &Arc<AtomicBool>, shared: bool) {
+pub(super) fn wake_for_shutdown(shutdown: &Arc<AtomicBool>, shared: bool) {
     let waker = shutdown_wakers()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

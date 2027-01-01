@@ -8124,6 +8124,8 @@ mod tests {
     /// the wake counting as an event sender.
     #[test]
     fn a_shutdown_request_wakes_the_waiting_filter() {
+        use super::runtime::register_shutdown_waker;
+
         let (raw_tx, raw_rx) = raw_event_channel();
         let shutdown = Arc::new(AtomicBool::new(false));
         let _registration = register_shutdown_waker(&shutdown, raw_rx.waker());
