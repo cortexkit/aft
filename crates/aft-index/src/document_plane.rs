@@ -325,6 +325,12 @@ fn pictures_idle_skips_small_files_and_excluded_trees_below_the_indexed_root() {
         ("Suite.app/Contents/mail.jpg", MIN_PICTURE_BYTES, false),
         ("AppData/Local/mail.jpg", MIN_PICTURE_BYTES, false),
         (".cache/mail.jpg", MIN_PICTURE_BYTES, false),
+        #[cfg(target_os = "macos")]
+        ("mail.heif", MIN_PICTURE_BYTES, true),
+        #[cfg(target_os = "macos")]
+        ("tiny.heic", MIN_PICTURE_BYTES - 1, false),
+        #[cfg(target_os = "macos")]
+        ("Family.PhotosLibrary/mail.heic", MIN_PICTURE_BYTES, false),
     ] {
         let path = root.join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

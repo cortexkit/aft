@@ -120,6 +120,8 @@ impl super::DocumentReader {
 }
 
 #[cfg(target_os = "macos")]
+pub(in crate::process) mod heic;
+#[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
 pub(super) use macos::draw_page;

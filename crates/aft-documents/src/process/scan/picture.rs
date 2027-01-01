@@ -15,9 +15,9 @@ mod tests;
 mod tiff;
 
 const MAX_SOURCE_PIXELS: u64 = 100_000_000;
-const MAX_SOURCE_BYTES: u64 = 512 << 20;
+pub(super) const MAX_SOURCE_BYTES: u64 = 512 << 20;
 
-fn usable(width: u32, height: u32) -> bool {
+pub(super) fn usable(width: u32, height: u32) -> bool {
     (1..=MAX_SOURCE_PIXELS).contains(&(u64::from(width) * u64::from(height)))
 }
 
@@ -52,55 +52,64 @@ pub(in crate::process) fn describe(
     if bytes.len() as u64 > limit {
         return Err(DocumentError::FileTooLarge { limit });
     }
+    if format != Format::Tiff {
+        return Ok(describe_single(
+            format,
+            decoder(bytes, format).ok_or_else(damaged)?.dimensions(),
+            limits,
+        ));
+    }
     let mut out = TextBuilder::new(limits.text_bytes);
     let mut long_side = 0;
-    let mut add_page = |out: &mut TextBuilder, number, (width, height): (u32, u32)| {
-        let label = if format == Format::Tiff {
-            format!("page {number}")
-        } else {
-            "photo".into()
-        };
-        out.begin(PartKind::Page, &label, None, 1, Locator::Page { number });
-        let gap = if usable(width, height) {
-            long_side = long_side.max(width.max(height));
-            GapKind::PageWithoutText
-        } else {
-            GapKind::UnreadPart
-        };
-        out.gap(gap, Some(label), 1);
-    };
-    if format == Format::Tiff {
-        let until = Instant::now() + (crate::process::DOCUMENT_TIMEOUT - Duration::from_secs(4));
-        let mut pages = tiff::Pages::new(bytes).ok_or_else(damaged)?;
-        loop {
-            add_page(&mut out, pages.number(), pages.dimensions());
-            if out.is_full() || Instant::now() >= until {
-                out.cut();
+    let until = Instant::now() + (crate::process::DOCUMENT_TIMEOUT - Duration::from_secs(4));
+    let mut pages = tiff::Pages::new(bytes).ok_or_else(damaged)?;
+    loop {
+        let number = pages.number();
+        long_side = long_side.max(add_page(
+            &mut out,
+            number,
+            format!("page {number}"),
+            pages.dimensions(),
+        ));
+        if out.is_full() || Instant::now() >= until {
+            out.cut();
+            break;
+        }
+        match pages.advance() {
+            Some(true) => {}
+            Some(false) => break,
+            None => {
+                out.gap(GapKind::UnreadPart, Some(format!("page {}", number + 1)), 1);
                 break;
             }
-            match pages.advance() {
-                Some(true) => {}
-                Some(false) => break,
-                None => {
-                    out.gap(
-                        GapKind::UnreadPart,
-                        Some(format!("page {}", pages.number() + 1)),
-                        1,
-                    );
-                    break;
-                }
-            }
         }
-    } else {
-        add_page(
-            &mut out,
-            1,
-            decoder(bytes, format).ok_or_else(damaged)?.dimensions(),
-        );
     }
     let mut base = out.finish(format, None);
     base.picture_long_side = Some(long_side);
     Ok(base)
+}
+
+pub(super) fn describe_single(
+    format: Format,
+    dimensions: (u32, u32),
+    limits: Limits,
+) -> DocumentText {
+    let mut out = TextBuilder::new(limits.text_bytes);
+    let long_side = add_page(&mut out, 1, "photo".into(), dimensions);
+    let mut base = out.finish(format, None);
+    base.picture_long_side = Some(long_side);
+    base
+}
+
+fn add_page(out: &mut TextBuilder, number: u32, label: String, (width, height): (u32, u32)) -> u32 {
+    out.begin(PartKind::Page, &label, None, 1, Locator::Page { number });
+    let (gap, long_side) = if usable(width, height) {
+        (GapKind::PageWithoutText, width.max(height))
+    } else {
+        (GapKind::UnreadPart, 0)
+    };
+    out.gap(gap, Some(label), 1);
+    long_side
 }
 
 pub(super) fn raster(bytes: &[u8], format: Format, page: u32) -> Picture {
@@ -134,14 +143,9 @@ fn pixels(bytes: &[u8], format: Format, page: u32) -> Option<Raster> {
     };
     // Orient after shrinking so a quarter turn never duplicates the source raster.
     let (width, height) = gray.dimensions();
-    let area = f64::from(width) * f64::from(height);
-    let scale = (Raster::pixel_limit() as f64 / area)
-        .sqrt()
-        .min(1.0)
-        .min(4000.0 / f64::from(width.max(height)));
-    let mut reduced = DynamicImage::ImageLuma8(if scale < 1.0 {
-        let target = |side| (f64::from(side) * scale).floor().max(1.0) as u32;
-        shrink(&gray, target(width), target(height))
+    let target = scan_dimensions(width, height);
+    let mut reduced = DynamicImage::ImageLuma8(if target != (width, height) {
+        shrink(&gray, target.0, target.1)
     } else {
         gray
     });
@@ -153,6 +157,16 @@ fn pixels(bytes: &[u8], format: Format, page: u32) -> Option<Raster> {
         height,
         gray: gray.into_raw(),
     })
+}
+
+pub(super) fn scan_dimensions(width: u32, height: u32) -> (u32, u32) {
+    let area = f64::from(width) * f64::from(height);
+    let scale = (Raster::pixel_limit() as f64 / area)
+        .sqrt()
+        .min(1.0)
+        .min(4000.0 / f64::from(width.max(height)));
+    let target = |side| (f64::from(side) * scale).floor().max(1.0) as u32;
+    (target(width), target(height))
 }
 
 fn gray_on_white(decoded: DynamicImage) -> GrayImage {

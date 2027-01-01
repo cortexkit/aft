@@ -29,10 +29,12 @@ use crate::github_read::{
 use crate::protocol::{RawRequest, Response};
 use crate::response_finalize::{DispatchOutcome, PendingResponse};
 
-use image_encode::{
-    caller_is_broca, encode_fitted_image, encode_jpeg, encode_resized_image, image_is_opaque,
-};
+#[cfg(test)]
+use image_encode::encode_jpeg;
+use image_encode::{caller_is_broca, encode_fitted_image, encode_resized_image, image_is_opaque};
 mod document;
+#[cfg(target_os = "macos")]
+mod heic;
 mod image_encode;
 mod image_resize;
 mod image_webp;
@@ -64,7 +66,11 @@ const MAX_FILE_READ_BYTES: u64 = 50 * 1024 * 1024; // 50MB input guard
 const MAX_DIRECTORY_ENTRIES: usize = 1000;
 const MAX_DIRECTORY_SCAN: usize = 10_000;
 const BINARY_SAMPLE_BYTES: usize = 4 * 1024;
-const MEDIA_MAGIC_BYTES: usize = 16;
+const MEDIA_MAGIC_BYTES: usize = if cfg!(target_os = "macos") {
+    aft_documents::HEAD_BYTES
+} else {
+    16
+};
 #[cfg(test)]
 thread_local! {
     static UNRANGED_READ_RETENTION: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
@@ -94,6 +100,8 @@ enum ImageKind {
     Jpeg,
     Gif,
     WebP,
+    #[cfg(target_os = "macos")]
+    Heic,
 }
 
 impl ImageKind {
@@ -103,6 +111,8 @@ impl ImageKind {
             ImageKind::Jpeg => "image/jpeg",
             ImageKind::Gif => "image/gif",
             ImageKind::WebP => "image/webp",
+            #[cfg(target_os = "macos")]
+            ImageKind::Heic => "image/heic",
         }
     }
 
@@ -112,6 +122,8 @@ impl ImageKind {
             ImageKind::Jpeg => image::ImageFormat::Jpeg,
             ImageKind::Gif => image::ImageFormat::Gif,
             ImageKind::WebP => image::ImageFormat::WebP,
+            #[cfg(target_os = "macos")]
+            ImageKind::Heic => unreachable!("HEIC must be decoded in the confined child"),
         }
     }
 }
@@ -165,6 +177,10 @@ fn sniff_media(bytes: &[u8]) -> Option<SniffedMedia> {
     }
     if bytes.starts_with(b"%PDF-") {
         return Some(SniffedMedia::Pdf);
+    }
+    #[cfg(target_os = "macos")]
+    if aft_documents::Format::heic_header(bytes) {
+        return Some(SniffedMedia::Image(ImageKind::Heic));
     }
     None
 }
@@ -651,6 +667,11 @@ fn process_image_with_budget_timeout(
                 let _ = entered.send(());
                 let _ = release.recv();
             }
+            #[cfg(target_os = "macos")]
+            if kind == ImageKind::Heic {
+                let _ = tx.send(heic::process(raw_bytes, budget, deadline, allow_webp));
+                return;
+            }
             let result = match budget {
                 Some(budget) => {
                     process_image_fitting(raw_bytes, kind, budget, deadline, allow_webp)
@@ -731,12 +752,12 @@ fn process_image_fitting(
     }
     let (source_width, source_height) = decoded.dimensions();
     let (target_width, target_height) = resized_dimensions(source_width, source_height);
-    let mut current = if source_width.max(source_height) > MAX_INLINE_IMAGE_DIMENSION {
+    let current = if source_width.max(source_height) > MAX_INLINE_IMAGE_DIMENSION {
         image_resize::shrink(&decoded, target_width, target_height)
     } else {
         decoded
     };
-    let mut result = if source_width.max(source_height) > MAX_INLINE_IMAGE_DIMENSION {
+    let result = if source_width.max(source_height) > MAX_INLINE_IMAGE_DIMENSION {
         let (bytes, mime) = encode_fitted_image(&current, kind, allow_lossy, allow_webp, deadline)?;
         ProcessedImage {
             bytes,
@@ -764,65 +785,15 @@ fn process_image_fitting(
             orientation_applied: false,
         }
     };
-    for _ in 0..MAX_IMAGE_FIT_STEPS {
-        if Instant::now() >= deadline {
-            return Err("image processing timed out while fitting reply".into());
-        }
-        if base64_len(result.bytes.len()).is_some_and(|bytes| bytes <= budget) {
-            return Ok(result);
-        }
-        let long_side = current.width().max(current.height());
-        let at_floor = long_side <= MIN_FITTED_IMAGE_DIMENSION;
-        if at_floor && result.resized {
-            break;
-        }
-        let next = if at_floor {
-            long_side
-        } else {
-            (long_side * 3 / 4).max(MIN_FITTED_IMAGE_DIMENSION)
-        };
-        let width =
-            ((u64::from(current.width()) * u64::from(next)) / u64::from(long_side)).max(1) as u32;
-        let height =
-            ((u64::from(current.height()) * u64::from(next)) / u64::from(long_side)).max(1) as u32;
-        if !at_floor {
-            current = image_resize::shrink(&current, width, height);
-        }
-        if Instant::now() >= deadline {
-            return Err("image processing timed out while fitting reply".into());
-        }
-        let (mut bytes, mut mime) =
-            encode_fitted_image(&current, kind, allow_lossy, allow_webp, deadline)?;
-        if mime != ImageKind::Jpeg.mime()
-            && base64_len(bytes.len()).is_none_or(|bytes| bytes > budget)
-            && allow_lossy
-        {
-            if Instant::now() >= deadline {
-                return Err("image processing timed out while fitting reply".into());
-            }
-            let jpeg = encode_jpeg(&current)?;
-            if jpeg.len() < bytes.len() {
-                bytes = jpeg;
-                mime = ImageKind::Jpeg.mime();
-            }
-        }
-        result = ProcessedImage {
-            bytes,
-            mime,
-            width,
-            height,
-            source_width,
-            source_height,
-            resized: true,
-            source_mime: Some(kind.mime()),
-            animation: if animated { "first_frame" } else { "none" },
-            orientation_applied,
-        };
-        if at_floor {
-            break;
-        }
-    }
-    Ok(result)
+    image_encode::fit_image(
+        current,
+        result,
+        kind,
+        allow_lossy,
+        allow_webp,
+        budget,
+        deadline,
+    )
 }
 
 fn image_decode_limits() -> image::Limits {
@@ -912,6 +883,8 @@ fn is_animated_image(bytes: &[u8], kind: ImageKind) -> bool {
         ImageKind::Png => png_has_animation_control_chunk(bytes),
         ImageKind::WebP => webp_has_animation(bytes),
         ImageKind::Jpeg => false,
+        #[cfg(target_os = "macos")]
+        ImageKind::Heic => false,
     }
 }
 

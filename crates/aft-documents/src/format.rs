@@ -25,6 +25,8 @@ pub enum Format {
     Png,
     Webp,
     Tiff,
+    #[cfg(target_os = "macos")]
+    Heic,
     /// Signature probes for explicitly named files, never candidates for search.
     Unsupported(crate::UnsupportedProbe),
 }
@@ -60,6 +62,8 @@ impl Format {
             "png" if pictures => Some(Self::Png),
             "webp" if pictures => Some(Self::Webp),
             "tif" | "tiff" if pictures => Some(Self::Tiff),
+            #[cfg(target_os = "macos")]
+            "heic" | "heif" if pictures => Some(Self::Heic),
             _ => None,
         }
     }
@@ -119,9 +123,32 @@ impl Format {
             Self::Tiff => [b"II*\0", b"MM\0*", b"II+\0", b"MM\0+"]
                 .iter()
                 .any(|magic| head.starts_with(*magic)),
+            #[cfg(target_os = "macos")]
+            Self::Heic => Self::heic_header(head),
             Self::Pdf | Self::Unsupported(_) => false,
         };
         signature_matches.then_some(format)
+    }
+
+    /// Nominate a HEIF still image, not just any ISO media file. The confined
+    /// decoder verifies the format before using the header or image data.
+    #[cfg(target_os = "macos")]
+    pub fn heic_header(head: &[u8]) -> bool {
+        let Some([a, b, c, d, b'f', b't', b'y', b'p', ..]) = head.get(..HEAD_BYTES.min(head.len()))
+        else {
+            return false;
+        };
+        let size = u32::from_be_bytes([*a, *b, *c, *d]) as usize;
+        let Some(ftyp) = head
+            .get(..size.min(HEAD_BYTES))
+            .filter(|_| (16..=HEAD_BYTES).contains(&size))
+        else {
+            return false;
+        };
+        let brands = || std::iter::once(&ftyp[8..12]).chain(ftyp[16..].chunks_exact(4));
+        !brands().any(|brand| matches!(brand, b"avif" | b"avis"))
+            && brands()
+                .any(|brand| matches!(brand, b"mif1" | b"heic" | b"heix" | b"heim" | b"heis"))
     }
 
     /// The version of what a reader puts out. A higher one makes AFT read a file
@@ -148,6 +175,8 @@ impl Format {
             Self::Mailbox => "a mailbox file",
             Self::Pdf => "a PDF",
             Self::Jpeg | Self::Png | Self::Webp | Self::Tiff => "a picture",
+            #[cfg(target_os = "macos")]
+            Self::Heic => "a picture",
             Self::Unsupported(_) => "an unsupported file",
         }
     }
@@ -157,6 +186,10 @@ impl Format {
     }
 
     pub fn is_picture(self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self == Self::Heic {
+            return true;
+        }
         matches!(self, Self::Jpeg | Self::Png | Self::Webp | Self::Tiff)
     }
 
@@ -254,5 +287,32 @@ mod tests {
             detect("all.mbox", b"From a@example.com Mon"),
             Some(Format::Mailbox)
         );
+    }
+
+    #[test]
+    fn heic_discovery_and_saved_format_are_mac_only() {
+        let name = Path::new("photo.HEIF");
+        let head = b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00heicmiaf";
+        assert_eq!(Format::detect_candidate(name, head, false), None);
+        let detected = Format::detect_candidate(name, head, true);
+        let saved = serde_json::from_str::<Format>(r#""heic""#);
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(detected, Some(Format::Heic));
+            assert_eq!(saved.unwrap(), Format::Heic);
+            assert!(Format::Heic.is_picture());
+            for other in [
+                b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00mif1miaf".as_slice(),
+                b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00mp41mp42".as_slice(),
+                &head[..23],
+            ] {
+                assert_eq!(Format::detect_candidate(name, other, true), None);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(detected, None);
+            assert!(saved.is_err());
+        }
     }
 }

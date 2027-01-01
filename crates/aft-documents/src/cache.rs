@@ -79,6 +79,8 @@ impl Key {
             Format::Png => "png",
             Format::Webp => "webp",
             Format::Tiff => "tiff",
+            #[cfg(target_os = "macos")]
+            Format::Heic => "heic",
             Format::Unsupported(probe) => probe.cache_key(),
         };
         (

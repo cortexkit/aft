@@ -330,6 +330,8 @@ fn format_name(format: Format) -> &'static str {
         Format::Email | Format::Mailbox => "email",
         Format::Pdf => "PDF",
         Format::Jpeg | Format::Png | Format::Webp | Format::Tiff => "pictures",
+        #[cfg(target_os = "macos")]
+        Format::Heic => "pictures",
         Format::Unsupported(_) => "unsupported document",
     }
 }

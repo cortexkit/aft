@@ -421,6 +421,13 @@ pub(in crate::process) fn render(
     if Instant::now() >= deadline || !keep_running() {
         return;
     }
+    #[cfg(target_os = "macos")]
+    if job.request.format == Format::Heic {
+        let picture =
+            super::heic::raster(job.bytes, job.idle_epoch.is_some(), deadline, &keep_running);
+        let _ = job.answer.send(picture);
+        return;
+    }
     let result = ready_child(child, deadline)
         .and_then(|reader| reader.scan(job.request, job.bytes, deadline, &keep_running));
     if job.idle_epoch.is_some() || !matches!(&result, Ok(Some(_))) {
