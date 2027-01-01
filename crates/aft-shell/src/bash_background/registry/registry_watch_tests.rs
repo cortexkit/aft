@@ -1074,7 +1074,7 @@ fn each_line_rows_after_restart_preview_or_name_the_output_file() {
                 row.text,
                 format!(
                     "{}\nOutput file: {}",
-                    completion_preview::RESTART_WATCH_PREVIEW_WITHHELD,
+                    completion_preview::RESTART_PREVIEW_WITHHELD,
                     task.paths.stdout.display()
                 )
             );
