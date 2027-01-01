@@ -18,7 +18,13 @@ impl Table {
         for (index, row) in self.0.iter().enumerate() {
             out.push('|');
             for col in 0..width {
-                let cell = row.get(col).map_or("", String::as_str);
+                // A model can write any character as an entity, also an escape.
+                let cell: String = row
+                    .get(col)
+                    .map_or("", String::as_str)
+                    .chars()
+                    .filter(|ch| !ch.is_control() || ch.is_whitespace())
+                    .collect();
                 out.push(' ');
                 escape_cell(cell.trim(), &mut out);
                 out.push_str(" |");
@@ -310,7 +316,7 @@ mod tests {
     #[test]
     fn page_model_table_break_tags_are_spaces_only_inside_cells() {
         let table =
-            parse("<table><tr><td>One<br>Two<br/>Three<BR />Four</td></tr></table>").unwrap();
+            parse("<table><tr><td>One<br>Two<br/>Three<BR />Four&#x1b;</td></tr></table>").unwrap();
         assert_eq!(table.markdown(), "| One Two Three Four |\n| --- |\n");
         assert!(parse("<table><br><tr><td>One</td></tr></table>").is_none());
     }
