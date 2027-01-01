@@ -8,7 +8,9 @@ use futures_util::FutureExt;
 use serde_json::json;
 use subc_protocol::Principal;
 
-use super::super::{announce_retained, read_for_reader, tests::test_writer};
+use super::super::{
+    announce_retained, due_read, read_for_reader, read_published, stage_records, tests::test_writer,
+};
 
 pub(super) struct TestNoticeWriter {
     pub(super) writer: Writer,
@@ -21,7 +23,7 @@ tokio::task_local! {
 }
 
 #[tokio::test]
-async fn notice_announcement_is_published_before_the_runner_receives_the_hint() {
+async fn display_burst_keeps_500_records_and_announces_the_notice_before_its_hint() {
     use crate::subc::runner_notices::{send_hint_for_test, test_endpoint};
     use aft_engine::test_bridge::display_data::late_result_bus::display::{
         publish_one, ReadyPublisher,
@@ -34,30 +36,22 @@ async fn notice_announcement_is_published_before_the_runner_receives_the_hint() 
     }
     impl ReadyPublisher for Bus {
         async fn ready(&self, id: &str, _body: Vec<u8>) -> Result<(), &'static str> {
-            self.entered.notify_one();
-            self.publish.notified().await;
+            if crate::subc::rich_ui::notices::is_notice_id(id) {
+                self.entered.notify_one();
+                self.publish.notified().await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
             self.ready.lock().push(id.to_owned());
             Ok(())
         }
     }
 
     let hooks = crate::late_result_bus::Hooks {
-        take_due_read: || {
-            NOTICE_WRITER.with(|test| {
-                let mut outbox = test.writer.outbox.lock();
-                let now = Instant::now();
-                let id = outbox.reads.due(now)?;
-                let bytes = outbox.reads.read(&id, now)?;
-                Some((id, bytes))
-            })
-        },
+        take_due_read: || NOTICE_WRITER.with(|test| due_read(&mut test.writer.outbox.lock())),
         mark_read_published: |id, ok| {
             NOTICE_WRITER.with(|test| {
-                test.writer
-                    .outbox
-                    .lock()
-                    .reads
-                    .published(id, ok, Instant::now());
+                read_published(&mut test.writer.outbox.lock(), id, ok);
             })
         },
         announce: |id, bytes, publish| {
@@ -76,6 +70,31 @@ async fn notice_announcement_is_published_before_the_runner_receives_the_hint() 
         views: NoticeViewsReady::default(),
         queued: Default::default(),
     });
+    let expected = {
+        use crate::subc::rich_ui::outbox::{ceilings, Identity};
+        let mut outbox = writer.writer.outbox.lock();
+        outbox.staging = Some(Default::default());
+        let now = Instant::now();
+        (0..500)
+            .map(|n| {
+                assert!(outbox.admit(
+                    Identity {
+                        runner: Principal::Reserved {
+                            module_id: "runner".into()
+                        },
+                        call_key: format!("burst:{n}"),
+                        schema_pin: "pin:1".into(),
+                    },
+                    cortexkit_role_tool_display::DisplayKind::Detail,
+                    json!({"index": n}),
+                    &ceilings(),
+                    now,
+                ));
+                // The independent push path is keeping up, but the bus is not.
+                outbox.pop_due(now).unwrap().record_id
+            })
+            .collect::<Vec<_>>()
+    };
     confirm_notice_views(&writer.views);
     let bus = Bus {
         entered: Default::default(),
@@ -98,9 +117,21 @@ async fn notice_announcement_is_published_before_the_runner_receives_the_hint() 
         bus.publish.notify_one();
     };
     tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         NOTICE_WRITER.scope(writer.clone(), async {
-            tokio::join!(send_hint_for_test(session, text), publish, acknowledge);
+            tokio::select! {
+                _ = stage_records(&writer.writer) => unreachable!(),
+                _ = async {
+                    tokio::join!(send_hint_for_test(session, text), publish, acknowledge);
+                    for id in &expected {
+                        while !publish_one(&bus, Some(&hooks)).await {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        assert_eq!(bus.ready.lock().last(), Some(id));
+                        assert!(writer.writer.store.read(id.clone(), crate::db::display_records::now_ms()).await.is_ok());
+                    }
+                } => {}
+            }
         }),
     )
     .await
@@ -111,7 +142,7 @@ async fn notice_announcement_is_published_before_the_runner_receives_the_hint() 
         .expect("runner received the hint");
     assert_eq!(send.request["params"]["prompt"], text);
     let ids = bus.ready.lock().clone();
-    assert_eq!(ids.len(), 1);
+    assert_eq!(&ids[1..], expected);
     let bytes = writer
         .writer
         .store

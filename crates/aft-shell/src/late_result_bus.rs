@@ -66,10 +66,11 @@ pub(crate) type DisplayPublish<'a> =
 
 #[doc(hidden)]
 pub struct Hooks {
-    pub take_due_read: fn() -> Option<(String, Vec<u8>)>,
+    /// `None` bytes mean the record is already stored for retrieval.
+    pub take_due_read: fn() -> Option<(String, Option<Vec<u8>>)>,
     pub mark_read_published: fn(&str, bool),
     pub publish_awaited: for<'a> fn(AwaitedDisplayWake<'a>) -> AwaitedDisplayPublish<'a>,
-    pub announce: for<'a> fn(String, Vec<u8>, DisplayPublish<'a>) -> DisplayPublish<'a>,
+    pub announce: for<'a> fn(String, Option<Vec<u8>>, DisplayPublish<'a>) -> DisplayPublish<'a>,
     pub bus_snapshot: fn() -> &'static [(String, Vec<u8>)],
     /// Observe the raw catalog, or `None` when the watch is lost. A returned
     /// delay requests a fresh snapshot even if no watch event arrives.

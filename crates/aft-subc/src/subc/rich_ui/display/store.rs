@@ -15,7 +15,7 @@ const ACKNOWLEDGED_TOGETHER: usize = 64;
 /// record stays for a day instead of ten minutes.
 const ACKNOWLEDGED_WITHIN: Duration = Duration::from_secs(1);
 /// How long a stopping AFT may wait for the database.
-const STOP_WAIT: Duration = Duration::from_millis(250);
+pub(super) const STOP_WAIT: Duration = Duration::from_millis(250);
 
 /// Wakes that the bus accepted and the database doesn't show yet.
 #[derive(Default)]
@@ -69,6 +69,30 @@ impl Store {
         .await
     }
 
+    pub(super) async fn stage(
+        &self,
+        batch: Vec<super::outbox::staging::Write>,
+    ) -> Result<usize, &'static str> {
+        let accepted = self.accepted.clone();
+        let (app, database) = (self.app.clone(), self.database.clone());
+        tokio::task::spawn_blocking(move || {
+            let db = app.open_db(&database).map_err(|_| "display_store_open")?;
+            let now = display_records::now_ms();
+            let mut stored = 0;
+            for (id, bytes) in batch {
+                if !display_records::try_stage(&db, &id, &bytes, now, || {
+                    accepted.lock().wakes.remove(&id);
+                }) {
+                    break;
+                }
+                stored += 1;
+            }
+            Ok(stored)
+        })
+        .await
+        .map_err(|_| "display_store_worker")?
+    }
+
     /// Note that the bus accepted a record's wake. It reaches the database
     /// together with others, at the latest after [`ACKNOWLEDGED_WITHIN`].
     pub(super) async fn acknowledged(&self, id: String) -> Result<(), &'static str> {
@@ -110,8 +134,8 @@ impl Store {
     }
 
     /// Write the collected wakes before the process ends. Blocks for at most
-    /// about [`STOP_WAIT`].
-    pub(super) fn stop(&self) {
+    /// the remaining shutdown budget.
+    pub(super) fn stop(&self, budget: Duration) {
         let wakes = {
             let mut accepted = self.accepted.lock();
             accepted.stopped = true;
@@ -125,7 +149,7 @@ impl Store {
             .app
             .open_db(&self.database)
             .map_err(|error| error.to_string())
-            .and_then(|db| display_records::acknowledged_at_stop(&db, &wakes, STOP_WAIT));
+            .and_then(|db| display_records::acknowledged_at_stop(&db, &wakes, budget));
         if let Err(error) = written {
             log::warn!(
                 "{} accepted display wake(s) not written at stop: {error}",
