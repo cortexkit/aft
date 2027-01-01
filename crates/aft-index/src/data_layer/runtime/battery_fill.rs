@@ -126,7 +126,7 @@ impl Work {
 mod tests {
     use super::*;
     use crate::data_layer::meaning_query::DataSemantic;
-    use crate::data_layer::runtime::publication_fixture::PublicationFixture;
+    use crate::data_layer::runtime::publication_fixture::{wait_until, PublicationFixture};
     use crate::data_layer::status::SemanticIndexStatus;
     use crate::synapse_embed::route_fixture::{Computer, Daemon, Reply};
     use serde_json::json;
@@ -160,9 +160,7 @@ mod tests {
         let mut config = daemon.config(0);
         config.route_project_root = Some(fixture.root().to_path_buf());
         checkout.configure_meaning(Some(&config));
-        super::super::wait_until(|| {
-            !work.filling.load(Ordering::Acquire) && calls.lock().unwrap().len() == 1
-        });
+        wait_until(|| !work.filling.load(Ordering::Acquire) && calls.lock().unwrap().len() == 1);
 
         let status = DataSemantic::of_checkout(&checkout).unwrap().status();
         assert!(matches!(status, SemanticIndexStatus::Building { stage, .. }
@@ -177,9 +175,7 @@ mod tests {
 
         fixture.add("urgent", 1);
         work.start_fill();
-        super::super::wait_until(|| {
-            !work.filling.load(Ordering::Acquire) && calls.lock().unwrap().len() == 2
-        });
+        wait_until(|| !work.filling.load(Ordering::Acquire) && calls.lock().unwrap().len() == 2);
         {
             let calls = calls.lock().unwrap();
             assert!(calls[1].get("can_wait").is_none());
@@ -203,7 +199,7 @@ mod tests {
             pause.deadline = Instant::now();
             pause._timer = work.wake_code_fill_at(pause.deadline);
         }
-        super::super::wait_until(|| !work.filling.load(Ordering::Acquire) && work.meaning.filled());
+        wait_until(|| !work.filling.load(Ordering::Acquire) && work.meaning.filled());
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 3);
         assert_eq!(
