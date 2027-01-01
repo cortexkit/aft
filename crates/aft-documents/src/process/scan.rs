@@ -48,7 +48,7 @@ pub struct PortablePaths {
 }
 
 /// A provisioning problem is not a recogniser crash or a verdict on the scan.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScanUnavailable {
     Runtime,
     ForeignRuntime,

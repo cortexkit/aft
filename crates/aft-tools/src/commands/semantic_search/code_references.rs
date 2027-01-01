@@ -264,6 +264,15 @@ pub(super) fn find(facts: &[(&str, bool, Vec<CandidateResult>)]) -> Vec<bool> {
     for window in paths.chunks(work_width) {
         // Keep file admission and reads on the calling thread, with its
         // confinement checks and request's file set. Only syntax work moves.
+        for (path, (_, checks)) in window {
+            // The exact pass found the name in this file. Without a parse it
+            // can't be called a mere mention, so the evidence stays.
+            if checks.iter().any(|&i| !matched[i])
+                && super::parse_preview::is_source_too_large(path)
+            {
+                checks.iter().for_each(|&i| matched[i] = true);
+            }
+        }
         let jobs = window
             .iter()
             .filter_map(|(path, (_, checks))| {
@@ -452,6 +461,20 @@ mod tests {
         let parse = measured.slot(waits::SearchWait::Parse);
         assert_eq!(parse.count, 91);
         eprintln!("91 cold 64 KiB reference checks ({} Rayon workers): {:.1} ms wall, {:.1} ms in parsers summed across workers", rayon::current_num_threads(), measured.wall.as_secs_f64() * 1000.0, parse.total.as_secs_f64() * 1000.0);
+    }
+
+    #[test]
+    fn code_reference_in_source_too_large_to_parse_keeps_its_evidence() {
+        let project = tempfile::tempdir().unwrap();
+        let name = "ConnectionReset";
+        let padding = " ".repeat(super::super::parse_preview::MAX_SOURCE_BYTES as usize);
+        for (file, kept) in [("generated.rs", true), ("dump.json", false)] {
+            let path = project.path().join(file);
+            std::fs::write(&path, format!("\"{name}\"{padding}")).unwrap();
+            let exact =
+                CandidateResult::new_exact(path, None, EvidenceDescriptor::for_e1(1, true, false));
+            assert_eq!(find(&[(name, true, vec![exact])]), [kept], "{file}");
+        }
     }
 
     #[test]

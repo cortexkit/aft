@@ -18,9 +18,16 @@ fn scan_ocr_real_child_measures_two_and_four_threads() {
     let rasters = path("AFT_TEST_SCAN_RASTERS");
     let output = path("AFT_TEST_SCAN_OUTPUT");
     std::fs::create_dir_all(&output).unwrap();
-    let models = aft_index::scan_models::prepare(&storage)
-        .unwrap_or_else(|reason| panic!("{}", reason.message()))
-        .expect("install the pinned ONNX Runtime in AFT_TEST_SCAN_STORAGE before measuring");
+    // A missing runtime or model is installed in the background.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    let models = loop {
+        match aft_index::scan_models::prepare(&storage) {
+            Ok(Some(models)) => break models,
+            Ok(None) => assert!(std::time::Instant::now() < end, "the files never came"),
+            Err(reason) => panic!("{}", reason.message()),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
     let executable = aft_binary::source_binary();
     if std::env::var_os("AFT_TEST_SCAN_STRESS_STARTUP").is_some() {
         let mut retries = 0;
