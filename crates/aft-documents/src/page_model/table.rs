@@ -74,7 +74,7 @@ fn token(input: &str) -> (Token<'_>, &str) {
             let tail = &rest[1..];
             let name = end.strip_prefix('/').unwrap_or(end);
             let split = name
-                .find(|ch: char| !ch.is_ascii_alphanumeric())
+                .find(|ch: char| ch.is_whitespace() || ch == '/')
                 .unwrap_or(name.len());
             let (kind, attrs) = name.split_at(split);
             if ["table", "tr", "td", "th"]

@@ -31,6 +31,11 @@ impl GrayPage {
 
     pub fn layout(self, turns: u8) -> Option<(Self, Png)> {
         let upright = self.turn(turns)?;
+        // Keep the PDF reader's resolution when it fits: small blocks benefit
+        // from the original pixels even if the whole page is larger than a crop.
+        if let Some(png) = upright.png() {
+            return Some((upright, png));
+        }
         let rect = Rect([0, 0, upright.width, upright.height]);
         upright.encode(rect)
     }

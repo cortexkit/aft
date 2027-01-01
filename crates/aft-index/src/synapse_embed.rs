@@ -3986,6 +3986,8 @@ const RERANK_OPERATIONS: &[&str] = &[MODELS_LIST_OPERATION, RERANK_OPERATION];
 
 #[path = "synapse_page_transport.rs"]
 pub(crate) mod page_transport;
+#[path = "scan_page_model/mod.rs"]
+pub mod scan_page_model;
 
 const RERANK_OPERATION: &str = "rerank.score";
 

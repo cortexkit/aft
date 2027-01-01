@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use aft_documents::process::ScanInput;
 use aft_documents::{DocumentReader, DocumentText, Format, PartKind, PartSource};
+use aft_index::synapse_embed::scan_page_model;
 use aft_store::ContentKey;
 use serde_json::{json, Value};
 
@@ -292,8 +293,8 @@ impl Input {
                 .collect();
             let pdf = Arc::new(self.bytes);
             for page in opened.into_iter().filter(|page| candidates.contains(page)) {
-                let result = aft_index::scan_page_model::open(
-                    aft_index::scan_page_model::OpenPage {
+                let result = scan_page_model::open(
+                    scan_page_model::OpenPage {
                         cache: cache.to_owned(),
                         connection: connection.clone(),
                         content,

@@ -4,6 +4,7 @@ use std::{
 };
 
 use aft_documents::{DocumentText, PartKind};
+use aft_index::synapse_embed::scan_page_model::Outcome;
 use serde_json::{json, Value};
 
 thread_local! {
@@ -37,7 +38,7 @@ pub(super) struct Notice {
 }
 
 impl Notice {
-    pub(super) fn add(&mut self, result: aft_index::scan_page_model::Outcome) {
+    pub(super) fn add(&mut self, result: Outcome) {
         self.pending += result.pending_tables;
         if self.offer.is_none() {
             self.offer = result.offer;
@@ -112,7 +113,7 @@ mod tests {
         let mut value = json!({"content":"original OCR", "complete":true});
         notice.append(&mut value, "content");
         assert_eq!(value, json!({"content":"original OCR", "complete":true}));
-        notice.add(aft_index::scan_page_model::Outcome {
+        notice.add(Outcome {
             pending_tables: 1,
             ..Default::default()
         });

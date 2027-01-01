@@ -42,7 +42,6 @@ pub mod scan_models;
 pub use ort_install::managed::{with_install_lock, MANAGED_RUNTIME_MARKER};
 pub mod ort_pin;
 pub mod query_shape;
-pub mod scan_page_model;
 pub mod search_b2;
 pub mod search_index;
 pub mod search_state;

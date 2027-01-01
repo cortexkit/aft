@@ -79,3 +79,44 @@ pub struct SavedPage {
 
 #[derive(Default, Deserialize, Serialize)]
 pub(crate) struct ModelLayer(pub(crate) std::collections::BTreeMap<u32, SavedPage>);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_model_blocks_keep_reading_order_and_bound_the_work() {
+        let mut blocks: Vec<_> = (0..24)
+            .rev()
+            .map(|order| Block {
+                kind: Kind::Table,
+                rect: Rect([1, 1, 9, 9]),
+                order,
+                score: 0.9,
+            })
+            .collect();
+        blocks.push(Block {
+            kind: Kind::Text,
+            rect: Rect([0, 0, 4, 4]),
+            order: 0,
+            score: 0.99,
+        });
+        blocks.push(Block {
+            kind: Kind::Table,
+            rect: Rect([3, 3, 15, 15]),
+            order: 0,
+            score: 0.9,
+        });
+        let tables = select_blocks(blocks.clone(), (10, 10), false);
+        assert_eq!(
+            tables.iter().map(|b| b.order).collect::<Vec<_>>(),
+            (0..20).collect::<Vec<_>>()
+        );
+        assert!(tables
+            .iter()
+            .all(|b| b.kind == Kind::Table && b.rect.fits(10, 10)));
+        let with_unknown_letters = select_blocks(blocks, (10, 10), true);
+        assert!(with_unknown_letters.iter().any(|b| b.kind == Kind::Text));
+        assert_eq!(with_unknown_letters.len(), 20);
+    }
+}
