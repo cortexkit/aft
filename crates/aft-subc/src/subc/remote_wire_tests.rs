@@ -765,4 +765,4 @@ fn check_rows(db: &record::Db, folder: &Path) {
 }
 
 #[path = "remote_edit_lifetime_tests.rs"]
-mod edit_lifetime;
+pub(in crate::subc) mod edit_lifetime;

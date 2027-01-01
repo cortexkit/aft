@@ -265,4 +265,4 @@ async fn enumerate(
 mod tests;
 #[cfg(test)]
 #[path = "remote_wire_tests.rs"]
-mod wire_tests;
+pub(super) mod wire_tests;

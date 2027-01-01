@@ -22,6 +22,7 @@ impl BgTaskRegistry {
             .write()
             .unwrap_or_else(|error| error.into_inner()) = path;
         if let Ok(connection) = conn.lock() {
+            self.load_personal_task_claims(&connection);
             if self
                 .inner
                 .runner_completion_delivery_cutover

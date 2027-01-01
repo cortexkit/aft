@@ -507,14 +507,14 @@ pub fn format_watch_line_batch(task_id: &str, batch: &LineBatch) -> String {
             String::new()
         };
         let cursor = if batch.first_dropped_stream.as_deref() == Some("stderr") {
-            "stderr_offset"
+            "stderrOffset"
         } else {
-            "output_offset"
+            "outputOffset"
         };
         let hint = crate::tool_gate::reply_tool_available("bash_status")
             .then(|| {
                 format!(
-                    " Read them with bash_status({{ task_id: {}, {cursor}: {} }}).",
+                    " Read them with bash_status({{ taskId: {}, {cursor}: {} }}).",
                     serde_json::to_string(task_id).unwrap_or_default(),
                     batch.first_dropped_offset.unwrap_or(0)
                 )
@@ -532,14 +532,14 @@ pub fn format_watch_line_batch(task_id: &str, batch: &LineBatch) -> String {
             count => format!("At least {count} matches are missing."),
         };
         let cursor = if gap.stream.as_deref() == Some("stderr") {
-            "stderr_offset"
+            "stderrOffset"
         } else {
-            "output_offset"
+            "outputOffset"
         };
         let hint = crate::tool_gate::reply_tool_available("bash_status")
             .then(|| {
                 format!(
-                    " Read the task output with bash_status({{ task_id: {}, {cursor}: {} }}).",
+                    " Read the task output with bash_status({{ taskId: {}, {cursor}: {} }}).",
                     serde_json::to_string(task_id).unwrap_or_default(),
                     gap.first_offset.unwrap_or(0)
                 )

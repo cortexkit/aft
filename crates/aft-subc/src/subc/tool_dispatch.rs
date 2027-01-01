@@ -209,6 +209,7 @@ impl PlainToolRun {
             let _fetch_deadline = secret_consent::FetchReplyDeadline::enter(reply_deadline);
             let _secret_scope = secret_consent::SecretScopeGuard::install(secret_scopes);
             let _identity = installed_routes::ToolIdentity::enter(&identity_for_run);
+            let _personal_config = identity_for_run.pin_personal_config(ctx);
             let _saved_outputs = crate::saved_outputs::enter(identity_for_run.saved_output_route());
             let personal_rules_only = personal_permissions::outside_rules_only(
                 ctx,
@@ -829,6 +830,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         return send_reliable_writer_frame(tx, metrics, error, "unbound or reclaimed route error")
             .await;
     };
+    let identity = identity.for_request(executor);
     let mut envelope = match parsed_body
         .unwrap_or_else(|| serde_json::from_slice::<Value>(&frame.body))
     {
@@ -1292,10 +1294,8 @@ pub(super) async fn handle_tool_call_with_capabilities(
             .map_err(|error| log::warn!("subc tool call: {error}; using the default tool names"))
             .ok()
     });
-    let reply_availability = crate::tool_gate::ReplyToolAvailability::new(
-        Arc::clone(&identity.disabled_tools),
-        not_offered,
-    );
+    let reply_availability =
+        crate::tool_gate::ReplyToolAvailability::new(identity.disabled_for_reply(), not_offered);
     format_context.bash_watch_available =
         Some(role.has_bash_watch() && reply_availability.offers("bash_watch"));
     if matches!(bare_name.as_ref(), "bash" | "bash_watch")
@@ -1384,10 +1384,11 @@ pub(super) async fn handle_tool_call_with_capabilities(
             &request_id,
             &bare_name,
             &arguments,
-            &identity.disabled_tools,
+            identity.disabled_for_request(),
         )
     };
     let history_refusal = executor.actor_context(&identity.root).and_then(|ctx| {
+        let _personal_config = identity.pin_personal_config(&ctx);
         let _availability = format_context.enter_reply_availability();
         crate::commands::history_access::off_refusal(
             &ctx,
@@ -1836,7 +1837,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         head_catalog_key: (role == tool_provider::CallerRole::Head)
             .then(|| tool_provider::head_catalog_key(&identity))
             .flatten(),
-        disabled_tools: Some(Arc::clone(&identity.disabled_tools)),
+        disabled_tools: Some(identity.disabled_for_reply()),
         worker_session: role.is_worker(),
         host_tool_names: format_context.host_tool_names.clone(),
     };
@@ -1974,7 +1975,9 @@ pub(super) async fn handle_tool_call_with_capabilities(
             phase_trace.mark_job_admitted();
             // Admission for this deferred tool call: pin the config so the
             // preflight and the deferred worker share one snapshot.
-            let _config_pin = ctx.pin_config();
+            let _config_pin = identity_for_run
+                .pin_personal_config(ctx)
+                .unwrap_or_else(|| ctx.pin_config());
             let _read_deny = ctx.read_deny_guard();
             let _shares = ctx.network_share_guard(&request_id_for_force);
             let _own_workspace = ctx.own_workspace_guard();

@@ -133,8 +133,7 @@ pub fn handle_on_route(req: &RawRequest, ctx: &AppContext, dispatch: &DispatchFn
         &sanitized_arguments,
         tool_ctx.project_root.as_path(),
     );
-    format_context.bash_hint_names =
-        crate::bash_background::BashHintNames::for_call(|| ctx.harness_opt());
+    format_context.bash_hint_names = crate::bash_background::BashHintNames::CATALOG;
     let finalizer = |response: &mut Response, text: &mut String, agent_visible| {
         if agent_visible {
             crate::response_finalize::append_cancelled_call_notices(

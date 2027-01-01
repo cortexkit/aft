@@ -560,7 +560,7 @@ pub fn handle_deferred_yieldable(
             return DispatchOutcome::Immediate(Response::error(&id, "invalid_request", message))
         }
     };
-    let hints = crate::bash_background::BashHintNames::for_call(|| ctx.harness_opt());
+    let hints = crate::bash_background::BashHintNames::CATALOG;
     let Some(task_id) = params.task_id.clone().filter(|task| !task.is_empty()) else {
         return DispatchOutcome::Immediate(Response::error(
             &id,
@@ -1614,8 +1614,6 @@ impl WatchJob {
         output: Option<&str>,
     ) -> String {
         let task_id = &self.task_id;
-        let task_arg = self.hints.task_id;
-        let timeout_arg = self.hints.timeout_ms;
         let ran = time_run(snapshot)
             .map(|ms| format!(" It has run for {}.", format_wait_limit(ms)))
             .unwrap_or_default();
@@ -1625,18 +1623,7 @@ impl WatchJob {
             "is still running"
         };
         let output = output.map(|text| format!("\n{text}")).unwrap_or_default();
-        use crate::tool_gate::reply_tool_available;
-        let mut next = String::new();
-        if reply_tool_available("bash_watch") {
-            next.push_str(&format!(" Call bash_watch({{ {task_arg}: \"{task_id}\" }}) again to keep waiting (without {timeout_arg} a watch waits up to the worker wait limit, then reports it is still running)"));
-        }
-        if reply_tool_available("bash_kill") {
-            let join = if next.is_empty() { " Use " } else { ", or " };
-            next.push_str(&format!("{join}bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now"));
-        }
-        if !next.is_empty() {
-            next.push('.');
-        }
+        let next = worker_watch_next_steps(task_id, self.hints);
         format!(
             "The command {state} after {} of watching; this is not a failure.{ran}{next} Don't report a result until it finishes.{output}",
             format_wait_limit(waited_ms)
@@ -1667,6 +1654,30 @@ impl WatchJob {
             self.worker,
         )
     }
+}
+
+/// Follow-up calls offered when the watch, but not the command, has timed out.
+pub fn worker_watch_next_steps(
+    task_id: &str,
+    hints: crate::bash_background::BashHintNames,
+) -> String {
+    use crate::tool_gate::reply_tool_available;
+    let task_arg = hints.task_id;
+    let timeout_arg = hints.timeout_ms;
+    let mut next = String::new();
+    if reply_tool_available("bash_watch") {
+        next.push_str(&format!(" Call bash_watch({{ {task_arg}: \"{task_id}\" }}) again to keep waiting (without {timeout_arg} a watch waits up to the worker wait limit, then reports it is still running)"));
+    }
+    if reply_tool_available("bash_kill") {
+        let join = if next.is_empty() { " Use " } else { ", or " };
+        next.push_str(&format!(
+            "{join}bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now"
+        ));
+    }
+    if !next.is_empty() {
+        next.push('.');
+    }
+    next
 }
 
 /// Turns `note` (from `remote_phase_note`) into a sentence: first character
@@ -1866,7 +1877,7 @@ mod tests {
         let ctx = context(project.path(), project.path());
         ctx.set_harness(Harness::Pi);
         for (harness, task_arg, timeout_arg) in [
-            ("pi", "task_id", "timeout_ms"),
+            ("pi", "taskId", "timeoutMs"),
             ("opencode", "taskId", "timeoutMs"),
             ("runner", "taskId", "timeoutMs"),
         ] {

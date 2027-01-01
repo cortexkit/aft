@@ -619,6 +619,7 @@ impl BgTaskRegistry {
     pub fn notice_metadata(&self, task_id: &str) -> Option<PersistedTask> {
         let task = self.task(task_id)?;
         let mut metadata = task.lock_state().ok()?.metadata.clone();
+        metadata.launching_identity = self.task_effective_owner(&task);
         metadata.completion_delivered |= task
             .db_write_order
             .recovered_reply_delivered
@@ -891,9 +892,9 @@ impl BgTaskRegistry {
                 delivered.push(task_id.clone());
                 continue;
             }
-            let compacted = self
-                .compact_task(task_id)
-                .filter(|entry| session_id.is_none_or(|session_id| entry.visible_to(session_id)));
+            let compacted = self.compact_task(task_id).filter(|entry| {
+                session_id.is_none_or(|session_id| entry.visible_to(self, session_id))
+            });
             if let Some(entry) = compacted {
                 // The saved record already carries the delivered mark. Repeat
                 // only the cleanup an acknowledgement does besides setting it.
@@ -1252,7 +1253,7 @@ impl BgTaskRegistry {
             changed_files: self.changed_files_report(&metadata.task_id),
             task_id: snapshot.info.task_id,
             session_id: task.session_id.clone(),
-            launching_identity: task.launching_identity.clone(),
+            launching_identity: self.task_effective_owner(task),
             status: snapshot.info.status,
             exit_code: snapshot.exit_code,
             command: snapshot.info.command,

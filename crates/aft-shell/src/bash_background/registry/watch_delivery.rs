@@ -17,7 +17,7 @@ impl BgTaskRegistry {
             .cloned()?;
         // A replayed pattern match can come from a different harness than the active registry.
         if task.session_id != frame.session_id
-            || task.launching_identity != frame.launching_identity
+            || self.task_effective_owner(&task) != frame.launching_identity
         {
             return None;
         }
@@ -175,7 +175,7 @@ impl BgTaskRegistry {
             return None;
         }
         let metadata = PersistedTask::from(row.clone());
-        if !super::super::TaskIdentity::allows_current(metadata.launching_identity.as_ref()) {
+        if !self.metadata_allows_current(&metadata) {
             return None;
         }
         metadata
@@ -742,7 +742,7 @@ impl BgTaskRegistry {
         let task = self
             .task(&task_id)
             .filter(|task| {
-                super::super::TaskIdentity::allows_current(task.launching_identity.as_ref())
+                super::super::TaskIdentity::allows_current(self.task_effective_owner(task).as_ref())
             })
             .ok_or("task_not_found")?;
         self.record_live_delivery_session(&task.session_id);

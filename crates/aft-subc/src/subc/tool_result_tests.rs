@@ -12,7 +12,7 @@ use std::cell::Cell;
 
 /// Removing fixture actors releases the process-wide root-cache read markers.
 /// Executor shutdown alone only joins threads; it does not unregister actors.
-struct FixtureActors(Arc<Executor>);
+pub(super) struct FixtureActors(pub(super) Arc<Executor>);
 
 impl Drop for FixtureActors {
     fn drop(&mut self) {

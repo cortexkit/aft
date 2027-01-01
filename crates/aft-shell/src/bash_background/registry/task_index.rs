@@ -835,6 +835,7 @@ impl BgTaskRegistry {
             artifact_root: canonical_artifact_root(&paths),
             project_root: canonical_project_root,
             started,
+            recorded_started_at: metadata.started_at,
             terminal_reader_done: Arc::new(AtomicBool::new(true)),
             // A task reloaded after a restart has no caller waiting on it any
             // more, so it runs as a background task and holds a slot. A remote
@@ -1008,14 +1009,16 @@ impl BgTaskRegistry {
         match self.registered_task(task_id)? {
             compact_tasks::Registered::Full(task) => Some(task),
             // Decide from the entry, so another session's request reads nothing.
-            compact_tasks::Registered::Compact(entry) if entry.visible_to(session_id) => {
+            compact_tasks::Registered::Compact(entry) if entry.visible_to(self, session_id) => {
                 self.load_compact_task(&entry)
             }
             compact_tasks::Registered::Compact(_) => None,
         }
         .filter(|task| {
             task.session_id == session_id
-                && super::super::TaskIdentity::allows_current(task.launching_identity.as_ref())
+                && super::super::TaskIdentity::allows_current(
+                    self.task_effective_owner(task).as_ref(),
+                )
         })
     }
 
@@ -1045,11 +1048,11 @@ impl BgTaskRegistry {
     ) -> Option<Option<super::super::TaskIdentity>> {
         match self.registered_task(task_id) {
             Some(compact_tasks::Registered::Full(task)) => {
-                return (task.session_id == session_id).then(|| task.launching_identity.clone());
+                return (task.session_id == session_id).then(|| self.task_effective_owner(&task));
             }
             Some(compact_tasks::Registered::Compact(entry)) => {
                 return (entry.origin.session_id == session_id)
-                    .then(|| entry.origin.launching_identity.clone());
+                    .then(|| entry.effective_owner(self));
             }
             None => {}
         }
@@ -1061,7 +1064,10 @@ impl BgTaskRegistry {
             .flatten()?;
         serde_json::from_str::<PersistedTask>(&row.metadata)
             .ok()
-            .map(|task| task.launching_identity)
+            .map(|mut task| {
+                task.harness.get_or_insert(harness.to_owned());
+                self.metadata_effective_owner(&task)
+            })
     }
 
     pub(super) fn task_identity_allows_current(&self, session_id: &str, task_id: &str) -> bool {

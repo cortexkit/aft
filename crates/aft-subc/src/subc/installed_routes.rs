@@ -103,6 +103,7 @@ pub struct RouteIdentity(
     Option<aft_tools::harness_display::Harness>,
     // Resolved at bind, so calls on a shared root keep their own harness settings.
     bool,
+    Option<Arc<crate::config::Config>>,
 );
 
 impl RouteIdentityData {
@@ -192,7 +193,47 @@ impl RouteIdentity {
     }
 
     pub fn new(data: Arc<RouteIdentityData>) -> Self {
-        Self(data, None, None, None, None, None, None, true)
+        Self(data, None, None, None, None, None, None, true, None)
+    }
+
+    pub(super) fn personal_config(&self, ctx: &AppContext) -> Option<Arc<crate::config::Config>> {
+        self.8.clone().or_else(|| {
+            let harness = self
+                .personal_permissions()
+                .then(|| self.harness.parse().ok())
+                .flatten()?;
+            Some(crate::config_live::personal_route_config(ctx, &harness))
+        })
+    }
+
+    pub(super) fn for_request(mut self, executor: &Executor) -> Self {
+        if self.personal_permissions() {
+            self.8 = executor
+                .actor_context(&self.root)
+                .and_then(|ctx| self.personal_config(&ctx));
+        }
+        self
+    }
+
+    pub(super) fn pin_personal_config(
+        &self,
+        ctx: &AppContext,
+    ) -> Option<aft_engine::context::ConfigPinGuard> {
+        self.personal_config(ctx)
+            .map(|config| ctx.pin_route_config(config))
+    }
+
+    pub(super) fn disabled_for_request(&self) -> &[String] {
+        self.8
+            .as_ref()
+            .map_or(&self.disabled_tools, |config| &config.disabled_tools)
+    }
+
+    pub(super) fn disabled_for_reply(&self) -> Arc<Vec<String>> {
+        self.8.as_ref().map_or_else(
+            || self.disabled_tools.clone(),
+            |config| Arc::new(config.disabled_tools.clone()),
+        )
     }
 
     pub(super) fn with_detach_on_user_message(mut self, enabled: bool) -> Self {
@@ -201,7 +242,9 @@ impl RouteIdentity {
     }
 
     pub(super) fn detach_on_user_message(&self) -> bool {
-        self.7
+        self.8
+            .as_ref()
+            .map_or(self.7, |config| config.bash.detach_on_user_message)
     }
 
     pub(super) fn with_personal_permissions(mut self, enabled: bool) -> Self {
@@ -290,7 +333,9 @@ impl RouteIdentity {
         drop(self.1);
         drop(self.2);
         drop(self.4);
-        Self(self.0, None, None, self.3, None, self.5, self.6, self.7)
+        Self(
+            self.0, None, None, self.3, None, self.5, self.6, self.7, self.8,
+        )
     }
 }
 
@@ -303,6 +348,7 @@ impl Clone for RouteIdentity {
             .with_harness_display(self.6)
             .with_detach_on_user_message(self.7);
         identity.5 = self.5.clone();
+        identity.8 = self.8.clone();
         identity
     }
 }

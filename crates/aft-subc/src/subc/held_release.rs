@@ -77,7 +77,7 @@ fn begin(
             return Ok(YieldAnswer::NotYieldable(NotYieldable::Tool).into())
         }
     };
-    if let Some(refusal) = reason.setting_refusal(identity) {
+    if let Some(refusal) = reason.setting_refusal(&identity.clone().for_request(executor)) {
         return Ok(YieldAnswer::NotYieldable(refusal).into());
     }
     let mut registry = ctx.bash_background().clone();
@@ -246,7 +246,7 @@ mod tests {
             call_key: "held-bash".into(),
         };
         for (harness, task_arg) in [
-            ("pi", "task_id"),
+            ("pi", "taskId"),
             ("opencode", "taskId"),
             ("runner", "taskId"),
         ] {

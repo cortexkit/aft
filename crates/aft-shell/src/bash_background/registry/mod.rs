@@ -13,6 +13,7 @@ mod foreground_wait;
 mod garbage_collection;
 mod kill;
 mod launch;
+mod legacy_adoption;
 mod pipe_tail;
 mod program_door_wait;
 #[cfg(unix)]
@@ -1495,6 +1496,7 @@ pub(crate) struct RegistryInner {
     pub(crate) compressor:
         Mutex<Option<Arc<dyn Fn(&str, String, Option<i64>) -> CompressionResult + Send + Sync>>>,
     pub(crate) db_pool: RwLock<Option<Arc<DbMutex>>>,
+    personal_task_claims: RwLock<Option<Arc<legacy_adoption::Claims>>>,
     runner_completion_delivery_cutover: std::sync::OnceLock<u64>,
     speech_db_path: RwLock<Option<PathBuf>>,
     /// Ids of tasks whose aft.db row write found no handle attached. A
@@ -2443,6 +2445,7 @@ impl BgTaskRegistry {
                 project_replay_scan_budget_for_test: Mutex::new(None),
                 compressor: Mutex::new(None),
                 db_pool: RwLock::new(None),
+                personal_task_claims: RwLock::new(None),
                 runner_completion_delivery_cutover: std::sync::OnceLock::new(),
                 speech_db_path: RwLock::new(None),
                 db_writes_awaiting_pool: Mutex::new(HashMap::new()),

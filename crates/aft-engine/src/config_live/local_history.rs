@@ -23,6 +23,7 @@ impl<'a> HistoryReload<'a> {
         read: &TierRead,
         approved: Option<&(&'a ApprovedUser, ApprovedUserSnapshot)>,
         harness: Option<&Harness>,
+        published_harness: Option<&Harness>,
         mode: ConfigMode<'_>,
         bind_revision: u64,
     ) -> Self {
@@ -49,7 +50,9 @@ impl<'a> HistoryReload<'a> {
             approved: source,
             observed,
             verified,
-            harness: harness.cloned(),
+            // A personal project resolves shared settings without an app
+            // override, but a reload still belongs to the actual bound harness.
+            harness: published_harness.cloned(),
             bind_revision,
             observation: match (approved, read) {
                 (Some((source, user)), _) => Some(Observation::approved(source, user.clone())),

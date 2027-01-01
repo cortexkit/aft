@@ -165,7 +165,28 @@ pub(super) fn recover_registry_completions_after_maintenance(
 ) {
     // Only the configure tail loads durable tasks after bind.
     if kind == MaintenanceDrainKind::ConfigureTail {
+        for route in routes.values().filter(|route| &route.root == root) {
+            adopt_personal_commands(registry, route);
+        }
         recover_registry_completions(metrics, registry, routes, root);
+    }
+}
+
+pub(super) fn adopt_personal_commands(
+    registry: &crate::bash_background::BgTaskRegistry,
+    route: &RouteIdentity,
+) {
+    if route.personal_permissions() {
+        // The trusted app supplies its own unique chat ID. Another window or
+        // reconnect with the same principal, harness and ID is the same chat.
+        let owner = route.task_identity();
+        if matches!(owner.harness.as_str(), "opencode" | "pi")
+            && owner.principal.as_deref() == Some("reserved:thalamus-harness")
+        {
+            if let Err(error) = registry.adopt_legacy_personal_tasks(&owner) {
+                tracing::warn!(%error, "Could not adopt commands from the previous AFT plugin.");
+            }
+        }
     }
 }
 

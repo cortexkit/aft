@@ -2347,7 +2347,10 @@ fn handle_configure_inner(
     } else {
         resolve_config_onto_with_diagnostics_for_mode(
             &tiers,
-            Some(&harness),
+            (!bind_config
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.personal_project()))
+            .then_some(&harness),
             &mut next_config,
             mode,
         )

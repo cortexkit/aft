@@ -40,6 +40,7 @@ pub mod door_grants;
 pub mod gh_speech;
 pub mod github_read_cache;
 mod grant_ids;
+pub mod personal_task_claims;
 pub mod program_grants;
 pub mod remote_audit_rows;
 pub mod remote_exec;
@@ -865,6 +866,7 @@ fn prepare_opened(conn: &mut TrackedConnection, busy_wait: Duration) -> Result<(
         crate::local_secret::install(conn)?;
         codemode_owners::install(conn)?;
         access_scope_ends::install(conn)?;
+        personal_task_claims::install(conn)?;
         clear_stored_compression_commands(conn)?;
         access_grants::migrate_prefrontal_owner(conn)?;
         conn.busy_timeout(Duration::from_secs(5))?;

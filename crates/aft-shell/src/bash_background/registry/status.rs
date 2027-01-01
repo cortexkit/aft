@@ -272,7 +272,7 @@ impl BgTaskRegistry {
         };
         let matches = |metadata: &PersistedTask| {
             metadata.session_id == session
-                && super::super::TaskIdentity::allows_current(metadata.launching_identity.as_ref())
+                && self.metadata_allows_current(&metadata)
                 && metadata.remote.as_ref().and_then(|remote| remote.job_id) == Some(job_id)
         };
         for task in self.task_arcs() {
@@ -285,7 +285,7 @@ impl BgTaskRegistry {
             }
         }
         let compacted = self.compact_tasks_where(|entry| {
-            entry.remote_job_id == Some(job_id) && entry.visible_to(session)
+            entry.remote_job_id == Some(job_id) && entry.visible_to(self, session)
         });
         if let Some(entry) = compacted.first() {
             return entry.task_id.clone();
@@ -562,7 +562,7 @@ impl BgTaskRegistry {
             resolve_task_layout(&session_tasks_dir(storage_dir, session_id), task_id).ok()?;
         let mut metadata = read_task_at(&resolved).ok()?;
         if metadata.session_id != session_id
-            || !super::super::TaskIdentity::allows_current(metadata.launching_identity.as_ref())
+            || !self.metadata_allows_current(&metadata)
             || metadata.task_id != task_id
             || project_root.is_some_and(|root| {
                 metadata.project_root.as_deref().map(canonicalized_path)
@@ -731,7 +731,7 @@ impl BgTaskRegistry {
             resolve_task_layout(&session_tasks_dir(storage_dir, session_id), task_id).ok()?;
         let mut metadata = read_task_at(&resolved).ok()?;
         if metadata.session_id != session_id
-            || !super::super::TaskIdentity::allows_current(metadata.launching_identity.as_ref())
+            || !self.metadata_allows_current(&metadata)
             || project_root.is_some_and(|root| {
                 metadata.project_root.as_deref().map(canonicalized_path)
                     != Some(canonicalized_path(root))
@@ -908,10 +908,8 @@ impl BgTaskRegistry {
         resume_remote: bool,
         accept: impl Fn(&PersistedTask) -> bool,
     ) -> Option<Arc<BgTask>> {
-        let accept = |metadata: &PersistedTask| {
-            super::super::TaskIdentity::allows_current(metadata.launching_identity.as_ref())
-                && accept(metadata)
-        };
+        let accept =
+            |metadata: &PersistedTask| self.metadata_allows_current(&metadata) && accept(metadata);
         validate_task_id(task_id).ok()?;
         let canonical_project = canonicalized_path(project_root);
         match self.lookup_relaxed_task_from_db(task_id, project_root) {
@@ -1163,7 +1161,7 @@ impl BgTaskRegistry {
         }
         let row = fallback_row?;
         let metadata = PersistedTask::from(row.clone());
-        if !super::super::TaskIdentity::allows_current(metadata.launching_identity.as_ref()) {
+        if !self.metadata_allows_current(&metadata) {
             return None;
         }
         if metadata.session_id != session_id && metadata.scope.is_some() {
@@ -1242,9 +1240,7 @@ impl BgTaskRegistry {
                     continue;
                 }
                 if metadata.session_id != row.session_id
-                    || !super::super::TaskIdentity::allows_current(
-                        metadata.launching_identity.as_ref(),
-                    )
+                    || !self.metadata_allows_current(&metadata)
                     || metadata.task_id != row.task_id
                     || metadata.harness.as_deref() != Some(harness.as_str())
                 {
@@ -1280,9 +1276,7 @@ impl BgTaskRegistry {
                     continue;
                 }
                 if metadata.session_id != session_id
-                    || !super::super::TaskIdentity::allows_current(
-                        metadata.launching_identity.as_ref(),
-                    )
+                    || !self.metadata_allows_current(&metadata)
                     || metadata.harness.as_deref() != Some(harness.as_str())
                 {
                     continue;

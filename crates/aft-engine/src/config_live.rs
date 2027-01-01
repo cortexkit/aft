@@ -119,7 +119,13 @@ pub fn finish_configure(ctx: &AppContext, success: bool) {
         }
         ctx.history_for(config.harness.as_ref(), false);
         let snapshot_id = sources.prepared_bind_snapshot_id.unwrap_or(0);
-        *ctx.config_live().sources.lock() = Some(sources);
+        {
+            let state = ctx.config_live();
+            *state.sources.lock() = Some(sources);
+            state
+                .personal_config_revision
+                .fetch_add(1, Ordering::Release);
+        }
         ctx.config_live()
             .applied_bind_snapshot
             .store(snapshot_id, Ordering::Release);
@@ -338,6 +344,9 @@ fn commit_rejected_history(
 /// Per-root live reload state, owned by the root's `AppContext`.
 #[derive(Default)]
 pub struct ConfigLiveState {
+    personal_config_revision: AtomicU64,
+    personal_configs:
+        parking_lot::Mutex<std::collections::HashMap<String, personal_routes::Snapshot>>,
     applied_bind_snapshot: AtomicU64,
     signal: Arc<ConfigReloadSignal>,
     sources: Arc<parking_lot::Mutex<Option<ConfigSources>>>,
@@ -796,14 +805,17 @@ pub fn managed_index_update(
     ctx: &AppContext,
     changed: &crate::subc_config::ApprovedUser,
 ) -> Option<crate::config::IndexesConfig> {
-    let source = ctx.config_live().sources()?.approved_user?;
+    let sources = ctx.config_live().sources()?;
+    let source = sources.approved_user?;
     if !source.uses(changed) {
         return None;
     }
     let published = ctx.config_unpinned();
     let resolved = crate::config_resolve::resolve_config_for_mode(
         &[source.snapshot()],
-        published.harness.as_ref(),
+        (!sources.personal_project)
+            .then_some(published.harness.as_ref())
+            .flatten(),
         ConfigMode::Subc(None),
     );
     let indexes = resolved.config.indexes;
@@ -848,6 +860,14 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
         },
     );
     let published = ctx.config_unpinned();
+    let active_harness = |config: &Config| {
+        if sources.personal_project {
+            None
+        } else {
+            config.harness.clone()
+        }
+    };
+    let harness = active_harness(&published);
     let connection = ctx.app().subc_connection_file();
     let mode = ConfigMode::from_daemon_connection(connection.as_deref());
     let approved = sources
@@ -857,6 +877,7 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
     let history = local_history::HistoryReload::read(
         &user_read,
         approved.as_ref(),
+        harness.as_ref(),
         published.harness.as_ref(),
         mode,
         bind_revision,
@@ -893,16 +914,13 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
         .as_ref()
         .map(|(_, snapshot)| snapshot.tier.clone())
         .or_else(|| tier_for(&user));
-    let user_formatting = crate::config::UserFormatting::resolve(
-        formatting_user.as_ref(),
-        published.harness.as_ref(),
-        mode,
-    );
+    let user_formatting =
+        crate::config::UserFormatting::resolve(formatting_user.as_ref(), harness.as_ref(), mode);
     let head_source_unchanged = sources.approved_user.as_ref().is_none_or(|approved| {
         // A user may remove their explicit Off while the merged project view
         // still says Off. Re-resolve when only the setting's origin changed.
         let mut current = published.as_ref().clone();
-        approved.restore_head_profile_source(&mut current, published.harness.as_ref());
+        approved.restore_head_profile_source(&mut current, harness.as_ref());
         current.sandbox.profile_explicit.head_off_from_project
             == published.sandbox.profile_explicit.head_off_from_project
     });
@@ -967,7 +985,7 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
         let mut observed = Config::default();
         let diagnostics = crate::config_resolve::resolve_config_onto_with_diagnostics_for_harness(
             &tiers,
-            published.harness.as_ref(),
+            harness.as_ref(),
             &mut observed,
         );
         if diagnostics.errors.is_empty() {
@@ -986,7 +1004,6 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
         .collect();
 
     let tiers: Vec<ConfigTier> = [&user, &project].into_iter().filter_map(tier_for).collect();
-    let harness = ctx.config_unpinned().harness.clone();
     for tier in &tiers {
         if let Some(reason) = crate::config_resolve::strict_tier_error(tier, harness.as_ref()) {
             keep_history_off();
@@ -1007,10 +1024,11 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
     let (applied, deferred, dropped, held) = loop {
         attempts += 1;
         let published = ctx.config_unpinned();
+        let harness = active_harness(&published);
         let mut candidate = published.as_ref().clone();
         let diagnostics = resolve_config_onto_with_diagnostics_for_mode(
             &tiers,
-            published.harness.as_ref(),
+            harness.as_ref(),
             &mut candidate,
             mode,
         );
@@ -1024,9 +1042,9 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
         }
         if let Some(settings) = &sources.approved_user {
             if let Some((_, Some(project))) = &approved_view {
-                project.apply(&mut candidate, published.harness.as_ref());
+                project.apply(&mut candidate, harness.as_ref());
             }
-            settings.restore_head_profile_source(&mut candidate, published.harness.as_ref());
+            settings.restore_head_profile_source(&mut candidate, harness.as_ref());
             (
                 candidate.lsp_user_max_servers,
                 candidate.lsp_user_worker_rust_analyzers,
@@ -1041,7 +1059,7 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
             let mut floor = published.as_ref().clone();
             let user_only_diagnostics = resolve_config_onto_with_diagnostics_for_mode(
                 &user_only_tiers,
-                published.harness.as_ref(),
+                harness.as_ref(),
                 &mut floor,
                 mode,
             );
@@ -1069,7 +1087,7 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
         let mut live = apply_live_config(&published, &candidate, &sources.connected);
         live.next.user_formatting = crate::config::UserFormatting::resolve(
             formatting_user.as_ref(),
-            published.harness.as_ref(),
+            harness.as_ref(),
             mode,
         );
         if sources.approved_user.is_some()
@@ -1169,6 +1187,9 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
             if held.is_empty() {
                 record.project = project;
             }
+            state
+                .personal_config_revision
+                .fetch_add(1, Ordering::Release);
         }
         if !held.is_empty() {
             state.project_hold_active.store(true, Ordering::Release);
@@ -1183,6 +1204,9 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
         held,
     }
 }
+
+mod personal_routes;
+pub use personal_routes::personal_route_config;
 
 /// Keep every security key of `candidate` at least as strict as in `floor`,
 /// and name the keys that were held back.

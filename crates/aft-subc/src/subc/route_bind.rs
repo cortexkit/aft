@@ -418,6 +418,9 @@ pub(super) async fn handle_route_bind_completion(
     }
     queue_post_bind_configure_and_completion_maintenance(&completion.bind_root_id, live_roots);
     if let Some(ctx) = executor.actor_context(&completion.bind_root_id) {
+        if let Some(route) = routes.get(&route_id) {
+            push::adopt_personal_commands(ctx.bash_background(), route);
+        }
         push::recover_registry_completions(
             metrics,
             ctx.bash_background(),
@@ -1292,7 +1295,14 @@ pub(super) async fn handle_control_request(
                 .as_ref()
                 .map(|snapshot| snapshot.resolved().clone())
                 .unwrap_or_default();
-            let diagnostics_on_edit = bind_config.diagnostics_on_edit;
+            let prepared_config = if personal_permissions {
+                prepared_config.map(|snapshot| snapshot.for_personal_project())
+            } else {
+                prepared_config
+            };
+            let diagnostics_on_edit = prepared_config
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.resolved().diagnostics_on_edit);
             let bind_disabled_tools = Arc::new(bind_config.disabled_tools);
             let configure_json = json!({
                 "id": request_id,

@@ -173,6 +173,7 @@ fn prepare(
     let job = Box::new(move |ctx: &AppContext| {
         use crate::bash_background::task_identity_scope;
         let _task = task_identity_scope(Some(run.identity.task_identity()));
+        let _config = run.identity.pin_personal_config(ctx);
         let read = run.bare_name == "read";
         let rules_only = outside_rules_only(
             ctx,

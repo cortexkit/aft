@@ -7,6 +7,284 @@ use crate::bash_background::{BgTaskRegistry, BgTaskStatus};
 
 const SESSION: &str = "moved-session";
 
+#[cfg(unix)]
+#[test]
+fn personal_bind_delivers_commands_left_by_the_old_plugins() {
+    super::super::with_module_runtime_stack(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(check_old_plugin_commands())
+    })
+    .unwrap();
+}
+
+#[cfg(unix)]
+async fn check_old_plugin_commands() {
+    use super::super::tool_result_tests::FixtureActors;
+    use crate::bash_background::task_identity_scope;
+    use crate::subc::{held_task_recovery, runner_notices};
+
+    let _watcher_disabled = crate::test_env::without_project_watcher();
+    let (_project, root) = test_root("legacy-shell-ownership");
+    let storage = tempfile::tempdir().unwrap();
+    let old = held_task_recovery::tests::context(root.as_path(), storage.path());
+    old.update_config(|cfg| cfg.harness = Some(crate::harness::Harness::Opencode));
+    old.set_harness(crate::harness::Harness::Opencode);
+    let legacy = tests::caller_route(&root, "direct", "opencode");
+    let runner = tests::caller_route(&root, "reserved:thalamus-harness", "opencode");
+    let while_off = tests::BackgroundCompletionGate::new(root.as_path());
+    let after_bind = tests::BackgroundCompletionGate::new(storage.path());
+    let kill_gate_dir = storage.path().join("kill-gate");
+    std::fs::create_dir(&kill_gate_dir).unwrap();
+    let kill_gate = tests::BackgroundCompletionGate::new(&kill_gate_dir);
+    let mut tasks = Vec::new();
+    for (name, launch, gate) in [
+        ("stdin", None, &while_off),
+        ("direct", Some(legacy.task_identity()), &after_bind),
+        ("runner", Some(runner.task_identity()), &while_off),
+        ("killable", Some(legacy.task_identity()), &kill_gate),
+    ] {
+        let _identity = task_identity_scope(launch.clone());
+        let command = format!("{}; exit 7", gate.command(name));
+        let request =
+            serde_json::from_value(json!({"id":name,"command":"bash","session_id":SESSION,
+            "params":{"command":command,"background":true,"timeout":100000}}))
+            .unwrap();
+        let launched = crate::commands::bash::handle(&request, &old);
+        assert!(launched.success, "{launched:?}");
+        let task = launched.data["task_id"].as_str().unwrap().to_string();
+        let layout =
+            crate::bash_background::persistence::resolve_task(&old.harness_dir(), SESSION, &task)
+                .unwrap();
+        assert_eq!(read_task_at(&layout).unwrap().launching_identity, launch);
+        let capture = runner_notices::test_endpoint::capture(&task, false);
+        tasks.push((name, task, layout, capture));
+    }
+    old.bash_background().detach();
+    drop(old);
+    while_off.release();
+    for (name, _, layout, _) in &tasks {
+        if matches!(*name, "stdin" | "runner") {
+            tokio::time::timeout(Duration::from_secs(12), async {
+                while !layout.paths.exit.exists() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    let (daemon, module) = tokio::io::duplex(64 * 1024);
+    let (read, write) = tokio::io::split(module);
+    let executor = Arc::new(Executor::new());
+    let _actors = FixtureActors(executor.clone());
+    let connection = storage.path().join("connection.json");
+    let settings = crate::subc::test_support::bind_config_without_indexes(storage.path());
+    let module = run_module_loop(
+        read,
+        write,
+        &connection,
+        crate::test_app(),
+        executor.clone(),
+        |req, ctx| match req.command.as_str() {
+            "configure" => crate::commands::configure::handle_configure(&req, ctx),
+            "bash_status" => crate::commands::bash_status::handle(&req, ctx),
+            "bash_kill" => crate::commands::bash_kill::handle(&req, ctx),
+            _ => panic!("unexpected command: {}", req.command),
+        },
+        Some(settings),
+        false,
+        usize::MAX,
+        None,
+        storage.path(),
+        QuiescedLsp::ReapInBackground,
+        None,
+        None,
+        None,
+    );
+    let exercise = async {
+        let mut daemon =
+            crate::subc::remote_calls::wire_tests::edit_lifetime::Peer::start(daemon).await;
+        let host = Principal::Reserved {
+            module_id: "thalamus-harness".into(),
+        };
+        let managed_scope = subc_protocol::scope::ScopeStamp::new(
+            host.clone(),
+            "managed-open-code-chat",
+            1,
+            subc_protocol::scope::ScopeKind::Head,
+        )
+        .with_owner_authorized(true);
+        let mut managed_bind = serde_json::to_value(ModuleControlRequest::RouteBind {
+            route_channel: 2,
+            epoch: 1,
+            target: RouteTarget::ToolProvider {
+                module_id: "aft".into(),
+            },
+            identity: subc_protocol::BindIdentity::new("opencode2", SESSION),
+            principal: Some(host.clone()),
+            consumer_capabilities: None,
+            admission_facts: Default::default(),
+            scope: Some(managed_scope),
+            role_versions: Some([("tool-provider".into(), "v1".into())].into()),
+            call_mode: None,
+        })
+        .unwrap();
+        stamp_bind_workdir_for_test(&mut managed_bind, root.as_path());
+        let ack = daemon.call(0, 2, managed_bind).await;
+        assert_eq!(
+            ack.header.ty,
+            FrameType::Response,
+            "{}",
+            String::from_utf8_lossy(&ack.body)
+        );
+
+        let scope = subc_protocol::scope::ScopeStamp::new(
+            host.clone(),
+            SESSION,
+            1,
+            subc_protocol::scope::ScopeKind::Head,
+        )
+        .with_attributes(subc_protocol::scope::ScopeAttributes::new().with_personal(true));
+        let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
+            route_channel: 1,
+            epoch: 1,
+            target: RouteTarget::ToolProvider {
+                module_id: "aft".into(),
+            },
+            identity: subc_protocol::BindIdentity::new("opencode", SESSION),
+            principal: Some(host),
+            consumer_capabilities: Some(vec!["asks_person/v1".into()]),
+            admission_facts: Default::default(),
+            scope: Some(scope),
+            role_versions: Some([("tool-provider".into(), "v1".into())].into()),
+            call_mode: None,
+        })
+        .unwrap();
+        stamp_bind_workdir_for_test(&mut bind, root.as_path());
+        let ack = daemon.call(0, 1, bind).await;
+        assert_eq!(
+            ack.header.ty,
+            FrameType::Response,
+            "{}",
+            String::from_utf8_lossy(&ack.body)
+        );
+        after_bind.release();
+        for (i, (name, task, layout, capture)) in tasks.into_iter().enumerate() {
+            if name == "killable" {
+                let frame = daemon.call(1, 21, json!({"op":"tool.call","preset":"head","name":"bash_kill","arguments":{"taskId":task}})).await;
+                assert_eq!(
+                    frame.header.ty,
+                    FrameType::Response,
+                    "{}",
+                    String::from_utf8_lossy(&frame.body)
+                );
+                let reply: Value = serde_json::from_slice(&frame.body).unwrap();
+                assert_eq!(reply["isError"], false, "{reply}");
+                let frame = daemon.call(1, 22, json!({"op":"tool.call","preset":"head","name":"bash_watch","arguments":{"taskId":task,"timeoutMs":1000}})).await;
+                assert_eq!(
+                    frame.header.ty,
+                    FrameType::Response,
+                    "{}",
+                    String::from_utf8_lossy(&frame.body)
+                );
+                let reply: Value = serde_json::from_slice(&frame.body).unwrap();
+                assert_eq!(reply["isError"], false, "{reply}");
+                assert!(
+                    reply["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("killed"),
+                    "{reply}"
+                );
+                continue;
+            }
+            let notice = tokio::task::spawn_blocking(move || {
+                capture
+                    .receiver
+                    .recv_timeout(Duration::from_secs(12))
+                    .unwrap_or_else(|_| panic!("no completion notice for {name}"))
+            })
+            .await
+            .unwrap();
+            assert_eq!(notice.session, SESSION);
+            assert_eq!(
+                notice.harness, "opencode",
+                "the unmarked opencode2 route must not get this notice"
+            );
+            assert_eq!(
+                notice.request["params"]["send_id"],
+                format!("aft:bash:{task}")
+            );
+            let frame = daemon.call(1, 10 + i as u64, json!({"op":"tool.call","preset":"head","name":"bash_status","arguments":{"taskId":task}})).await;
+            assert_eq!(
+                frame.header.ty,
+                FrameType::Response,
+                "{}",
+                String::from_utf8_lossy(&frame.body)
+            );
+            let reply: Value = serde_json::from_slice(&frame.body).unwrap();
+            assert_eq!(reply["isError"], false, "{name}: {reply}");
+            assert!(
+                reply["content"][0]["text"].as_str().unwrap().contains(name),
+                "{reply}"
+            );
+            if matches!(name, "stdin" | "direct") {
+                let frame = daemon.call(2, 30 + i as u64, json!({"op":"tool.call","preset":"head","name":"bash_status","arguments":{"taskId":task}})).await;
+                assert_eq!(
+                    frame.header.ty,
+                    FrameType::Response,
+                    "{}",
+                    String::from_utf8_lossy(&frame.body)
+                );
+                let reply: Value = serde_json::from_slice(&frame.body).unwrap();
+                assert_eq!(
+                    reply["isError"], true,
+                    "managed opencode2 unexpectedly saw {name}: {reply}"
+                );
+            }
+            if name == "direct" {
+                let ctx = executor.actor_context(&root).unwrap();
+                let registry = ctx.bash_background();
+                let stdout = &layout.paths.stdout;
+                {
+                    let _owner = task_identity_scope(Some(runner.task_identity()));
+                    assert_eq!(
+                        registry
+                            .read_artifact_path(SESSION, stdout)
+                            .unwrap()
+                            .unwrap(),
+                        b"direct\n"
+                    );
+                }
+                for other in [
+                    legacy.task_identity(),
+                    crate::bash_background::TaskIdentity {
+                        principal: Some("reserved:prefrontal".into()),
+                        harness: "opencode".into(),
+                        session: SESSION.into(),
+                    },
+                ] {
+                    let _owner = task_identity_scope(Some(other));
+                    assert!(!registry.is_session_owned_artifact_path(SESSION, stdout));
+                    assert!(registry
+                        .read_artifact_path(SESSION, stdout)
+                        .is_none_or(|read| read.is_err()));
+                }
+            }
+        }
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(module, exercise)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+}
+
 fn persisted_completion_at(
     storage: &Path,
     root: &ProjectRootId,

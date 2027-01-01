@@ -191,9 +191,24 @@ impl CompactTask {
 
     /// Whether `session_id` may read this task, as `task_for_session` decides
     /// for a full record.
-    pub(super) fn visible_to(&self, session_id: &str) -> bool {
+    pub(super) fn effective_owner(
+        &self,
+        registry: &BgTaskRegistry,
+    ) -> Option<super::super::TaskIdentity> {
+        registry
+            .claimed_owner(
+                self.origin.launching_identity.as_ref(),
+                self.origin.db_harness.as_deref(),
+                &self.origin.session_id,
+                &self.task_id,
+                self.started_at,
+            )
+            .or_else(|| self.origin.launching_identity.clone())
+    }
+
+    pub(super) fn visible_to(&self, registry: &BgTaskRegistry, session_id: &str) -> bool {
         self.origin.session_id == session_id
-            && super::super::TaskIdentity::allows_current(self.origin.launching_identity.as_ref())
+            && super::super::TaskIdentity::allows_current(self.effective_owner(registry).as_ref())
     }
 
     /// What a session stop reports for the task, as `SessionStopEntry::for_task`.
@@ -339,9 +354,11 @@ impl BgTaskRegistry {
         match self.registered_task(task_id) {
             Some(Registered::Full(task)) => {
                 task.session_id == session_id
-                    && super::super::TaskIdentity::allows_current(task.launching_identity.as_ref())
+                    && super::super::TaskIdentity::allows_current(
+                        self.task_effective_owner(&task).as_ref(),
+                    )
             }
-            Some(Registered::Compact(entry)) => entry.visible_to(session_id),
+            Some(Registered::Compact(entry)) => entry.visible_to(self, session_id),
             None => false,
         }
     }
@@ -366,7 +383,7 @@ impl BgTaskRegistry {
         session_id: &str,
     ) -> Option<Arc<CompactTask>> {
         self.compact_task(task_id)
-            .filter(|entry| entry.visible_to(session_id))
+            .filter(|entry| entry.visible_to(self, session_id))
     }
 
     /// The compact entries `select` keeps, copied out so the registry lock is
@@ -397,9 +414,11 @@ impl BgTaskRegistry {
         validate_task_id(task_id).ok()?;
         match self.registered_task(task_id)? {
             Registered::Full(task) => (task.session_id == session_id
-                && super::super::TaskIdentity::allows_current(task.launching_identity.as_ref()))
+                && super::super::TaskIdentity::allows_current(
+                    self.task_effective_owner(&task).as_ref(),
+                ))
             .then(|| task.paths.clone()),
-            Registered::Compact(entry) => entry.visible_to(session_id).then(|| entry.paths()),
+            Registered::Compact(entry) => entry.visible_to(self, session_id).then(|| entry.paths()),
         }
     }
 

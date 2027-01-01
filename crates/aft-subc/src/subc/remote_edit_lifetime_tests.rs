@@ -38,7 +38,7 @@ impl consent::ConsentTransport for Cards {
     }
 }
 
-pub(super) struct Peer {
+pub(in crate::subc) struct Peer {
     daemon: tokio::io::WriteHalf<tokio::io::DuplexStream>,
     incoming: mpsc::Receiver<Frame>,
     reader: tokio::task::JoinHandle<()>,
@@ -55,12 +55,40 @@ impl Drop for Peer {
 }
 
 impl Peer {
-    pub(super) async fn start(mut daemon: tokio::io::DuplexStream) -> Self {
+    pub(in crate::subc) async fn start(mut daemon: tokio::io::DuplexStream) -> Self {
         hello(
             &mut daemon,
             vec![subc_protocol::scope::SCOPE_DESCRIBE_OP.into()],
         )
         .await;
+        Self::after_hello(daemon)
+    }
+
+    pub(in crate::subc) async fn start_with_local_settings(
+        mut daemon: tokio::io::DuplexStream,
+    ) -> Self {
+        let hello = read_frame(&mut daemon).await.unwrap().unwrap();
+        assert_eq!(hello.header.ty, FrameType::Hello);
+        // A managed settings peer supplies its own user tier instead of the
+        // local file that the settings fixture changes between tool calls.
+        write_frame(
+            &mut daemon,
+            &Frame::build(
+                FrameType::HelloAck,
+                control_flags(),
+                0,
+                0,
+                hello.header.corr,
+                b"{}".to_vec(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        Self::after_hello(daemon)
+    }
+
+    fn after_hello(daemon: tokio::io::DuplexStream) -> Self {
         let (mut reader, daemon) = tokio::io::split(daemon);
         let (send, incoming) = mpsc::channel(64);
         let reader = tokio::spawn(async move {
@@ -183,7 +211,7 @@ impl Peer {
         .unwrap_or_else(|_| panic!("no reply on channel {channel} for correlation {corr}"))
     }
 
-    pub(super) async fn call(&mut self, channel: u16, corr: u64, body: Value) -> Frame {
+    pub(in crate::subc) async fn call(&mut self, channel: u16, corr: u64, body: Value) -> Frame {
         self.send(channel, corr, body).await;
         self.receive(channel, corr).await
     }

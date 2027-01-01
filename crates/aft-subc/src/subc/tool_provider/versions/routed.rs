@@ -63,7 +63,7 @@ pub(in crate::subc) fn admit_routed_call(
     admit_on_route(
         call,
         identity.tool_scope_kind(),
-        &identity.disabled_tools,
+        identity.disabled_for_request(),
         crate::bash_background::powershell_available(),
         &identity.session,
         admission_trusted(identity, call),

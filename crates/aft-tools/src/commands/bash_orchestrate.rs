@@ -723,7 +723,7 @@ pub fn build_bash_outcome_with_wake(
     // `bash_watch` tool. Catalog consumers override this on their separate
     // deferred path with the tool present in their resolved preset.
     let bash_watch_available = worker_session;
-    let hints = BashHintNames::for_call(|| ctx.harness_opt());
+    let hints = BashHintNames::CATALOG;
     let Some(task_id) = spawn_response
         .data
         .get("task_id")
@@ -1992,7 +1992,7 @@ mod tests {
         }))
         .unwrap();
         for (harness, task_arg, mode_arg) in [
-            (Harness::Pi, "task_id", "output_mode"),
+            (Harness::Pi, "taskId", "outputMode"),
             (Harness::Opencode, "taskId", "outputMode"),
             (Harness::Runner, "taskId", "outputMode"),
         ] {

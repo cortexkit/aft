@@ -974,6 +974,7 @@ impl BgTaskRegistry {
             artifact_root: canonical_artifact_root(&paths),
             project_root: canonical_project_root,
             started: Instant::now(),
+            recorded_started_at: metadata.started_at,
             terminal_reader_done: Arc::new(AtomicBool::new(true)),
             holds_background_slot: AtomicBool::new(slot.holds_slot()),
             hard_kill_renewable: hard_kill.renewable(),
@@ -1608,6 +1609,7 @@ impl BgTaskRegistry {
             artifact_root: canonical_artifact_root(&paths),
             project_root: canonical_project_root,
             started: Instant::now(),
+            recorded_started_at: metadata.started_at,
             terminal_reader_done,
             // A PTY always runs in the background.
             holds_background_slot: AtomicBool::new(true),

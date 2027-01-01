@@ -160,6 +160,7 @@ mod tests {
                             AppContext::notify_on_watcher_runtime_wait_for_test(waiting.clone());
                         }
                         stage_configure_sources(ConfigSources {
+                            personal_project: false,
                             prepared_bind_snapshot_id: daemon.then_some(1),
                             approved_user: None,
                             user: TierSource {
