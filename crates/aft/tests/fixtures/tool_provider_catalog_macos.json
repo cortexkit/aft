@@ -3,25 +3,25 @@
     "digest": "a96bfc258461568fb646fc3f91f66825ba30c06708f03aba3f820bd71705744c"
   },
   "all_tools_worker_true_no_pwsh": {
-    "digest": "68b15dd5e5fae4ee81d8dfac25e36284613612a72ea6dde1d88df3a53e58c452"
+    "digest": "4e94f2771fb620ed96f2e007ca4e5e59263cc0b3f1ddee9f329cf4a19e01ad55"
   },
   "bash_disabled_worker_false_no_pwsh": {
-    "digest": "5627486c2ae751225ebde72b2ae6e56e0ad46c76b3a68670418856aaaa51e865"
+    "digest": "c544506cdaa671f859f4b932953c95792b5a82b5f17337df388753c45d39556d"
   },
   "p1_runner_no_pwsh": {
-    "digest": "7dd1f3009a749ad2c6ec52b99d144fa8356866af9f4ba2d6e8ee3cb71046df65"
+    "digest": "efe6591b3545b235157570ac887738070b254cb5b6a930279eafa24b43635b60"
   },
   "p1_opencode_no_pwsh": {
     "digest": "6f48850e4d21d9ed0d0161038346443f5471847c083b84362a29956f5f05c50c"
   },
   "p2_runner_no_pwsh": {
-    "digest": "4407749a9153637930c878d759358267db9b44a159d95f8d58da70a915be8b8d"
+    "digest": "3c21301f59d58c97c6c3097da573554e36e2c30580337ce79fc7abdfba2bc79b"
   },
   "p2_opencode_no_pwsh": {
     "digest": "98ef87974d71b5443ea78108764f0a8079977083513adb033dd4d2f360d61788"
   },
   "p1_runner_rebound_no_pwsh": {
-    "digest": "0f21ad7edc919e5317188cebe90e272872db8eafe6bcc71ed9c2a9f780a6fedb"
+    "digest": "d276ef6c804526f2fe90a062ce6b82a6e2af3d639552f990d5b90b84d60887b5"
   },
   "p1_opencode_rebound_no_pwsh": {
     "digest": "c079fcf56dd1281b8458fbca0641da497199f2e124b8abd7e280eb461a7d5586"
@@ -30,31 +30,31 @@
     "digest": "2540fc7d5c6958e605cf694d4a2f33d0e66c50f1ec291b9fe65cf7a753f465bb"
   },
   "all_tools_worker_true_pwsh": {
-    "digest": "cefbdad5049a4348ac4bb627b4482621ad7da90217f9aab6729d5a700c2c2aac"
+    "digest": "6c640b3b29775203b78eb60d867ac3c727c2d3c33104ce27fe720e42ad2c1ae1"
   },
   "bash_disabled_worker_false_pwsh": {
-    "digest": "9e58284c70ef373b8243210a43b1de63ad67683afafa4d114609b32b89e1ab66"
+    "digest": "c19f6dd4ab9e3d8bdace0c6fd04fb7ba65ba4aca89a8debcb8633e8c3f1cc26b"
   },
   "p1_runner_pwsh": {
-    "digest": "6374a3a6d4ce419c6b886ee2e95859dfc383bd77a1b40104b3e7275a6a2cd743"
+    "digest": "ef15863c7de113dc674033aef939e1f783b0dd10bc06d7410f1cb11faaaccf3e"
   },
   "p1_opencode_pwsh": {
     "digest": "479a3da13a7622f539da6ed15cdad90a0fa9533dfd0d8c65a660a50a31c6dadf"
   },
   "p2_runner_pwsh": {
-    "digest": "828ceab55d2f77e471b736e95adef8aa813eb22682b9f035f0867edad7f9c37c"
+    "digest": "31a09cef4fbb73d2192e5369865fbff4caa06214d31166a84176cd13600737c0"
   },
   "p2_opencode_pwsh": {
     "digest": "755716019b9ed5165ef64e467a448b7e08333bf0caf96755d6d98f2387389533"
   },
   "p1_runner_rebound_pwsh": {
-    "digest": "dfd4d7fe35746c58a6c418ba5e643ee24f9d36bcdc85138b1a4ee80737378ae4"
+    "digest": "16f0e6d1c1a4b7f520cad99fa82c92d0fd40ca11b2ad9cf85738123a29d86179"
   },
   "p1_opencode_rebound_pwsh": {
     "digest": "7b1e9e3a5526f6b53001b7ab6d8f16e7d592c7e876b83ea2d24e23fd082a2dfb"
   },
   "worker_preset_no_pwsh": {
-    "digest": "33fc423d31d5becbef52cd7931cde3353e06ebc63383236938b4110786664b30",
+    "digest": "9fd3038d9559ffa3ed7e5696db0acee5e28f9c10c12a29bbc6748364aac19bc6",
     "system_text": {
       "text": "# Agent Foundational Toolkit\n\n**Code exploration**: `search` is the primary code-search tool: one call auto-routes concepts, identifiers, regex, error strings, and literals. Then `outline` for structure → `zoom` for symbol(s). DO NOT run `grep`/`rg`/`find`/`sed`/`cat` through `bash` to locate or read code — the bash path is unindexed, unranked, serial, and routinely surfaces the wrong hit. Keep `bash` for shell facts (git state, file metadata, processes). If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use search (concepts, identifiers, regex, literals), read, outline, or zoom instead. Reflex translations:\n- `grep -rn \"handleAuth\" src/` in bash → `search({ query: \"handleAuth\" })`\n- `find . -name \"*.ts\" | xargs grep watcher` in bash → `search({ query: \"watcher invalidation\" })` (concepts work too)\n- `sed -n '100,160p' app.ts` / `cat app.ts` in bash → `read({ path: \"app.ts\", startLine: 100, endLine: 160 })`\n**Relationships**: callgraph for callers, impact, and execution or data-flow traces.\n**Web pages**: outline with a URL as target, then zoom on a heading.\n**Parallel calls**: send independent read-only calls in one response.\n**After edits**: run inspect for diagnostics; the project's typecheck and tests are the final check.\n**Status bar**: `[AFT E.. W.. | T..]` appears when a count changes. E above 0 usually means your last edit broke something; `?` means unknown, not zero.\n**Commands**: don't pipe test or build output into tail, grep or head; AFT already shortens it. Pass wait: true when you need a long command's result before going on. A command that runs past that wait continues in the background, and its result reaches you when it ends, even after you end your turn. Never loop bash_status to wait. On macOS the sandbox can't run setuid tools such as `ps` and `top` (they fail with EPERM); use `pgrep`/`pkill`, or run tests that need `ps` with `runon`.\nAs a worker, keep changes within your assigned scope, verify them, and report the result to your parent.\n",
       "item_digest": "f8abf602969baba5ad2d7b09baf9d911001fa14d0c7c38359a9e9efb0101a188",
@@ -86,7 +86,7 @@
     }
   },
   "worker_preset_pwsh": {
-    "digest": "3362cad99bb1e073bd741ed0e6aa8ec3a24f45ab11e7f9c0591871f381a3e370",
+    "digest": "2e854c0afb7b2cf20cbbe0489f2558c1f921df697bde00596ba17ec0da2f45f0",
     "system_text": {
       "text": "# Agent Foundational Toolkit\n\n**Code exploration**: `search` is the primary code-search tool: one call auto-routes concepts, identifiers, regex, error strings, and literals. Then `outline` for structure → `zoom` for symbol(s). DO NOT run `grep`/`rg`/`find`/`sed`/`cat` through `bash` to locate or read code — the bash path is unindexed, unranked, serial, and routinely surfaces the wrong hit. Keep `bash` for shell facts (git state, file metadata, processes). If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use search (concepts, identifiers, regex, literals), read, outline, or zoom instead. Reflex translations:\n- `grep -rn \"handleAuth\" src/` in bash → `search({ query: \"handleAuth\" })`\n- `find . -name \"*.ts\" | xargs grep watcher` in bash → `search({ query: \"watcher invalidation\" })` (concepts work too)\n- `sed -n '100,160p' app.ts` / `cat app.ts` in bash → `read({ path: \"app.ts\", startLine: 100, endLine: 160 })`\n**Relationships**: callgraph for callers, impact, and execution or data-flow traces.\n**Web pages**: outline with a URL as target, then zoom on a heading.\n**Parallel calls**: send independent read-only calls in one response.\n**After edits**: run inspect for diagnostics; the project's typecheck and tests are the final check.\n**Status bar**: `[AFT E.. W.. | T..]` appears when a count changes. E above 0 usually means your last edit broke something; `?` means unknown, not zero.\n**Commands**: don't pipe test or build output into tail, grep or head; AFT already shortens it. Pass wait: true when you need a long command's result before going on. A command that runs past that wait continues in the background, and its result reaches you when it ends, even after you end your turn. Never loop bash_status to wait. On macOS the sandbox can't run setuid tools such as `ps` and `top` (they fail with EPERM); use `pgrep`/`pkill`, or run tests that need `ps` with `runon`.\nAs a worker, keep changes within your assigned scope, verify them, and report the result to your parent.\n",
       "item_digest": "f8abf602969baba5ad2d7b09baf9d911001fa14d0c7c38359a9e9efb0101a188",
@@ -119,13 +119,13 @@
     }
   },
   "reader_preset_no_pwsh": {
-    "digest": "101cda3e855161d6cb1f431a3c72513fe2b1b960d70bad1248ed814e9baee16f"
+    "digest": "389dff9935b947fc14b21c852ca5b319c003aa6f7124f5cb58507818d051575d"
   },
   "reader_preset_pwsh": {
-    "digest": "101cda3e855161d6cb1f431a3c72513fe2b1b960d70bad1248ed814e9baee16f"
+    "digest": "389dff9935b947fc14b21c852ca5b319c003aa6f7124f5cb58507818d051575d"
   },
   "worker_preset_remote_runs_no_pwsh": {
-    "digest": "177b6a14dd50dd3b8fba5881a98e67e86f28b6f0246657934d3e71d39559ffe8",
+    "digest": "17f14fce57719e9bf49e6c6eafa6868ff1ff45c7232f125c77797b7d7324de85",
     "system_text": {
       "text": "# Agent Foundational Toolkit\n\n**Code exploration**: `search` is the primary code-search tool: one call auto-routes concepts, identifiers, regex, error strings, and literals. Then `outline` for structure → `zoom` for symbol(s). DO NOT run `grep`/`rg`/`find`/`sed`/`cat` through `bash` to locate or read code — the bash path is unindexed, unranked, serial, and routinely surfaces the wrong hit. Keep `bash` for shell facts (git state, file metadata, processes). If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use search (concepts, identifiers, regex, literals), read, outline, or zoom instead. Reflex translations:\n- `grep -rn \"handleAuth\" src/` in bash → `search({ query: \"handleAuth\" })`\n- `find . -name \"*.ts\" | xargs grep watcher` in bash → `search({ query: \"watcher invalidation\" })` (concepts work too)\n- `sed -n '100,160p' app.ts` / `cat app.ts` in bash → `read({ path: \"app.ts\", startLine: 100, endLine: 160 })`\n**Relationships**: callgraph for callers, impact, and execution or data-flow traces.\n**Web pages**: outline with a URL as target, then zoom on a heading.\n**Parallel calls**: send independent read-only calls in one response.\n**After edits**: run inspect for diagnostics; the project's typecheck and tests are the final check.\n**Status bar**: `[AFT E.. W.. | T..]` appears when a count changes. E above 0 usually means your last edit broke something; `?` means unknown, not zero.\n**Commands**: don't pipe test or build output into tail, grep or head; AFT already shortens it. Pass wait: true when you need a long command's result before going on. A command that runs past that wait continues in the background, and its result reaches you when it ends, even after you end your turn. Never loop bash_status to wait. On macOS the sandbox can't run setuid tools such as `ps` and `top` (they fail with EPERM); use `pgrep`/`pkill`, or run tests that need `ps` with `runon`.\nAs a worker, keep changes within your assigned scope, verify them, and report the result to your parent.\n",
       "item_digest": "f8abf602969baba5ad2d7b09baf9d911001fa14d0c7c38359a9e9efb0101a188",
@@ -157,7 +157,7 @@
     }
   },
   "worker_preset_remote_runs_pwsh": {
-    "digest": "2491de600244442913d6a7cab9165fefc0143ea5a8d7c60b315c065361f669f1",
+    "digest": "316f7461c8dbfc86f498aa1a1e4b0d5c87b13aa3cf699f8bc3eb4fab72ee502b",
     "system_text": {
       "text": "# Agent Foundational Toolkit\n\n**Code exploration**: `search` is the primary code-search tool: one call auto-routes concepts, identifiers, regex, error strings, and literals. Then `outline` for structure → `zoom` for symbol(s). DO NOT run `grep`/`rg`/`find`/`sed`/`cat` through `bash` to locate or read code — the bash path is unindexed, unranked, serial, and routinely surfaces the wrong hit. Keep `bash` for shell facts (git state, file metadata, processes). If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use search (concepts, identifiers, regex, literals), read, outline, or zoom instead. Reflex translations:\n- `grep -rn \"handleAuth\" src/` in bash → `search({ query: \"handleAuth\" })`\n- `find . -name \"*.ts\" | xargs grep watcher` in bash → `search({ query: \"watcher invalidation\" })` (concepts work too)\n- `sed -n '100,160p' app.ts` / `cat app.ts` in bash → `read({ path: \"app.ts\", startLine: 100, endLine: 160 })`\n**Relationships**: callgraph for callers, impact, and execution or data-flow traces.\n**Web pages**: outline with a URL as target, then zoom on a heading.\n**Parallel calls**: send independent read-only calls in one response.\n**After edits**: run inspect for diagnostics; the project's typecheck and tests are the final check.\n**Status bar**: `[AFT E.. W.. | T..]` appears when a count changes. E above 0 usually means your last edit broke something; `?` means unknown, not zero.\n**Commands**: don't pipe test or build output into tail, grep or head; AFT already shortens it. Pass wait: true when you need a long command's result before going on. A command that runs past that wait continues in the background, and its result reaches you when it ends, even after you end your turn. Never loop bash_status to wait. On macOS the sandbox can't run setuid tools such as `ps` and `top` (they fail with EPERM); use `pgrep`/`pkill`, or run tests that need `ps` with `runon`.\nAs a worker, keep changes within your assigned scope, verify them, and report the result to your parent.\n",
       "item_digest": "f8abf602969baba5ad2d7b09baf9d911001fa14d0c7c38359a9e9efb0101a188",
@@ -190,21 +190,21 @@
     }
   },
   "head_preset_without_model_no_pwsh": {
-    "digest": "f283e8f6dd49c911ef66c9877929f552e0689541535867498ffec833ee8b7601"
+    "digest": "c3e518f44e42ca913fa40935fd3a3ae12fc030894384de413847b1786b4ed829"
   },
   "head_preset_without_model_pwsh": {
-    "digest": "8be6d4490c54c5451fafc33c921464bb87e423f8e9c52e5c5bde22cff529d671"
+    "digest": "430db01025f36b2263624386c989de8789b6bcecc8db80582bdd3d59ff049aca"
   },
   "head_preset_gpt_model_no_pwsh": {
-    "digest": "0ee9faf4c7a337a97aa2aa937d115714f684225d23f5153c754ea0e71986dce4"
+    "digest": "735d7693ff523c32a4817e96270c61ce58e27dbdee4bef7e50525319d83643b4"
   },
   "head_preset_other_model_no_pwsh": {
-    "digest": "550ac6e0242da8c92cbe61bde841b828cc50d218959b0c3b3b7525ea3249e237"
+    "digest": "5338dd03ba358057d2c999097f6cbc71d0e6206c79bce063503809edd30e28ff"
   },
   "head_preset_hashline_model_no_pwsh": {
-    "digest": "79791f4260a5a467fe1d7e62c4433055f7a5c4fe559efcaa2d987572e4a9025e"
+    "digest": "c3695b8ba6bf2ad2e83c424c2a63581c287e0542419773bf03ec1a4a714f084a"
   },
   "legacy_bash_false": {
-    "digest": "f6ca2a602eebdf4467ab9b5ce5fef1ddb1187cbf5e270f379e76dce95f448c8e"
+    "digest": "37919fd44c343ea90719ec85bc43bba4b36fce4295f7a6a91ad8d0a5be42fbff"
   }
 }
