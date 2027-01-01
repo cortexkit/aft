@@ -8,7 +8,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::cache_paths::CachePaths;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::lock::pid_alive;
 use crate::lock::{claim_record, new_token, record_age_ms, remove_if_present, STALE_MS};
 
@@ -122,7 +122,7 @@ fn lock_is_stale(path: &Path, now: DateTime<Utc>) -> io::Result<bool> {
     if record_age_ms(path, now)?.is_none_or(|age| age >= STALE_MS) {
         return Ok(true);
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if read_owner(path).is_some_and(|owner| !pid_alive(owner.pid)) {
         return Ok(true);
     }

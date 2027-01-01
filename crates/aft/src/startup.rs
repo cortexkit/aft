@@ -67,6 +67,7 @@ pub(crate) const DURABLE_LOG_EXIT_FLUSH: Duration = Duration::from_secs(2);
 /// and would otherwise drop the lines still queued for the log writer: the
 /// ones that explain the exit.
 pub(crate) fn exit_after_log_flush(code: i32) -> i32 {
+    aft_engine::shutdown_lsp_install_processes_at_exit();
     let started = Instant::now();
     aft::logging::flush_durable_log(DURABLE_LOG_EXIT_FLUSH);
     aft::logging::flush_stderr_on_exit(DURABLE_LOG_EXIT_FLUSH.saturating_sub(started.elapsed()));
@@ -847,6 +848,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
             registration,
         ) {
             Ok(()) => {
+                aft_engine::shutdown_lsp_install_processes_at_exit();
                 tracing::info!("subc module stopped at the daemon's request; exiting 0");
                 // ORT work persists nothing needed by the next module. Close the
                 // ORT work gate without waiting and skip native teardown if work

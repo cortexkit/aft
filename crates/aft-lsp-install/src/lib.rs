@@ -16,3 +16,9 @@ pub mod tables;
 mod terminate;
 pub mod validate;
 pub mod version;
+
+/// Permanently close the installer child spawn gate and stop its active trees.
+/// Call only when the hosting process is exiting.
+pub fn shutdown_processes_at_exit() {
+    terminate::shutdown();
+}

@@ -1,0 +1,1 @@
+- **Language server installation** stops when AFT shuts down, so interrupted updates can retry without a leftover installer still writing files.
