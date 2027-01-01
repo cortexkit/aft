@@ -75,7 +75,7 @@ CARGO_STEP = re.compile(
     r"(?:build|check|clippy|doc|fetch|fmt|install|list|locate-project|metadata|nextest|"
     r"package|publish|run|rustc|test|tree|update|verify-project|[bcrt]|-[vV]|--config|--version)\b"
     r"|(?:scripts|checks)/(?:check-(?:crate-source-paths\.py|path-deps\.py|secret-test-fake\.sh|"
-    r"shell-registration\.py)|ci-(?:real-daemon-tests\.sh|deps-cache\.py)|dependency-direction\.py|"
+    r"shell-registration\.py)|ci-(?:real-daemon-tests\.sh|deps-cache\.py|timing-tests\.py)|dependency-direction\.py|"
     r"publish-crates\.sh|rust-test-gate\.sh|rust-test-inventory-proof\.py)\b"
     r"|\bbun run (?:build:all|build:rust|format(?::check)?|test:rust)(?![\w:-])"
 )
@@ -2181,8 +2181,11 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
         self.assertNotIn("needs", job)
         self.assertNotIn("continue-on-error", job)
         self.assertIn({"uses": "./.github/actions/setup-nextest"}, job["steps"])
-        self.assertIn({"name": "Run ignored real-daemon tool-provider tests",
-                       "run": "bash scripts/ci-real-daemon-tests.sh"}, job["steps"])
+        run = next(step for step in job["steps"] if step.get("run") == "bash scripts/ci-real-daemon-tests.sh")
+        pinned = next(step for step in job["steps"] if step.get("id") == "pinned_daemon")
+        self.assertIn("./scripts/fetch-subc-core.sh", pinned["run"])
+        self.assertLess(job["steps"].index(pinned), job["steps"].index(run))
+        self.assertEqual(run["env"]["AFT_TEST_SUBC_CORE_BINARY"], "${{ steps.pinned_daemon.outputs.path }}")
         upload = next(step for step in job["steps"] if step.get("name") == "Upload real-daemon diagnostics on failure")
         self.assertEqual(upload["if"], "failure()")
         self.assertEqual(upload["uses"], "./.github/actions/upload-artifact-retry")
@@ -2191,9 +2194,10 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         script = (root / "scripts/ci-real-daemon-tests.sh").read_text()
         for required in (
-            "--features wasm-grammars -p agent-file-tools --test rest --features test-hooks,test-scope-owner",
+            "--features wasm-grammars -p agent-file-tools --test rest --features "
+            '"test-hooks,test-scope-owner,test-settings-protection,test-timing-hooks"',
             'cargo nextest run "${selection[@]}" --no-run', 'timeout 10m cargo nextest run "${selection[@]}"',
-            "--run-ignored only",
+            "--no-tests fail --run-ignored only",
             "--no-fail-fast", "--failure-output final", "--status-level pass", "--final-status-level fail",
             "-E 'test(/^tool_provider_subc_e2e::/)'",
             "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=",
@@ -3204,6 +3208,81 @@ fi
                 self.assertEqual(raised.exception.code, 2)
 
 
+class TimingOnlyWorkflowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        self.suite = workflow_gates.parse_workflow(str(root / ".github/workflows/_unit-suite.yml"))
+        self.script = runpy.run_path(str(root / "scripts/ci-timing-tests.py"))
+
+    def test_linux_runs_the_timing_gate_without_enabling_hooks_on_archive_shards(self) -> None:
+        job = self.suite["jobs"]["sandbox-landlock-probes"]
+        self.assertIn("github.event_name != 'pull_request'", job["if"])
+        step = next(
+            step for step in job["steps"] if step.get("run") == "python3 scripts/ci-timing-tests.py --check-rest"
+        )
+        self.assertNotIn("if", step)
+        self.assertEqual(self.suite["env"]["AFT_CACHE_FEATURES"], "wasm-grammars,test-hooks")
+
+    def test_only_tests_covered_by_conformance_are_left_out_of_the_diff(self) -> None:
+        for suite, constant in (("integration", "CONFORMANCE"), ("rest", "REST_CONFORMANCE")):
+            filters = [
+                name
+                for arguments in re.findall(
+                    rf"^\s*gate_cargo test .*--features test-timing-hooks --test {suite} -- (.+)$",
+                    GATE_TEXT, re.MULTILINE,
+                )
+                for name in shlex.split(arguments)
+            ]
+            self.assertCountEqual(filters, self.script[constant])
+        ordinary = "scope::ordinary: test\n"
+        with (
+            unittest.mock.patch.object(subprocess, "check_output", side_effect=[
+                ordinary + "1 test, 0 benchmarks\n",
+                ordinary + "scope_revocation::covered: test\n"
+                "scope_revocation::ignored_timing_test: test\n"
+                "new_module::new_timing_test: test\n4 tests, 0 benchmarks\n",
+                "scope_revocation::ignored_timing_test: test\n1 test, 0 benchmarks\n",
+            ]) as listing,
+            unittest.mock.patch.object(subprocess, "run") as run,
+            unittest.mock.patch.dict(os.environ, {"AFT_CI_TARGET_DIR": ""}),
+        ):
+            run.return_value.stdout = "test result: ok. 2 passed; 0 failed; 0 ignored; 2 filtered out\n"
+            self.script["main"]()
+        base = ["cargo", "test", "--locked", "-p", "agent-file-tools", "--test", "integration",
+                "--features", "wasm-grammars,test-hooks"]
+        timing = [*base, "--features", "test-timing-hooks"]
+        self.assertEqual(listing.call_args_list[0].args[0], [*base, "--", "--list"])
+        self.assertEqual(listing.call_args_list[1].args[0], [*timing, "--", "--list"])
+        self.assertEqual(
+            run.call_args.args[0],
+            [*timing, "--", "--exact", "--include-ignored", "--test-threads=1",
+             "new_module::new_timing_test", "scope_revocation::ignored_timing_test"],
+        )
+
+    def test_equal_inventories_do_not_report_success(self) -> None:
+        ordinary = "scope::ordinary: test\n1 test, 0 benchmarks\n"
+        with (
+            unittest.mock.patch.object(subprocess, "check_output", return_value=ordinary),
+            unittest.mock.patch.object(subprocess, "run") as run,
+            self.assertRaisesRegex(ValueError, "did not add any integration tests"),
+        ):
+            self.script["main"]()
+        self.assertEqual(run.call_count, 1, "only the Cargo version probe should execute")
+
+    def test_zero_tests_executed_does_not_report_success(self) -> None:
+        ordinary = "scope::ordinary: test\n"
+        with (
+            unittest.mock.patch.object(subprocess, "check_output", side_effect=[
+                ordinary + "1 test, 0 benchmarks\n",
+                ordinary + "new_module::new_timing_test: test\n2 tests, 0 benchmarks\n",
+                "0 tests, 0 benchmarks\n",
+            ]),
+            unittest.mock.patch.object(subprocess, "run") as run,
+            self.assertRaisesRegex(ValueError, "Expected all 1 timing-only integration tests to pass"),
+        ):
+            run.return_value.stdout = "test result: ok. 0 passed; 0 failed; 0 ignored; 2 filtered out\n"
+            self.script["main"]()
+
 class MacOSUnitWorkflowTests(unittest.TestCase):
     def test_macos_conformance_job_has_room_for_a_cold_build(self) -> None:
         root = Path(__file__).resolve().parents[2]
@@ -3469,12 +3548,12 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
         self.assertIn("AFT_GATE_PHASES: conformance", conformance)
         self.assertIn("bun run test:unit", conformance)
 
-    def test_bash_timeout_contract_reuses_the_macos_conformance_build(self) -> None:
+    def test_timing_only_integration_reuses_the_macos_conformance_build(self) -> None:
         root = Path(__file__).resolve().parents[2]
         suite = workflow_gates.parse_workflow(str(root / ".github/workflows/_unit-suite.yml"))
         watcher_steps = suite["jobs"]["unit-macos-watcher"]["steps"]
         self.assertFalse(any(
-            step.get("name") == "Bash reply timeout contract (test-timing-hooks)"
+            "scripts/ci-timing-tests.py" in step.get("run", "")
             for step in watcher_steps
         ))
 
@@ -3484,55 +3563,12 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
             if "./scripts/rust-test-gate.sh" in step.get("run", "").splitlines()
             and step.get("env", {}).get("AFT_GATE_PHASES") == "conformance"
         )
-        timeout_index = next(
+        timing_index = next(
             index for index, step in enumerate(conformance_steps)
-            if step.get("name") == "Bash reply timeout contract (test-timing-hooks)"
+            if "scripts/ci-timing-tests.py" in step.get("run", "")
         )
-        self.assertLess(gate_index, timeout_index)
-        timeout_step = conformance_steps[timeout_index]["run"]
-        self.assertIn("--features test-timing-hooks --test integration", timeout_step)
-        self.assertIn(
-            'test_name="bash_reply_timing_contract_test::subc_promoted_foreground_is_killed_at_its_timeout"',
-            timeout_step,
-        )
-        self.assertIn('"$test_name" -- --list', timeout_step)
-        self.assertIn('"$test_name" -- --exact', timeout_step)
-        self.assertIn("expected test missing from integration inventory", timeout_step)
-        self.assertIn(
-            "cargo test --features wasm-grammars --features test-hooks -p agent-file-tools --features test-timing-hooks --test integration -- scope_revocation",
-            GATE_TEXT,
-        )
-
-    def test_bash_timeout_inventory_guard_rejects_a_renamed_test(self) -> None:
-        root = Path(__file__).resolve().parents[2]
-        suite = workflow_gates.parse_workflow(str(root / ".github/workflows/_unit-suite.yml"))
-        steps = suite["jobs"]["unit-macos-conformance"]["steps"]
-        timeout_step = next(
-            step for step in steps
-            if step.get("name") == "Bash reply timeout contract (test-timing-hooks)"
-        )
-        guard = re.search(
-            r'(?ms)^[ \t]*if \[\[ "\$listing" != \*"\$test_name: test"\* \]\]; then\n.*?^[ \t]*fi[ \t]*$',
-            timeout_step["run"],
-        )
-        assert guard is not None, "the integration inventory must reject a missing expected test"
-        test_name = "bash_reply_timing_contract_test::subc_promoted_foreground_is_killed_at_its_timeout"
-
-        for listing, expected_status in (
-            (f"{test_name}: test", 0),
-            ("bash_reply_timing_contract_test::renamed_timeout_test: test", 1),
-        ):
-            script = (
-                "set -euo pipefail\n"
-                f'test_name="{test_name}"\n'
-                f'listing="{listing}"\n'
-                f"{guard.group(0)}\n"
-            )
-            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
-            with self.subTest(listing=listing):
-                self.assertEqual(result.returncode, expected_status, result.stdout + result.stderr)
-                if expected_status:
-                    self.assertIn("expected test missing from integration inventory", result.stderr)
+        self.assertLess(gate_index, timing_index)
+        self.assertNotIn("if", conformance_steps[timing_index])
 
     def test_macos_libtest_archives_are_prewarmed_before_keychain_test(self) -> None:
         prewarm_start = GATE_TEXT.index("if phase_enabled lib-shard")
