@@ -209,6 +209,16 @@ fn personal_read_rules_survive_the_deferred_service_search_and_inspect() {
                 checkout.checkout().planes().text,
             );
 
+            // Opening the project can wait for the index as well. Its wait has to
+            // end first, or it would pass for the search's own.
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while checkout.checkout().index_build_demanded_for_test() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("nobody may wait for the index before the search");
+
             let list = rules(&[("closed.rs", "deny")]);
             submit(
                 &mut stream,
