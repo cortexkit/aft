@@ -1,0 +1,1 @@
+- **Finished command cards** can still appear after AFT restarts, even if it stopped before the card reached the chat.

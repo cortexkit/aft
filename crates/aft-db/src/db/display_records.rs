@@ -451,25 +451,33 @@ pub fn discard_unlinked_notice(conn: &Connection, id: &str) -> rusqlite::Result<
     Ok(())
 }
 
-/// Only linked notices use the persistent queue. Selecting one row by its key
-/// prefix avoids loading display bodies or replaying legacy announcements.
-pub fn pending_awaited_notice(
+// Linked awaited notices always use the durable queue. Other notices use it
+// only after a restart; the running writer already queues its own wakes.
+// A zero timestamp marks an unlinked notice, not an announcement to replay.
+const PENDING_NOTICE_FILTER: &str = "record_id >= 'notice:' AND record_id < 'notice;'
+    AND wake_acked_at_ms IS NULL AND announced_at_ms > 0 AND announced_at_ms + 86400000 >= ?1
+    AND (announced_at_ms < ?2 OR (record_id >= ?3 AND record_id < 'notice:awaited;'))";
+
+/// Select by key order so the prefix scan can stop without sorting by time.
+pub fn pending_notice(
     conn: &Connection,
     now_ms: i64,
+    writer_started_at_ms: i64,
     deferred: &[String],
 ) -> rusqlite::Result<Option<String>> {
     if !available(conn)? {
         return Ok(None);
     }
     conn.query_row(
-        "SELECT record_id FROM display_records
-         WHERE record_id >= ?1 AND record_id < 'notice:awaited;'
-           AND wake_acked_at_ms IS NULL AND announced_at_ms + 86400000 >= ?2
-           AND record_id NOT IN (SELECT value FROM json_each(?3))
-         ORDER BY record_id LIMIT 1",
+        &format!(
+            "SELECT record_id FROM display_records WHERE {PENDING_NOTICE_FILTER}
+               AND record_id NOT IN (SELECT value FROM json_each(?4))
+             ORDER BY record_id LIMIT 1"
+        ),
         params![
-            AWAITED_NOTICE_PREFIX,
             now_ms,
+            writer_started_at_ms,
+            AWAITED_NOTICE_PREFIX,
             serde_json::to_string(deferred).expect("record ids are serializable")
         ],
         |row| row.get(0),
@@ -477,15 +485,17 @@ pub fn pending_awaited_notice(
     .optional()
 }
 
-pub fn count_pending_awaited_notices(conn: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
+pub fn count_pending_notices(
+    conn: &Connection,
+    now_ms: i64,
+    writer_started_at_ms: i64,
+) -> rusqlite::Result<usize> {
     if !available(conn)? {
         return Ok(0);
     }
     conn.query_row(
-        "SELECT count(*) FROM display_records
-         WHERE record_id >= ?1 AND record_id < 'notice:awaited;'
-           AND wake_acked_at_ms IS NULL AND announced_at_ms + 86400000 >= ?2",
-        params![AWAITED_NOTICE_PREFIX, now_ms],
+        &format!("SELECT count(*) FROM display_records WHERE {PENDING_NOTICE_FILTER}"),
+        params![now_ms, writer_started_at_ms, AWAITED_NOTICE_PREFIX],
         |row| read_usize(row, 0),
     )
 }
