@@ -37,6 +37,10 @@ required-features = ["wasm-grammars"]
 name = "callgraph_exactness"
 required-features = ["test-hooks"]
 
+[[example]]
+name = "page_model_trial"
+required-features = ["test-hooks", "aft-tools/test-support"]
+
 [[bin]]
 name = "aft-test-scope-owner"
 path = "tests/helpers/scope_owner.rs"

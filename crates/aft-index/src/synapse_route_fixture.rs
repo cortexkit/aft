@@ -146,8 +146,8 @@ impl Daemon {
         Self::start_inner(1, false, None, None, Some(computer), false)
     }
 
-    #[cfg(all(test, unix))]
-    pub(crate) fn with_local_computer(computer: Computer) -> Self {
+    #[cfg(unix)]
+    pub fn with_local_computer(computer: Computer) -> Self {
         Self::start_inner(
             1,
             false,
