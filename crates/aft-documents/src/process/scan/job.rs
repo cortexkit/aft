@@ -76,10 +76,11 @@ impl DocumentReader {
     pub fn scan_unavailable(
         &self,
         cache: &std::path::Path,
+        format: Format,
         content: aft_store::ContentKey,
         page: u32,
     ) -> Option<ScanUnavailable> {
-        let key = Key::new(cache, Format::Pdf, content);
+        let key = Key::new(cache, format, content);
         let last = LAST_ENDED.lock().unwrap();
         match last.as_ref() {
             Some(((old, number), Ended::Unavailable(reason))) if old == &key && *number == page => {
@@ -93,6 +94,7 @@ impl DocumentReader {
     pub fn scan_unavailable(
         &self,
         _: &std::path::Path,
+        _: Format,
         _: aft_store::ContentKey,
         _: u32,
     ) -> Option<ScanUnavailable> {
@@ -145,8 +147,9 @@ impl DocumentReader {
             ..
         } = input;
         if Instant::now() >= deadline
-            || base.format != Format::Pdf
+            || !base.format.supports_scans()
             || bytes.len() as u64 > Limits::default().file_bytes
+            || (base.format.is_picture() && bytes.len() as u64 > crate::PICTURE_FILE_BYTES)
             || !base
                 .scan_candidates()
                 .any(|candidate| candidate.number == page)
@@ -157,7 +160,7 @@ impl DocumentReader {
         if !idle {
             foreground();
         }
-        let key = Key::new(root, Format::Pdf, content);
+        let key = Key::new(root, base.format, content);
         if let Some(layer) = key
             .scans(version())
             .filter(|layer| layer.0.contains_key(&page))
@@ -202,7 +205,7 @@ impl DocumentReader {
 
 impl Dispatch {
     fn start() -> Option<Self> {
-        // Two waiting pages bound the bytes of PDFs held on behalf of callers
+        // Two waiting pages bound the bytes held on behalf of callers
         // who already went away. Idle scans don't wait behind this queue.
         let (tx, rx) = mpsc::sync_channel::<Work>(2);
         let flights: ScanFlights = Arc::default();
@@ -257,7 +260,7 @@ impl Work {
         }
         let deadline = Instant::now() + super::super::DOCUMENT_TIMEOUT;
         let request = wire::Request {
-            format: Format::Pdf,
+            format: base.format,
             limits: Limits::default(),
             scan: Some(wire::ScanRequest {
                 page,
@@ -335,6 +338,11 @@ impl Work {
                     }
                 }
             }
+        };
+        let page_result = if base.format.is_picture() {
+            page_result.for_picture()
+        } else {
+            page_result
         };
         key.keep_scan(version(), page, page_result.clone(), &base, writes)
             .unwrap_or_else(|_| {

@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use aft_documents::process::ScanInput;
-use aft_documents::{DocumentReader, DocumentText, Format, PartKind, PartSource};
+#[cfg(test)]
+use aft_documents::Format;
+use aft_documents::{DocumentReader, DocumentText, PartKind, PartSource};
 use aft_store::ContentKey;
 use serde_json::{json, Value};
 
@@ -218,7 +220,7 @@ impl Input {
         let mode = Mode::Read(deadline);
         if !enabled
             || !aft_documents::SCANS_SUPPORTED
-            || self.format != Format::Pdf
+            || !self.format.supports_scans()
             || self.oversized
         {
             return (self.resolve(cache, mode), Notice::default());
@@ -256,7 +258,8 @@ impl Input {
                 model_storage: _model_storage,
             }) {
                 text = updated;
-            } else if let Some(reason) = reader.scan_unavailable(cache, content, page) {
+            } else if let Some(reason) = reader.scan_unavailable(cache, self.format, content, page)
+            {
                 unavailable = Some(reason);
                 refused.insert(page);
             }

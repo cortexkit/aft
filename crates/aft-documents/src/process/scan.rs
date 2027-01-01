@@ -11,6 +11,8 @@ use crate::DocumentText;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod job;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(super) mod picture;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod pixels;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod recogniser;
@@ -73,12 +75,12 @@ pub struct ScanInput<'a> {
     pub root: &'a Path,
     pub content: ContentKey,
     pub bytes: &'a [u8],
-    /// The PDF's own text, so search metadata can be rebuilt with the scan.
+    /// The document's own text and page places, so search metadata can be rebuilt.
     pub base: Arc<DocumentText>,
     pub page: u32,
     pub idle: bool,
     pub deadline: Instant,
-    /// Called only once the PDF reader has found nonblank pixels, and off the
+    /// Called only once the document reader has found nonblank pixels, and off the
     /// caller's thread so a model download cannot block the tool's reply.
     /// `Ok(None)` leaves the page pending while assets are being installed.
     #[cfg(any(target_os = "linux", windows))]
@@ -101,7 +103,13 @@ impl super::DocumentReader {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 impl super::DocumentReader {
-    pub fn scan_unavailable(&self, _: &Path, _: ContentKey, _: u32) -> Option<ScanUnavailable> {
+    pub fn scan_unavailable(
+        &self,
+        _: &Path,
+        _: crate::Format,
+        _: ContentKey,
+        _: u32,
+    ) -> Option<ScanUnavailable> {
         None
     }
 }

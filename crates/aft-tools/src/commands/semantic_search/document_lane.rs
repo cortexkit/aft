@@ -98,7 +98,8 @@ impl Scope {
         let folder = folder_scope::folder();
         let named_document = file
             .as_deref()
-            .is_some_and(|path| Format::from_name(path).is_some());
+            .and_then(Format::from_name)
+            .is_some_and(|format| !format.is_picture() || ctx.config().documents_scans);
         let mut scope = Self {
             named: named_document,
             documents: None,
@@ -183,6 +184,7 @@ impl Scope {
             &params,
             &named_files,
             &[],
+            &Default::default(),
             deadline,
             false,
             grep::documents::stamp,

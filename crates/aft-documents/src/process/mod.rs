@@ -106,16 +106,48 @@ impl DocumentReader {
             .map_or(base, Arc::new)
     }
 
-    pub fn scan_summary(&self, root: &Path, content: ContentKey) -> Option<crate::ScanSummary> {
+    pub fn scan_summary(
+        &self,
+        root: &Path,
+        format: Format,
+        content: ContentKey,
+    ) -> Option<crate::ScanSummary> {
         if !crate::SCANS_SUPPORTED {
             return None;
         }
-        Key::new(root, Format::Pdf, content).scan_summary(scan::version())
+        Key::new(root, format, content).scan_summary(scan::version())
     }
 
     #[cfg(feature = "test-support")]
     pub fn keep_for_test(&self, root: &Path, content: ContentKey, text: DocumentText) {
         self.keep(root, content, text);
+    }
+
+    #[cfg(all(
+        feature = "test-support",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
+    pub fn keep_scan_for_test(
+        &self,
+        root: &Path,
+        content: ContentKey,
+        base: &DocumentText,
+        page: u32,
+        text: &str,
+    ) {
+        use crate::scans::{ScanMetrics, ScanPage};
+        let scan = if text.is_empty() {
+            ScanPage::Blank
+        } else {
+            ScanPage::Text {
+                text: text.into(),
+                partial: false,
+                metrics: ScanMetrics::default(),
+            }
+        };
+        Key::new(root, base.format, content)
+            .keep_scan(scan::version(), page, scan, base, &mut Writes::default())
+            .unwrap();
     }
 
     /// Read bytes already opened and hashed by the caller. `None` means that
@@ -129,6 +161,11 @@ impl DocumentReader {
         bytes: Vec<u8>,
         deadline: Instant,
     ) -> Result<Option<Arc<DocumentText>>, DocumentError> {
+        if format.is_picture() && bytes.len() as u64 > crate::PICTURE_FILE_BYTES {
+            return Err(DocumentError::FileTooLarge {
+                limit: crate::PICTURE_FILE_BYTES,
+            });
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         scan::foreground();
         let limits = Limits::default();

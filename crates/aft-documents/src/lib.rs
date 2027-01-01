@@ -28,6 +28,7 @@ pub use aft_base::office_lock::lock_file_beside;
 pub use edit::{EditAuthor, EditNote, EditRefusal, EditRequest, EditedDocument, FormulaRefusal};
 pub use error::DocumentError;
 pub use format::{Format, HEAD_BYTES};
+pub const PICTURE_FILE_BYTES: u64 = 50 * 1024 * 1024;
 pub use normalize::nfc;
 pub use process::DocumentReader;
 pub use process::SCANS_SUPPORTED;
@@ -86,6 +87,10 @@ pub fn read(format: Format, bytes: &[u8], limits: &Limits) -> Result<DocumentTex
         }
         Format::Email | Format::Mailbox => readers::mail::read(format, bytes, limits),
         Format::Pdf => readers::pdf::read(bytes, limits),
+        // The document process must give up filesystem access before it inspects pictures.
+        Format::Jpeg | Format::Png | Format::Webp | Format::Tiff => {
+            Err(DocumentError::NotSupported)
+        }
         Format::Unsupported(probe) => Err(probe
             .identify(bytes)
             .map_or(DocumentError::NotSupported, |format| {

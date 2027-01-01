@@ -70,6 +70,7 @@ pub(super) fn fixture_answer(format: Format, bytes: &[u8]) -> Option<super::wire
         text
     };
     Some(Ok(DocumentText {
+        picture_long_side: None,
         format,
         title: None,
         text,

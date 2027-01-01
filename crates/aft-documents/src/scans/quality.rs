@@ -120,6 +120,13 @@ impl Observation {
                 .map(|line| line.confidence)
                 .min_by(f32::total_cmp),
             covered: self.covered,
+            alphanumeric: Some(
+                self.lines
+                    .iter()
+                    .flat_map(|line| line.text.chars())
+                    .filter(|ch| ch.is_alphanumeric())
+                    .count(),
+            ),
         }
     }
 }

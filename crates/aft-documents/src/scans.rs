@@ -66,7 +66,7 @@ impl DocumentText {
             .filter(|part| part.kind == PartKind::Page)
             .peekable();
         std::iter::from_fn(move || {
-            if gaps.is_empty() || self.format != Format::Pdf {
+            if gaps.is_empty() || !self.format.supports_scans() {
                 return None;
             }
             while let Some(page) = pages.next() {
@@ -106,6 +106,8 @@ pub(crate) struct ScanMetrics {
     pub lines: usize,
     pub lowest: Option<f32>,
     pub covered: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alphanumeric: Option<usize>,
 }
 
 // Backend errors can include input. Keep only a fixed domain and numeric code,
@@ -134,6 +136,23 @@ impl std::fmt::Display for ScanDiagnostic {
 }
 
 impl ScanPage {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn for_picture(self) -> Self {
+        // Isolated marks on photographs can look like letters. Keep four
+        // letters or digits, even when they form one word or receipt number.
+        const MIN_CHARACTERS: usize = 4;
+        let count = match &self {
+            Self::Text { text, .. } => Some(text.chars().filter(|ch| ch.is_alphanumeric()).count()),
+            Self::Rejected(metrics) => metrics.alphanumeric,
+            _ => None,
+        };
+        if count.is_some_and(|count| count < MIN_CHARACTERS) {
+            Self::Blank
+        } else {
+            self
+        }
+    }
+
     pub(crate) fn text_cost(&self) -> usize {
         match self {
             Self::Text { text, .. } => text.len().saturating_add(64),

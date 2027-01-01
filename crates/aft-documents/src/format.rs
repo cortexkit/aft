@@ -21,6 +21,10 @@ pub enum Format {
     Email,
     Mailbox,
     Pdf,
+    Jpeg,
+    Png,
+    Webp,
+    Tiff,
     /// Signature probes for explicitly named files, never candidates for search.
     Unsupported(crate::UnsupportedProbe),
 }
@@ -47,6 +51,10 @@ impl Format {
             "eml" => Some(Self::Email),
             "mbox" => Some(Self::Mailbox),
             "pdf" => Some(Self::Pdf),
+            "jpg" | "jpeg" if crate::SCANS_SUPPORTED => Some(Self::Jpeg),
+            "png" if crate::SCANS_SUPPORTED => Some(Self::Png),
+            "webp" if crate::SCANS_SUPPORTED => Some(Self::Webp),
+            "tif" | "tiff" if crate::SCANS_SUPPORTED => Some(Self::Tiff),
             _ => None,
         }
     }
@@ -75,6 +83,29 @@ impl Format {
             Self::OldExcel => compound || bare_biff(head),
             Self::Email => is_header(email_headers(head)),
             Self::Mailbox => head.starts_with(b"From "),
+            Self::Jpeg => head.starts_with(b"\xff\xd8\xff"),
+            Self::Png => head.starts_with(b"\x89PNG\r\n\x1a\n"),
+            Self::Webp => matches!(
+                head,
+                [
+                    b'R',
+                    b'I',
+                    b'F',
+                    b'F',
+                    _,
+                    _,
+                    _,
+                    _,
+                    b'W',
+                    b'E',
+                    b'B',
+                    b'P',
+                    ..
+                ]
+            ),
+            Self::Tiff => [b"II*\0", b"MM\0*", b"II+\0", b"MM\0+"]
+                .iter()
+                .any(|magic| head.starts_with(*magic)),
             Self::Pdf | Self::Unsupported(_) => false,
         };
         signature_matches.then_some(format)
@@ -103,12 +134,29 @@ impl Format {
             Self::Email => "an email",
             Self::Mailbox => "a mailbox file",
             Self::Pdf => "a PDF",
+            Self::Jpeg | Self::Png | Self::Webp | Self::Tiff => "a picture",
             Self::Unsupported(_) => "an unsupported file",
         }
     }
 
     pub fn is_mail(self) -> bool {
         matches!(self, Self::Email | Self::Mailbox)
+    }
+
+    pub fn is_picture(self) -> bool {
+        matches!(self, Self::Jpeg | Self::Png | Self::Webp | Self::Tiff)
+    }
+
+    pub fn supports_scans(self) -> bool {
+        self == Self::Pdf || self.is_picture()
+    }
+
+    pub fn file_limit(self) -> u64 {
+        if self.is_picture() {
+            crate::PICTURE_FILE_BYTES
+        } else {
+            crate::Limits::default().file_bytes
+        }
     }
 }
 

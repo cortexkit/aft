@@ -6,7 +6,7 @@ use aft_base::native_stat::NativeStat;
 use aft_documents::{DocumentText, Format};
 use rayon::prelude::*;
 
-use super::{scope, GrepParams, GrepScope, PathFilters};
+use super::{scope, GrepParams, GrepScope, PathFilters, PictureSelection};
 use crate::data_layer::host::IndexHost;
 use crate::document_list::{source, DocumentIdentity, DocumentList};
 
@@ -23,6 +23,13 @@ pub struct DocumentReport {
     pub(super) filtered: usize,
 }
 
+pub struct PictureRead<'a> {
+    pub model_storage: &'a Path,
+    pub remaining: &'a mut usize,
+}
+
+const PICTURES_PER_CALL: usize = 20;
+
 /// Visit checked document text without collecting it in memory. Saved text is
 /// processed in parallel and cache misses are extracted one at a time.
 #[allow(clippy::too_many_arguments)]
@@ -34,10 +41,17 @@ pub fn scan(
     params: &GrepParams,
     named_files: &[PathBuf],
     named_formats: &[Format],
+    pictures: &PictureSelection,
     deadline: Instant,
     reuse_walk: bool,
     open: impl Fn(&Path, Instant) -> std::io::Result<Option<NativeStat>> + Sync,
-    read: impl Fn(&Path, &Path, Instant, bool) -> std::io::Result<source::ReadOutcome>,
+    read: impl Fn(
+        &Path,
+        &Path,
+        Instant,
+        bool,
+        Option<PictureRead<'_>>,
+    ) -> std::io::Result<source::ReadOutcome>,
     may_match: impl Fn(&Path, &DocumentIdentity) -> bool + Sync,
     visit: impl Fn(&Path, &DocumentText) + Sync,
 ) -> Option<DocumentReport> {
@@ -49,6 +63,7 @@ pub fn scan(
         params,
         named_files,
         named_formats,
+        pictures,
         deadline,
         reuse_walk,
         open,
@@ -68,14 +83,22 @@ pub fn scan_with_notes(
     params: &GrepParams,
     named_files: &[PathBuf],
     named_formats: &[Format],
+    pictures: &PictureSelection,
     deadline: Instant,
     reuse_walk: bool,
     open: impl Fn(&Path, Instant) -> std::io::Result<Option<NativeStat>> + Sync,
-    read: impl Fn(&Path, &Path, Instant, bool) -> std::io::Result<source::ReadOutcome>,
+    read: impl Fn(
+        &Path,
+        &Path,
+        Instant,
+        bool,
+        Option<PictureRead<'_>>,
+    ) -> std::io::Result<source::ReadOutcome>,
     may_match: impl Fn(&Path, &DocumentIdentity) -> bool + Sync,
     visit: impl Fn(&Path, &DocumentText) + Sync,
     note: Option<impl Fn(&Path, &str) + Sync>,
 ) -> Option<DocumentReport> {
+    let scans = aft_documents::SCANS_SUPPORTED && ctx.config().documents_scans;
     let candidates = scope::candidates(
         ctx,
         scope,
@@ -84,12 +107,13 @@ pub fn scan_with_notes(
         params,
         named_files,
         named_formats,
+        pictures,
+        scans,
         note.is_some(),
         deadline,
         reuse_walk,
     )?;
     let cache = ctx.cache_dir();
-    let scans = aft_documents::SCANS_SUPPORTED && ctx.config().documents_scans;
     let mut lists = HashMap::new();
     for candidate in &candidates.files {
         lists
@@ -146,13 +170,20 @@ pub fn scan_with_notes(
                     Err(error) => return Lookup::Error(error),
                 };
                 let identity = stamp.as_ref().and_then(|stamp| list.known(relative, stamp));
+                let picture_pending = Format::from_name(path).is_some_and(Format::is_picture)
+                    && identity.is_some_and(|identity| identity.might_have_scans(&cache));
+                if picture_pending && candidate.recognize_picture {
+                    return Lookup::Cold;
+                }
                 let updated = if scans {
                     identity.and_then(|identity| identity.with_scan_metadata(&cache))
                 } else {
                     None
                 };
                 let identity = updated.as_ref().or(identity);
-                if let Some(identity) = identity.filter(|identity| !may_match(path, identity)) {
+                if let Some(identity) =
+                    identity.filter(|identity| !picture_pending && !may_match(path, identity))
+                {
                     return Lookup::Filtered(identity.leaves_out_words());
                 }
                 let known = identity.and_then(|identity| source::known(&cache, identity, scans));
@@ -173,11 +204,22 @@ pub fn scan_with_notes(
         omitted: candidates.omitted,
         filtered: 0,
     };
+    let storage = ctx.storage_dir();
+    let mut remaining = PICTURES_PER_CALL;
     for (candidate, lookup) in candidates.files.into_iter().zip(warm) {
         let path = candidate.path;
         let lookup = match lookup {
             Lookup::Cold if stopped() => Lookup::Outcome(source::Outcome::Pending),
-            Lookup::Cold => match read(&path, &cache, deadline, scans) {
+            Lookup::Cold => match read(
+                &path,
+                &cache,
+                deadline,
+                scans,
+                candidate.recognize_picture.then_some(PictureRead {
+                    model_storage: &storage,
+                    remaining: &mut remaining,
+                }),
+            ) {
                 Ok(source::ReadOutcome { answer, remembered }) => {
                     if let Some((stamp, identity)) = remembered {
                         if let Ok(relative) = path.strip_prefix(&candidate.list_root) {
@@ -198,6 +240,7 @@ pub fn scan_with_notes(
                 result.failed.push((path.clone(), error.to_string()))
             }
             Lookup::Outcome(source::Outcome::Pending) => result.pending += 1,
+            Lookup::PicturePending => result.pending += 1,
             Lookup::Filtered(leaves_out_words) => {
                 result.filtered += 1;
                 if leaves_out_words {
@@ -236,6 +279,7 @@ enum Lookup {
     Error(std::io::Error),
     Outcome(source::Outcome),
     Searched(bool),
+    PicturePending,
     Filtered(bool),
 }
 
@@ -250,6 +294,8 @@ fn looked_up(
             visit(path, &text);
             if stopped() {
                 Lookup::Outcome(source::Outcome::Pending)
+            } else if text.format.is_picture() && text.scan_candidates().next().is_some() {
+                Lookup::PicturePending
             } else {
                 Lookup::Searched(text.leaves_out_words())
             }

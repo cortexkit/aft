@@ -18,6 +18,9 @@ pub(super) fn outline_named(
     file: &str,
 ) -> Option<Response> {
     let input = document::probe_named(path, false)?;
+    if input.format.is_picture() && !ctx.config().documents_scans {
+        return None;
+    }
     if matches!(input.format, Format::Unsupported(_)) {
         return input.conversion_response(&crate::root_cache::cache_root(&ctx.config()), &req.id);
     }
@@ -153,6 +156,7 @@ impl DocumentSummaries {
             self.probe(path).map(|summary| summary.row(label))
         } else {
             document::probe(path, false)
+                .filter(|input| self.scans || !input.format.is_picture())
                 .map(|input| document_outline_row(req, ctx, input, path, label))
         }
     }
@@ -189,7 +193,9 @@ impl DocumentSummaries {
             }
             len += read;
         }
-        let Some(format) = Format::detect(path, &sample[..len]) else {
+        let Some(format) = Format::detect(path, &sample[..len])
+            .filter(|format| self.scans || !format.is_picture())
+        else {
             return Ok((len, None));
         };
         let outcome = self

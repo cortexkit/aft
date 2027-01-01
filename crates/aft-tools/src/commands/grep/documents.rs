@@ -5,7 +5,7 @@ use std::time::Instant;
 use aft_base::native_stat::NativeStat;
 use aft_documents::Format;
 use aft_index::document_list::source::{self, Outcome, ReadOutcome};
-use aft_index::grep_executor::documents::DocumentReport;
+use aft_index::grep_executor::documents::{DocumentReport, PictureRead, PictureSelection};
 use serde_json::{json, Value};
 
 use crate::commands::document::{self, Input, Mode, Opened};
@@ -29,6 +29,33 @@ pub(super) fn include_formats(include: &[String]) -> Vec<Format> {
         }
     }
     formats
+}
+
+pub(super) fn picture_glob(glob: &str) -> bool {
+    Format::from_name(Path::new(glob)).is_some_and(Format::is_picture)
+}
+
+pub(super) fn picture_selection(
+    req: &crate::protocol::RawRequest,
+    scope: &crate::grep_executor::GrepScope,
+    include: &[String],
+) -> PictureSelection {
+    let expanded: Vec<_> = include
+        .iter()
+        .flat_map(|glob| super::expand_braces(glob))
+        .collect();
+    let photo_globs: Vec<_> = expanded
+        .iter()
+        .filter(|glob| picture_glob(glob))
+        .cloned()
+        .collect();
+    let only_includes = !photo_globs.is_empty() && expanded.len() == photo_globs.len();
+    let (paths, only_paths) = super::path_patterns::pictures(&req.params, scope);
+    PictureSelection {
+        includes: super::build_path_filters(&photo_globs, &[]).unwrap_or_default(),
+        paths,
+        only: only_includes || only_paths,
+    }
 }
 
 fn checked_file(path: &Path) -> io::Result<(std::fs::File, std::fs::Metadata)> {
@@ -64,8 +91,17 @@ pub(in crate::commands) fn read(
     cache: &Path,
     deadline: Instant,
     scans: bool,
+    picture: Option<PictureRead<'_>>,
 ) -> io::Result<ReadOutcome> {
-    if Format::from_name(path).is_some_and(Format::is_mail) {
+    let format = Format::from_name(path);
+    let photo = format.is_some_and(Format::is_picture);
+    if photo && !scans {
+        return Ok(ReadOutcome {
+            answer: Outcome::NotDocument,
+            remembered: None,
+        });
+    }
+    if photo || format.is_some_and(Format::is_mail) {
         // A timeout opening or loading one email leaves it pending. Neither
         // step should replace the matches already found with an I/O error.
         let (stamp, prepared) = optional(crate::bounded_io::with_optional_read(|| {
@@ -78,6 +114,18 @@ pub(in crate::commands) fn read(
             tests::pause_mail_reader(path, deadline);
             Ok((stamp, open.prepare(path, cache, deadline)?))
         }))?;
+        if photo {
+            let mut no_budget = 0;
+            let (storage, remaining) = match picture {
+                Some(input) => (input.model_storage, input.remaining),
+                None => (Path::new(""), &mut no_budget),
+            };
+            let (answer, identity) = prepared.search_picture(cache, deadline, storage, remaining);
+            return Ok(ReadOutcome {
+                answer,
+                remembered: stamp.zip(identity),
+            });
+        }
         let identity = prepared.extract(cache, deadline);
         let answer = identity
             .as_ref()
@@ -196,6 +244,9 @@ fn shows_scan_place(value: &Value) -> bool {
         .get("place")
         .and_then(Value::as_str)
         .is_some_and(|place| {
+            if place == "photo" {
+                return true;
+            }
             let Some(page) = place
                 .strip_prefix("page ")
                 .and_then(|page| page.strip_suffix(", scan"))

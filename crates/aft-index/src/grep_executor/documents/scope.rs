@@ -17,6 +17,15 @@ pub(super) struct Candidate {
     pub(super) path: PathBuf,
     pub(super) list_root: PathBuf,
     modified: SystemTime,
+    pub(super) recognize_picture: bool,
+}
+
+#[derive(Default)]
+pub struct PictureSelection {
+    pub includes: PathFilters,
+    pub paths: Option<PathFilters>,
+    /// At least one of the request's selectors can only name pictures.
+    pub only: bool,
 }
 
 pub(super) struct Candidates {
@@ -53,12 +62,15 @@ pub(super) fn candidates(
     params: &GrepParams,
     named_files: &[PathBuf],
     named_formats: &[Format],
+    pictures: &PictureSelection,
+    scans: bool,
     notes: bool,
     deadline: Instant,
     reuse_walk: bool,
 ) -> Option<Candidates> {
     let mut files = HashMap::new();
     let mut note_folders = HashMap::new();
+    let mut picture_folders = HashMap::new();
     let mut omitted = Omitted::default();
     let mut incomplete = false;
     let current = view(ctx);
@@ -84,51 +96,77 @@ pub(super) fn candidates(
             .map(|(request, session, resolved)| {
                 ctx.external_grep_member_check(request, session, resolved.as_deref())
             });
-        let mut consider =
-            |path: &Path, time: Option<SystemTime>, single_name, can_note_omission| {
-                let format = Format::from_name(path);
-                if format.is_none() && !(notes && plain && crate::document_plane::is_note(path)) {
-                    return;
-                }
-                if params
-                    .path_exclusion
-                    .is_some_and(|exclude| exclude(path, project))
-                    || crate::data_layer::read_fence::refuses(path)
-                    || aft_base::read_deny::holds(path)
-                    || check
+        let mut consider = |path: &Path,
+                            time: Option<SystemTime>,
+                            single_name,
+                            can_note_omission| {
+            let format = Format::from_name(path);
+            let picture = format.is_some_and(Format::is_picture);
+            let named_picture = picture
+                && (named_file
+                    || pictures
+                        .includes
+                        .matches_include_name(&root.filter_root, path)
+                    || pictures
+                        .paths
                         .as_ref()
-                        .is_some_and(|check| !check(path, single_name))
+                        .is_some_and(|paths| paths.matches(&root.filter_root, path)));
+            if picture
+                && (!scans
+                    || (!named_picture
+                        && (!plain
+                            || !crate::document_plane::plain_parent(path, &mut picture_folders))))
+            {
+                return;
+            }
+            if format.is_none() && !(notes && plain && crate::document_plane::is_note(path)) {
+                return;
+            }
+            if params
+                .path_exclusion
+                .is_some_and(|exclude| exclude(path, project))
+                || crate::data_layer::read_fence::refuses(path)
+                || aft_base::read_deny::holds(path)
+                || check
+                    .as_ref()
+                    .is_some_and(|check| !check(path, single_name))
+            {
+                return;
+            }
+            if let Some(format) = format {
+                if !plain && !named_picture && !format.is_mail() && !named_formats.contains(&format)
                 {
-                    return;
-                }
-                if let Some(format) = format {
-                    if !plain && !format.is_mail() && !named_formats.contains(&format) {
-                        if can_note_omission {
-                            omitted.add(path, format);
-                        }
-                        return;
+                    if can_note_omission {
+                        omitted.add(path, format);
                     }
-                } else if !crate::document_plane::plain_parent(path, &mut note_folders) {
                     return;
                 }
-                files
-                    .entry(path.to_path_buf())
-                    .or_insert_with(|| Candidate {
-                        path: path.to_path_buf(),
-                        modified: time
-                            .or_else(|| crate::bounded_io::metadata(path).ok()?.modified().ok())
-                            .unwrap_or(SystemTime::UNIX_EPOCH),
-                        list_root: if path.starts_with(&canonical_root) {
-                            canonical_root.clone()
-                        } else if let Some(source) = &root.held_source {
-                            source.0.view.root().to_path_buf()
-                        } else if named_file {
-                            path.parent().unwrap_or(path).to_path_buf()
-                        } else {
-                            root.search_root.clone()
-                        },
-                    });
-            };
+            } else if !crate::document_plane::plain_parent(path, &mut note_folders) {
+                return;
+            }
+            let recognize_picture = named_picture && (named_file || pictures.only);
+            files
+                .entry(path.to_path_buf())
+                .and_modify(|candidate: &mut Candidate| {
+                    candidate.recognize_picture |= recognize_picture
+                })
+                .or_insert_with(|| Candidate {
+                    path: path.to_path_buf(),
+                    recognize_picture,
+                    modified: time
+                        .or_else(|| crate::bounded_io::metadata(path).ok()?.modified().ok())
+                        .unwrap_or(SystemTime::UNIX_EPOCH),
+                    list_root: if path.starts_with(&canonical_root) {
+                        canonical_root.clone()
+                    } else if let Some(source) = &root.held_source {
+                        source.0.view.root().to_path_buf()
+                    } else if named_file {
+                        path.parent().unwrap_or(path).to_path_buf()
+                    } else {
+                        root.search_root.clone()
+                    },
+                });
+        };
         if named_file {
             if explicit_file_matches(&root.filter_root, &root.search_root, &filters) {
                 consider(
@@ -273,6 +311,7 @@ fn format_name(format: Format) -> &'static str {
         Format::Epub => "EPUB",
         Format::Email | Format::Mailbox => "email",
         Format::Pdf => "PDF",
+        Format::Jpeg | Format::Png | Format::Webp | Format::Tiff => "pictures",
         Format::Unsupported(_) => "unsupported document",
     }
 }

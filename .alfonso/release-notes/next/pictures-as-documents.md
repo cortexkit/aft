@@ -1,0 +1,1 @@
+- **Find words in photos and screenshots.** Search the words in pictures and scans, or open a picture to see its recognized text beside it. Recognition runs on your computer.

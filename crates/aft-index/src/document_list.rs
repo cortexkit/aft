@@ -95,12 +95,12 @@ impl DocumentIdentity {
         self
     }
 
-    /// Resolve the OCR header only for a native PDF that could gain text.
+    /// Load scan metadata only for a document that could gain scan text.
     /// A root's stamp can name the same scan as another root's stamp, so use
     /// the current metadata from that shared content entry rather than a copy.
     pub(crate) fn with_scan_metadata(&self, cache: &Path) -> Option<Self> {
         let Self::Document {
-            format: Format::Pdf,
+            format,
             content: Some(key),
             leaves_out_words: true,
             ..
@@ -108,8 +108,14 @@ impl DocumentIdentity {
         else {
             return None;
         };
-        let summary =
-            aft_documents::DocumentReader::global().scan_summary(cache, Self::content_key(*key))?;
+        if !format.supports_scans() {
+            return None;
+        }
+        let summary = aft_documents::DocumentReader::global().scan_summary(
+            cache,
+            *format,
+            Self::content_key(*key),
+        )?;
         let mut current = self.clone();
         if let Self::Document {
             trigrams,
@@ -127,7 +133,7 @@ impl DocumentIdentity {
 
     pub(crate) fn might_have_scans(&self, cache: &Path) -> bool {
         let Self::Document {
-            format: Format::Pdf,
+            format,
             content: Some(content),
             leaves_out_words: true,
             failure: None,
@@ -136,9 +142,10 @@ impl DocumentIdentity {
         else {
             return false;
         };
-        aft_documents::DocumentReader::global()
-            .scan_summary(cache, Self::content_key(*content))
-            .is_none_or(|summary| summary.pending_pages > 0)
+        format.supports_scans()
+            && aft_documents::DocumentReader::global()
+                .scan_summary(cache, *format, Self::content_key(*content))
+                .is_none_or(|summary| summary.pending_pages > 0)
     }
 
     pub(crate) fn passage_totals(&self) -> Option<aft_documents::passages::Totals> {
