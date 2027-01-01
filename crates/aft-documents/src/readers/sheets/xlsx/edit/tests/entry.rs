@@ -146,6 +146,37 @@ fn excel_edit_normalizes_function_names_and_only_allows_known_calls() {
 }
 
 #[test]
+fn excel_edit_accepts_a_range_only_where_a_function_takes_one() {
+    let bytes = formula_book();
+    for input in [
+        "=GCD(A1:A3,B1)",
+        "=NETWORKDAYS(A1,B1,A1:A3)",
+        "=WORKDAY.INTL(A1,5,1,A1:A3)",
+        "=TRIMMEAN(A1:A3,0.2)",
+        "=PERCENTRANK.INC(A1:A3,B1)",
+        "=FORECAST(A1,B1:B3,A1:A3)",
+        "=T.TEST(A1:A3,B1:B3,2,1)",
+        "=FVSCHEDULE(A1,B1:B3)",
+        "=DSUM(A1:B3,2,A1:A2)",
+    ] {
+        enter(&bytes, input).unwrap_or_else(|error| panic!("{input}: {error}"));
+    }
+    for input in [
+        "=NETWORKDAYS(A1:A3,B1)",
+        "=WORKDAY(A1,B1:B3)",
+        "=TRIMMEAN(A1:A3,B1:B3)",
+        "=FORECAST(A1:A3,B1:B3,A1:A3)",
+        "=DSUM(A1:B3,A1:A2,A1:A2)",
+    ] {
+        assert_eq!(
+            enter(&bytes, input).err(),
+            Some(EditRefusal::FormulaShape),
+            "{input}"
+        );
+    }
+}
+
+#[test]
 fn excel_edit_refuses_shapes_that_would_be_implicitly_intersected() {
     let bytes = formula_book();
     for formula in [

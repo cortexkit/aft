@@ -249,6 +249,36 @@ pub(super) fn call(name: &str, builtin: bool, args: &[Value]) -> Result<Value, (
             scalar_except(args, |i| i == range)?;
             Ok(Value::SCALAR)
         }
+        "GCD" | "LCM" | "MULTINOMIAL" | "MDETERM" | "CHISQ.TEST" | "CHITEST" | "F.TEST"
+        | "FTEST" => Ok(Value::SCALAR),
+        "WORKDAY" | "NETWORKDAYS" | "WORKDAY.INTL" | "NETWORKDAYS.INTL" | "FVSCHEDULE"
+        | "SERIESSUM" => {
+            // The list of holidays, rates or coefficients comes last.
+            let list = match name {
+                "FVSCHEDULE" => 1,
+                "WORKDAY" | "NETWORKDAYS" => 2,
+                _ => 3,
+            };
+            scalar_except(args, |i| i == list)?;
+            Ok(Value::SCALAR)
+        }
+        "TRIMMEAN" | "PERCENTRANK" | "PERCENTRANK.INC" | "PERCENTRANK.EXC" | "Z.TEST" | "ZTEST" => {
+            scalar_except(args, |i| i == 0)?;
+            Ok(Value::SCALAR)
+        }
+        "T.TEST" | "TTEST" | "PROB" => {
+            scalar_except(args, |i| i < 2)?;
+            Ok(Value::SCALAR)
+        }
+        "FORECAST" | "FORECAST.LINEAR" => {
+            scalar_except(args, |i| (1..=2).contains(&i))?;
+            Ok(Value::SCALAR)
+        }
+        "DAVERAGE" | "DCOUNT" | "DCOUNTA" | "DGET" | "DMAX" | "DMIN" | "DPRODUCT" | "DSTDEV"
+        | "DSTDEVP" | "DSUM" | "DVAR" | "DVARP" => {
+            scalar_except(args, |i| i == 0 || i == 2)?;
+            Ok(Value::SCALAR)
+        }
         _ => {
             scalar_args(args)?;
             Ok(Value::SCALAR)
