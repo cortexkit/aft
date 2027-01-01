@@ -209,8 +209,8 @@ fn match_document(
             .get(line_start..next_line)
             .unwrap_or_default()
             .trim_end_matches('\n');
-        let place = format
-            .map(|format| place(format, previous, original_line, start - line_start, &lines));
+        let place =
+            format.map(|format| place(format, previous, original_line, start - line_start, &lines));
         let (match_text, match_full_bytes) = lines.kept_match(start, end, MatchTextKept::Printed);
         matches.rows.insert(
             (file.to_path_buf(), line),

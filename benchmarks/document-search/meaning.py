@@ -114,6 +114,7 @@ def evaluate(args, root, connection, dataset, target, catalog, pairs, trials):
                 trials.write(json.dumps({"id": trial_id, "dataset": dataset, "source": source,
                                          "target": target, "answer": known.get(text), "result": results, "exact": exact,
                                          "candidates": coords, "best_cosine": measurement.get("best_cosine"),
+                                         "before_ranking_ms": measurement.get("before_ranking_ms"),
                                          "ms": latency}, ensure_ascii=False) + "\n")
                 if serial % 200 == 0:
                     print(f"{dataset}/{source}->{target}: {serial}/{len(ids)} questions", flush=True)
@@ -126,9 +127,11 @@ def read_lines(path):
 
 def score(trials, ranked):
     stats = defaultdict(Counter)
-    times, present, absent = [], [], []
+    times, retrieval_times, present, absent = [], [], [], []
     for row in trials:
         times.append(row["ms"])
+        if row.get("before_ranking_ms") is not None:
+            retrieval_times.append(row["before_ranking_ms"])
         answer = row["answer"]
         best = row["best_cosine"]
         if best is not None:
@@ -150,7 +153,8 @@ def score(trials, ranked):
             scores = ranked.get(row["id"], [])
             if len(scores) != len(candidates) or not all(map(math.isfinite, scores)):
                 raise ValueError(f"invalid ranking scores for {row['id']}")
-            reranked = exact + [coords for _, coords in sorted(zip(scores, candidates), key=lambda pair: -pair[0])]
+            reranked = (exact + [coords for _, coords in sorted(zip(scores, candidates), key=lambda pair: -pair[0])]
+                        if candidates else actual)
             stat["ranked_questions"] += 1
             stat["ranked_first"] += bool(reranked and good(reranked[0]))
             stat["ranked_five"] += any(map(good, reranked[:5]))
@@ -163,6 +167,9 @@ def score(trials, ranked):
         print(f"{source}->{target}: {output}")
     if times:
         print(f"Public search: p50 {statistics.median(times):.1f} ms, p95 {sorted(times)[int(0.95 * (len(times) - 1))]:.1f} ms")
+    if retrieval_times:
+        p95 = sorted(retrieval_times)[int(0.95 * (len(retrieval_times) - 1))]
+        print(f"Before ranking: p50 {statistics.median(retrieval_times):.1f} ms, p95 {p95:.1f} ms ({len(retrieval_times)} questions)")
     if absent and present:
         values = sorted(set(present + absent))
         floor = max(values, key=lambda score: (sum(value >= score for value in present) / len(present)

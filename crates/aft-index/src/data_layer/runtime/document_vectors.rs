@@ -179,8 +179,8 @@ impl DataCheckout {
 }
 
 impl Work {
-    /// Ask only for model metadata before the code fill; don't send document
-    /// passages until that fill has yielded the backend.
+    /// Ask only for model metadata before filling the code index. Send document
+    /// passages after that index has yielded the embedding backend.
     pub(super) fn probe_document_model(self: &Arc<Self>, before_code_fill: bool) {
         let settings = {
             let mut state = self.document_vectors.state.lock();
@@ -238,8 +238,8 @@ impl Work {
                     state.dirty = true;
                     state.vectors = None;
                 }
-                // A restart can change the request pin without changing the model's
-                // vectors. Reconnect for queries; keep the rows already published.
+                // A restart can change the engine's model table epoch without changing
+                // the vector format. Reconnect for queries but keep published rows.
                 if changed || state.table_epoch != model.table_epoch() {
                     state.query = None;
                     state.ranking = None;

@@ -1806,6 +1806,7 @@ fn classification_is_exhaustive(config: &Config) {
     } = sandbox;
     let crate::config::SemanticBackendConfig {
         backend: _,
+        documents: _,
         synapse_builtin_fallback: _,
         model: _,
         base_url: _,
