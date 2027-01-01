@@ -92,6 +92,16 @@
       "description": "Let agents read a file as it was at a past Git revision, such as a branch, tag or commit.",
       "type": "boolean"
     },
+    "documents": {
+      "type": "object",
+      "properties": {
+        "scans": {
+          "description": "Read text in scans and photos.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
     "formatter_timeout_secs": {
       "description": "Stop a formatter that runs longer than this many seconds and report formatting as skipped.",
       "type": "integer",
@@ -1169,6 +1179,16 @@
           "revision_reads": {
             "description": "Let agents read a file as it was at a past Git revision, such as a branch, tag or commit.",
             "type": "boolean"
+          },
+          "documents": {
+            "type": "object",
+            "properties": {
+              "scans": {
+                "description": "Read text in scans and photos.",
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
           },
           "formatter_timeout_secs": {
             "description": "Stop a formatter that runs longer than this many seconds and report formatting as skipped.",

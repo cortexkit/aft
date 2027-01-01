@@ -58,12 +58,14 @@ pub(in crate::commands) fn read(
     path: &Path,
     cache: &Path,
     deadline: Instant,
+    scans: bool,
 ) -> io::Result<Outcome> {
     let input: Option<Input> = optional(crate::bounded_io::with_optional_read(|| {
         crate::bounded_io::run(path, Some(deadline), |path| checked(&path)?.prepare())
     }))?;
     Ok(
-        match input.map(|input| input.resolve(cache, Mode::Read(deadline))) {
+        match input.map(|input| input.resolve_with_saved_scans(cache, Mode::Read(deadline), scans))
+        {
             None => Outcome::NotDocument,
             Some(document::Outcome::Text(text)) => Outcome::Text(text),
             Some(document::Outcome::Pending) => Outcome::Pending,
@@ -73,6 +75,9 @@ pub(in crate::commands) fn read(
 }
 
 pub(in crate::commands) fn disclose(body: &mut Value, documents: &DocumentReport, project: &Path) {
+    if aft_documents::SCANS_SUPPORTED && shows_scan_place(body) {
+        append(body, aft_documents::SCAN_TEXT_WARNING);
+    }
     if documents.pending > 0 {
         body["documents_pending"] = json!(documents.pending);
         let subject = if documents.pending == 1 {
@@ -156,6 +161,29 @@ pub(in crate::commands) fn disclose(body: &mut Value, documents: &DocumentReport
     }
 }
 
+fn shows_scan_place(value: &Value) -> bool {
+    let scan_place = value
+        .get("place")
+        .and_then(Value::as_str)
+        .is_some_and(|place| {
+            let Some(page) = place
+                .strip_prefix("page ")
+                .and_then(|page| page.strip_suffix(", scan"))
+            else {
+                return false;
+            };
+            // A numbered PDF page can also have a printed label in parentheses.
+            let number = page.split_once(" (").map_or(page, |(number, _)| number);
+            number.parse::<u32>().is_ok_and(|number| number > 0)
+        });
+    scan_place
+        || match value {
+            Value::Array(values) => values.iter().any(shows_scan_place),
+            Value::Object(fields) => fields.values().any(shows_scan_place),
+            _ => false,
+        }
+}
+
 pub(super) fn append(body: &mut Value, note: &str) {
     let text = body["text"].as_str().unwrap_or_default();
     body["text"] = json!(format!("{text}\n\n{note}"));
@@ -171,6 +199,16 @@ pub(super) fn row(row: &crate::search_index::GrepMatch, text: &str, file: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_scan_disclosure_follows_structured_places_not_matching_words() {
+        assert!(shows_scan_place(
+            &json!({"results":[{"place":"page 4 (iv), scan"}]})
+        ));
+        assert!(!shows_scan_place(
+            &json!({"results":[{"text":"[page 4, scan]","place":"page 4"}]})
+        ));
+    }
 
     #[test]
     fn document_grep_counts_but_never_opens_a_cloud_document_even_when_named() {

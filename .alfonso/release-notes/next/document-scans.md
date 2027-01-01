@@ -1,0 +1,1 @@
+On a Mac, AFT can now read the words in scanned PDF pages and find them with Grep and Search. It marks the words that came from a scan because letters and numbers can be wrong. Recognition stays on your Mac; to turn it off, set `documents.scans` to `false`.

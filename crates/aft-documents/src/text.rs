@@ -27,6 +27,24 @@ pub struct Part {
     /// 1 for the highest. Parts without a hierarchy have 1.
     pub level: u8,
     pub locator: Locator,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PartSource>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartSource {
+    Scan,
+}
+
+impl Part {
+    pub fn search_place(&self) -> String {
+        if self.source == Some(PartSource::Scan) {
+            format!("{}, scan", self.label)
+        } else {
+            self.label.clone()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +110,8 @@ pub enum GapKind {
     DeletedText,
     /// A page that shows something but has no text to take.
     PageWithoutText,
+    /// There is ink on the page, but the recogniser couldn't read its text.
+    ScanUnreadable,
     /// An email's attachment. Its name and size are in the text.
     Attachment,
     /// Rows that a very long sheet has beyond the ones in the text.
@@ -107,7 +127,11 @@ impl GapKind {
     /// that a search can't find them. A picture or a deleted word isn't that.
     pub fn leaves_out_words(self) -> bool {
         match self {
-            Self::PageWithoutText | Self::RowsLeftOut | Self::UnreadPart | Self::TextCut => true,
+            Self::PageWithoutText
+            | Self::ScanUnreadable
+            | Self::RowsLeftOut
+            | Self::UnreadPart
+            | Self::TextCut => true,
             Self::Picture
             | Self::Chart
             | Self::Animation
@@ -172,6 +196,7 @@ impl TextBuilder {
             label: label.clone(),
             level,
             locator,
+            source: None,
         });
         if kind != PartKind::Heading {
             let shown = if kind == PartKind::Sheet {
@@ -242,6 +267,7 @@ impl TextBuilder {
                 label,
                 level,
                 locator,
+                source: None,
             });
         }
     }

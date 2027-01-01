@@ -253,10 +253,7 @@ fn document_edit_worker_crash_and_hang_refuse_without_preventing_the_next_read()
 #[test]
 fn document_process_stops_allocating_at_the_memory_limit() {
     let mut reader = Reader::start(deadline()).unwrap();
-    let request = || Request {
-        format: Format::Word,
-        limits: Limits::default(),
-    };
+    let request = || Request::native(Format::Word, Limits::default());
     assert!(reader
         .read(request(), b"made-up:warm".to_vec(), deadline())
         .is_ok());
@@ -274,10 +271,7 @@ fn document_process_stops_allocating_at_the_memory_limit() {
 #[test]
 fn pdf_page_panic_is_an_unread_part_and_the_child_keeps_reading() {
     let mut reader = Reader::start(deadline()).unwrap();
-    let request = Request {
-        format: Format::Pdf,
-        limits: Limits::default(),
-    };
+    let request = Request::native(Format::Pdf, Limits::default());
     let bytes = crate::readers::pdf::tests::page_panic_pdf();
     let result = reader.read(request, bytes, deadline()).unwrap();
     assert!(result.text.contains("A page before the panic"));
@@ -290,10 +284,7 @@ fn pdf_page_panic_is_an_unread_part_and_the_child_keeps_reading() {
 fn pdf_stream_bombs_fail_one_read_without_ending_the_process() {
     use crate::readers::pdf::tests::{object_stream_pdf, page_stream_pdf, simple_pdf};
 
-    let request = || Request {
-        format: Format::Pdf,
-        limits: Limits::default(),
-    };
+    let request = || Request::native(Format::Pdf, Limits::default());
     for (name, fixture) in [
         ("page content", page_stream_pdf as fn(usize) -> Vec<u8>),
         ("compressed catalog", object_stream_pdf),
@@ -355,10 +346,7 @@ fn document_process_idle_timeout_releases_child() {
 
 #[test]
 fn document_process_measure_start_and_transfer() {
-    let request = || Request {
-        format: Format::Word,
-        limits: Limits::default(),
-    };
+    let request = || Request::native(Format::Word, Limits::default());
     let small = b"made-up:warm".to_vec();
     let mut sample = vec![b'x'; 10 << 20];
     sample[..small.len()].copy_from_slice(&small);

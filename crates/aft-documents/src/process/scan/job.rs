@@ -1,0 +1,332 @@
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
+
+use super::super::{ready_child, transport, wire, DocumentReader, Job, Pending};
+use super::pixels::Picture;
+use super::recogniser::{Ended, Supervisor};
+use super::{scans_can_fill, version, ScanInput};
+use crate::cache::{Key, Writes};
+use crate::scans::ScanPage;
+use crate::{DocumentText, Format, Limits};
+use std::{sync::Arc, time::Instant};
+
+const RECOGNISER_IDLE: Duration = Duration::from_secs(30);
+static FOREGROUND: AtomicU64 = AtomicU64::new(0);
+
+pub(in crate::process) fn foreground() {
+    FOREGROUND.fetch_add(1, Ordering::Relaxed);
+}
+
+type ScanKey = (Key, u32);
+type ScanFlights = Arc<Mutex<HashMap<ScanKey, Arc<Flight>>>>;
+static LAST_ENDED: Mutex<Option<(ScanKey, Ended)>> = Mutex::new(None);
+
+#[derive(Default)]
+struct Flight {
+    result: Mutex<Option<Option<Arc<DocumentText>>>>,
+    done: Condvar,
+}
+
+impl Flight {
+    fn wait(&self, deadline: Instant) -> Option<Arc<DocumentText>> {
+        let (answer, _) = self
+            .done
+            .wait_timeout_while(
+                self.result.lock().unwrap(),
+                deadline.saturating_duration_since(Instant::now()),
+                |result| result.is_none(),
+            )
+            .unwrap();
+        answer.clone().flatten()
+    }
+
+    fn finish(&self, answer: Option<Arc<DocumentText>>) {
+        *self.result.lock().unwrap() = Some(answer);
+        self.done.notify_all();
+    }
+}
+
+struct Dispatch {
+    tx: mpsc::SyncSender<Work>,
+    flights: ScanFlights,
+}
+
+struct Work {
+    key: ScanKey,
+    root: PathBuf,
+    base: Arc<DocumentText>,
+    bytes: Vec<u8>,
+    idle_epoch: Option<u64>,
+    reader: (Pending, mpsc::Sender<Job>),
+    answer: Arc<Flight>,
+}
+
+impl DocumentReader {
+    /// Counts, confidence and fixed error labels for tests of the recogniser.
+    #[doc(hidden)]
+    pub fn scan_measurement(
+        &self,
+        cache: &std::path::Path,
+        content: aft_store::ContentKey,
+        page: u32,
+    ) -> (Option<String>, usize, Option<f32>, Option<f64>) {
+        let key = Key::new(cache, Format::Pdf, content);
+        let layer = key.scans(version());
+        let (error, metrics) = match layer.as_ref().and_then(|layer| layer.0.get(&page)) {
+            Some(ScanPage::Failed(reason)) => (Some(reason.to_string()), None),
+            Some(ScanPage::Rejected(metrics) | ScanPage::Text { metrics, .. }) => {
+                (None, Some(metrics))
+            }
+            Some(_) => (None, None),
+            None => {
+                let transient = LAST_ENDED.lock().unwrap();
+                (
+                    transient.as_ref().and_then(|((old, number), reason)| {
+                        (old == &key && *number == page).then(|| reason.to_string())
+                    }),
+                    None,
+                )
+            }
+        };
+        let metrics = metrics.copied().unwrap_or_default();
+        (error, metrics.lines, metrics.lowest, metrics.covered)
+    }
+
+    /// Bounds the caller's wait, not the recogniser's page. A cold Vision
+    /// process may finish and publish after the caller has received a reply.
+    pub fn read_scan(&self, input: ScanInput<'_>) -> Option<Arc<DocumentText>> {
+        let ScanInput {
+            root,
+            content,
+            bytes,
+            base,
+            page,
+            idle,
+            deadline,
+        } = input;
+        if Instant::now() >= deadline
+            || base.format != Format::Pdf
+            || bytes.len() as u64 > Limits::default().file_bytes
+            || !base
+                .scan_candidates()
+                .any(|candidate| candidate.number == page)
+            || (idle && !scans_can_fill())
+        {
+            return None;
+        }
+        if !idle {
+            foreground();
+        }
+        let key = Key::new(root, Format::Pdf, content);
+        if let Some(layer) = key
+            .scans(version())
+            .filter(|layer| layer.0.contains_key(&page))
+        {
+            return layer.apply(&base).map(Arc::new);
+        }
+        let key = (key, page);
+        static DISPATCH: OnceLock<Option<Dispatch>> = OnceLock::new();
+        let dispatch = DISPATCH.get_or_init(Dispatch::start).as_ref()?;
+        let flight = {
+            let mut flights = dispatch.flights.lock().unwrap();
+            if let Some(flight) = flights.get(&key) {
+                Arc::clone(flight)
+            } else {
+                if idle && !flights.is_empty() {
+                    return None;
+                }
+                let answer = Arc::new(Flight::default());
+                dispatch
+                    .tx
+                    .try_send(Work {
+                        key: key.clone(),
+                        root: root.into(),
+                        base,
+                        bytes: bytes.to_vec(),
+                        idle_epoch: idle.then(|| FOREGROUND.load(Ordering::Relaxed)),
+                        reader: self.worker().ok()?,
+                        answer: Arc::clone(&answer),
+                    })
+                    .ok()?;
+                flights.insert(key, Arc::clone(&answer));
+                answer
+            }
+        };
+        flight.wait(deadline)
+    }
+}
+
+impl Dispatch {
+    fn start() -> Option<Self> {
+        // Two waiting pages bound the bytes of PDFs held on behalf of callers
+        // who already went away. Idle scans don't wait behind this queue.
+        let (tx, rx) = mpsc::sync_channel::<Work>(2);
+        let flights: ScanFlights = Arc::default();
+        let pending = Arc::clone(&flights);
+        std::thread::Builder::new()
+            .name("scan-supervisor".into())
+            .spawn(move || {
+                let mut reader = Supervisor::default();
+                let mut writes = Writes::default();
+                loop {
+                    let work = match rx.recv_timeout(RECOGNISER_IDLE) {
+                        Ok(work) => work,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            reader.retire();
+                            let Ok(work) = rx.recv() else { break };
+                            work
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    let key = work.key.clone();
+                    let answer = Arc::clone(&work.answer);
+                    let result = work.run(&mut reader, &mut writes);
+                    pending.lock().unwrap().remove(&key);
+                    answer.finish(result);
+                }
+            })
+            .ok()?;
+        Some(Self { tx, flights })
+    }
+}
+
+impl Work {
+    fn run(self, recogniser: &mut Supervisor, writes: &mut Writes) -> Option<Arc<DocumentText>> {
+        let Self {
+            key: (key, page),
+            root,
+            base,
+            bytes,
+            idle_epoch,
+            reader,
+            ..
+        } = self;
+        let mut current = key.scans(version()).unwrap_or_default();
+        if current.0.contains_key(&page) {
+            return current.apply(&base).map(Arc::new);
+        }
+        let keep_running = idle_check(idle_epoch);
+        if !keep_running() {
+            return None;
+        }
+        let deadline = Instant::now() + super::super::DOCUMENT_TIMEOUT;
+        let request = wire::Request {
+            format: Format::Pdf,
+            limits: Limits::default(),
+            scan: Some(wire::ScanRequest {
+                page,
+                idle: idle_epoch.is_some(),
+            }),
+        };
+        let (answer, pixels) = mpsc::channel();
+        let (pending, send) = reader;
+        {
+            let mut queue = pending.wait_for_room(
+                bytes.len(),
+                super::super::MAX_QUEUED_BYTES,
+                deadline,
+                |_| false,
+            );
+            if !queue.has_room(bytes.len(), super::super::MAX_QUEUED_BYTES)
+                || (idle_epoch.is_some() && queue.bytes != 0)
+            {
+                return None;
+            }
+            let size = bytes.len();
+            send.send(Job::Scan(RasterJob {
+                request,
+                bytes,
+                deadline,
+                idle_epoch,
+                answer,
+            }))
+            .ok()?;
+            queue.bytes += size;
+        }
+        let picture = pixels
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .ok()??;
+        let page_result = match picture {
+            Picture::Blank => ScanPage::Blank,
+            Picture::Unreadable => ScanPage::Unreadable,
+            Picture::Image(pixels) => {
+                if !keep_running() {
+                    return None;
+                }
+                match recogniser.read(&root, idle_epoch.is_some(), pixels, &keep_running) {
+                    Ok(Some(result)) => result,
+                    Ok(None) => return None,
+                    Err(reason) => {
+                        *LAST_ENDED.lock().unwrap() = Some(((key, page), reason));
+                        if !recogniser.disabled() {
+                            return None;
+                        }
+                        // This process has stopped trying; show the ordinary
+                        // gap but don't save it as a verdict about the page.
+                        current.0.insert(page, ScanPage::Unreadable);
+                        return current.apply(&base).map(Arc::new);
+                    }
+                }
+            }
+        };
+        key.keep_scan(version(), page, page_result.clone(), &base, writes)
+            .unwrap_or_else(|_| {
+                current.0.insert(page, page_result);
+                current
+            })
+            .apply(&base)
+            .map(Arc::new)
+    }
+}
+
+fn idle_check(epoch: Option<u64>) -> impl Fn() -> bool {
+    let power = Cell::new((Instant::now(), epoch.is_none() || scans_can_fill()));
+    move || {
+        let Some(epoch) = epoch else { return true };
+        if FOREGROUND.load(Ordering::Relaxed) != epoch {
+            return false;
+        }
+        let (checked, mut plugged_in) = power.get();
+        if checked.elapsed() >= Duration::from_millis(250) {
+            plugged_in = scans_can_fill();
+            power.set((Instant::now(), plugged_in));
+        }
+        plugged_in
+    }
+}
+
+pub(in crate::process) struct RasterJob {
+    request: wire::Request,
+    pub(in crate::process) bytes: Vec<u8>,
+    deadline: Instant,
+    idle_epoch: Option<u64>,
+    answer: mpsc::Sender<Option<Picture>>,
+}
+
+pub(in crate::process) fn render(
+    job: RasterJob,
+    child: &mut Option<transport::Reader>,
+    timeout: Duration,
+) {
+    let deadline = job.deadline.min(Instant::now() + timeout);
+    let keep_running = idle_check(job.idle_epoch);
+    if Instant::now() >= deadline || !keep_running() {
+        return;
+    }
+    let result = ready_child(child, deadline)
+        .and_then(|reader| reader.scan(job.request, job.bytes, deadline, &keep_running));
+    if job.idle_epoch.is_some() || !matches!(&result, Ok(Some(_))) {
+        // An idle raster request lowers the child thread's operating-system
+        // priority. A subsequent tool should get a foreground reader.
+        *child = None;
+    }
+    let _ = job.answer.send(match result {
+        Ok(result) => result,
+        Err(_) if !keep_running() => None,
+        Err(_) => Some(Picture::Unreadable),
+    });
+}

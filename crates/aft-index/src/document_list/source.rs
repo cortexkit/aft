@@ -94,6 +94,44 @@ pub enum Prepared {
 }
 
 impl Prepared {
+    pub(crate) fn scan_one(self, cache: &Path, deadline: Instant) -> IdleScan {
+        let Self::Document {
+            format: Format::Pdf,
+            content,
+            bytes,
+            known: Some(Ok(base)),
+        } = self
+        else {
+            return IdleScan::Done;
+        };
+        let reader = DocumentReader::global();
+        let text = reader.with_saved_scans(cache, content, Arc::clone(&base));
+        let Some(page) = text.scan_candidates().next().map(|page| page.number) else {
+            return IdleScan::Done;
+        };
+        match reader.read_scan(aft_documents::process::ScanInput {
+            root: cache,
+            content,
+            bytes: &bytes,
+            base: Arc::clone(&base),
+            page,
+            idle: true,
+            deadline,
+        }) {
+            Some(_) => {
+                let saved = reader.with_saved_scans(cache, content, base);
+                let mut remaining = saved.scan_candidates().peekable();
+                if remaining.peek().is_some() && !remaining.any(|p| p.number == page) {
+                    IdleScan::More
+                } else {
+                    // A read-only cache must not restart this same page forever.
+                    IdleScan::Done
+                }
+            }
+            None => IdleScan::Wait,
+        }
+    }
+
     /// Run at most one extraction at a time in each caller. At the deadline the
     /// reader may finish the one in progress and publish its text to the cache.
     pub fn extract(self, cache: &Path, deadline: Instant) -> Option<DocumentIdentity> {
@@ -136,6 +174,12 @@ impl Prepared {
     }
 }
 
+pub(crate) enum IdleScan {
+    Done,
+    More,
+    Wait,
+}
+
 pub enum Outcome {
     NotDocument,
     Text(Arc<DocumentText>),
@@ -145,7 +189,7 @@ pub enum Outcome {
 
 /// The caller has just admitted and opened the original file. Only now can
 /// its unchanged stamp stand in for reading and hashing the bytes again.
-pub fn known(cache: &Path, identity: &DocumentIdentity) -> Option<Outcome> {
+pub fn known(cache: &Path, identity: &DocumentIdentity, scans: bool) -> Option<Outcome> {
     match identity {
         DocumentIdentity::NotDocument => Some(Outcome::NotDocument),
         DocumentIdentity::Document {
@@ -158,9 +202,11 @@ pub fn known(cache: &Path, identity: &DocumentIdentity) -> Option<Outcome> {
                 return Some(Outcome::Failed(reason.clone()));
             }
             let key = DocumentIdentity::content_key((*content)?);
-            DocumentReader::global()
+            let reader = DocumentReader::global();
+            reader
                 .known(cache, *format, &key)
                 .map(|result| match result {
+                    Ok(text) if scans => Outcome::Text(reader.with_saved_scans(cache, key, text)),
                     Ok(text) => Outcome::Text(text),
                     Err(error) => Outcome::Failed(error),
                 })

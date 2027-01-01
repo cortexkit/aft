@@ -53,6 +53,8 @@ fn approved_level(path: &str) -> Level {
     match path {
         "backup.enabled"
         | "bash.compress"
+        | "documents"
+        | "documents.scans"
         | "file_access"
         | "file_access.outside_project"
         | "format_on_edit"

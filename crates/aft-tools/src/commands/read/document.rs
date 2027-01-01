@@ -5,27 +5,52 @@ use std::path::Path;
 use aft_documents::{DocumentError, DocumentText, Format, GapKind, PartKind};
 use serde_json::json;
 
-use super::super::document::{self, Input, Mode, Outcome};
+use super::super::document::{self, scans, Input, Outcome};
 use super::{capture, read_window, RawRequest, ReadWindow, Response, SniffedMedia};
 
 const PDF_NO_TEXT: &str = "This PDF has no text layer, so it's attached as a file.";
 const PAGES_WITHOUT_TEXT: &str =
     "The lines asked for are pages without a text layer, so the PDF is attached as a file.";
 
-pub(super) fn read(req: &RawRequest, root: &Path, input: Input) -> Response {
+pub(super) fn read(req: &RawRequest, root: &Path, input: Input, recognize_scans: bool) -> Response {
     let size = input.size;
     let format = input.format;
+    let local_scans = recognize_scans && aft_documents::SCANS_SUPPORTED;
     // Keep only the bytes the legacy attachment can actually inline. The
     // original bytes, not a second open of the path, supply that attachment.
     let pdf_bytes = if format == Format::Pdf
+        && !local_scans
         && super::base64_len(size as usize).is_some_and(|len| len <= super::MAX_INLINE_BASE64_BYTES)
     {
         input.bytes.clone()
     } else {
         Vec::new()
     };
-    let outcome = input.resolve(root, Mode::Read(document::deadline()));
-    if let Some(notice) = (format == Format::Pdf)
+    let (outcome, scan_notice) = scans::with_budget(|| {
+        input.resolve_open(
+            root,
+            document::deadline(),
+            local_scans,
+            req.session(),
+            |doc| {
+                let Ok(window) = read_window(req) else {
+                    return Vec::new();
+                };
+                let first = u64::from(window.start);
+                let last = window.end.unwrap_or(first + u64::from(window.limit) - 1);
+                if first > last {
+                    return Vec::new();
+                }
+                doc.scan_candidates()
+                    .filter(|page| {
+                        u64::from(page.first_line) <= last && u64::from(page.last_line) >= first
+                    })
+                    .map(|page| page.number)
+                    .collect()
+            },
+        )
+    });
+    if let Some(notice) = (format == Format::Pdf && !local_scans)
         .then(|| pdf_attachment(&outcome, read_window(req).ok().as_ref()))
         .flatten()
     {
@@ -51,7 +76,33 @@ pub(super) fn read(req: &RawRequest, root: &Path, input: Input) -> Response {
         return response;
     }
     match outcome.into_text(&req.id, "read") {
-        Ok(text) => render(req, &text, size),
+        Ok(text) => {
+            let mut scan_fields = json!({});
+            scan_notice.append(&mut scan_fields, "content", &text);
+            let mut scan_fields = scan_fields
+                .as_object_mut()
+                .map(std::mem::take)
+                .unwrap_or_default();
+            let note = scan_fields.remove("content");
+            let note = note.as_ref().and_then(serde_json::Value::as_str);
+            let mut answer = render(
+                req,
+                &text,
+                size,
+                local_scans,
+                &scan_notice,
+                note.map_or(0, str::len),
+            );
+            if answer.success {
+                if let Some(note) = note {
+                    scans::append(&mut answer.data, "content", note);
+                }
+                if let Some(fields) = answer.data.as_object_mut() {
+                    fields.extend(scan_fields);
+                }
+            }
+            answer
+        }
         Err(response) => response,
     }
 }
@@ -111,7 +162,14 @@ fn scanned_pages(doc: &DocumentText) -> impl Iterator<Item = usize> + '_ {
         .map(|part| part.first_line as usize)
 }
 
-fn render(req: &RawRequest, doc: &DocumentText, byte_size: u64) -> Response {
+fn render(
+    req: &RawRequest,
+    doc: &DocumentText,
+    byte_size: u64,
+    local_scans: bool,
+    scan_notice: &scans::Notice,
+    scan_note_bytes: usize,
+) -> Response {
     let window = match read_window(req) {
         Ok(window) => window,
         Err(response) => return response,
@@ -127,11 +185,13 @@ fn render(req: &RawRequest, doc: &DocumentText, byte_size: u64) -> Response {
     let requested_end = window
         .end
         .unwrap_or(window.start as u64 + window.limit as u64 - 1);
-    let end = (requested_end as usize).min(total);
+    let (start, end) = scan_notice.range(start, (requested_end as usize).min(total));
+    let end = end.min(total);
     let width = end.to_string().len();
     let mut note = document::gaps_line(&doc.gaps);
-    let attachable = super::base64_len(byte_size as usize)
-        .is_some_and(|len| len <= super::MAX_INLINE_BASE64_BYTES);
+    let attachable = !local_scans
+        && super::base64_len(byte_size as usize)
+            .is_some_and(|len| len <= super::MAX_INLINE_BASE64_BYTES);
     if let Some(line) = scanned_pages(doc).next().filter(|_| attachable) {
         let _ = write!(
             note,
@@ -142,14 +202,22 @@ fn render(req: &RawRequest, doc: &DocumentText, byte_size: u64) -> Response {
     let heading = document::count_label(doc);
     // Reserve room for the footer, including its paging hint, rather than
     // letting the final reply cut rows after we have reported their range.
-    let text_bytes = super::MAX_BYTES.saturating_sub(heading.len() + note.len() + 192);
+    let text_bytes =
+        super::MAX_BYTES.saturating_sub(heading.len() + note.len() + scan_note_bytes + 192);
     let text_lines = crate::tool_output::LINE_LIMIT - 3;
     let mut content = String::new();
     let (mut shown, mut byte_cut, mut clipped) = (0, false, Vec::new());
+    let scan_warning_line = scans::first_source_line(doc, start, end);
     for (number, line) in (start..=end).zip(doc.text.lines().skip(start - 1)) {
         let line = document::bounded_label(line, super::MAX_LINE_LENGTH);
         let row = format!("{number:>width$}: {line}\n");
-        if content.len() + row.len() > text_bytes {
+        let warning = scan_warning_line == Some(number);
+        let warning_bytes = if warning {
+            aft_documents::SCAN_TEXT_WARNING.len() + 1
+        } else {
+            0
+        };
+        if content.len() + row.len() + warning_bytes > text_bytes {
             byte_cut = true;
             break;
         }
@@ -160,6 +228,9 @@ fn render(req: &RawRequest, doc: &DocumentText, byte_size: u64) -> Response {
             clipped.push(number);
         }
         content.push_str(&row);
+        if warning {
+            let _ = writeln!(content, "{}", aft_documents::SCAN_TEXT_WARNING);
+        }
         shown += 1;
     }
     let actual_end = start + shown - 1;
@@ -182,10 +253,26 @@ fn render(req: &RawRequest, doc: &DocumentText, byte_size: u64) -> Response {
     let after_part = doc
         .parts
         .partition_point(|part| part.first_line as usize <= actual_end);
-    let parts: Vec<_> = doc.parts[first_part..after_part.max(first_part)]
+    let mut parts: Vec<_> = doc.parts[first_part..after_part.max(first_part)]
         .iter()
-        .map(|part| json!({"label":part.label, "kind":part.kind, "first_line":part.first_line}))
+        .map(part_row)
         .collect();
+    if scan_warning_line.is_some_and(|number| number <= actual_end) {
+        // A continuation starting within OCR text should name its origin even
+        // when the page's marker isn't part of the window.
+        if let Some(page) = doc.parts[..first_part]
+            .iter()
+            .rfind(|p| p.kind == PartKind::Page)
+        {
+            if page.source == Some(aft_documents::PartSource::Scan)
+                && !doc.parts[first_part..after_part.max(first_part)]
+                    .iter()
+                    .any(|p| p.kind == PartKind::Page && p.first_line as usize == start)
+            {
+                parts.insert(0, part_row(page));
+            }
+        }
+    }
     Response::success(
         &req.id,
         json!({
@@ -195,6 +282,14 @@ fn render(req: &RawRequest, doc: &DocumentText, byte_size: u64) -> Response {
             "read_output_frozen": true,
         }),
     )
+}
+
+fn part_row(part: &aft_documents::Part) -> serde_json::Value {
+    let mut row = json!({"label":part.label, "kind":part.kind, "first_line":part.first_line});
+    if let Some(source) = part.source {
+        row["source"] = json!(source);
+    }
+    row
 }
 
 #[cfg(test)]

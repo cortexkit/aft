@@ -16,6 +16,8 @@ pub(super) fn title(path: &str) -> Option<&'static str> {
         "edit_mode" => Some("Edit style"),
         "format_on_edit" => Some("Format after edits"),
         "revision_reads" => Some("Read past file versions"),
+        "documents" => Some("Documents"),
+        "documents.scans" => Some("Read text in scans and photos"),
         "formatter_timeout_secs" => Some("Formatter time limit (seconds)"),
         "type_checker_timeout_secs" => Some("Type checker time limit (seconds)"),
         "validate_on_edit" => Some("Validation after edits"),

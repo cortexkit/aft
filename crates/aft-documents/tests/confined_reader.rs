@@ -13,11 +13,21 @@ fn main() -> ExitCode {
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let Some((first, rest)) = args.split_first() {
+        #[cfg(target_os = "macos")]
+        if first == aft_documents::process::RECOGNISER_ENTRY_ARG {
+            return aft_documents::process::run_recogniser_entry(rest);
+        }
         if first == aft_documents::process::ENTRY_ARG {
             return aft_documents::process::run_entry(rest);
         }
     }
     confined::every_format_is_read();
+    #[cfg(target_os = "macos")]
+    confined::recogniser_box_denies_files_and_connections();
+    #[cfg(target_os = "macos")]
+    if let Some(path) = std::env::var_os("AFT_TEST_SCAN_PDF") {
+        confined::measure_scans(path);
+    }
     println!("confined_reader: every format is read by a confined process");
     ExitCode::SUCCESS
 }
@@ -30,6 +40,18 @@ mod confined {
     use aft_documents::process::DocumentReader;
     use aft_documents::Format;
     use aft_store::ContentKey;
+
+    #[cfg(target_os = "macos")]
+    pub fn recogniser_box_denies_files_and_connections() {
+        let directory =
+            aft_base::private_storage::create_temp_dir_in(&std::env::temp_dir(), "aft-scan-box")
+                .unwrap();
+        assert!(
+            aft_documents::process::verify_recogniser_box(directory.path()),
+            "the scan recogniser did not prove its sandbox"
+        );
+        println!("confined_reader: scan recogniser proved its file and network restrictions");
+    }
 
     pub fn every_format_is_read() {
         let directory =
@@ -67,6 +89,149 @@ mod confined {
         for pid in readers {
             assert!(is_confined(pid), "reader {pid} runs without confinement");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn measure_scans(path: std::ffi::OsString) {
+        use aft_documents::process::ScanInput;
+        use aft_documents::{GapKind, Locator, PartKind, PartSource};
+        use std::sync::Arc;
+
+        let fixture = std::fs::read(path).unwrap();
+        let key = ContentKey::of(&fixture);
+        let directory = aft_base::private_storage::create_temp_dir_in(
+            &std::env::temp_dir(),
+            "aft-scan-fixture",
+        )
+        .unwrap();
+        let reader = DocumentReader::global();
+        let base = reader
+            .read(
+                directory.path(),
+                Format::Pdf,
+                key,
+                fixture.clone(),
+                Instant::now() + Duration::from_secs(20),
+            )
+            .unwrap()
+            .unwrap();
+        let scan_pages: Vec<_> = base.scan_candidates().map(|page| page.number).collect();
+        assert_eq!(scan_pages, [1, 2, 3, 4, 5, 6, 7, 8]);
+
+        let truth = [
+            "Fünf grüne Körbe Für die Mühle Betrag 8732 Euro",
+            "Çığlık ve ışık Küçük gölün suyu Yıllık aidat 2436 lira",
+            "The alder lantern An unusual receipt The balance is 7352 coins",
+            "Μια πράσινη λάμπα Ο λογαριασμός είναι 4827 δραχμές",
+            "Birch valley Western ridge Number 1254 Maple river Eastern shore Number 9276",
+            "Rotated lantern Reference 3107",
+            "Faint pencil Order number 4502",
+            "",
+        ];
+        let mut failed = Vec::new();
+        for (&page, expected) in scan_pages.iter().zip(truth) {
+            let started = Instant::now();
+            let text = reader.read_scan(ScanInput {
+                root: directory.path(),
+                content: key,
+                bytes: &fixture,
+                base: Arc::clone(&base),
+                page,
+                idle: false,
+                deadline: started + Duration::from_secs(if page == 1 { 95 } else { 23 }),
+            });
+            let elapsed = started.elapsed().as_secs_f64();
+            let (error, lines, lowest, covered) =
+                reader.scan_measurement(directory.path(), key, page);
+            let error = error.as_deref().unwrap_or("none");
+            let lowest = lowest.map_or_else(|| "n/a".into(), |score| format!("{score:.3}"));
+            let covered =
+                covered.map_or_else(|| "n/a".into(), |share| format!("{:.1}%", share * 100.0));
+            let footprint = children()
+                .iter()
+                .filter_map(|&pid| footprint(pid))
+                .max()
+                .unwrap_or(0);
+            let Some(text) = text else {
+                println!("scan page {page}: no answer, error={error}, lines={lines}, lowest={lowest}, covered={covered}, {elapsed:.3}s, footprint {footprint} bytes");
+                failed.push(page);
+                continue;
+            };
+            let mut parts = text.parts.iter().filter(|part| part.kind == PartKind::Page);
+            let part = parts
+                .find(|part| part.locator == Locator::Page { number: page })
+                .unwrap();
+            let start = part.first_line as usize;
+            let end = parts.next().map_or_else(
+                || text.text.lines().count(),
+                |next| next.first_line as usize - 1,
+            );
+            let actual: Vec<_> = text
+                .text
+                .lines()
+                .enumerate()
+                .filter(|(index, _)| (start..end).contains(index))
+                .flat_map(|(_, line)| line.split_whitespace())
+                .collect();
+            let expected: Vec<_> = expected.split_whitespace().collect();
+            let words = matched(&expected, &actual, |word| {
+                !word.bytes().all(|b| b.is_ascii_digit())
+            });
+            let numbers = matched(&expected, &actual, |word| {
+                word.bytes().all(|b| b.is_ascii_digit())
+            });
+            let source = part.source == Some(PartSource::Scan);
+            let unreadable = text.gaps.iter().any(|gap| {
+                gap.kind == GapKind::ScanUnreadable && gap.place.as_deref() == Some(&part.label)
+            });
+            let correct = match page {
+                4 => unreadable && !source,
+                8 => {
+                    !source
+                        && !unreadable
+                        && text
+                            .scan_candidates()
+                            .all(|candidate| candidate.number != page)
+                }
+                5 => source && actual == expected,
+                _ => source && words.0 * 5 >= words.1 * 4 && numbers.0 == numbers.1,
+            };
+            println!("scan page {page}: words {}/{}, numbers {}/{}, recognized={source}, unreadable={unreadable}, error={error}, lines={lines}, lowest={lowest}, covered={covered}, {elapsed:.3}s, footprint {footprint} bytes", words.0, words.1, numbers.0, numbers.1);
+            if !correct {
+                failed.push(page);
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "scan fixture pages that failed: {failed:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn matched(
+        expected: &[&str],
+        actual: &[&str],
+        include: impl Fn(&str) -> bool,
+    ) -> (usize, usize) {
+        let mut actual = actual.to_vec();
+        let mut correct = 0;
+        let mut total = 0;
+        for &word in expected.iter().filter(|&&word| include(word)) {
+            total += 1;
+            if let Some(index) = actual.iter().position(|&candidate| candidate == word) {
+                correct += 1;
+                actual.swap_remove(index);
+            }
+        }
+        (correct, total)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn footprint(pid: i32) -> Option<u64> {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+        let rc =
+            unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, usage.as_mut_ptr().cast()) };
+        (rc == 0).then(|| unsafe { usage.assume_init() }.ri_phys_footprint)
     }
 
     fn word() -> Vec<u8> {

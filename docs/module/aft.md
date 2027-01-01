@@ -439,7 +439,7 @@ The Settings page in the Alfonso apps shows these settings in the same order:
 - **Search by meaning:** `/semantic`
 - **Code health:** `/inspect`
 - **Language servers:** `/lsp`
-- **Tools:** `/revision_reads`, `/url_fetch_allow_private`
+- **Tools:** `/revision_reads`, `/url_fetch_allow_private`, `/documents/scans`
 - **Remote runs:** `/remote_exec`
 - **Shell environment:** `/shell`
 - **Always-indexed folders:** `/index`
@@ -1446,6 +1446,15 @@ A CortexKit safety level sets these AFT settings:
 - **Set in:** your user settings only
 - **Applies:** at once
 
+### `/documents/scans`
+
+**Read text in scans and photos.** Read text in scans and photos. Currently reads scanned PDF pages on macOS. Recognition runs on your device. A project can turn it off, but can't turn it on if you turned it off.
+
+- **Values:** `true` or `false`
+- **Default:** `true`
+- **Set in:** user or project settings; a project can only turn it off
+- **Applies:** at once
+
 ### `/remote_exec`
 
 **Remote runs.** Run commands on a remote build server when an agent asks for it. It needs the Remote Builds module.
@@ -1764,6 +1773,10 @@ As `/format_on_edit`, for one coding app only.
 ### `/harnesses/revision_reads`
 
 As `/revision_reads`, for one coding app only.
+
+### `/harnesses/documents/scans`
+
+As `/documents/scans`, for one coding app only.
 
 ### `/harnesses/formatter_timeout_secs`
 

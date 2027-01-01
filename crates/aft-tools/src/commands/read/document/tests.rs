@@ -95,7 +95,14 @@ fn document_read_renders_only_selected_lines_and_their_markers() {
         session_id: None,
         params: json!({"start_line":4,"limit":1}),
     };
-    let response = render(&req, &pdf(&[true, true, false]), 99);
+    let response = render(
+        &req,
+        &pdf(&[true, true, false]),
+        99,
+        false,
+        &scans::Notice::default(),
+        0,
+    );
     assert_eq!(response.data["content"], "4: ── page 2 ──\n(PDF, 3 pages, 7 lines of text · lines 4-4 shown · next: startLine 5)\n(Not in the text: page 3 has no text layer.)\n(To see such a page, read only its line, for example startLine 7 and endLine 7. The PDF is then attached.)");
     assert_eq!(
         response.data["parts"],
@@ -117,7 +124,7 @@ fn document_read_stays_under_both_reply_limits() {
     let mut doc = pdf(&[true]);
     for line in ["a\n".to_owned(), "αβ".repeat(200) + "\n"] {
         doc.text = line.repeat(4500);
-        let result = render(&req, &doc, 200);
+        let result = render(&req, &doc, 200, false, &scans::Notice::default(), 0);
         let content = result.data["content"].as_str().unwrap();
         assert!(content.len() <= crate::tool_output::TEXT_LIMIT);
         assert!(content.lines().count() <= crate::tool_output::LINE_LIMIT);

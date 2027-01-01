@@ -43,6 +43,8 @@
 /dev/text_overrides: user
 /disabled_tools: user
 /disabled_tools/*: user
+/documents: all
+/documents/scans: lower_only [false,true]
 /durability: user
 /durability/macos_full_sync: user
 /edit_mode: all

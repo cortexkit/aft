@@ -417,6 +417,24 @@ pub const SURFACE_SPECS: &[SurfaceSpec] = &[
     },
     SurfaceSpec {
         requires: None,
+        command: "read",
+        mode: "document",
+        list_id: "payload.document_scan_pages",
+        unit: Unit::Items,
+        narrow: &["startLine", "endLine"],
+        reasons: CAP_SELECTING,
+    },
+    SurfaceSpec {
+        requires: None,
+        command: "zoom",
+        mode: "document",
+        list_id: "payload.document_scan_pages",
+        unit: Unit::Items,
+        narrow: &["symbols", "startLine", "endLine"],
+        reasons: CAP_SELECTING,
+    },
+    SurfaceSpec {
+        requires: None,
         command: "inspect",
         mode: "",
         list_id: "payload.details",
@@ -628,6 +646,11 @@ fn build_case_envelope(surface: SurfaceSpec, fired: &[Reason]) -> Option<ListEnv
             if has(Reason::Cap) { 20 } else { 10 },
             has(Reason::Walk),
         ),
+        ("read" | "zoom", "document") => Some(aft_index::list_surfaces::read::scan_pages_envelope(
+            1,
+            3,
+            surface.command == "zoom",
+        )),
         ("inspect", "") => build_inspect_envelope(2, 4),
         ("bash", "changed_files" | "diff_lines") => Some(
             aft_index::list_surfaces::bash::build_changed_files_envelope_with_time_limit(
@@ -719,6 +742,7 @@ fn expected_total(surface: SurfaceSpec, fired: &[Reason]) -> Total {
                 Total::Exact(total)
             }
         }
+        ("read" | "zoom", "document") => Total::Exact(3),
         ("inspect", "") => Total::Exact(4),
         ("bash", "changed_files" | "diff_lines") => {
             let total = if has(Reason::Cap) { 4 } else { 2 };
@@ -1109,8 +1133,39 @@ fn conflict_lines_fixture() -> Value {
     })
 }
 
+fn pending_scan_reply(zoom: bool) -> Value {
+    let note = "Scans not read yet: page 6 (lines 20-21); and 2 more.";
+    let mut reply = json!({
+        "kind":"document", "complete":false,
+        "document_scan_pages_pending":3,
+        "document_scan_pages":[{"page":6,"first_line":20,"end_line":21}],
+        "document_scan_pages_list_envelope":aft_index::list_surfaces::read::scan_pages_envelope(1, 3, zoom),
+    });
+    if zoom {
+        reply["content"] = json!("A native line");
+        reply["document_notice"] = json!(note);
+    } else {
+        reply["content"] = json!(note);
+    }
+    reply
+}
+
 pub fn capped_fixtures() -> Vec<FixtureRecord> {
     let mut fixtures = Vec::new();
+    for (name, command, zoom) in [
+        ("read/scan_pages", "read", false),
+        ("zoom/scan_pages", "zoom", true),
+    ] {
+        push_root_fixture(
+            &mut fixtures,
+            name,
+            command,
+            "document",
+            "payload.document_scan_pages",
+            pending_scan_reply(zoom),
+            "document_scan_pages_list_envelope",
+        );
+    }
     push_root_fixture(
         &mut fixtures,
         "grep/ignored_entries",
@@ -1496,6 +1551,16 @@ pub fn validate_trailer(fixture: &FixtureRecord) -> Vec<String> {
         if !fixture.rendered.contains(sentence) || fixture.rendered.contains(&expected) {
             errors.push(format!(
                 "{}: ignored-boundary preview must use its remainder sentence, not a second trailer",
+                fixture.name
+            ));
+        }
+    } else if fixture.surface.list_id == "payload.document_scan_pages" {
+        // The notice names the omitted remainder itself. A generic trailer
+        // after it would report the same cap twice.
+        let sentence = "Scans not read yet: page 6 (lines 20-21); and 2 more.";
+        if !fixture.rendered.contains(sentence) || fixture.rendered.contains(&expected) {
+            errors.push(format!(
+                "{}: scan preview must use its remainder sentence, not a second trailer",
                 fixture.name
             ));
         }
@@ -2011,6 +2076,20 @@ fn changed_files_fixture(mode: &str) -> Value {
 pub fn capped_parity_fixtures() -> Vec<CappedParityFixture> {
     vec![
         CappedParityFixture {
+            name: "read/scan_pages",
+            command: "read",
+            mode: "document",
+            list_id: "payload.document_scan_pages",
+            reply: pending_scan_reply(false),
+        },
+        CappedParityFixture {
+            name: "zoom/scan_pages",
+            command: "zoom",
+            mode: "document",
+            list_id: "payload.document_scan_pages",
+            reply: pending_scan_reply(true),
+        },
+        CappedParityFixture {
             name: "conflicts/line_budget",
             command: "conflicts",
             mode: "",
@@ -2257,6 +2336,24 @@ pub fn validate_capped_parity_coverage(fixtures: &[CappedParityFixture]) -> Vec<
 
 pub fn render_transports(fixture: &CappedParityFixture) -> (String, String) {
     let subc_text = render(fixture.command, fixture.mode, &fixture.reply);
+    if fixture.list_id == "payload.document_scan_pages" {
+        // Compare the scan notice, not the zoom transport's numbered gutter.
+        let note = fixture.reply[if fixture.command == "zoom" {
+            "document_notice"
+        } else {
+            "content"
+        }]
+        .as_str()
+        .unwrap();
+        let subc_note = subc_text
+            .lines()
+            .find(|line| line.starts_with("Scans not read yet:"))
+            .unwrap_or_default();
+        return (
+            subc_note.into(),
+            build_ndjson_text(note, &fixture.reply, None, false),
+        );
+    }
     if matches!(
         fixture.list_id,
         "payload.ignored_entries" | "payload.document_errors"

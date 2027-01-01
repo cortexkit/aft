@@ -10,6 +10,7 @@ pub(super) fn fields(base: &Map<String, Value>) -> Map<String, Value> {
         "edit_mode",
         "format_on_edit",
         "revision_reads",
+        "documents",
         "formatter_timeout_secs",
         "type_checker_timeout_secs",
         "validate_on_edit",

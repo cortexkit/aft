@@ -3233,8 +3233,15 @@ fn format_zoom_text(target_label: &str, response: &Value) -> String {
         out.push(format_zoom_line(line_no, gutter_width, text));
         line_no += 1;
     }
+    let scan_warning = response["document_scan_warning"].as_str();
+    let scan_line = response["document_scan_warning_line"].as_i64();
     for text in content_lines {
         out.push(format_zoom_line(line_no, gutter_width, text));
+        if scan_line == Some(line_no) {
+            if let Some(warning) = scan_warning {
+                out.push(warning.to_owned());
+            }
+        }
         line_no += 1;
     }
     for text in &context_after {

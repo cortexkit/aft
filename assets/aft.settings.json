@@ -207,6 +207,40 @@
       "x-ck-order": 90,
       "x-ck-section": "Tools"
     },
+    "documents": {
+      "type": "object",
+      "properties": {
+        "scans": {
+          "description": "Read text in scans and photos.",
+          "type": "boolean",
+          "title": "Read text in scans and photos",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-bound": "lower_only",
+          "x-ck-ordering": [
+            false,
+            true
+          ],
+          "x-ck-apply": "live",
+          "default": true,
+          "x-ck-level": "simple"
+        }
+      },
+      "unevaluatedProperties": false,
+      "title": "Documents",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "x-ck-level": "simple",
+      "x-ck-order": 92,
+      "x-ck-section": "Tools"
+    },
     "formatter_timeout_secs": {
       "description": "Stop a formatter that runs longer than this many seconds and report formatting as skipped.",
       "type": "integer",
@@ -2905,6 +2939,37 @@
               "description": "Let agents read a file as it was at a past Git revision, such as a branch, tag or commit.",
               "type": "boolean",
               "title": "Read past file versions",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false
+            },
+            "documents": {
+              "type": "object",
+              "properties": {
+                "scans": {
+                  "description": "Read text in scans and photos.",
+                  "type": "boolean",
+                  "title": "Read text in scans and photos",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-bound": "lower_only",
+                  "x-ck-ordering": [
+                    false,
+                    true
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                }
+              },
+              "unevaluatedProperties": false,
+              "title": "Documents",
               "x-ck-layers": [
                 "user",
                 "workspace",

@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod scans;
+
 const REQUEST: &str = "data-layer-document-fill";
 const SLICE_FILES: usize = 32;
 const CHECKPOINT_FILES: usize = 256;
@@ -29,12 +31,15 @@ struct State {
     settings: Option<Arc<Settings>>,
     dirty: bool,
     round: Option<Round>,
+    scans: Option<scans::Round>,
+    scans_waiting: bool,
 }
 
 #[derive(PartialEq, Eq)]
 struct Settings {
     cache: PathBuf,
     read_deny: Vec<PathBuf>,
+    scans: bool,
 }
 
 struct Round {
@@ -46,6 +51,7 @@ struct Round {
     total: usize,
     cloud: usize,
     excess: usize,
+    scans: VecDeque<PathBuf>,
 }
 
 impl DataCheckout {
@@ -60,11 +66,13 @@ impl DataCheckout {
         let settings = Settings {
             cache: ctx.cache_dir(),
             read_deny: ctx.config().sandbox.read_deny.clone(),
+            scans: aft_documents::SCANS_SUPPORTED && ctx.config().documents_scans,
         };
         let mut state = self.work.documents.state.lock();
         if state.settings.as_deref() != Some(&settings) {
             state.settings = Some(Arc::new(settings));
             state.round = None;
+            state.scans = None;
         }
         drop(state);
         let work = Arc::downgrade(&self.work);
@@ -101,11 +109,23 @@ impl Work {
             if work.documents_stopped() {
                 return;
             }
-            let ran = work.document_round();
+            let fill_text = {
+                let state = work.documents.state.lock();
+                state.dirty || state.round.is_some()
+            };
+            let ran = if fill_text {
+                work.document_round()
+            } else {
+                work.scan_round()
+            };
             drop(flag);
             let more = {
                 let state = work.documents.state.lock();
-                state.settings.is_some() && (state.dirty || (ran && state.round.is_some()))
+                state.settings.is_some()
+                    && (state.dirty
+                        || (ran
+                            && (state.round.is_some()
+                                || (state.scans.is_some() && !state.scans_waiting))))
             };
             if more {
                 work.start_documents();
@@ -124,6 +144,9 @@ impl Work {
                 return false;
             };
             let dirty = std::mem::take(&mut state.dirty);
+            if dirty {
+                state.scans = None;
+            }
             let round = state.round.take().filter(|_| !dirty);
             (settings, round)
         };
@@ -217,6 +240,12 @@ impl Work {
                 ms = round.started.elapsed().as_millis() as u64,
                 "the text of documents is ready"
             );
+            if !round.scans.is_empty() {
+                state.scans = Some(scans::Round {
+                    remaining: round.scans,
+                    list: round.list,
+                });
+            }
         } else {
             state.round = Some(round);
         }
@@ -243,6 +272,15 @@ impl Work {
             .collect();
         let mut list = DocumentList::load(&settings.cache, root);
         let changed = list.retain(|path| members.contains(path));
+        let scans = if settings.scans {
+            files
+                .iter()
+                .filter(|(path, _)| Format::from_name(path) == Some(Format::Pdf))
+                .map(|(path, _)| path.to_owned())
+                .collect()
+        } else {
+            VecDeque::new()
+        };
         Some(Round {
             total: files.len(),
             remaining: files.into(),
@@ -252,6 +290,7 @@ impl Work {
             started: Instant::now(),
             cloud: 0,
             excess,
+            scans,
         })
     }
 }

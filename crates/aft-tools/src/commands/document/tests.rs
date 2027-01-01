@@ -207,7 +207,7 @@ fn document_outline_and_zoom_name_what_the_text_leaves_out() {
     }
     let text = builder.finish(Format::Pdf, None);
     let note = "(Not in the text: page 2 has no text layer.)";
-    let whole = outline(&text, "offer.pdf", Path::new("offer.pdf"));
+    let whole = outline(&text, "offer.pdf", Path::new("offer.pdf"), false);
     assert!(whole["text"].as_str().unwrap().ends_with(note), "{whole}");
     let part = |selector| zoom("zoom", &text, Path::new("offer.pdf"), selector).data;
     assert_eq!(part("page 2")["document_notice"], note);
