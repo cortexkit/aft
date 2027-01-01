@@ -625,6 +625,25 @@ fn rarest(
 }
 
 impl TextIndex<'_> {
+    pub(crate) fn exact_candidate_paths(
+        &self,
+        query: &str,
+        search_root: &Path,
+        candidate_filter: &dyn Fn(&Path) -> bool,
+        scope: &ExactEvidenceScope,
+    ) -> io::Result<(Vec<PathBuf>, u64)> {
+        match self {
+            Self::Snapshot(snapshot) => {
+                snapshot.exact_candidate_paths(query, search_root, Some(candidate_filter), scope)
+            }
+            Self::Data(text) => {
+                let candidates =
+                    exact_candidates(text, query, search_root, Some(candidate_filter), scope)?;
+                Ok((candidates, text.max_file_size))
+            }
+        }
+    }
+
     /// The whole-corpus exact pass, as
     /// `SearchIndexSnapshot::whole_corpus_exact_pass_scoped`: the files that
     /// may hold the query's phrase, its words or its member name, narrowed to
@@ -710,6 +729,57 @@ fn exact_pass(
     candidate_filter: Option<&dyn Fn(&Path) -> bool>,
     scope: &ExactEvidenceScope,
 ) -> io::Result<Vec<ExactPassMatch>> {
+    let candidates = exact_candidates(text, query, search_root, candidate_filter, scope)?;
+    let verifier = crate::search_index::exact_lane::ExactFileQuery::new(
+        query,
+        scope == &ExactEvidenceScope::Declaration,
+    );
+    let request_files = crate::commands::semantic_search::request_files::current();
+    let mut matches = Vec::new();
+    for path in candidates {
+        let RequestCorpusFile::Eligible {
+            file,
+            generated,
+            fresh,
+        } = waits::timed(SearchWait::FileRead, || {
+            read_request_corpus_file(request_files.as_deref(), &path, text.max_file_size)
+        })
+        else {
+            continue;
+        };
+        let digest = file.digest();
+        let source = file.lossy_text();
+        let Some(found) = verifier.verify(&path, source, || {
+            exact_lane::prepare_exact_text(source, digest)
+        }) else {
+            if fresh {
+                if let Some(files) = &request_files {
+                    files.release(&path);
+                }
+            }
+            continue;
+        };
+        let digest = digest.to_hex().to_string();
+        for mut candidate in found {
+            candidate.evidence.generated = generated;
+            matches.push(ExactPassMatch {
+                path: candidate.path,
+                symbol_range: candidate.symbol_range,
+                evidence: candidate.evidence,
+                content_digest: digest.clone(),
+            });
+        }
+    }
+    Ok(matches)
+}
+
+fn exact_candidates(
+    text: &DataText,
+    query: &str,
+    search_root: &Path,
+    candidate_filter: Option<&dyn Fn(&Path) -> bool>,
+    scope: &ExactEvidenceScope,
+) -> io::Result<Vec<PathBuf>> {
     let declaration = (scope == &ExactEvidenceScope::Declaration)
         .then(|| exact_lane::DeclarationQuery::new(query))
         .flatten();
@@ -771,64 +841,19 @@ fn exact_pass(
     drop(candidate_wait);
 
     let search_root_canon = canonicalize_for_search_membership(search_root);
-    let request_files = crate::commands::semantic_search::request_files::current();
-    let mut matches = Vec::new();
-    for relative in candidates {
-        let path = text.absolute(&relative);
-        let in_scope = is_within_search_root(search_root, &path)
-            || is_within_search_root(&search_root_canon, &path)
-            || is_within_search_root(
-                &search_root_canon,
-                &canonicalize_for_search_membership(&path),
-            );
-        if !in_scope || candidate_filter.is_some_and(|include| !include(&path)) {
-            continue;
-        }
-        let RequestCorpusFile::Eligible {
-            file,
-            generated,
-            fresh,
-        } = waits::timed(SearchWait::FileRead, || {
-            read_request_corpus_file(request_files.as_deref(), &path, text.max_file_size)
+    Ok(candidates
+        .into_iter()
+        .map(|relative| text.absolute(&relative))
+        .filter(|path| {
+            (is_within_search_root(search_root, path)
+                || is_within_search_root(&search_root_canon, path)
+                || is_within_search_root(
+                    &search_root_canon,
+                    &canonicalize_for_search_membership(path),
+                ))
+                && candidate_filter.is_none_or(|include| include(path))
         })
-        else {
-            continue;
-        };
-        let digest = file.digest();
-        let found = if let Some(declaration) = &declaration {
-            declaration.verify(&path, file.lossy_text())
-        } else {
-            exact_lane::verify_cached_exact_matches_in_text_with_member(
-                &path,
-                file.lossy_text(),
-                digest,
-                &norm_phrase,
-                &content_tokens,
-                member.as_ref().map(|member| member.member.as_str()),
-            )
-        };
-        let Some(found) = found else {
-            if fresh {
-                // Read only for this check, and it found nothing: later
-                // phases are not expected to want the file.
-                if let Some(files) = &request_files {
-                    files.release(&path);
-                }
-            }
-            continue;
-        };
-        let digest = digest.to_hex().to_string();
-        for mut candidate in found {
-            candidate.evidence.generated = generated;
-            matches.push(ExactPassMatch {
-                path: candidate.path,
-                symbol_range: candidate.symbol_range,
-                evidence: candidate.evidence,
-                content_digest: digest.clone(),
-            });
-        }
-    }
-    Ok(matches)
+        .collect())
 }
 
 /// The files able to hold the evidence `scope` keeps, as the legacy

@@ -1,5 +1,9 @@
 #![cfg(any(target_os = "linux", windows))]
 
+#[allow(dead_code)]
+#[path = "helpers/aft_binary.rs"]
+mod aft_binary;
+
 use std::path::PathBuf;
 
 #[test]
@@ -17,7 +21,7 @@ fn scan_ocr_real_child_measures_two_and_four_threads() {
     let models = aft_index::scan_models::prepare(&storage)
         .unwrap_or_else(|reason| panic!("{}", reason.message()))
         .expect("install the pinned ONNX Runtime in AFT_TEST_SCAN_STORAGE before measuring");
-    let executable = PathBuf::from(env!("CARGO_BIN_EXE_aft"));
+    let executable = aft_binary::source_binary();
     if std::env::var_os("AFT_TEST_SCAN_STRESS_STARTUP").is_some() {
         let mut retries = 0;
         let mut failed = 0;

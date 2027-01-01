@@ -3883,441 +3883,10 @@ pub(crate) fn definition_identifier_tokens(query: &str) -> Vec<&str> {
         .collect()
 }
 
-fn identifier_has_code_reference(
-    path: &Path,
-    identifier: &str,
-    parser: &mut crate::parser::FileParser,
-) -> bool {
-    let Ok(file) = request_source_file(path) else {
-        return false;
-    };
-    let Some(source) = file.utf8() else {
-        return false;
-    };
-    // Search matches may be normalized or variants. They count as code
-    // references only if the exact identifier bytes also occur in the source.
-    if !source.contains(identifier) {
-        return false;
-    }
-    if let Some(found) = code_references::cached(path, &file, source, identifier, parser) {
-        return found;
-    }
-    code_reference_in_source(path, source, identifier, parser)
-}
-
-fn code_reference_in_source(
-    path: &Path,
-    source: &str,
-    identifier: &str,
-    parser: &mut crate::parser::FileParser,
-) -> bool {
-    // Parse the bytes just checked, not a fresh read of the path, so the tree
-    // and the text agree even if the file changes meanwhile.
-    let Ok((tree, _)) = waits::timed(waits::SearchWait::Parse, || {
-        parser.parse_source_text(path, source)
-    }) else {
-        return false;
-    };
-    source.match_indices(identifier).any(|(start, _)| {
-        let end = start + identifier.len();
-        let Some(node) = tree.root_node().descendant_for_byte_range(start, end) else {
-            return false;
-        };
-        if node.start_byte() != start
-            || node.end_byte() != end
-            || !(node.kind() == "identifier"
-                || node.kind().ends_with("_identifier")
-                || node.kind() == "constant")
-        {
-            return false;
-        }
-        let mut ancestor = Some(node);
-        while let Some(node) = ancestor {
-            if node.is_error() || node.is_missing() {
-                return false;
-            }
-            ancestor = node.parent();
-        }
-        true
-    })
-}
-
-/// Query-time code-reference facts, not syntax trees. Content records retain
-/// definitions and call edges, but not every identifier accepted by this check
-/// (imports and bare external type names count too).
-mod code_references {
-    use super::*;
-    use std::sync::{Mutex, OnceLock};
-
-    const MAX_BYTES: usize = 2 * 1024 * 1024;
-    const MAX_ENTRIES: usize = 512;
-    const MAX_FILE_BYTES: usize = 128 * 1024;
-    // Includes the map slot, key, Arc, OnceLock, LRU stamp and allocator headers.
-    const ENTRY_BYTES: usize = 256;
-    type Key = (blake3::Hash, crate::parser::LangId, bool);
-    type Names = Vec<Box<str>>;
-
-    struct Entry {
-        // None is a small negative entry: oversized or failed collection must
-        // go straight to the original predicate on later requests, rather than
-        // trying an extra parse before that predicate parses the file itself.
-        names: Arc<OnceLock<Option<(Names, usize)>>>,
-        bytes: usize,
-        used: u64,
-    }
-
-    #[derive(Default)]
-    struct State {
-        entries: HashMap<Key, Entry>,
-        bytes: usize,
-        clock: u64,
-    }
-
-    struct Cache {
-        state: Mutex<State>,
-        max_bytes: usize,
-        max_entries: usize,
-    }
-
-    impl Cache {
-        fn new(max_bytes: usize, max_entries: usize) -> Self {
-            Self {
-                state: Mutex::new(State::default()),
-                max_bytes,
-                max_entries,
-            }
-        }
-
-        fn evict(state: &mut State) {
-            if let Some(key) = state
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.used)
-                .map(|(key, _)| *key)
-            {
-                if let Some(entry) = state.entries.remove(&key) {
-                    state.bytes -= entry.bytes;
-                }
-            }
-        }
-
-        fn lookup(
-            &self,
-            key: Key,
-            identifier: &str,
-            build: impl FnOnce() -> Option<Names>,
-        ) -> Option<bool> {
-            let cell = {
-                let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-                state.clock = state.clock.wrapping_add(1);
-                let used = state.clock;
-                if let Some(entry) = state.entries.get_mut(&key) {
-                    entry.used = used;
-                    waits::record_code_references(|counts| counts.hits += 1);
-                    Arc::clone(&entry.names)
-                } else {
-                    waits::record_code_references(|counts| counts.misses += 1);
-                    while !state.entries.is_empty()
-                        && (state.entries.len() >= self.max_entries
-                            || state.bytes + ENTRY_BYTES > self.max_bytes)
-                    {
-                        Self::evict(&mut state);
-                    }
-                    let cell = Arc::new(OnceLock::new());
-                    state.entries.insert(
-                        key,
-                        Entry {
-                            names: Arc::clone(&cell),
-                            bytes: ENTRY_BYTES,
-                            used,
-                        },
-                    );
-                    state.bytes += ENTRY_BYTES;
-                    cell
-                }
-            };
-            let names = cell.get_or_init(|| {
-                build().map(|names| {
-                    let bytes = names_bytes(&names);
-                    (names, bytes)
-                })
-            });
-            let bytes = names.as_ref().map_or(0, |(_, bytes)| *bytes);
-            {
-                let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-                if let Some(entry) = state
-                    .entries
-                    .get_mut(&key)
-                    .filter(|entry| Arc::ptr_eq(&entry.names, &cell))
-                {
-                    if entry.bytes == ENTRY_BYTES {
-                        entry.bytes += bytes;
-                        state.bytes += bytes;
-                    }
-                }
-                while state.bytes > self.max_bytes {
-                    Self::evict(&mut state);
-                }
-            }
-            names.as_ref().map(|(names, _)| {
-                names
-                    .binary_search_by(|name| name.as_ref().cmp(identifier))
-                    .is_ok()
-            })
-        }
-    }
-
-    fn names_bytes(names: &Names) -> usize {
-        names.capacity() * std::mem::size_of::<Box<str>>()
-            + names.iter().map(|name| name.len() + 16).sum::<usize>()
-    }
-
-    fn collect(tree: &tree_sitter::Tree, source: &str) -> Option<Names> {
-        let mut names = std::collections::BTreeSet::new();
-        let mut bytes = 0;
-        let mut cursor = tree.walk();
-        loop {
-            let node = cursor.node();
-            // Skipping an error or missing node's subtree prevents accepting
-            // identifiers beneath it without rewalking each identifier's parents.
-            if !node.is_error() && !node.is_missing() {
-                if node.kind() == "identifier"
-                    || node.kind().ends_with("_identifier")
-                    || node.kind() == "constant"
-                {
-                    let name = source.get(node.byte_range())?;
-                    // The old query uses the smallest node containing exactly
-                    // these bytes, not an outer identifier-shaped wrapper.
-                    let smallest = tree
-                        .root_node()
-                        .descendant_for_byte_range(node.start_byte(), node.end_byte())?;
-                    if !name.is_empty()
-                        && (smallest.kind() == "identifier"
-                            || smallest.kind().ends_with("_identifier")
-                            || smallest.kind() == "constant")
-                    {
-                        if names.insert(name) {
-                            bytes += name.len() + 16 + std::mem::size_of::<Box<str>>();
-                            if bytes > MAX_FILE_BYTES {
-                                return None;
-                            }
-                        }
-                    }
-                }
-                if cursor.goto_first_child() {
-                    continue;
-                }
-            }
-            while !cursor.goto_next_sibling() {
-                if !cursor.goto_parent() {
-                    let names = names.into_iter().map(Box::<str>::from).collect::<Names>();
-                    return (names_bytes(&names) <= MAX_FILE_BYTES).then_some(names);
-                }
-            }
-        }
-    }
-
-    pub(super) fn cached(
-        path: &Path,
-        file: &request_files::RequestFile,
-        source: &str,
-        identifier: &str,
-        parser: &mut crate::parser::FileParser,
-    ) -> Option<bool> {
-        let language = crate::parser::language_for_extension(path)?;
-        // Headers try C, C++ and Objective-C; a .c file with the same bytes
-        // must not reuse a header's fallback grammar.
-        let key = (
-            file.digest(),
-            language,
-            path.extension().is_some_and(|extension| extension == "h"),
-        );
-        static CACHE: OnceLock<Cache> = OnceLock::new();
-        CACHE
-            .get_or_init(|| Cache::new(MAX_BYTES, MAX_ENTRIES))
-            .lookup(key, identifier, || {
-                let (tree, _) = waits::timed(waits::SearchWait::Parse, || {
-                    parser.parse_source_text(path, source)
-                })
-                .ok()?;
-                let names = collect(tree, source)?;
-                waits::record_code_references(|counts| {
-                    counts.names += names.len() as u64;
-                    counts.bytes += names_bytes(&names) as u64;
-                });
-                Some(names)
-            })
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn code_reference_names_match_the_original_byte_predicate() {
-            for (extension, source) in [
-                ("rs", "use external::ConnectionReset; fn read(x: ConnectionReset) { let lower_case = x; x.ConnectionReset(); } // CommentOnly\nconst TEXT: &str = \"StringOnly\";\nfn broken( { ErrorOnly }"),
-                ("ts", "import { ConnectionReset } from 'StringOnly'; const lower_case: ConnectionReset = value; // CommentOnly\nfunction broken( { ErrorOnly"),
-                ("py", "from external import ConnectionReset\ndef lower_case(x: ConnectionReset):\n    return x\n# CommentOnly\ns = 'StringOnly'\n"),
-                ("rb", "require 'StringOnly'\nConnectionReset = ExternalType.new\n# CommentOnly\ndef lower_case; ConnectionReset; end\n"),
-                ("h", "namespace outer { class ConnectionReset {}; } // CommentOnly\n"),
-                ("rs", "fn unicode(Éclair: usize) { let lower_case = Éclair; }\n"),
-            ] {
-                let path = PathBuf::from(format!("fixture.{extension}"));
-                let mut parser = crate::parser::FileParser::new();
-                let (tree, _) = parser.parse_source_text(&path, source).unwrap();
-                let names = collect(tree, source).unwrap();
-                let mut saw_true = false;
-                let mut saw_false = false;
-                for identifier in ["ConnectionReset", "lower_case", "CommentOnly", "StringOnly", "ErrorOnly", "ExternalType", "Éclair", "Connection", "Reset", "value"] {
-                    let expected = code_reference_in_source(&path, source, identifier, &mut parser);
-                    saw_true |= expected;
-                    saw_false |= !expected;
-                    assert_eq!(names.binary_search_by(|name| name.as_ref().cmp(identifier)).is_ok(), expected, "{extension}: {identifier}");
-                }
-                assert!(saw_true && saw_false, "fixture.{extension} must exercise both predicate answers");
-            }
-        }
-
-        #[test]
-        fn code_reference_cache_reuses_content_but_separates_grammar_and_edits() {
-            let source = "fn CachedParseMarker(x: ExternalCacheType) { x; } // CommentCacheOnly";
-            let file = test_bridge::search::unshared_request_file(source.as_bytes().to_vec(), None);
-            let mut parser = crate::parser::FileParser::new();
-            let before = crate::parser::work_counters::tree_parses();
-            assert_eq!(
-                cached(
-                    Path::new("first.rs"),
-                    &file,
-                    source,
-                    "ExternalCacheType",
-                    &mut parser
-                ),
-                Some(true)
-            );
-            let after = crate::parser::work_counters::tree_parses();
-            assert_eq!(after, before + 1);
-            let mut fresh = crate::parser::FileParser::new();
-            assert_eq!(
-                cached(
-                    Path::new("second.rs"),
-                    &file,
-                    source,
-                    "CommentCacheOnly",
-                    &mut fresh
-                ),
-                Some(false)
-            );
-            assert_eq!(crate::parser::work_counters::tree_parses(), after);
-            // A Rust-looking name in a Python comment is not a Python identifier.
-            let text = "# fn CachedGrammarMarker() {}";
-            let bytes = test_bridge::search::unshared_request_file(text.as_bytes().to_vec(), None);
-            for extension in ["rs", "py", "h", "c"] {
-                let path = PathBuf::from(format!("same.{extension}"));
-                assert_eq!(
-                    cached(&path, &bytes, text, "CachedGrammarMarker", &mut fresh),
-                    Some(code_reference_in_source(
-                        &path,
-                        text,
-                        "CachedGrammarMarker",
-                        &mut parser
-                    ))
-                );
-            }
-            let changed = "// ExternalCacheType";
-            let bytes =
-                test_bridge::search::unshared_request_file(changed.as_bytes().to_vec(), None);
-            assert_eq!(
-                cached(
-                    Path::new("first.rs"),
-                    &bytes,
-                    changed,
-                    "ExternalCacheType",
-                    &mut fresh
-                ),
-                Some(false)
-            );
-        }
-
-        #[test]
-        fn code_reference_substring_rejection_does_not_parse() {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("absent.rs");
-            std::fs::write(&path, "fn unrelated() {} // connection_reset").unwrap();
-            let before = crate::parser::work_counters::tree_parses();
-            assert!(!identifier_has_code_reference(
-                &path,
-                "ConnectionReset",
-                &mut crate::parser::FileParser::new()
-            ));
-            assert_eq!(crate::parser::work_counters::tree_parses(), before);
-        }
-
-        #[test]
-        fn code_reference_cache_single_flights_and_keeps_lru_bounds() {
-            let cache = Cache::new(ENTRY_BYTES * 3, 2);
-            let builds = AtomicUsize::new(0);
-            let key = |n: u8| (blake3::hash(&[n]), crate::parser::LangId::Rust, false);
-            std::thread::scope(|scope| {
-                for _ in 0..8 {
-                    let cache = &cache;
-                    let builds = &builds;
-                    scope.spawn(move || {
-                        assert_eq!(
-                            cache.lookup(key(0), "Marker", || {
-                                builds.fetch_add(1, Ordering::SeqCst);
-                                Some(vec![Box::from("Marker")])
-                            }),
-                            Some(true)
-                        )
-                    });
-                }
-            });
-            assert_eq!(builds.load(Ordering::SeqCst), 1);
-            cache.lookup(key(1), "", || Some(Vec::new()));
-            cache.lookup(key(0), "Marker", || panic!("LRU hit must reuse names"));
-            cache.lookup(key(2), "", || Some(Vec::new()));
-            let state = cache.state.lock().unwrap();
-            assert!(state.entries.contains_key(&key(0)));
-            assert!(!state.entries.contains_key(&key(1)));
-            assert!(state.entries.len() <= 2);
-            assert!(state.bytes <= ENTRY_BYTES * 3);
-        }
-
-        #[test]
-        fn code_reference_oversized_name_sets_keep_the_original_fallback() {
-            let mut source = (0..6000)
-                .map(|i| format!("fn LargeMarker{i}() {{}}\n"))
-                .collect::<String>();
-            // Exceed FileParser's tree-reuse limit too, so an accidental second
-            // parse cannot be hidden by its request-local tree cache.
-            source.push_str("/*");
-            source.extend(std::iter::repeat_n(
-                ' ',
-                crate::cache_freshness::CONTENT_HASH_SIZE_CAP as usize,
-            ));
-            source.push_str("*/\n");
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("large.rs");
-            std::fs::write(&path, source).unwrap();
-            for lookup in 0..2 {
-                let mut parser = crate::parser::FileParser::new();
-                let before = crate::parser::work_counters::tree_parses();
-                assert!(identifier_has_code_reference(
-                    &path,
-                    "LargeMarker5999",
-                    &mut parser
-                ));
-                let parses = crate::parser::work_counters::tree_parses() - before;
-                if lookup == 0 {
-                    assert!((1..=2).contains(&parses));
-                } else {
-                    assert_eq!(parses, 1, "negative entry must skip name-set collection");
-                }
-            }
-        }
-    }
-}
+mod code_references;
+#[cfg(test)]
+use code_references::identifier_has_code_reference;
+mod parse_preview;
 
 /// The query exactly as the caller sent it. Routes may rewrite the query they
 /// rank (the code-literal route strips its quotes, and a zero-result
@@ -4541,32 +4110,72 @@ fn run_engine_ranking(
     } else {
         exact_lane::ExactEvidenceScope::PhraseAndWindow
     };
-    let mut exact_disclosures = Vec::new();
-    let mut exact_candidates =
-        if plan.contains(SearchLaneKind::Exact) || plan.shape == SearchShape::Identifier {
-            let outcome = exact_lane::ExactLane::with_memo(ctx.search_exact_memo())
-                .search_scoped_index(
-                    index_ready.then_some(text_index),
-                    project_root,
-                    generation.clone(),
-                    exact_input,
-                    include_tests,
-                    0,
-                    usize::MAX,
-                    None,
-                    &exact_scope,
-                )
-                .map_err(|error| error.to_string())?;
-            if let Some(disclosure) = outcome.bound_disclosure {
-                exact_disclosures.push(disclosure);
-            }
-            outcome.results
-        } else {
-            Vec::new()
-        };
+    let primary_exact =
+        plan.contains(SearchLaneKind::Exact) || plan.shape == SearchShape::Identifier;
+    let mut facts = Vec::new();
     if plan.shape == SearchShape::NaturalLanguage && plan.query_facts.has_identifier_token {
-        let lane = exact_lane::ExactLane::with_memo(ctx.search_exact_memo());
-        let mut reference_parser = crate::parser::FileParser::new();
+        for fact in crate::search_b2::router::identifier_shaped_tokens(query) {
+            facts.push((fact.clone(), fact.clone(), true));
+            facts.extend(
+                extensions
+                    .variants(extensions::Token {
+                        index: 0,
+                        text: &fact,
+                    })
+                    .into_iter()
+                    .map(|variant| (fact.clone(), variant.text, false)),
+            );
+        }
+    }
+    let mut passes = Vec::new();
+    if primary_exact {
+        passes.push((exact_input, exact_scope));
+    }
+    passes.extend(
+        facts
+            .iter()
+            .map(|(_, input, _)| (input.as_str(), exact_lane::ExactEvidenceScope::Phrase)),
+    );
+    let lane = exact_lane::ExactLane::with_memo(ctx.search_exact_memo());
+    let active_index = index_ready.then_some(text_index);
+    let outcomes = match passes.as_slice() {
+        [] => Vec::new(),
+        [(input, scope)] => vec![lane
+            .search_scoped_index(
+                active_index,
+                project_root,
+                generation.clone(),
+                input,
+                include_tests,
+                0,
+                usize::MAX,
+                None,
+                scope,
+            )
+            .map_err(|error| error.to_string())?],
+        _ => lane
+            .search_batch(
+                active_index,
+                project_root,
+                &generation,
+                include_tests,
+                &passes,
+            )
+            .map_err(|error| error.to_string())?,
+    };
+    let mut exact_disclosures = Vec::new();
+    let mut answers = outcomes.into_iter().map(|outcome| {
+        if let Some(disclosure) = outcome.bound_disclosure {
+            exact_disclosures.push(disclosure);
+        }
+        outcome.results
+    });
+    let mut exact_candidates = if primary_exact {
+        answers.next().expect("primary exact pass has an answer")
+    } else {
+        Vec::new()
+    };
+    if !facts.is_empty() {
         let declaration_request = query.split_whitespace().any(|word| {
             matches!(
                 word.trim_matches(|ch: char| !ch.is_alphanumeric())
@@ -4585,7 +4194,8 @@ fn run_engine_ranking(
                     .is_some_and(|semantic| semantic.file == lexical.result.path)
             })
             .map(|candidate| &candidate.result.path);
-        for fact in crate::search_b2::router::identifier_shaped_tokens(query) {
+        let mut fact_evidence = Vec::with_capacity(facts.len());
+        for ((fact, input, exact_form), mut candidates) in facts.iter().zip(answers) {
             // Capitalized camel-case words can name products, not code in this
             // project. Keep real external code references (including imported
             // types and qualified enum variants), but do not give occurrences
@@ -4598,58 +4208,24 @@ fn run_engine_ranking(
                 && fact.bytes().all(|ch| ch.is_ascii_alphanumeric())
                 && !exact_candidates.iter().any(|candidate| {
                     candidate.evidence.kind == EvidenceKind::Definition
-                        && definition_matches_identifier_token(candidate, &fact)
+                        && definition_matches_identifier_token(candidate, fact)
                 });
-            let mut fact_inputs = vec![(fact.clone(), true)];
-            fact_inputs.extend(
-                extensions
-                    .variants(extensions::Token {
-                        index: 0,
-                        text: &fact,
-                    })
-                    .into_iter()
-                    .map(|variant| (variant.text, false)),
-            );
-            for (fact_input, exact_form) in fact_inputs {
-                // Only phrase evidence is kept from these passes.
-                let outcome = lane
-                    .search_scoped_index(
-                        index_ready.then_some(text_index),
-                        project_root,
-                        generation.clone(),
-                        &fact_input,
-                        include_tests,
-                        0,
-                        usize::MAX,
-                        None,
-                        &exact_lane::ExactEvidenceScope::Phrase,
-                    )
-                    .map_err(|error| error.to_string())?;
-                if let Some(disclosure) = outcome.bound_disclosure {
-                    exact_disclosures.push(disclosure);
-                }
-                let mut fact_candidates = outcome.results;
-                fact_candidates.retain(|candidate| candidate.evidence.kind == EvidenceKind::E1);
-                for candidate in &mut fact_candidates {
-                    candidate.evidence.exact_form = exact_form;
-                    candidate.evidence.prose_lane_agreement =
-                        agreed_path.is_some_and(|path| *path == candidate.path);
-                }
-                let has_code_reference = undeclared_word
-                    && fact_candidates.iter().any(|candidate| {
-                        identifier_has_code_reference(
-                            &candidate.path,
-                            &fact_input,
-                            &mut reference_parser,
-                        )
-                    });
-                fact_candidates.retain(|candidate| {
-                    !undeclared_word
-                        || has_code_reference
-                        || candidate.evidence.prose_lane_agreement
-                });
-                exact_candidates.extend(fact_candidates);
+            candidates.retain(|candidate| candidate.evidence.kind == EvidenceKind::E1);
+            for candidate in &mut candidates {
+                candidate.evidence.exact_form = *exact_form;
+                candidate.evidence.prose_lane_agreement =
+                    agreed_path.is_some_and(|path| *path == candidate.path);
             }
+            fact_evidence.push((input.as_str(), undeclared_word, candidates));
+        }
+        let references = code_references::find(&fact_evidence);
+        for ((_, undeclared_word, mut candidates), has_code_reference) in
+            fact_evidence.into_iter().zip(references)
+        {
+            candidates.retain(|candidate| {
+                !undeclared_word || has_code_reference || candidate.evidence.prose_lane_agreement
+            });
+            exact_candidates.extend(candidates);
         }
     }
     if !retain_definition_evidence {
@@ -5356,6 +4932,7 @@ fn run_engine_ranking(
     drop(fusion_cost);
     let _snippet_cost = telemetry::CostPhase::start("snippet");
     let pattern_sites = split.map(|split| split.patterns.definition_lines());
+    let mut preview_parses = parse_preview::PreviewParses::default();
     let mut results = Vec::with_capacity(page.reply.page.len());
     for entry in &page.reply.page {
         let ranked = &entry.result;
@@ -5415,9 +4992,14 @@ fn run_engine_ranking(
             },
         };
         let pattern_file = split.and_then(|split| split.patterns.file(&ranked.path));
-        if pattern_file
-            .is_some_and(|file| file.show_matching_symbol(ctx, pattern_sites.as_ref(), &mut result))
-        {
+        if pattern_file.is_some_and(|file| {
+            file.show_matching_symbol(
+                ctx,
+                pattern_sites.as_ref(),
+                &mut result,
+                &mut preview_parses,
+            )
+        }) {
             result.exact = exact_lane::public_exact(&result, public_query, plan.shape);
             results.push(result);
             continue;
@@ -16205,6 +15787,34 @@ mod split_request_tests {
         std::fs::write(&loader, format!("// moved\n{source}")).unwrap();
         assert_eq!(preview(), "load_config", "an edited file is parsed");
         assert_eq!(shape(), filled);
+    }
+
+    #[test]
+    fn search_reads_once_large_pattern_source_keeps_its_row_without_a_parse() {
+        let session = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        git_init(&root);
+        let loader = root.join("loader.rs");
+        std::fs::write(
+            &loader,
+            format!(
+                "pub fn load_config() {{}}\n/*{}*/\n",
+                " ".repeat(super::parse_preview::MAX_SOURCE_BYTES as usize)
+            ),
+        )
+        .unwrap();
+        // The target checkout is not the session's open, indexed root, so a
+        // cached outline cannot hide an accidental parse of the large file.
+        let ctx = external_context(session.path(), storage.path(), false);
+        let before = crate::parser::work_counters::tree_parses();
+        let reply = search(
+            &ctx,
+            serde_json::json!({"query": "scheduler drains the work queue", "pattern": "load_config", "path": root, "topK": 20}),
+        );
+        assert_eq!(file_names(&reply), ["loader.rs"], "{reply}");
+        assert_eq!(crate::parser::work_counters::tree_parses(), before);
     }
 
     fn git_init(root: &Path) {

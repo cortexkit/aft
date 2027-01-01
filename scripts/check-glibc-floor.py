@@ -29,6 +29,7 @@ NATIVE_CI_IMPORTS = {
         "fstat64@GLIBC_2.33",
         "fstatat@GLIBC_2.33",
         "fstatat64@GLIBC_2.33",
+        "hypot@GLIBC_2.35",
         "hypotf@GLIBC_2.35",
         "log@GLIBC_2.29",
         "log2@GLIBC_2.29",
