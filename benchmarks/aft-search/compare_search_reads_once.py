@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare ranked search rows and file/parse work on the same checkout.
 
-Build `cargo build --locked --release -p agent-file-tools --example search_once_replay`
+Build `cargo build --locked --profile stage -j 2 -p aft-tools --example search_once_replay`
 in the candidate. Copy only its example source to the reference checkout and
 build there with a separate target directory. Pass both example binaries to
 this script. The real-question file is private; only sample positions, field

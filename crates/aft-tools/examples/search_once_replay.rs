@@ -4,10 +4,10 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use aft::commands::semantic_search::waits::{self, SearchWait};
-use aft::config::Config;
-use aft::context::{default_language_provider_factory, AppContext};
-use aft::protocol::RawRequest;
+use aft_base::config::Config;
+use aft_base::protocol::RawRequest;
+use aft_engine::context::{default_language_provider_factory, AppContext};
+use aft_tools::commands::semantic_search::waits::{self, SearchWait};
 use serde_json::{json, Value};
 
 fn bind(root: &Path, storage: &Path) -> AppContext {
@@ -31,9 +31,9 @@ fn bind(root: &Path, storage: &Path) -> AppContext {
         }).to_string()}]
     }))
     .unwrap();
-    let response = aft::commands::configure::handle_configure(&configure, &ctx);
+    let response = aft_tools::commands::configure::handle_configure(&configure, &ctx);
     assert!(response.success, "{}", response.data);
-    aft::runtime_drain::drain_deferred_configure_maintenance(&ctx);
+    aft_engine::runtime_drain::drain_deferred_configure_maintenance(&ctx);
     let deadline = Instant::now() + Duration::from_secs(600);
     loop {
         let health = serde_json::to_value(ctx.try_health_snapshot(root)).unwrap();
@@ -69,7 +69,7 @@ fn main() -> io::Result<()> {
         .unwrap();
         let scope = waits::begin();
         let start = Instant::now();
-        let response = aft::commands::semantic_search::handle_semantic_search(&req, &ctx);
+        let response = aft_tools::commands::semantic_search::handle_semantic_search(&req, &ctx);
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         let report = scope.finish().expect("outermost search timings");
         let parse = report.slot(SearchWait::Parse);
@@ -109,8 +109,8 @@ fn inventory(root: &Path) -> io::Result<()> {
         if !meta.is_file() || meta.len() <= 1024 * 1024 {
             continue;
         }
-        if let Some(lang) = aft::parser::language_for_extension(&path) {
-            use aft::parser::LangId::*;
+        if let Some(lang) = aft_parse::parser::language_for_extension(&path) {
+            use aft_parse::parser::LangId::*;
             large_parseable += 1;
             if !matches!(lang, Markdown | Json | Yaml | Toml | Html | Scss) {
                 large_source += 1;
