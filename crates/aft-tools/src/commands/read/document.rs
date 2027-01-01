@@ -12,9 +12,17 @@ const PDF_NO_TEXT: &str = "This PDF has no text layer, so it's attached as a fil
 const PAGES_WITHOUT_TEXT: &str =
     "The lines asked for are pages without a text layer, so the PDF is attached as a file.";
 
-pub(super) fn read(req: &RawRequest, root: &Path, input: Input) -> Response {
+pub(super) fn read_with_capture(
+    req: &RawRequest,
+    root: &Path,
+    input: Input,
+    capture_source: Option<(&Path, &mut Option<super::CapturedRead>)>,
+) -> Response {
     let size = input.size;
     let format = input.format;
+    let fingerprint = capture_source
+        .as_ref()
+        .map(|_| *blake3::hash(&input.bytes).as_bytes());
     // Keep only the bytes the legacy attachment can actually inline. The
     // original bytes, not a second open of the path, supply that attachment.
     let pdf_bytes = if format == Format::Pdf
@@ -51,7 +59,17 @@ pub(super) fn read(req: &RawRequest, root: &Path, input: Input) -> Response {
         return response;
     }
     match outcome.into_text(&req.id, "read") {
-        Ok(text) => render(req, &text, size),
+        Ok(text) => {
+            let response = render(req, &text, size);
+            if let (Some((path, capture)), Some(fingerprint)) = (capture_source, fingerprint) {
+                *capture = Some(super::CapturedRead::Document {
+                    path: path.to_path_buf(),
+                    text,
+                    fingerprint,
+                });
+            }
+            response
+        }
         Err(response) => response,
     }
 }

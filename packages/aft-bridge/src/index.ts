@@ -284,6 +284,7 @@ export {
   type DescriptionParts,
   deleteBackupParts,
   GREP_DOCUMENTS_DESCRIPTION,
+  DOCUMENT_EDIT_DESCRIPTION,
   INSPECT_DESCRIPTION_PARTS,
   joinParts,
   needsTools,

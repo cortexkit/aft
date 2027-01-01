@@ -712,14 +712,37 @@ mod source_replacement {
         {
             return false;
         }
+        #[cfg(target_os = "macos")]
+        let Some(birth) = copy_creation_date(&current, replacement) else {
+            // Rewriting the original keeps its creation date when this volume
+            // cannot preserve it on a replacement.
+            return false;
+        };
         let Ok(copied) = replacement.metadata() else {
             return false;
         };
+        #[cfg(target_os = "macos")]
+        if copied.created().ok() != Some(birth) {
+            return false;
+        }
         copied.uid() == original.uid()
             && copied.gid() == original.gid()
             && copied.mode() == original.mode()
             && xattrs::snapshot(replacement).is_ok_and(|actual| actual == wanted)
             && xattrs::platform_acls_match(&source, replacement)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn copy_creation_date(
+        original: &Metadata,
+        replacement: &File,
+    ) -> Option<std::time::SystemTime> {
+        use std::os::darwin::fs::FileTimesExt;
+        let birth = original.created().ok()?;
+        replacement
+            .set_times(std::fs::FileTimes::new().set_created(birth))
+            .ok()?;
+        Some(birth)
     }
 
     /// Give the temporary the file's own protected DACL before any content is
@@ -1650,15 +1673,40 @@ pub struct EditObservation {
     capture: Option<crate::backup::CapturedRegularFile>,
     version: Option<crate::backup::DiskFileVersion>,
     expected: mutation::Version,
+    exact_bytes: bool,
 }
 
 #[doc(hidden)]
 pub mod mutation;
 
 impl EditObservation {
+    /// Retain the metadata and exact bytes from a checked document handle.
+    #[doc(hidden)]
+    pub fn from_opened_document(
+        path: &Path,
+        metadata: std::fs::Metadata,
+        identity: crate::file_identity::FileIdentity,
+        bytes: std::sync::Arc<[u8]>,
+    ) -> Result<Self, AftError> {
+        let expected = mutation::Version::existing(path, std::sync::Arc::clone(&bytes));
+        expected.confirm_opened_identity(path, identity)?;
+        Ok(Self {
+            capture: Some(crate::backup::CapturedRegularFile::from_opened(
+                metadata, bytes,
+            )),
+            version: None,
+            expected,
+            exact_bytes: true,
+        })
+    }
+
     #[doc(hidden)]
     pub fn check(&self, path: &Path) -> Result<(), AftError> {
-        self.expected.check(path)
+        if self.exact_bytes {
+            self.expected.check_exact_bytes(path)
+        } else {
+            self.expected.check(path)
+        }
     }
     /// The version of the file that was read.
     #[doc(hidden)]
@@ -1671,6 +1719,7 @@ impl EditObservation {
             capture: None,
             version: None,
             expected: mutation::Version::missing(path),
+            exact_bytes: false,
         }
     }
 }
@@ -1698,6 +1747,7 @@ pub fn read_hdl_edit_source(path: &Path) -> std::io::Result<(String, EditObserva
             capture: None,
             version: None,
             expected,
+            exact_bytes: false,
         },
     ))
 }
@@ -1723,6 +1773,7 @@ pub fn read_edit_bytes(path: &Path) -> std::io::Result<(std::sync::Arc<[u8]>, Ed
             capture,
             version,
             expected,
+            exact_bytes: false,
         },
     ))
 }
@@ -1740,6 +1791,19 @@ pub fn auto_backup_observed(
     let _locks = mutation::lock_files(&[path]);
     observation.expected.check(path)?;
     observation.expected.require_text(path)?;
+    snapshot_observed_admitted(backup, session, path, description, op_id, observation)
+}
+
+/// Snapshot the compared file as bytes; the caller holds its mutation lock.
+#[doc(hidden)]
+pub fn snapshot_observed_admitted(
+    backup: &dyn BackupSnapshots,
+    session: &str,
+    path: &Path,
+    description: &str,
+    op_id: Option<&str>,
+    observation: &EditObservation,
+) -> Result<Option<String>, AftError> {
     let _phase = crate::logging::time_edit_phase(crate::logging::EditPhase::Backup);
     let started = std::time::Instant::now();
     crate::backup::latency::take();
@@ -1751,7 +1815,7 @@ pub fn auto_backup_observed(
             op_id,
             capture: observation.capture.as_ref(),
         },
-        &|| observation.expected.check(path),
+        &|| observation.check(path),
     )?;
     log_slow_backup(started, path);
     result
@@ -4819,6 +4883,25 @@ mod in_place_write_tests {
             "\u{feff}new\r\n\u{e9}".as_bytes()
         );
         assert_eq!(recovery_entries(dir.path()), Vec::<String>::new());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn replacement_keeps_creation_date() {
+        use std::os::darwin::fs::FileTimesExt;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("created.txt");
+        let file = std::fs::File::create(&path).unwrap();
+        let date = UNIX_EPOCH + Duration::from_secs(1_234_567_890);
+        file.set_times(std::fs::FileTimes::new().set_created(date))
+            .unwrap();
+        drop(file);
+
+        let written = atomic_write_source(&path, b"new\n").unwrap();
+        assert_eq!(written.mode, SourceWriteMode::Replaced);
+        assert_eq!(std::fs::metadata(&path).unwrap().created().unwrap(), date);
     }
 
     /// Leave a recovery copy behind exactly as an interrupted in-place write

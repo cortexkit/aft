@@ -206,6 +206,33 @@ fn handle_append_with_open(
 
     let existed = path.exists();
 
+    if !existed {
+        if let Err(error) = super::edit_target::check_new_target(&path) {
+            return Response::from_error(&req.id, &error);
+        }
+    } else if aft_documents::Format::from_name(&path).is_some() {
+        let target = match super::edit_target::read(ctx, &path) {
+            Ok(target) => target,
+            Err(error) => return error.response(req, file),
+        };
+        if let Some(document) = target.document {
+            let appended = appended_with_file_endings(&target.text, append_content);
+            let content = format!("{}{appended}", target.text);
+            return super::edit_target::finish(
+                req,
+                ctx,
+                &path,
+                file,
+                op_id,
+                "edit: before append",
+                &document,
+                &target.observation,
+                &content,
+                serde_json::json!({"ok": true, "file": file, "created": false, "bytes_written": appended.len(), "formatted": false}),
+            );
+        }
+    }
+
     if edit::wants_preview(&req.params) {
         if !create_dirs {
             if let Some(parent) = path.parent() {
@@ -2019,6 +2046,7 @@ fn handle_single_file_edit_match(
     replacement: &str,
     op_id: &str,
 ) -> Response {
+    use super::edit_target;
     let raw_occurrence = req.params.get("occurrence");
 
     let replace_all = req
@@ -2072,14 +2100,13 @@ fn handle_single_file_edit_match(
     let link = language_link(ctx, Path::new(file), &path);
     let language_path = link.as_deref().unwrap_or(&path);
 
-    let (source, observation) = match edit::read_edit_source(&path) {
+    let edit_target::Source {
+        text: source,
+        observation,
+        document,
+    } = match edit_target::read(ctx, &path) {
         Ok(s) => s,
-        Err(e) => {
-            return edit::text_target::refusal(&e).map_or_else(
-                || Response::error(&req.id, "file_not_found", format!("{}: {}", file, e)),
-                |error| Response::from_error(&req.id, error),
-            );
-        }
+        Err(e) => return e.response(req, file),
     };
 
     // Find all positions using progressive fuzzy matching:
@@ -2231,6 +2258,32 @@ fn handle_single_file_edit_match(
             1,
         )
     };
+
+    if let Some(document) = document {
+        let mut result =
+            serde_json::json!({"file": file, "replacements": count, "formatted": false});
+        if fuzzy_matches[0].pass > 1 {
+            let selected = if replace_all {
+                &fuzzy_matches[..]
+            } else {
+                &fuzzy_matches[occurrence.unwrap_or(0)..occurrence.unwrap_or(0) + 1]
+            };
+            result["fuzzy_match"] =
+                crate::fuzzy_match::replacement_detail(&source, match_str, selected);
+        }
+        return edit_target::finish(
+            req,
+            ctx,
+            &path,
+            file,
+            op_id,
+            "edit: before replacement",
+            &document,
+            &observation,
+            &new_source,
+            result,
+        );
+    }
 
     if edit::wants_preview(&req.params) {
         let mut result = serde_json::json!({

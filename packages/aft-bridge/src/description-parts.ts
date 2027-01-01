@@ -13,6 +13,9 @@ export type DescriptionNames = (tool: string) => string | undefined;
 export const GREP_DOCUMENTS_DESCRIPTION =
   " Documents (PDF, Office, EPUB, email) are searched outside Git repositories, and inside one when `path` or `include` names them.";
 
+export const DOCUMENT_EDIT_DESCRIPTION =
+  "Word (.docx) and Excel (.xlsx) files are edited by the text that `read` shows: a paragraph, or a cell in its table row. The rest of the file stays as it is.";
+
 export function toolName(tool: string, article = false): DescriptionPart {
   return article ? { tool, article } : { tool };
 }

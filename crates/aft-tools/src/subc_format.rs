@@ -10,6 +10,7 @@ use serde_json::Value;
 mod argument_notes;
 mod bash_reply;
 mod denied_note;
+mod document_edits;
 mod grep_rows;
 pub(crate) use argument_notes::prepend_argument_notes;
 pub use argument_notes::ArgumentNotes;
@@ -537,6 +538,7 @@ fn json_number_value(value: &Value) -> Option<String> {
 fn format_apply_patch(data: &Value) -> String {
     let mut output = format_apply_patch_summary(data);
     append_patch_diagnostics(&mut output, data);
+    document_edits::append_patch(&mut output, data);
     output
 }
 
@@ -1515,6 +1517,7 @@ fn format_edit_response(data: &Value) -> String {
             .unwrap_or_default()
             .to_string();
         append_patch_diagnostics(&mut output, data);
+        document_edits::append_patch(&mut output, data);
         return output;
     }
     if data.get("nothing_written").and_then(Value::as_bool) == Some(true) {
@@ -1548,6 +1551,7 @@ fn format_edit_response(data: &Value) -> String {
             result.push_str(warning);
         }
     }
+    document_edits::append_edit(&mut result, data);
     result
 }
 

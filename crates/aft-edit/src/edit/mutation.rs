@@ -41,6 +41,20 @@ pub fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
 pub fn read_regular_text(path: &Path) -> std::io::Result<String> {
     std::io::read_to_string(open_regular(path)?)
 }
+
+fn same_regular_bytes(path: &Path, expected: &[u8]) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut file = open_regular(path)?;
+    let mut block = [0; 16 * 1024];
+    for wanted in expected.chunks(block.len()) {
+        let current = &mut block[..wanted.len()];
+        file.read_exact(current)?;
+        if current != wanted {
+            return Ok(false);
+        }
+    }
+    Ok(file.read(&mut block[..1])? == 0)
+}
 use std::sync::LazyLock;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -203,6 +217,20 @@ impl Version {
         }
     }
 
+    pub(super) fn confirm_opened_identity(
+        &self,
+        path: &Path,
+        opened: crate::file_identity::FileIdentity,
+    ) -> Result<(), AftError> {
+        if self.identity == Some(opened) {
+            Ok(())
+        } else {
+            Err(AftError::FileChangedSinceRead {
+                path: path.display().to_string(),
+            })
+        }
+    }
+
     #[doc(hidden)]
     pub fn missing(path: &Path) -> Self {
         Self {
@@ -218,7 +246,14 @@ impl Version {
 
     #[doc(hidden)]
     pub fn check(&self, path: &Path) -> Result<(), AftError> {
-        self.compare(path, true)
+        self.compare(path, true, false)
+    }
+
+    /// Compare the exact bytes that an editor used to prepare a replacement.
+    #[doc(hidden)]
+    pub fn check_exact_bytes(&self, path: &Path) -> Result<(), AftError> {
+        self.compare(path, true, true)?;
+        self.check_without_reading(path)
     }
 
     /// Check the bytes bound to this version. The writer must still compare
@@ -242,10 +277,10 @@ impl Version {
     /// identity. It runs right before the file is replaced, where reading a large
     /// file would give someone else time to save it.
     pub(crate) fn check_without_reading(&self, path: &Path) -> Result<(), AftError> {
-        self.compare(path, false)
+        self.compare(path, false, false)
     }
 
-    fn compare(&self, path: &Path, may_read: bool) -> Result<(), AftError> {
+    fn compare(&self, path: &Path, may_read: bool, exact: bool) -> Result<(), AftError> {
         let same = if self.exists {
             let metadata = crate::file_identity::metadata(path).ok();
             let info = metadata.as_ref().map(|(info, _)| info);
@@ -254,10 +289,15 @@ impl Version {
                 && self.identity == metadata.as_ref().map(|(_, identity)| *identity)
                 && self.modified == info.and_then(|info| info.modified().ok())
                 && self.len == info.map(|info| info.len())
-                && (self.stat.is_some()
+                && ((self.stat.is_some() && !exact)
                     || !may_read
                     || self.bytes.as_ref().is_none_or(|bytes| {
-                        read_regular(path).is_ok_and(|current| current.as_slice() == bytes.as_ref())
+                        if exact {
+                            same_regular_bytes(path, bytes).unwrap_or(false)
+                        } else {
+                            read_regular(path)
+                                .is_ok_and(|current| current.as_slice() == bytes.as_ref())
+                        }
                     }))
         } else {
             std::fs::symlink_metadata(path)

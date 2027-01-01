@@ -12,6 +12,9 @@ mod measure;
 #[path = "document_search_test.rs"]
 mod search;
 
+#[path = "document_edit_tools_test.rs"]
+mod edit_tools;
+
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const RELS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
@@ -384,12 +387,6 @@ fn document_tools_extract_real_word_powerpoint_and_epub_files() {
         assert!(zoom["content"].as_str().unwrap().contains(body), "{zoom}");
         assert!(zoom["range"]["start_line"].as_u64().unwrap() <= line as u64);
         assert!(zoom["range"]["end_line"].as_u64().unwrap() >= line as u64);
-        if format == "word" {
-            let edit = send(json!({"id":"edit-doc", "command":"edit_match", "file":file,
-                "match":body, "replacement":"Updated notes."}));
-            assert_eq!(edit["code"], "not_a_text_file", "{edit}");
-            assert_eq!(std::fs::read(&file).unwrap(), bytes);
-        }
     }
     let folder = send(json!({"id":"folder-doc", "command":"outline", "directory":dir.path()}));
     let text = folder["text"].as_str().unwrap();

@@ -46,7 +46,7 @@ pub(crate) struct Input {
     pub format: Format,
     pub bytes: Vec<u8>,
     pub size: u64,
-    oversized: bool,
+    pub(super) oversized: bool,
 }
 
 impl Input {
@@ -209,7 +209,7 @@ impl Opened {
 
     /// Returns `Ok(None)` when the bytes and name don't identify a document,
     /// for example a `.pdf` file with no PDF signature.
-    pub(crate) fn prepare(self) -> io::Result<Option<Input>> {
+    pub(crate) fn prepare(&self) -> io::Result<Option<Input>> {
         let mut file = self.file();
         let signature = head(&mut file)?;
         Input::prepare(

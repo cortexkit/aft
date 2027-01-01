@@ -16,6 +16,7 @@ import {
   coerceStringArray,
   type DescriptionParts,
   deleteBackupParts,
+  DOCUMENT_EDIT_DESCRIPTION,
   hashlineTagSourceSentence,
   isFindReplaceOnlyEdit,
   needsTools,
@@ -916,7 +917,7 @@ export function editDescriptionParts(ctx: PluginContext): DescriptionParts {
     ]),
     "`",
     toolName("edit"),
-    `\` requires an explicit edit mode and will not silently overwrite a file from \`content\` alone.${githubText}
+    `\` requires an explicit edit mode and will not silently overwrite a file from \`content\` alone. ${DOCUMENT_EDIT_DESCRIPTION}${githubText}
 
 **Modes** (determined by which parameters you provide):
 
@@ -967,6 +968,7 @@ function offeredDescriptionName(ctx: PluginContext, name: string): string | unde
 
 const HASHLINE_EDIT_GRAMMAR = [
   "Apply a hashline patch. Arguments are exactly `{patch}` where `patch` is a non-empty string. Server-owned preview control is outside this schema.",
+  DOCUMENT_EDIT_DESCRIPTION,
   "",
   "Quick reference:",
   "- Header: `[path#TAG]`; TAG is exactly four hexadecimal digits from a current tagged read. Read every addressed row and gap boundary; REM and MV require a whole-file tagged read. Re-read after an edit before chaining: an edit-response tag can retain only changed context.",
@@ -1221,13 +1223,19 @@ function createEditTool(ctx: PluginContext, writeToolName = "write"): ToolDefini
       const truncated = diff.truncated === true;
       const beforeContent = diff.before ?? "";
       const afterContent = diff.after ?? "";
-      const patch = truncated
-        ? typeof preview.preview_diff === "string"
-          ? preview.preview_diff
-          : ""
-        : buildUnifiedDiff(filePath, beforeContent, afterContent);
+      const documentPatch = (data.metadata as { diff?: string } | undefined)?.diff;
+      const patch = data.document_edit === true
+        ? (documentPatch ?? "")
+        : truncated
+          ? typeof preview.preview_diff === "string"
+            ? preview.preview_diff
+            : ""
+          : buildUnifiedDiff(filePath, beforeContent, afterContent);
       const uiMeta = {
         diff: patch,
+        ...(data.document_edit === true
+          ? { document_notes: data.document_notes, document_places: data.document_places }
+          : {}),
         ...(patch
           ? {
               filediff: {
@@ -1264,7 +1272,7 @@ export function patchDescriptionParts(): DescriptionParts {
   return [
     "Use the `",
     toolName("patch"),
-    `\` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:
+    `\` tool to edit files. ${DOCUMENT_EDIT_DESCRIPTION} Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:
 
 *** Begin Patch
 [ one or more file sections ]
