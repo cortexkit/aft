@@ -31,6 +31,31 @@ impl DocumentReader {
             .unwrap();
     }
 
+    /// Fixture geometry for Linux trials that cannot download the OCR models.
+    /// The page model still has to rasterize the actual PDF in the reader child.
+    #[cfg(all(feature = "test-support", target_os = "linux"))]
+    #[doc(hidden)]
+    pub fn keep_trial_geometry_for_test(
+        &self,
+        cache: &Path,
+        content: ContentKey,
+        page: u32,
+        base: &DocumentText,
+    ) {
+        let scan = crate::scans::ScanPage::Text {
+            text: "Fixture OCR".into(),
+            partial: false,
+            metrics: Default::default(),
+            geometry: Some(crate::scans::ScanGeometry {
+                turns: 0,
+                boxes: vec![[0.1, 0.1, 0.9, 0.2]],
+            }),
+        };
+        Key::new(cache, Format::Pdf, content)
+            .keep_scan(version(), page, scan, base, &mut Default::default())
+            .unwrap();
+    }
+
     pub fn simple_page(&self, cache: &Path, content: ContentKey, page: u32) -> Option<SimplePage> {
         use crate::scans::ScanPage;
         let mut layer = Key::new(cache, Format::Pdf, content).scans(version())?;
