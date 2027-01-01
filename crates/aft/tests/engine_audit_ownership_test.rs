@@ -491,6 +491,12 @@ fn constraint_paths(root: &Path) -> BTreeSet<String> {
         "crates/aft-index/src/document_list/disk.rs".to_string(),
         "crates/aft-index/src/document_list/source.rs".to_string(),
         "crates/aft-index/src/data_layer/runtime/documents.rs".to_string(),
+        "crates/aft-index/src/data_layer/runtime/document_vectors.rs".to_string(),
+        "crates/aft-index/src/data_layer/document_notes.rs".to_string(),
+        "crates/aft-index/src/document_plane.rs".to_string(),
+        "crates/aft-index/src/document_inference.rs".to_string(),
+        "crates/aft-index/src/document_inference_tests.rs".to_string(),
+        "crates/aft-index/src/document_models.rs".to_string(),
         "crates/aft-index/src/grep_executor/git_exclude.rs".to_string(),
         "crates/aft-index/src/grep_executor/walk_coverage.rs".to_string(),
         "crates/aft-parse/src/parser/file_language.rs".to_string(),
@@ -523,6 +529,7 @@ fn constraint_paths(root: &Path) -> BTreeSet<String> {
         &mut paths,
     );
     collect_files(root, "crates/aft-index/src/search_state", &mut paths);
+    collect_files(root, "crates/aft-index/src/document_plane", &mut paths);
     collect_files(root, ORT_INSTALL_PREFIX, &mut paths);
     collect_files(root, "benchmarks/aft-search/engine-fixtures", &mut paths);
 

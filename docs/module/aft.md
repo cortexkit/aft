@@ -1052,6 +1052,15 @@ A CortexKit safety level sets these AFT settings:
 - **Set in:** your user settings only
 - **Applies:** after AFT restarts
 
+### `/semantic/documents`
+
+**Search by meaning in documents.** Choose where to search documents by meaning. Notes already sent to your provider continue to use it until a document model is on this device.
+
+- **Values:** `off` (By words only), `on_device` (Keep on my devices), `provider` (May use my provider)
+- **Default:** `on_device`
+- **Set in:** user or project settings; a project can only choose a stricter value
+- **Applies:** at once
+
 ### `/semantic/model`
 
 **Embedding model.** Choose the embedding model; Local AI Engine uses its default model when none is set. For an OpenAI-compatible or Ollama server, name a model that the server has. A new model makes AFT build the index again.

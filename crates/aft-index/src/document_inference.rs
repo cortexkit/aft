@@ -109,7 +109,10 @@ impl DocumentEmbedding {
                 })
             }
             (_, Destination::Provider) => {
-                let model = SemanticEmbeddingModel::from_config(config)
+                // The code-index instruction is not a document model's query template.
+                let mut document_config = config.clone();
+                document_config.query_instruction = "off".into();
+                let model = SemanticEmbeddingModel::from_config(&document_config)
                     .map_err(|_| Unavailable::Backend)?;
                 let endpoint = config
                     .base_url

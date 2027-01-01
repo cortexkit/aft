@@ -2424,6 +2424,39 @@
           ],
           "x-ck-level": "advanced"
         },
+        "documents": {
+          "description": "Choose where to search documents by meaning. Notes already sent to your provider continue to use it until a document model is on this device.",
+          "type": "string",
+          "default": "on_device",
+          "title": "Search by meaning in documents",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-bound": "lower_only",
+          "x-ck-ordering": [
+            "off",
+            "on_device",
+            "provider"
+          ],
+          "x-ck-apply": "live",
+          "oneOf": [
+            {
+              "const": "off",
+              "title": "By words only"
+            },
+            {
+              "const": "on_device",
+              "title": "Keep on my devices"
+            },
+            {
+              "const": "provider",
+              "title": "May use my provider"
+            }
+          ],
+          "x-ck-level": "advanced"
+        },
         "model": {
           "description": "Choose the embedding model; Local AI Engine uses its default model when none is set. Applies to chats that start after the change.",
           "type": "string",
