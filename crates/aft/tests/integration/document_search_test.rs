@@ -31,7 +31,7 @@ fn document_search_and_grep_find_text_across_a_sheet_cell_break() {
     let result = grep(&mut aft, pattern, json!({"path": file}));
     assert_eq!(result["matches"][0]["place"], "Budget!A2", "{result}");
     let result = search(&mut aft, json!({"path": file, "pattern":pattern}));
-    assert_eq!(result["results"][0]["place"], "Budget", "{result}");
+    assert_eq!(result["results"][0]["place"], "Budget!A2", "{result}");
     assert!(
         result["text"].as_str().unwrap().contains(pattern),
         "{result}"
