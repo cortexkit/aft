@@ -278,6 +278,9 @@ impl Pool {
             let retire_at = (state.workers > WORKERS).then(|| idle_since + EXTRA_WORKER_IDLE);
             if retire_at.is_some_and(|at| at <= now) {
                 state.workers -= 1;
+                // If this was the only idle worker, the supervisor must now
+                // watch any pending deadline on behalf of the busy workers.
+                self.arm_if_needed(&mut state);
                 return None;
             }
             if let Some(at) = state
@@ -392,22 +395,28 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
-    fn a_deadline_gets_a_worker_even_without_another_wake() {
+    fn deadlines_get_workers_without_another_wake_even_after_a_spare_retires() {
         static POOL: OnceLock<Option<Arc<Pool>>> = OnceLock::new();
         let pool = pool(&POOL, "aft-test-watch").unwrap();
         let due = Instant::now() + Duration::from_secs(2);
-        let (report, ran) = mpsc::channel();
-        let deadline = pool.submit(
-            move || {
-                if Instant::now() < due {
-                    Turn::Park(Some(due))
-                } else {
-                    report.send(()).unwrap();
-                    Turn::Done
-                }
-            },
-            |_| {},
-        );
+        let next_due = due + EXTRA_WORKER_IDLE + Duration::from_secs(2);
+        let timer = |at| {
+            let (report, ran) = mpsc::channel();
+            let job = pool.submit(
+                move || {
+                    if Instant::now() < at {
+                        Turn::Park(Some(at))
+                    } else {
+                        report.send(()).unwrap();
+                        Turn::Done
+                    }
+                },
+                |_| {},
+            );
+            (job, ran)
+        };
+        let (deadline, ran) = timer(due);
+        let (later, ran_later) = timer(next_due);
         let mut held = Vec::new();
         for _ in 0..WORKERS {
             let (entered, running) = mpsc::channel();
@@ -429,6 +438,16 @@ mod tests {
         );
         ran.recv_timeout(Duration::from_secs(5)).unwrap();
         deadline.wait();
+        assert!(pool.worker_count() > WORKERS);
+        while pool.worker_count() > WORKERS {
+            assert!(
+                Instant::now() < next_due,
+                "the spare should retire before the later deadline"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        ran_later.recv_timeout(Duration::from_secs(5)).unwrap();
+        later.wait();
         assert!(pool.worker_count() > WORKERS);
         for (job, release) in held {
             drop(release);
