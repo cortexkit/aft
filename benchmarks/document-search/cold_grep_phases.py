@@ -27,7 +27,7 @@ class Source:
         self.path.write_text(self.text, encoding="utf-8", newline="\n")
 
 
-def instrument(long_request):
+def instrument(request_seconds):
     documents = "aft-documents/src/"
     index = "aft-index/src/"
     tools = "aft-tools/src/commands/"
@@ -130,13 +130,15 @@ def instrument(long_request):
     for file in (lib, transport, child, cache, source, identities, opened, visit):
         file.write()
     Path("crates", documents, "grep_profile.rs").write_text(PROFILE, encoding="utf-8", newline="\n")
-    if long_request:
+    if request_seconds:
         Source("aft-tools/src/bounded_io_command.rs").replace(
             'let duration = if req.command == "grep" {\n        FALLBACK_WALK_BUDGET',
-            'let duration = if req.command == "grep" {\n        FALLBACK_WALK_BUDGET.max(std::time::Duration::from_secs(90))',
+            'let duration = if req.command == "grep" {\n'
+            f'        FALLBACK_WALK_BUDGET.max(std::time::Duration::from_secs({request_seconds}))',
         ).write()
         Source(tools + "document.rs").replace(
-            "let ceiling = now + Duration::from_secs(20);", "let ceiling = now + Duration::from_secs(90);",
+            "let ceiling = now + Duration::from_secs(20);",
+            f"let ceiling = now + Duration::from_secs({request_seconds});",
         ).write()
 
 
@@ -195,5 +197,10 @@ impl Drop for Timer {
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--long-request", action="store_true", help="measure a full cold batch with a 90-second request budget; reader limits stay in force")
-    instrument(parser.parse_args().long_request)
+    budget = parser.add_mutually_exclusive_group()
+    budget.add_argument("--long-request", action="store_true", help="use a 90-second request budget")
+    budget.add_argument("--request-seconds", type=int, help="extend the grep request budget without changing the reader limits")
+    args = parser.parse_args()
+    if args.request_seconds is not None and args.request_seconds < 20:
+        parser.error("--request-seconds must be at least 20 to preserve the default document search ceiling")
+    instrument(90 if args.long_request else args.request_seconds)
