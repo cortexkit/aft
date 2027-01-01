@@ -1,35 +1,30 @@
+pub mod rank;
 mod scope;
+mod visit;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use aft_documents::{DocumentText, Format, Part, PartKind};
+use aft_documents::{DocumentText, Format, Part, PartKind, PartSource};
 use parking_lot::Mutex;
-use rayon::prelude::*;
 
 use super::{empty_grep_result, merge::GrepMerge, GrepParams, GrepScope, PathFilters};
 use crate::data_layer::host::IndexHost;
-use crate::document_list::{source, DocumentList};
+use crate::document_list::{source, DocumentIdentity};
 use crate::large_read::{MatchTextKept, ScanLines, WholeLines};
 use crate::pattern_compile::CompiledPattern;
 use crate::search_index::{GrepMatch, GrepResult};
 
 pub struct DocumentGrep {
-    pub handled_paths: HashSet<PathBuf>,
-    pub pending: usize,
-    pub excess: usize,
-    pub failed: Vec<(PathBuf, String)>,
-    /// Searched, but words of them are missing in the text: a scanned page, or
-    /// the rows of a very long sheet.
-    pub partly_searched: Vec<PathBuf>,
-    pub incomplete_walk: bool,
+    pub report: DocumentReport,
     matches: Accumulator,
 }
 
 impl DocumentGrep {
     pub fn merge(&mut self, text: GrepResult, project: &Path, max_results: usize) -> GrepResult {
-        if self.matches.files_searched == 0 {
+        let files_searched = self.matches.files_searched + self.report.filtered;
+        if files_searched == 0 {
             return text;
         }
         let mut documents = empty_grep_result(text.index_status, false);
@@ -37,7 +32,7 @@ impl DocumentGrep {
         documents.matches = std::mem::take(&mut self.matches.rows)
             .into_values()
             .collect();
-        documents.files_searched = self.matches.files_searched;
+        documents.files_searched = files_searched;
         documents.files_with_matches = self.matches.files_with_matches;
         let mut merge = GrepMerge::new(project, max_results);
         merge.add(text);
@@ -54,13 +49,86 @@ struct Accumulator {
     rows: BTreeMap<(PathBuf, u32), GrepMatch>,
 }
 
-pub use scope::omitted;
+pub use scope::{is_plain, Omitted};
+pub use visit::{scan, scan_with_notes, DocumentReport};
+
+/// A grep matcher that shares the original-file access check and text read
+/// with passage ranking.
+pub struct PatternMatches<'a> {
+    pattern: std::borrow::Cow<'a, CompiledPattern>,
+    required: Vec<usize>,
+    deadline: Instant,
+    cap: usize,
+    matches: Mutex<Accumulator>,
+}
+
+impl<'a> PatternMatches<'a> {
+    pub fn new(pattern: &'a CompiledPattern, deadline: Instant, cap: usize) -> Self {
+        let pattern = scope::nfc_pattern(pattern);
+        let required = crate::document_list::trigrams::for_pattern(&pattern);
+        Self {
+            pattern,
+            required,
+            deadline,
+            cap,
+            matches: Mutex::default(),
+        }
+    }
+
+    pub fn may_match(&self, identity: &DocumentIdentity) -> bool {
+        identity.may_match(&self.required)
+    }
+
+    pub fn visit(&self, path: &Path, text: &DocumentText) {
+        let count = match_document(
+            path,
+            &text.text,
+            &text.parts,
+            Some(text.format),
+            &self.pattern,
+            self.cap,
+            self.deadline,
+            &self.matches,
+        );
+        self.note_counts(count);
+    }
+
+    pub fn visit_note(&self, path: &Path, text: &str) {
+        let count = match_document(
+            path,
+            text,
+            &[],
+            None,
+            &self.pattern,
+            self.cap,
+            self.deadline,
+            &self.matches,
+        );
+        self.note_counts(count);
+    }
+
+    fn note_counts(&self, count: usize) {
+        let mut matches = self.matches.lock();
+        matches.total += count;
+        matches.files_searched += 1;
+        matches.files_with_matches += usize::from(count > 0);
+    }
+
+    pub fn into_rows(self) -> (Vec<GrepMatch>, usize, usize) {
+        let matches = self.matches.into_inner();
+        (
+            matches.rows.into_values().collect(),
+            matches.total,
+            matches.files_searched,
+        )
+    }
+}
 
 /// Document lookups are independent of text postings. Cached text is matched
 /// in parallel; cache misses are extracted one at a time, newest first.
 pub fn search(
     ctx: &impl IndexHost,
-    scope: &GrepScope,
+    scope: &mut GrepScope,
     project: &Path,
     filters: &PathFilters,
     params: &GrepParams,
@@ -69,9 +137,10 @@ pub fn search(
     pattern: &CompiledPattern,
     deadline: Instant,
     open: impl Fn(&Path, Instant) -> std::io::Result<Option<aft_base::native_stat::NativeStat>> + Sync,
-    read: impl Fn(&Path, &Path, Instant) -> std::io::Result<source::Outcome>,
+    read: impl Fn(&Path, &Path, Instant, bool) -> std::io::Result<source::ReadOutcome>,
 ) -> Option<DocumentGrep> {
-    let candidates = scope::candidates(
+    let matches = PatternMatches::new(pattern, deadline, params.max_results);
+    let report = scan(
         ctx,
         scope,
         project,
@@ -80,176 +149,45 @@ pub fn search(
         named_files,
         named_formats,
         deadline,
+        true,
+        open,
+        read,
+        |_, identity| matches.may_match(identity),
+        |path, text| matches.visit(path, text),
     )?;
-    let canonical_root = ctx
-        .canonical_cache_root_opt()
-        .unwrap_or_else(|| project.to_path_buf());
-    let cache = ctx.cache_dir();
-    let list = DocumentList::load(&cache, &canonical_root);
-    let pattern = scope::nfc_pattern(pattern);
-    let required = crate::document_list::trigrams::for_pattern(&pattern);
-    let io = crate::bounded_io::capture();
-    let fence = crate::data_layer::read_fence::capture();
-    let matches = Mutex::new(Accumulator::default());
-    let cancellation = crate::executor::current_job_cancellation();
-    let stopped = || {
-        Instant::now() >= deadline
-            || crate::search_index::cancelled(cancellation.as_ref()).is_some()
-    };
-    let warm: Vec<_> = candidates
-        .files
-        .par_iter()
-        .map(|candidate| {
-            let _io = crate::bounded_io::enter(io.clone());
-            crate::data_layer::read_fence::inherit(fence.clone(), || {
-                if stopped() {
-                    return Lookup::Outcome(source::Outcome::Pending);
-                }
-                let path = &candidate.path;
-                let stamp = match open(path, deadline) {
-                    Ok(stamp) => stamp,
-                    Err(error) => return Lookup::Error(error),
-                };
-                let identity = path
-                    .strip_prefix(&canonical_root)
-                    .ok()
-                    .zip(stamp.as_ref())
-                    .and_then(|(relative, stamp)| list.known(relative, stamp));
-                if let Some(identity) = identity.filter(|known| !known.may_match(&required)) {
-                    matches.lock().files_searched += 1;
-                    return Lookup::Searched {
-                        leaves_out_words: identity.leaves_out_words(),
-                    };
-                }
-                let known = identity.and_then(|identity| source::known(&cache, identity));
-                match known {
-                    Some(answer) => looked_up(
-                        answer,
-                        path,
-                        &pattern,
-                        params.max_results,
-                        deadline,
-                        &matches,
-                    ),
-                    None => Lookup::Cold,
-                }
-            })
-        })
-        .collect();
-    let mut result = DocumentGrep {
-        handled_paths: HashSet::new(),
-        pending: 0,
-        excess: candidates.excess,
-        failed: Vec::new(),
-        partly_searched: Vec::new(),
-        incomplete_walk: candidates.incomplete,
-        matches: Accumulator::default(),
-    };
-    for (candidate, lookup) in candidates.files.into_iter().zip(warm) {
-        let path = candidate.path;
-        let lookup = match lookup {
-            Lookup::Cold if stopped() => Lookup::Outcome(source::Outcome::Pending),
-            Lookup::Cold => match read(&path, &cache, deadline) {
-                Ok(answer) => looked_up(
-                    answer,
-                    &path,
-                    &pattern,
-                    params.max_results,
-                    deadline,
-                    &matches,
-                ),
-                Err(error) => Lookup::Error(error),
-            },
-            other => other,
-        };
-        match lookup {
-            Lookup::Outcome(source::Outcome::NotDocument) => continue,
-            Lookup::Outcome(source::Outcome::Failed(error)) => {
-                result.failed.push((path.clone(), error.to_string()))
-            }
-            Lookup::Outcome(source::Outcome::Pending) => result.pending += 1,
-            Lookup::Searched {
-                leaves_out_words: true,
-            } => result.partly_searched.push(path.clone()),
-            Lookup::Outcome(source::Outcome::Text(_)) | Lookup::Searched { .. } => {}
-            Lookup::Error(error) => {
-                if aft_base::cloud_files::is_cloud_only_error(&error) {
-                    aft_base::cloud_files::note_omission(&path);
-                } else if error.kind() == std::io::ErrorKind::TimedOut || stopped() {
-                    result.pending += 1;
-                } else {
-                    crate::bounded_io::note_skipped_file(&path, &error.to_string());
-                }
-            }
-            Lookup::Cold => unreachable!(),
-        }
-        result.handled_paths.insert(path);
-    }
-    result.matches = matches.into_inner();
-    Some(result)
-}
-
-enum Lookup {
-    Cold,
-    Error(std::io::Error),
-    Outcome(source::Outcome),
-    Searched { leaves_out_words: bool },
-}
-
-fn looked_up(
-    answer: source::Outcome,
-    path: &Path,
-    pattern: &CompiledPattern,
-    cap: usize,
-    deadline: Instant,
-    matches: &Mutex<Accumulator>,
-) -> Lookup {
-    match answer {
-        source::Outcome::Text(text) => {
-            let count = match_document(path, &text, pattern, cap, deadline, matches);
-            let mut matches = matches.lock();
-            matches.total += count;
-            matches.files_searched += 1;
-            matches.files_with_matches += usize::from(count > 0);
-            if Instant::now() >= deadline {
-                Lookup::Outcome(source::Outcome::Pending)
-            } else {
-                Lookup::Searched {
-                    leaves_out_words: text.leaves_out_words(),
-                }
-            }
-        }
-        other => Lookup::Outcome(other),
-    }
+    Some(DocumentGrep {
+        report,
+        matches: matches.matches.into_inner(),
+    })
 }
 
 fn match_document(
     file: &Path,
-    document: &DocumentText,
+    text: &str,
+    parts: &[Part],
+    format: Option<Format>,
     pattern: &CompiledPattern,
     cap: usize,
     deadline: Instant,
     matches: &Mutex<Accumulator>,
 ) -> usize {
-    let text = &document.text;
     let mut lines = WholeLines::fallback(text.as_bytes());
     let mut count = 0;
     let mut next = 0;
-    let visit = |start, end| {
-        if start < next {
+    let mut visit = |start, end, authored_marker: bool| {
+        if !authored_marker && start < next {
             return true;
         }
         let (line, column, line_text, next_line) = lines.line_details(start);
         next = next_line.max(start + 1);
-        let after = document
-            .parts
-            .partition_point(|part| part.first_line <= line);
-        let previous = &document.parts[..after];
-        if previous
-            .iter()
-            .rev()
-            .take_while(|part| part.first_line == line)
-            .any(|part| part.kind != PartKind::Heading)
+        let after = parts.partition_point(|part| part.first_line <= line);
+        let previous = &parts[..after];
+        if !authored_marker
+            && previous
+                .iter()
+                .rev()
+                .take_while(|part| part.first_line == line)
+                .any(|part| part.kind != PartKind::Heading)
         {
             return true;
         }
@@ -273,13 +211,8 @@ fn match_document(
             .get(line_start..next_line)
             .unwrap_or_default()
             .trim_end_matches('\n');
-        let place = place(
-            document.format,
-            previous,
-            original_line,
-            start - line_start,
-            &lines,
-        );
+        let place =
+            format.map(|format| place(format, previous, original_line, start - line_start, &lines));
         let (match_text, match_full_bytes) = lines.kept_match(start, end, MatchTextKept::Printed);
         matches.rows.insert(
             (file.to_path_buf(), line),
@@ -290,21 +223,58 @@ fn match_document(
                 line_text,
                 match_text,
                 match_full_bytes,
-                place: Some(place),
+                place,
             },
         );
         true
     };
     let stop = || Instant::now() >= deadline;
-    match pattern {
-        CompiledPattern::Literal(literal) => {
-            literal.for_each_text_match(text.as_bytes(), None, stop, visit)
+    find_matches(pattern, text.as_bytes(), stop, |start, end| {
+        visit(start, end, false)
+    });
+    if matches!(
+        format,
+        Some(Format::Excel | Format::OldExcel | Format::OpenSheet | Format::Epub)
+    ) {
+        // Match authored names on their own so generated words, punctuation
+        // and spacing cannot supply any part of the match.
+        let mut lines = text.lines();
+        let mut previous = 0;
+        for part in parts
+            .iter()
+            .filter(|part| matches!(part.kind, PartKind::Sheet | PartKind::Chapter))
+        {
+            if stop() || part.first_line <= previous {
+                break;
+            }
+            let Some(line) = lines.nth((part.first_line - previous - 1) as usize) else {
+                break;
+            };
+            previous = part.first_line;
+            if let Some(label) = part.marker_label(line) {
+                let at = label.as_ptr() as usize - text.as_ptr() as usize;
+                find_matches(pattern, label.as_bytes(), stop, |start, end| {
+                    visit(at + start, at + end, true);
+                    false
+                });
+            }
         }
+    }
+    count
+}
+
+fn find_matches(
+    pattern: &CompiledPattern,
+    text: &[u8],
+    stop: impl FnMut() -> bool,
+    visit: impl FnMut(usize, usize) -> bool,
+) {
+    match pattern {
+        CompiledPattern::Literal(literal) => literal.for_each_text_match(text, None, stop, visit),
         CompiledPattern::Regex { compiled, .. } => {
-            compiled.for_each_text_match(text.as_bytes(), None, stop, visit)
+            compiled.for_each_text_match(text, None, stop, visit)
         }
     };
-    count
 }
 
 fn place(
@@ -314,13 +284,25 @@ fn place(
     byte: usize,
     lines: &WholeLines<'_>,
 ) -> String {
+    if format == Format::Word {
+        // Header/footer paragraphs can themselves have heading styles. Their
+        // XML part still supplies the location, not the body heading hierarchy.
+        if let Some(part) = parts
+            .iter()
+            .rev()
+            .find(|part| matches!(part.kind, PartKind::Header | PartKind::Footer))
+        {
+            return part.label.clone();
+        }
+    }
     let kind = match format {
-        Format::Word => PartKind::Heading,
+        Format::Word | Format::OpenText => PartKind::Heading,
         Format::Excel | Format::OldExcel | Format::OpenSheet => PartKind::Sheet,
-        Format::PowerPoint => PartKind::Slide,
+        Format::PowerPoint | Format::OpenPresentation => PartKind::Slide,
         Format::Pdf => PartKind::Page,
         Format::Epub => PartKind::Chapter,
         Format::Email | Format::Mailbox => PartKind::Message,
+        Format::Unsupported(_) => return "document".into(),
     };
     let Some(part) = parts.iter().rev().find(|part| part.kind == kind) else {
         return "document".into();
@@ -344,7 +326,11 @@ fn place(
             return format!("{label}!{column}{row}");
         }
     }
-    label
+    if part.source == Some(PartSource::Scan) {
+        format!("{label}, scan")
+    } else {
+        label
+    }
 }
 
 fn sheet_cell<'a>(header: &'a str, line: &str, byte: usize) -> Option<(&'a str, u32)> {
@@ -392,7 +378,9 @@ mod tests {
         let matches = Mutex::new(Accumulator::default());
         match_document(
             Path::new("Budget.xlsx"),
-            text,
+            &text.text,
+            &text.parts,
+            Some(text.format),
             &scope::nfc_pattern(&pattern),
             100,
             Instant::now() + std::time::Duration::from_secs(5),
@@ -402,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn document_grep_reports_the_matching_sheet_cell_and_never_its_marker() {
+    fn document_grep_reports_the_matching_sheet_cell_and_a_sheet_by_its_name() {
         let mut builder = TextBuilder::new(4096);
         builder.begin(
             PartKind::Sheet,
@@ -419,12 +407,56 @@ mod tests {
         builder.line("|---|---|---|---|");
         builder.line("| 12 | Water \\| power | Fu\u{308}r | Für |");
         let text = builder.finish(Format::Excel, None);
-        assert!(grep("Budget", &text).is_empty());
+        let named = grep("Budget", &text);
+        assert_eq!(named.len(), 1, "{named:?}");
+        assert_eq!(named[0].line, 1);
+        assert_eq!(named[0].place.as_deref(), Some("Budget"));
+        // Only the name counts, not the words that AFT puts around it.
+        assert!(grep("sheet", &text).is_empty());
         for pattern in ["Für", "Fu\u{308}r", "Für \\| Für"] {
             let rows = grep(pattern, &text);
             assert_eq!(rows.len(), 1, "{pattern}: {rows:?}");
             assert_eq!(rows[0].line, 4);
             assert_eq!(rows[0].place.as_deref(), Some("Budget!AC12"));
+        }
+    }
+
+    #[test]
+    fn document_scan_words_have_the_same_place_in_grep_and_search() {
+        let mut builder = TextBuilder::new(4096);
+        builder.begin(
+            PartKind::Page,
+            "page 4",
+            None,
+            1,
+            Locator::Page { number: 4 },
+        );
+        builder.line("Alder lanterns 7352");
+        builder.begin(
+            PartKind::Page,
+            "page 5",
+            None,
+            1,
+            Locator::Page { number: 5 },
+        );
+        builder.line("Timber rails 2436");
+        let mut document = builder.finish(Format::Pdf, None);
+        document.parts[0].source = Some(PartSource::Scan);
+        for (word, expected) in [("lanterns", "page 4, scan"), ("rails", "page 5")] {
+            let rows = grep(word, &document);
+            let query = rank::Query::new(word);
+            let hits = query
+                .scan(
+                    Path::new("receipt.pdf"),
+                    &document,
+                    Instant::now() + std::time::Duration::from_secs(5),
+                )
+                .ranked();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(rows[0].place.as_deref(), Some(expected));
+            assert_eq!(hits[0].place, expected);
+            assert_eq!(hits[0].first_line, rows[0].line as u32);
         }
     }
 }

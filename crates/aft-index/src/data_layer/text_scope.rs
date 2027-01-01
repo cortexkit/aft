@@ -118,6 +118,18 @@ impl ViewScope {
     /// view's checkout.
     #[doc(hidden)]
     pub fn of(view: CheckoutView, search_root: &Path) -> Option<Self> {
+        Self::for_paths(view, search_root, |_| true)
+    }
+
+    pub(crate) fn for_documents(view: CheckoutView, search_root: &Path) -> Option<Self> {
+        Self::for_paths(view, search_root, is_document_path)
+    }
+
+    fn for_paths(
+        view: CheckoutView,
+        search_root: &Path,
+        accept: impl Fn(&[u8]) -> bool,
+    ) -> Option<Self> {
         let relative = checkout_path(view.root(), search_root)?;
         let root = view.root().to_path_buf();
         let close_cortexkit_data = crate::project_content::closes_cortexkit_data();
@@ -126,6 +138,7 @@ impl ViewScope {
             .changed_paths()
             .into_iter()
             .filter(|path| in_scope(&relative, path))
+            .filter(|path| accept(path))
             .filter(|path| admits_data_path(close_cortexkit_data, &root, path))
             .filter(|path| admits_member(denied.as_deref(), path))
             .map(|path| {
@@ -257,6 +270,43 @@ impl ViewScope {
         })
     }
 
+    pub(crate) fn document_rows(&self) -> impl Iterator<Item = (PathBuf, SystemTime)> + '_ {
+        let root = self.view.root();
+        let published = self
+            .view
+            .published_documents()
+            .iter()
+            .filter_map(|&position| {
+                let record = &self.view.state().paths()[position];
+                let path = record.path.as_slice();
+                if !in_scope(&self.relative, path)
+                    || self.changed.contains_key(path)
+                    || !admits_data_path(self.close_cortexkit_data, root, path)
+                    || !admits_member(self.denied.as_deref(), path)
+                {
+                    return None;
+                }
+                Some((absolute(root, path)?, modified_at(record.stat.mtime_ns)))
+            });
+        published.chain(self.changed.iter().filter_map(|(path, now)| {
+            let OnDisk::File(_, modified) = now else {
+                return None;
+            };
+            Some((absolute(root, path)?, *modified))
+        }))
+    }
+
+    /// A named folder can be newer than the checkout's view. In that case the
+    /// view can't say whether the folder has documents, even when it has none.
+    pub(crate) fn covers_directory(&self) -> bool {
+        self.is_whole_checkout()
+            || !self
+                .view
+                .current_state()
+                .directory(&self.relative)
+                .is_empty()
+    }
+
     /// Every file in scope, as a snapshot for glob to list.
     #[doc(hidden)]
     pub fn listing(&self) -> SearchIndexSnapshot {
@@ -328,6 +378,21 @@ impl ViewScope {
             absolute(self.view.root(), path).is_none_or(|path| !fence.refuses(&path))
         })
     }
+}
+
+pub(crate) fn is_document_path(path: &[u8]) -> bool {
+    let basename = path.rsplit(|byte| *byte == b'/').next().unwrap_or(path);
+    let Some(dot) = basename
+        .iter()
+        .rposition(|byte| *byte == b'.')
+        .filter(|dot| *dot > 0)
+    else {
+        return false;
+    };
+    std::str::from_utf8(&basename[dot + 1..])
+        .ok()
+        .and_then(aft_documents::Format::from_extension)
+        .is_some()
 }
 
 fn admits_data_path(close: bool, root: &Path, path: &[u8]) -> bool {

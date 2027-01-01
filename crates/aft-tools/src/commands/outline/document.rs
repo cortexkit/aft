@@ -11,22 +11,45 @@ use crate::commands::document::{self, Input, Mode, Opened, Outcome, Summary};
 use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
 
-pub(super) fn document_outline(
+pub(super) fn outline_named(
+    req: &RawRequest,
+    ctx: &AppContext,
+    path: &Path,
+    file: &str,
+) -> Option<Response> {
+    let input = document::probe_named(path, false)?;
+    if matches!(input.format, Format::Unsupported(_)) {
+        return input.conversion_response(&crate::root_cache::cache_root(&ctx.config()), &req.id);
+    }
+    super::capture::single_file();
+    let response = document_outline(req, ctx, input, path, file);
+    super::capture::single_done(response.data["complete"] == true);
+    Some(response)
+}
+
+fn document_outline(
     req: &RawRequest,
     ctx: &AppContext,
     input: Input,
     path: &Path,
     file: &str,
 ) -> Response {
-    let root = crate::root_cache::cache_root(&ctx.config());
-    let text = match input
-        .resolve(&root, Mode::Read(document::deadline()))
-        .into_text(&req.id, "outline")
-    {
+    let config = ctx.config();
+    let root = crate::root_cache::cache_root(&config);
+    let local_scans = aft_documents::SCANS_SUPPORTED && config.documents_scans;
+    let (outcome, scans) = input.resolve_open(
+        &root,
+        document::deadline(),
+        local_scans,
+        req.session(),
+        |_| Vec::new(),
+    );
+    let text = match outcome.into_text(&req.id, "outline") {
         Ok(text) => text,
         Err(response) => return response,
     };
-    let mut result = document::outline(&text, file, path);
+    let mut result = document::outline(&text, file, path, local_scans);
+    scans.append(&mut result, "text", &text);
     if super::is_http_url(file) {
         result["content_files"] = serde_json::json!([]);
     }
@@ -59,6 +82,7 @@ pub(super) struct DocumentSummaries {
     cache: PathBuf,
     root: Option<PathBuf>,
     list: OnceLock<DocumentList>,
+    scans: bool,
 }
 
 pub(super) struct DocumentSummary {
@@ -89,17 +113,31 @@ impl DocumentSummary {
     }
 }
 
+/// A list's folder is spelled as Windows resolves it (`\\?\C:\...`), while an
+/// outline walks the folder as the caller wrote it.
+fn below(root: &Path, path: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let root = &crate::path_identity::normalize_path(root);
+    #[cfg(windows)]
+    let path = &crate::path_identity::normalize_path(path);
+    path.strip_prefix(root).ok().map(Path::to_path_buf)
+}
+
 impl DocumentSummaries {
     pub(super) fn new(ctx: &AppContext) -> Arc<Self> {
         Arc::new(Self {
             cache: crate::root_cache::cache_root(&ctx.config()),
             root: ctx.canonical_cache_root_opt(),
             list: OnceLock::new(),
+            scans: ctx.config().documents_scans,
         })
     }
 
     pub(super) fn explicit(&self, input: Input) -> DocumentSummary {
-        DocumentSummary::from_outcome(input.format, input.resolve(&self.cache, Mode::Known))
+        DocumentSummary::from_outcome(
+            input.format,
+            input.resolve_with_saved_scans(&self.cache, Mode::Known, self.scans),
+        )
     }
 
     pub(super) fn batch_row(
@@ -157,12 +195,12 @@ impl DocumentSummaries {
             .root
             .as_ref()
             .and_then(|root| {
-                let relative = path.strip_prefix(root).ok()?;
+                let relative = below(root, path)?;
                 let list = self
                     .list
                     .get_or_init(|| DocumentList::load(&self.cache, root));
                 let stamp = NativeStat::read_open_file(file, path).ok()?;
-                match source::known(&self.cache, list.known(relative, &stamp)?) {
+                match source::known(&self.cache, list.known(&relative, &stamp)?, self.scans) {
                     Some(source::Outcome::Text(text)) if text.format == format => {
                         Some(Outcome::Text(text))
                     }
@@ -224,6 +262,7 @@ mod tests {
             cache,
             root: Some(root),
             list: OnceLock::new(),
+            scans: false,
         };
 
         for (path, expected) in [

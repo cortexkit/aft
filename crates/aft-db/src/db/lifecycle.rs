@@ -881,12 +881,7 @@ impl TrackedConnection {
         store: SqliteStore,
         root_id: impl Into<String>,
     ) -> rusqlite::Result<Self> {
-        production_write_gate(path)?;
-        let _guard = crate::db::file_identity::filesystem_guard();
-        crate::private_storage::prepare_sqlite(path, OpenFlags::default())?;
-        let connection =
-            rusqlite::Connection::open_with_flags(&sqlite_open_path(path), OpenFlags::default())?;
-        Self::from_connection_attributed(connection, store, root_id)
+        Self::open_path_attributed(path, OpenFlags::default(), store, root_id)
     }
 
     pub fn open_with_flags(
@@ -894,6 +889,9 @@ impl TrackedConnection {
         flags: OpenFlags,
         store: SqliteStore,
     ) -> rusqlite::Result<Self> {
+        if !(flags.contains(OpenFlags::SQLITE_OPEN_URI) && path.starts_with("file:")) {
+            return Self::open_path_with_flags(Path::new(path), flags, store);
+        }
         if !flags.contains(OpenFlags::SQLITE_OPEN_READ_ONLY) {
             production_write_gate(Path::new(path))?;
         }
@@ -903,15 +901,7 @@ impl TrackedConnection {
         // through rather than treated as a filesystem path. The caller that
         // builds the URI must spell long paths itself (see the callgraph
         // store's `sqlite_readonly_uri`).
-        let connection = if flags.contains(OpenFlags::SQLITE_OPEN_URI) && path.starts_with("file:")
-        {
-            let connection = rusqlite::Connection::open_with_flags(Path::new(path), flags)?;
-            connection
-        } else {
-            let connection =
-                rusqlite::Connection::open_with_flags(&sqlite_open_path(Path::new(path)), flags)?;
-            connection
-        };
+        let connection = rusqlite::Connection::open_with_flags(Path::new(path), flags)?;
         Self::from_connection_attributed(connection, store, path.to_owned())
     }
 
@@ -920,13 +910,29 @@ impl TrackedConnection {
         flags: OpenFlags,
         store: SqliteStore,
     ) -> rusqlite::Result<Self> {
+        Self::open_path_attributed(path, flags, store, path.display().to_string())
+    }
+
+    fn open_path_attributed(
+        path: &Path,
+        flags: OpenFlags,
+        store: SqliteStore,
+        root_id: impl Into<String>,
+    ) -> rusqlite::Result<Self> {
         if !flags.contains(OpenFlags::SQLITE_OPEN_READ_ONLY) {
             production_write_gate(path)?;
         }
         let _guard = crate::db::file_identity::filesystem_guard();
+        if store == SqliteStore::AftDb
+            && !flags.contains(OpenFlags::SQLITE_OPEN_MEMORY)
+            && !path.as_os_str().is_empty()
+            && path != Path::new(":memory:")
+        {
+            super::damage::before_open(path)?;
+        }
         crate::private_storage::prepare_sqlite(path, flags)?;
         let connection = rusqlite::Connection::open_with_flags(&sqlite_open_path(path), flags)?;
-        Self::from_connection_attributed(connection, store, path.display().to_string())
+        Self::from_connection_attributed(connection, store, root_id)
     }
 
     pub fn open_in_memory(store: SqliteStore) -> rusqlite::Result<Self> {

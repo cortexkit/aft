@@ -49,9 +49,6 @@ the filter registry and the list envelope of bash output
 it owns URL fetching, secret consent, the secret proxy and local-secret policy.
 `aft-base` owns process-group supervision (`process`), which the shell and
 language servers share.
-`aft-documents` owns document text and source locations. AFT passes opened,
-hashed bytes to a separate, bounded reader process. Compressed text is cached
-by content, format and reader version outside the project index families.
 
 `aft-shell` compiles beside `aft-index` and `aft-inspect`, so its library must
 not depend on either; it reaches the file watcher through an interface that the
@@ -139,9 +136,22 @@ from fastembed, an OpenAI-compatible endpoint, Ollama, or Synapse.
 Parent-folder sessions query child checkouts; standing roots are indexed
 independently of sessions.
 
+**Documents.** `read`, `outline` and `zoom` work on the extracted text of Word,
+Excel, PowerPoint, EPUB, email and PDF files. `grep` and `search` look into a
+document that is named or matched by `include`, and into all documents in
+folders confirmed to be outside a Git repository. `edit`, `write` and `patch`
+change Word and Excel files through that text, and the reader process proves
+each change before AFT writes it. On a Mac, a second confined process reads
+scanned PDF pages. `aft-documents` owns text and source locations; AFT
+passes opened, hashed bytes to a separate, bounded reader process. Compressed
+text is cached by content, format and reader version outside the project index
+families. A per-checkout list (`crates/aft-index/src/document_list/`) lets
+`grep` skip documents that cannot match; it never grants read access.
+
 **Edit, patch, and hashline.** `aft-edit` provides the shared snapshot, mutate,
 diff, and validate path for writes, edits, and refactors, and runs configured
-formatters and checkers. `apply_patch` rejects invalid patches before
+formatters and checkers. Text writers refuse files that aren't UTF-8 text or a
+document that AFT can change. `apply_patch` rejects invalid patches before
 execution. Replacements are atomic per file, not across a patch: successful
 changes are kept if another hunk fails, with snapshots available to undo them.
 In hashline mode, `read` tags lines and `edit` applies one patch addressed by
@@ -276,6 +286,10 @@ The canonical field list is the `Response` doc comment in
   escape the root.
 - **Check a Windows network path by its text first.** Opening or resolving one
   signs in to the server (`crates/aft-base/src/network_share.rs`).
+- **Don't download cloud files.** Opening a macOS or Windows cloud placeholder
+  fetches it. Search, indexing and inspection check
+  `aft_base::cloud_files` before reading content, and searches disclose what
+  they skipped.
 - **Guard broad walks on macOS.** Walk trees with `GuardedWalkBuilder`
   (`crates/aft-base/src/project_walk/guarded.rs`), which skips protected folders
   such as Documents unless the search starts inside them.

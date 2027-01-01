@@ -415,7 +415,10 @@ async fn stop_after_the_route_closed_ends_a_held_watch_and_its_task() {
     let body: Value = serde_json::from_slice(&settled.body).unwrap();
     // A Stop also ends the chat's own commands, and that can come first.
     let status = body["structuredContent"]["status"].as_str();
-    assert!(matches!(status, Some("running" | "killed")), "{body}");
+    assert!(
+        matches!(status, Some("running" | "killing" | "killed")),
+        "{body}"
+    );
     until("the Stop ends the command", || !watching.task_runs()).await;
     watching.finish().await;
 }

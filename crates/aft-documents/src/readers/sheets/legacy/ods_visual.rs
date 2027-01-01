@@ -122,6 +122,7 @@ fn cell(
     let mut display = String::new();
     let mut comment = String::new();
     let mut link = None;
+    let mut paragraphs = 0;
     while depth != 0 {
         match archive::next(xml, buf)? {
             Event::Start(tag) => {
@@ -136,8 +137,15 @@ fn cell(
                         } else {
                             &mut display
                         };
-                        if !target.is_empty() {
-                            target.push(' ');
+                        if annotation {
+                            if !target.is_empty() {
+                                target.push(' ');
+                            }
+                        } else {
+                            if paragraphs != 0 {
+                                target.push('\n');
+                            }
+                            paragraphs += 1;
                         }
                     }
                     "text:a" if !annotation && link.is_none() => {
@@ -161,7 +169,13 @@ fn cell(
                         } else {
                             &mut display
                         })
-                        .push(' ');
+                        .push(
+                            if tag.name().as_ref() == "text:line-break" {
+                                '\n'
+                            } else {
+                                ' '
+                            },
+                        );
                     }
                     _ => {}
                 }

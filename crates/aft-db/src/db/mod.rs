@@ -454,7 +454,7 @@ pub enum OpenError {
         to: u32,
         error: rusqlite::Error,
     },
-    /// SQLite calls the file damaged. This process doesn't open it again.
+    /// The file is damaged. This process doesn't open it again.
     Damaged(std::sync::Arc<damage::Damage>),
 }
 
@@ -891,7 +891,8 @@ pub fn open_readonly(path: &Path) -> Result<TrackedConnection, OpenError> {
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY,
         SqliteStore::AftDb,
-    )?;
+    )
+    .map_err(|error| OpenError::from(error).recorded_at(path))?;
     conn.busy_timeout(Duration::from_secs(5))?;
     Ok(conn)
 }

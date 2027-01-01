@@ -199,7 +199,7 @@ pub(super) const ORDER: &[(&[&str], Option<&str>)] = &[
     (&["indexes", "search", "semantic"], None),
     (&["inspect", "lsp"], None),
     (
-        &["revision_reads", "url_fetch_allow_private"],
+        &["revision_reads", "url_fetch_allow_private", "documents"],
         Some("Tools"),
     ),
     (&["remote_exec", "shell", "index", "gh_shim"], None),

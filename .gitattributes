@@ -26,6 +26,12 @@ crates/aft/tests/fixtures/callgraph/truncation/*.txt text eol=lf
 # The tool-result cap golden is compared byte-exact against rendered text.
 crates/aft/tests/fixtures/tool-result-cap.txt text eol=lf
 crates/aft-index/tests/fixtures/tool-result-cap.txt text eol=lf
+# A document list as 0.87.0 wrote it: a text header before a checksummed body.
+crates/aft-index/tests/fixtures/document-list-0.87.0.bin binary
+# A PDF starts with readable lines, which Git may take for text.
+*.pdf binary
+*.ods binary
+*.xls binary
 # Outline source fixtures and byte-exact renderer goldens use LF even when
 # Windows checks out the surrounding repository with core.autocrlf=true.
 crates/aft/tests/fixtures/outline_summaries/** text eol=lf

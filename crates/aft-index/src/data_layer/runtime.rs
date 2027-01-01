@@ -571,6 +571,7 @@ fn wake_paused_fills(lane: String) {
 struct Work {
     checkout: Arc<Checkout>,
     documents: documents::Fill,
+    document_vectors: document_vectors::Fill,
     runner: Runner,
     missing_sources: parking_lot::Mutex<MissingSources>,
     stopped: AtomicBool,
@@ -1675,6 +1676,7 @@ impl Work {
                 work.start_fill();
                 return;
             }
+            work.probe_document_model(true);
             let round = if work.meaning.empty_before_fill(&work.checkout) {
                 Round::Idle
             } else {
@@ -1708,6 +1710,8 @@ impl Work {
             }
             if more || work.fill_requested.load(Ordering::Acquire) != requested {
                 work.start_fill();
+            } else {
+                work.code_fill_yielded();
             }
         });
     }
@@ -2159,6 +2163,7 @@ impl DataCheckout {
             },
             checkout,
             documents: documents::Fill::default(),
+            document_vectors: document_vectors::Fill::default(),
             building: Arc::new(AtomicBool::new(false)),
             build_requested: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
@@ -2212,6 +2217,14 @@ impl DataCheckout {
             grammar_driving: Arc::new(AtomicBool::new(false)),
             fill_retry: std::sync::Mutex::default(),
         });
+        work.checkout.set_build_comparison(Arc::new({
+            let work = Arc::downgrade(&work);
+            move || {
+                if let Some(work) = work.upgrade() {
+                    work.start_rescan_after_loss();
+                }
+            }
+        }));
         let quiet = timers.map(|(quiet_period, _)| {
             let work = Arc::downgrade(&work);
             let timer = QuietTimer::new(quiet_period, move || {
@@ -2832,13 +2845,13 @@ fn record(work: &Arc<Work>, root: &Path, paths: &[PathBuf]) -> usize {
         let Ok(relative) = path.strip_prefix(root) else {
             continue;
         };
-        let Some(relative) = relative.to_str().map(|text| text.replace('\\', "/")) else {
+        let Ok(relative) = aft_store::scan::path_bytes(relative) else {
             continue;
         };
         if relative.is_empty() {
             continue;
         }
-        relative_paths.push(relative.into_bytes());
+        relative_paths.push(relative);
     }
     if relative_paths.is_empty() {
         return 0;
@@ -2921,11 +2934,12 @@ impl MissingSourceJob {
             let missing = paths
                 .into_iter()
                 .filter_map(|path| {
-                    let relative = path.strip_prefix(checkout.root()).ok()?.to_str()?;
+                    let relative = path.strip_prefix(checkout.root()).ok()?;
                     // A delete and recreation can race the grep read. An error
                     // other than missing is not proof of a delete either.
                     crate::search_index::path_missing_on_disk(&path)
-                        .then(|| relative.replace('\\', "/").into_bytes())
+                        .then(|| aft_store::scan::path_bytes(relative).ok())
+                        .flatten()
                 })
                 .collect::<Vec<_>>();
             if missing.is_empty() {
@@ -3393,7 +3407,10 @@ pub fn memory_figure_walks_for_test() -> usize {
 pub mod publication_fixture;
 
 mod busy_retry;
+#[path = "runtime/document_vectors.rs"]
+mod document_vectors;
 mod documents;
+pub use document_vectors::{DocumentProgress, DocumentSearch};
 mod gap_retry;
 mod own_turn;
 pub(in crate::data_layer) mod pool;

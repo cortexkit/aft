@@ -1,6 +1,10 @@
 use super::*;
 
 impl CapturedRegularFile {
+    pub(crate) fn from_opened(metadata: std::fs::Metadata, bytes: Arc<[u8]>) -> Self {
+        Self { metadata, bytes }
+    }
+
     pub fn read(path: &Path) -> std::io::Result<Option<Self>> {
         Ok(Self::read_preimage(path)?.map(|(metadata, bytes)| Self {
             metadata,

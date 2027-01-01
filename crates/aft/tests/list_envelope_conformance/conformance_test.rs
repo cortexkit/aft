@@ -343,6 +343,13 @@ fn transport_parity_corpus_covers_every_registered_surface_and_is_byte_equal() {
             assert!(!subc_text.contains("shown "), "{subc_text}");
             continue;
         }
+        if fixture.list_id == "payload.document_scan_pages" {
+            assert_eq!(
+                subc_text,
+                "Scans not read yet: page 6 (lines 20-21); and 2 more."
+            );
+            continue;
+        }
         assert!(
             subc_text.contains("shown "),
             "{}: capped fixture subc output must contain trailer",

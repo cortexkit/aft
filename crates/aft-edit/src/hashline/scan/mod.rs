@@ -378,6 +378,8 @@ pub struct BoundaryEvidence {
 pub struct Snapshot {
     pub tag: String,
     pub normalized_bytes: Vec<u8>,
+    /// Fingerprint of the saved file when the rows came from a document's text projection.
+    pub container_fingerprint: Option<[u8; 32]>,
     pub records: BTreeMap<usize, RawLineRecord>,
     pub retained_lines: BTreeMap<usize, RetainedLine>,
     pub coverage: ScanCoverage,
@@ -391,6 +393,14 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub(crate) fn bind_container(&mut self, fingerprint: [u8; 32]) {
+        // A formatting-only save still changes the document. Include its
+        // fingerprint in the version evidence even when all text rows agree.
+        self.tag = format!("{:02X}{:02X}", fingerprint[0], fingerprint[1]);
+        self.normalized_bytes.extend_from_slice(&fingerprint);
+        self.container_fingerprint = Some(fingerprint);
+    }
+
     pub fn raw_record(&self, line_number: usize) -> Option<&RawLineRecord> {
         self.records.get(&line_number)
     }
@@ -648,6 +658,7 @@ impl ForwardScanner {
         let snapshot = Snapshot {
             tag,
             normalized_bytes,
+            container_fingerprint: None,
             records,
             retained_lines,
             coverage: coverage.clone(),
@@ -749,6 +760,7 @@ pub(crate) fn scan_bytes_without_lines(bytes: &[u8], request: ScanRequest) -> Sn
     Snapshot {
         tag,
         normalized_bytes,
+        container_fingerprint: None,
         records: BTreeMap::new(),
         retained_lines: BTreeMap::new(),
         coverage: ScanCoverage {

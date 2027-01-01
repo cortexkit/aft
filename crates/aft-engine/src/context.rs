@@ -5186,7 +5186,7 @@ impl AppContext {
         let root = self.canonical_cache_root_opt()?;
         crate::semantic_admission::admission(&root, &config.index.roots)
             .admits()
-            .then(|| config.semantic.clone())
+            .then(|| config.semantic.for_code())
     }
 
     /// Records that the data layer followed the current configure; `false`

@@ -206,6 +206,44 @@ fn handle_append_with_open(
 
     let existed = path.exists();
 
+    if !existed {
+        if let Err(error) = super::edit_target::check_new_target(&path) {
+            return Response::from_error(&req.id, &error);
+        }
+    } else if aft_documents::Format::from_name(&path).is_some() {
+        let target = match super::edit_target::read(ctx, &path) {
+            Ok(target) => target,
+            Err(error) => return error.response(req, file),
+        };
+        if let Some(document) = target.document {
+            if let Err(response) =
+                super::edit_approval::observe(&req.id, &path, &target.observation)
+            {
+                return response;
+            }
+            super::edit_approval::remember_targets([(Path::new(file), path.as_path())]);
+            let appended = appended_with_file_endings(&target.text, append_content);
+            let content = format!("{}{appended}", target.text);
+            let changes = super::edit_target::changed_lines(
+                &target.text,
+                &content,
+                std::iter::once((target.text.len()..target.text.len(), appended.len())),
+            );
+            return super::edit_target::finish(
+                req,
+                ctx,
+                &path,
+                file,
+                op_id,
+                "edit: before append",
+                &document,
+                &target.observation,
+                (&content, &changes),
+                serde_json::json!({"ok": true, "file": file, "created": false, "bytes_written": appended.len(), "formatted": false}),
+            );
+        }
+    }
+
     if edit::wants_preview(&req.params) {
         if !create_dirs {
             if let Some(parent) = path.parent() {
@@ -2012,6 +2050,26 @@ pub(crate) fn apply_sorted_non_overlapping_fuzzy_matches(
     path: Option<&Path>,
     line_ending: Option<edit::LineEnding>,
 ) -> Result<String, crate::error::AftError> {
+    apply_fuzzy_matches_with_positions(
+        source,
+        matches,
+        needle,
+        replacement,
+        path,
+        line_ending,
+        |_, _| {},
+    )
+}
+
+fn apply_fuzzy_matches_with_positions(
+    source: &str,
+    matches: &[crate::fuzzy_match::FuzzyMatch],
+    needle: &str,
+    replacement: &str,
+    path: Option<&Path>,
+    line_ending: Option<edit::LineEnding>,
+    mut applied: impl FnMut(std::ops::Range<usize>, usize),
+) -> Result<String, crate::error::AftError> {
     let mut removed_bytes = 0usize;
     let mut replacement_bytes = 0usize;
     for matched in matches {
@@ -2036,8 +2094,10 @@ pub(crate) fn apply_sorted_non_overlapping_fuzzy_matches(
     let plan = crate::fuzzy_match::ReindentPlan::new(source, needle, replacement, path, matches);
     for (index, matched) in matches.iter().enumerate() {
         result.push_str(&source[copied_through..matched.byte_start]);
+        let start = result.len();
         push_fuzzy_replacement(&mut result, &plan, index, line_ending)?;
         copied_through = matched.byte_start + matched.byte_len;
+        applied(matched.byte_start..copied_through, result.len() - start);
     }
     result.push_str(&source[copied_through..]);
     Ok(result)
@@ -2052,6 +2112,7 @@ fn handle_single_file_edit_match(
     replacement: &str,
     op_id: &str,
 ) -> Response {
+    use super::edit_target;
     let raw_occurrence = req.params.get("occurrence");
 
     let replace_all = req
@@ -2105,14 +2166,13 @@ fn handle_single_file_edit_match(
     let link = language_link(ctx, Path::new(file), &path);
     let language_path = link.as_deref().unwrap_or(&path);
 
-    let (source, observation) = match edit::read_edit_source(&path) {
+    let edit_target::Source {
+        text: source,
+        observation,
+        document,
+    } = match edit_target::read(ctx, &path) {
         Ok(s) => s,
-        Err(e) => {
-            return edit::text_target::refusal(&e).map_or_else(
-                || Response::error(&req.id, "file_not_found", format!("{}: {}", file, e)),
-                |error| Response::from_error(&req.id, error),
-            );
-        }
+        Err(e) => return e.response(req, file),
     };
     if let Err(response) = super::edit_approval::observe(&req.id, &path, &observation) {
         return response;
@@ -2208,6 +2268,7 @@ fn handle_single_file_edit_match(
 
     // Apply edit(s) — use fuzzy match byte lengths (may differ from match_str.len()).
     let line_ending = Some(edit::LineEnding::dominant(&source));
+    let mut positions_written = Vec::new();
     let (new_source, count) = if replace_all {
         // Guard against overlapping matches before applying. The fuzzy line
         // passes (2-4) step line-by-line, so a multi-line needle can match
@@ -2229,13 +2290,18 @@ fn handle_single_file_edit_match(
             }
         }
         let count = fuzzy_matches.len();
-        let result = match apply_sorted_non_overlapping_fuzzy_matches(
+        let result = match apply_fuzzy_matches_with_positions(
             &source,
             &fuzzy_matches,
             match_str,
             replacement,
             Some(language_path),
             line_ending,
+            |range, len| {
+                if document.is_some() {
+                    positions_written.push((range, len));
+                }
+            },
         ) {
             Ok(updated) => updated,
             Err(e) => return Response::error(&req.id, e.code(), e.to_string()),
@@ -2255,6 +2321,12 @@ fn handle_single_file_edit_match(
         if let Err(e) = push_fuzzy_replacement(&mut effective_replacement, &plan, 0, line_ending) {
             return Response::error(&req.id, e.code(), e.to_string());
         }
+        if document.is_some() {
+            positions_written.push((
+                matched.byte_start..matched.byte_start + matched.byte_len,
+                effective_replacement.len(),
+            ));
+        }
         (
             match edit::replace_byte_range(
                 &source,
@@ -2268,6 +2340,33 @@ fn handle_single_file_edit_match(
             1,
         )
     };
+
+    if let Some(document) = document {
+        let changes = edit_target::changed_lines(&source, &new_source, positions_written);
+        let mut result =
+            serde_json::json!({"file": file, "replacements": count, "formatted": false});
+        if fuzzy_matches[0].pass > 1 {
+            let selected = if replace_all {
+                &fuzzy_matches[..]
+            } else {
+                &fuzzy_matches[occurrence.unwrap_or(0)..occurrence.unwrap_or(0) + 1]
+            };
+            result["fuzzy_match"] =
+                crate::fuzzy_match::replacement_detail(&source, match_str, selected);
+        }
+        return edit_target::finish(
+            req,
+            ctx,
+            &path,
+            file,
+            op_id,
+            "edit: before replacement",
+            &document,
+            &observation,
+            (&new_source, &changes),
+            result,
+        );
+    }
 
     if edit::wants_preview(&req.params) {
         let mut result = serde_json::json!({

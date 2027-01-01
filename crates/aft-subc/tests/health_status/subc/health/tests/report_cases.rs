@@ -1386,6 +1386,7 @@ fn health_budget_bounds_failed_store_names_with_long_roots() {
         error: Some(format!("could not bind {}", paths[0].repeat(3))),
         pending_edits: 0,
         unparsed_files: 0,
+        document_meaning: None,
         failure: None,
     };
     let failed = DataStoreFailedRoots::collect(paths.iter().map(|path| (path.as_str(), &store)));
@@ -1599,6 +1600,7 @@ fn data_store_health(
         error: None,
         pending_edits: 0,
         unparsed_files: 0,
+        document_meaning: None,
         failure: failure.map(
             |(stage, busy)| crate::data_layer::surfaces::DataStoreFailure {
                 stage,

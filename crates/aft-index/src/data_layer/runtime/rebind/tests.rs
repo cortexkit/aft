@@ -317,17 +317,23 @@ fn a_bind_during_a_wait_gets_a_cookie_of_its_own() {
     assert_eq!(bound.comparisons(), before);
 }
 
-#[cfg(unix)]
+// APFS refuses such a name.
+#[cfg(target_os = "linux")]
 #[test]
-fn a_heard_name_that_is_not_text_makes_the_bind_compare_every_file() {
+fn a_heard_name_that_is_not_text_is_compared_like_any_other() {
     use std::os::unix::ffi::OsStrExt;
     let bound = Bound::proven();
-    bound.write("src/unreported.rs", "pub fn unreported() {}\n");
     bound.bind();
-    let name = std::ffi::OsStr::from_bytes(b"src/\xff.rs");
-    bound.meet_cookie_after(&[bound.fixture.root().join(name)]);
+    let name = b"src/\xff.rs";
+    let path = bound.fixture.root().join(std::ffi::OsStr::from_bytes(name));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "pub fn heard() {}\n").unwrap();
+    let before = bound.comparisons();
+    bound.meet_cookie_after(&[path]);
     bound.settle();
-    assert!(bound.holds("src/unreported.rs"));
+    assert_eq!(bound.comparisons(), before);
+    let state = bound.work().checkout.state_now().unwrap();
+    assert!(state.get(name).is_some());
 }
 
 #[test]

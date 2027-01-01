@@ -386,6 +386,7 @@ pub(super) fn predicate() -> impl Fn(&Path) -> bool {
     let scope = SCOPE.with_borrow(Clone::clone);
     let denied = read_deny::current();
     let fence = confinement::ReadCheck::current();
+    let documents = super::document_lane::active();
     move |path| {
         let in_scope = match &scope {
             None => true,
@@ -401,6 +402,9 @@ pub(super) fn predicate() -> impl Fn(&Path) -> bool {
                 .as_ref()
                 .is_some_and(|denied| denied.holds_and_notes_rules(path))
             && !fence.refuses(path)
+            && !documents
+                .as_ref()
+                .is_some_and(|documents| documents.contains(path))
     }
 }
 
@@ -449,11 +453,15 @@ pub(super) fn note_denied(meaning: &crate::commands::data_search::DataMeaning) {
 }
 
 pub(super) fn filters() -> PathFilters {
-    SCOPE.with_borrow(|scope| match scope {
+    let filters = SCOPE.with_borrow(|scope| match scope {
         None => PathFilters::default(),
         Some(Scope::Folder(folder)) => PathFilters::default().with_directory(Some(folder)),
         Some(Scope::File(file)) => PathFilters::default().with_file(file),
-    })
+    });
+    match super::document_lane::active() {
+        Some(documents) => filters.without_files(documents.paths().cloned()),
+        None => filters,
+    }
 }
 
 pub(super) fn candidates(project_root: &Path, include_tests: bool) -> impl Fn(&Path) -> bool + '_ {

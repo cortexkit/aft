@@ -9,16 +9,22 @@ use aft_base::atomic_replace::{atomic_replace_with_hooks, NoReplaceHooks, Replac
 use aft_base::cache_location::{pin_cache_child_directory, refuse_durable_cache_write};
 use aft_base::pinned_dir::PinnedDir;
 use aft_base::private_storage;
-use aft_store::ContentKey;
+use aft_store::{ContentKey, Digest128};
 use flate2::{read::MultiGzDecoder, write::GzEncoder, Compression};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
 
-use crate::{process::MAX_ANSWER_BYTES, DocumentError, DocumentText, Format};
+use crate::scans::ScanLayer;
+use crate::{process::MAX_ANSWER_BYTES, DocumentError, DocumentText, Format, ScanSummary};
+#[cfg(any(target_os = "macos", test))]
+use crate::{scans::ScanPage, Limits};
 
 pub(crate) type Cached = Result<Arc<DocumentText>, DocumentError>;
 const MAX_CACHE_BYTES: u64 = 2 << 30;
 const TRIM_INTERVAL_BYTES: u64 = 128 << 20;
 const TOUCH_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const READER_ENDED_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_SCAN_HEADER: usize = 2048;
 
 /// Compressed bytes written since this process last tried to trim each root.
 #[derive(Default)]
@@ -62,11 +68,14 @@ impl Key {
             Format::Excel => "excel",
             Format::OldExcel => "xls",
             Format::OpenSheet => "ods",
+            Format::OpenText => "odt",
+            Format::OpenPresentation => "odp",
             Format::PowerPoint => "powerpoint",
             Format::Epub => "epub",
             Format::Email => "email",
             Format::Mailbox => "mailbox",
             Format::Pdf => "pdf",
+            Format::Unsupported(probe) => probe.cache_key(),
         };
         (
             hash[..2].to_owned(),
@@ -83,16 +92,8 @@ impl Key {
         if metadata.len() > MAX_CACHE_BYTES {
             return None;
         }
-        // Check the gzip trailer, including its checksum, by reading through
-        // EOF. A length limit above JSON decoding also bounds a corrupt cache.
-        let gz = MultiGzDecoder::new(file).take(MAX_ANSWER_BYTES as u64 + 1);
-        let mut input = BufReader::new(gz);
-        let result: Result<DocumentText, DocumentError> =
-            serde_json::from_reader(&mut input).ok()?;
-        if input.get_ref().limit() == 0
-            || result.as_ref().is_ok_and(|text| text.format != self.format)
-            || !is_cacheable(&result)
-        {
+        let result: Result<DocumentText, DocumentError> = decode(file)?;
+        if result.as_ref().is_ok_and(|text| text.format != self.format) || !is_cacheable(&result) {
             return None;
         }
         let modified = metadata.modified().ok();
@@ -117,15 +118,103 @@ impl Key {
     }
 
     fn write(&self, result: &Cached, budget: u64, writes: &mut Writes) -> io::Result<()> {
-        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
-        serde_json::to_writer(&mut gz, &result.as_ref().map(Arc::as_ref))?;
-        let bytes = gz.finish()?;
+        let bytes = encode(&result.as_ref().map(Arc::as_ref))?;
         if bytes.len() as u64 > budget {
             return Ok(());
         }
 
         let (shard, name) = self.location();
-        let path = self.root.join(&shard);
+        self.lock_shard(&shard, |root, dir| {
+            self.publish(root, dir, OsStr::new(&name), &bytes, budget, writes)
+        })
+    }
+
+    fn scan_location(&self, recogniser: &str) -> (String, String) {
+        let (shard, base) = self.location();
+        // The native entry has exactly its old name and contents. An older
+        // reader can trim the sidecar, but will never open it as native text.
+        (shard, format!("{base}-scan-{recogniser}"))
+    }
+
+    pub(crate) fn scans(&self, recogniser: &str) -> Option<ScanLayer> {
+        let (shard, name) = self.scan_location(recogniser);
+        let dir = pin_cache_child_directory(&self.root.join(shard)).ok()?;
+        let name = OsStr::new(&name);
+        let mut file = dir.open_file(name, false).ok()?;
+        let modified = file.metadata().ok()?.modified().ok();
+        let text = scan_payload(&mut file)?;
+        mark_recent(&dir, name, modified);
+        Some(text)
+    }
+
+    pub(crate) fn scan_summary(&self, recogniser: &str) -> Option<ScanSummary> {
+        let (shard, name) = self.scan_location(recogniser);
+        let dir = pin_cache_child_directory(&self.root.join(shard)).ok()?;
+        let name = OsStr::new(&name);
+        let mut file = dir.open_file(name, false).ok()?;
+        let modified = file.metadata().ok()?.modified().ok();
+        let summary = serde_json::from_slice(&scan_header(&mut file)?).ok()?;
+        mark_recent(&dir, name, modified);
+        Some(summary)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn keep_scan(
+        &self,
+        recogniser: &str,
+        page: u32,
+        result: ScanPage,
+        base: &DocumentText,
+        writes: &mut Writes,
+    ) -> io::Result<ScanLayer> {
+        let (shard, name) = self.scan_location(recogniser);
+        let name = OsStr::new(&name);
+        self.lock_shard(&shard, |root, dir| {
+            let mut layer = dir
+                .open_file(name, false)
+                .ok()
+                .and_then(|mut file| scan_payload(&mut file))
+                .unwrap_or_default();
+            // Write-once within this version. Concurrent reads must not replace
+            // text (and move its lines) because the recogniser ran twice.
+            let remaining = Limits::default()
+                .text_bytes
+                .saturating_sub(base.text.len())
+                .saturating_sub(layer.text_cost());
+            if let std::collections::btree_map::Entry::Vacant(slot) = layer.0.entry(page) {
+                slot.insert(if result.text_cost() <= remaining {
+                    result
+                } else {
+                    ScanPage::Unreadable
+                });
+                if let Some(merged) = layer.apply(base) {
+                    // Keep the text and its filter in one atomic publication.
+                    // Search can read the small header without expanding OCR.
+                    let header = serde_json::to_vec(&ScanSummary::new(&merged))?;
+                    if header.len() > MAX_SCAN_HEADER {
+                        return Err(io::Error::other(
+                            "document scan metadata exceeded its limit",
+                        ));
+                    }
+                    let mut bytes = (header.len() as u16).to_le_bytes().to_vec();
+                    bytes.extend_from_slice(ContentKey::of(&header).digest().as_bytes());
+                    bytes.extend_from_slice(&header);
+                    bytes.extend_from_slice(&encode(&layer)?);
+                    if bytes.len() as u64 <= MAX_CACHE_BYTES {
+                        self.publish(root, dir, name, &bytes, MAX_CACHE_BYTES, writes)?;
+                    }
+                }
+            }
+            Ok(layer)
+        })
+    }
+
+    fn lock_shard<T>(
+        &self,
+        shard: &str,
+        action: impl FnOnce(&PinnedDir, &PinnedDir) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let path = self.root.join(shard);
         refuse_durable_cache_write(&path)?;
         private_storage::create_dir_all(&path)?;
         let root = pin_cache_child_directory(&self.root)?;
@@ -139,21 +228,61 @@ impl Key {
         // Serialize publication with trimming in other AFT processes. Readers
         // don't need this lock: rename publishes whole files.
         lock.lock()?;
-        let dir = root.open_dir_at(OsStr::new(&shard))?;
-        atomic_replace_with_hooks(
-            &dir,
-            OsStr::new(&name),
-            &bytes,
-            ReplaceSync::None,
-            &mut NoReplaceHooks,
-        )?;
+        let dir = root.open_dir_at(OsStr::new(shard))?;
+        action(&root, &dir)
+    }
+
+    fn publish(
+        &self,
+        root: &PinnedDir,
+        dir: &PinnedDir,
+        name: &OsStr,
+        bytes: &[u8],
+        budget: u64,
+        writes: &mut Writes,
+    ) -> io::Result<()> {
+        atomic_replace_with_hooks(dir, name, bytes, ReplaceSync::None, &mut NoReplaceHooks)?;
         // A little overshoot is cheaper than scanning the entire cache after
         // every document, especially when small results arrive together.
         if writes.should_trim(&self.root, bytes.len() as u64) {
-            trim(&root, budget)?;
+            trim(root, budget)?;
         }
         Ok(())
     }
+}
+
+fn scan_header(mut file: impl Read) -> Option<Vec<u8>> {
+    let mut size = [0; 2];
+    file.read_exact(&mut size).ok()?;
+    let size = usize::from(u16::from_le_bytes(size));
+    if size > MAX_SCAN_HEADER {
+        return None;
+    }
+    let mut digest = [0; Digest128::LEN];
+    file.read_exact(&mut digest).ok()?;
+    let mut header = vec![0; size];
+    file.read_exact(&mut header).ok()?;
+    (ContentKey::of(&header).digest().as_bytes() == &digest).then_some(header)
+}
+
+fn scan_payload(mut file: impl Read) -> Option<ScanLayer> {
+    scan_header(&mut file)?;
+    decode(file)
+}
+
+fn decode<T: DeserializeOwned>(file: impl Read) -> Option<T> {
+    // Check the gzip trailer, including its checksum, by reading through EOF.
+    // A length limit above JSON decoding also bounds a corrupt cache.
+    let gz = MultiGzDecoder::new(file).take(MAX_ANSWER_BYTES as u64 + 1);
+    let mut input = BufReader::new(gz);
+    let value = serde_json::from_reader(&mut input).ok()?;
+    (input.get_ref().limit() != 0).then_some(value)
+}
+
+fn encode(value: &impl Serialize) -> io::Result<Vec<u8>> {
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    serde_json::to_writer(&mut gz, value)?;
+    gz.finish()
 }
 
 fn is_cacheable<T>(result: &Result<T, DocumentError>) -> bool {
@@ -331,6 +460,66 @@ fn scan_shard(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_sidecar_publishes_filter_with_text_without_rewriting_the_native_cache() {
+        use crate::{GapKind, Locator, PartKind, TextBuilder};
+
+        let directory =
+            private_storage::create_temp_dir_in(&std::env::temp_dir(), "aft-scan-cache").unwrap();
+        let key = Key::new(
+            directory.path(),
+            Format::Pdf,
+            ContentKey::of(b"synthetic scan"),
+        );
+        let mut builder = TextBuilder::new(1_000);
+        builder.begin(
+            PartKind::Page,
+            "page 1",
+            None,
+            1,
+            Locator::Page { number: 1 },
+        );
+        builder.gap(GapKind::PageWithoutText, Some("page 1".into()), 1);
+        let base = Arc::new(builder.finish(Format::Pdf, None));
+        let mut writes = Writes::default();
+        key.put(&Ok(Arc::clone(&base)), &mut writes);
+        let (shard, name) = key.location();
+        let native_path = key.root.join(shard).join(name);
+        let native_bytes = std::fs::read(&native_path).unwrap();
+        key.keep_scan(
+            "macos-sample-1",
+            1,
+            ScanPage::Text {
+                text: "peculiar zebras 437".into(),
+                partial: false,
+                metrics: crate::scans::ScanMetrics::default(),
+            },
+            &base,
+            &mut writes,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(native_path).unwrap(), native_bytes);
+        assert_eq!(key.get(), Some(Ok(Arc::clone(&base))));
+        assert!(key.scans("macos-sample-2").is_none());
+        assert!(key.scan_summary("macos-updated-1").is_none());
+        let merged = key.scans("macos-sample-1").unwrap().apply(&base).unwrap();
+        assert_eq!(merged.text.lines().nth(1), Some("peculiar zebras 437"));
+        let summary = key.scan_summary("macos-sample-1").unwrap();
+        assert_ne!(summary.trigrams, crate::trigrams::of_document(&base));
+        assert_eq!(summary.totals.passages, 1);
+        assert!(!summary.leaves_out_words);
+        let again = key
+            .keep_scan(
+                "macos-sample-1",
+                1,
+                ScanPage::Unreadable,
+                &base,
+                &mut writes,
+            )
+            .unwrap();
+        assert_eq!(again.apply(&base), Some(merged));
+    }
 
     #[test]
     fn document_cache_separates_formats_and_refuses_corrupt_or_unlasting_results() {

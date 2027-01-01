@@ -8,6 +8,8 @@ use super::{platform, wire};
 
 pub const ENTRY_ARG: &str = "--aft-document-reader";
 pub(super) const READY: [u8; 4] = *b"AFTD";
+/// Exit code of a reader that could not give up its access.
+pub(super) const NOT_CONFINED: u8 = 3;
 
 thread_local! {
     static RECOVERING: Cell<bool> = const { Cell::new(false) };
@@ -43,22 +45,72 @@ pub fn run_entry(args: &[impl AsRef<OsStr>]) -> ExitCode {
         #[cfg(not(unix))]
         std::process::exit(1);
     }));
-    if serve(parent).is_ok() {
+    if let Err(code) = enter(parent) {
+        return code;
+    }
+    if serve().is_ok() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
 }
 
-fn serve(parent: u32) -> io::Result<()> {
-    platform::protect_child()?;
-    confine_self()?;
-    platform::watch_parent(parent)?;
+/// Everything a reader does before the first document byte.
+fn enter(parent: u32) -> Result<(), ExitCode> {
+    if platform::protect_child().is_err()
+        || close_inherited().is_err()
+        || platform::watch_parent(parent).is_err()
+    {
+        return Err(ExitCode::FAILURE);
+    }
+    confine_self().map_err(|_| ExitCode::from(NOT_CONFINED))
+}
+
+/// Starts like a reader, then tries what a hostile document would want.
+/// Success means that all of it was refused.
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn probe_confinement(parent: u32) -> ExitCode {
+    if let Err(code) = enter(parent) {
+        return code;
+    }
+    let refused = std::fs::File::open("/etc/hosts").is_err()
+        && std::fs::write(std::env::temp_dir().join("aft-confined-probe"), b"x").is_err()
+        && std::net::TcpListener::bind("127.0.0.1:0").is_err()
+        && aft_base::process_spawn::with_spawn_lock(|held| {
+            held.spawn(&mut std::process::Command::new("/bin/ls"))
+        })
+        .is_err();
+    if refused {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn serve() -> io::Result<()> {
     let mut input = BufReader::new(io::stdin().lock());
     let mut output = io::stdout().lock();
     output.write_all(&READY)?;
     output.flush()?;
-    while let Some((request, bytes)) = wire::read_request(&mut input)? {
+    while let Some(wire::Incoming {
+        request,
+        bytes,
+        edit,
+    }) = wire::read_request(&mut input)?
+    {
+        #[cfg(target_os = "macos")]
+        if let Some(scan) = request.scan {
+            super::scan::draw_page(bytes, scan, request.limits)?.write(&mut output)?;
+            continue;
+        }
+        if let Some(edit) = edit {
+            #[cfg(test)]
+            super::tests::fixture_answer(request.format, &bytes);
+            let result = crate::edit::run(request.format, bytes, edit.borrow(), &request.limits);
+            wire::write_edit_answer(&mut output, &result)?;
+            continue;
+        }
         #[cfg(test)]
         if let Some(answer) = super::tests::fixture_answer(request.format, &bytes) {
             wire::write_answer(&mut output, &answer)?;
@@ -70,8 +122,43 @@ fn serve(parent: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// AFT sets close-on-exec on its descriptors, but macOS can't do that while it
+/// opens a socket, so a reader started in between inherits it. macOS refuses to
+/// confine a process that holds a socket. This comes before the parent watch,
+/// whose queue macOS lists as a pipe.
+#[cfg(all(unix, not(test)))]
+pub(super) fn close_inherited() -> io::Result<()> {
+    use cortexkit_sandbox::{open_files, OpenFileKind};
+
+    for file in open_files()? {
+        // macOS ends a process that closes a descriptor the system guards.
+        if file.number > libc::STDERR_FILENO && file.kind != OpenFileKind::Other {
+            unsafe { libc::close(file.number) };
+        }
+    }
+    Ok(())
+}
+
+/// Give up files, the network and other programs before any document bytes
+/// arrive, so that a document which takes over its parser reaches nothing.
+///
+/// Linux wants exactly one thread here, and its parent watch starts none. The
+/// one on macOS is already running, because confinement could refuse it.
+#[cfg(all(unix, not(test)))]
 fn confine_self() -> io::Result<()> {
-    // Install confinement here while the process has one thread, before the
-    // parent watcher starts and before any document bytes enter the process.
+    cortexkit_sandbox::confine_self_to_open_files()
+        .map(|_| ())
+        .map_err(io::Error::other)
+}
+
+/// Windows limits the process from outside, in `platform::attach_job`. A unit
+/// test's reader is the test program itself, which has several threads.
+#[cfg(any(not(unix), test))]
+fn confine_self() -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(any(not(unix), test))]
+pub(super) fn close_inherited() -> io::Result<()> {
     Ok(())
 }

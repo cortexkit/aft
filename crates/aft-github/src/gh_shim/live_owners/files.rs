@@ -423,6 +423,12 @@ fn newer(list: &OwnerList, known: &known::Known) -> bool {
 }
 
 pub(super) fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    create_new(path, bytes)?.sync_all()
+}
+
+/// [`write_new`] for a file that needn't outlast a power cut: without the flush
+/// to the disk, which takes 4 to 12 ms on a Mac.
+pub(super) fn create_new(path: &Path, bytes: &[u8]) -> io::Result<fs::File> {
     let mut options = crate::private_storage::options();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -432,5 +438,5 @@ pub(super) fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     let mut file = options.open(path)?;
     file.write_all(bytes)?;
-    file.sync_all()
+    Ok(file)
 }

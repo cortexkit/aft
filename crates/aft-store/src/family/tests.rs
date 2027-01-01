@@ -13,6 +13,66 @@ const KIND: SectionKind = SectionKind::new(1);
 thread_local! {
     pub(super) static AFTER_MANIFEST_LIST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    pub(super) static BEFORE_SNAPSHOT_LEASE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn a_snapshot_retries_when_a_recreated_family_reuses_its_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = open(&dir.path().join("family"));
+    let reader = open(family.dir());
+    let generation = publish(&family, b"old", b"old state");
+    BEFORE_SNAPSHOT_LEASE.set(Some(Box::new(move || {
+        let mut writer = family.try_write().unwrap().unwrap();
+        let retired = writer
+            .publish(&Publication {
+                remove_segments: vec![writer.base().segments()[0].id],
+                retire_checkouts: vec![checkout("main")],
+                ..Publication::default()
+            })
+            .unwrap();
+        assert_eq!(retired.sync, PublishSync::Synced);
+        writer.reclaim().unwrap();
+        assert!(writer.remove_family(&[]).unwrap().is_some());
+        let reopened = open(family.dir());
+        assert_eq!(publish(&reopened, b"new", b"new state"), generation);
+    })));
+    let snapshot = reader.snapshot().unwrap();
+    assert_eq!(snapshot.generation(), generation);
+    assert_eq!(
+        snapshot.read_state(checkout("main")).unwrap().unwrap(),
+        b"new state"
+    );
+}
+
+#[test]
+fn an_unverifiable_manifest_cannot_cost_a_live_reader_its_files() {
+    for remove_manifest in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let family = open(dir.path());
+        let old = publish(&family, b"old", b"old state");
+        let reader = open(dir.path());
+        let held = reader.snapshot().unwrap();
+        publish(&family, b"new", b"new state");
+        let manifest = family.layout.manifest(old);
+        if remove_manifest {
+            std::fs::remove_file(manifest).unwrap();
+        } else {
+            std::fs::write(manifest, b"corrupt").unwrap();
+        }
+        let mut writer = family.try_write().unwrap().unwrap();
+        let report = writer.reclaim().unwrap();
+        assert_eq!((report.removed_segments, report.removed_states), (0, 0));
+        assert_eq!(read_section(&held), b"old");
+        assert_eq!(
+            held.read_state(checkout("main")).unwrap().unwrap(),
+            b"old state"
+        );
+        drop(held);
+        let report = writer.reclaim().unwrap();
+        assert_eq!((report.removed_segments, report.removed_states), (1, 1));
+    }
 }
 
 fn family_id() -> FamilyId {

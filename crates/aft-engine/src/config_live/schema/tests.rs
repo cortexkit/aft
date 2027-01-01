@@ -505,9 +505,10 @@ fn config_settings_visible_stack_settings_have_levels() {
     let schema = validated();
     let mut counts = [0; 3];
     walk(schema.normalized(), "", &mut counts);
-    assert_eq!(counts, [15, 79, 33]);
+    assert_eq!(counts, [17, 79, 33]);
 
     for (path, expected) in [
+        ("documents/properties/scans", "simple"),
         ("indexes", "simple"),
         ("indexes/properties/semantic", "simple"),
         ("shell/properties/env_provider", "advanced"),
@@ -1904,6 +1905,7 @@ fn config_settings_page_order_and_sections() {
                 (81, "lsp", None),
                 (90, "revision_reads", Some("Tools")),
                 (91, "url_fetch_allow_private", Some("Tools")),
+                (92, "documents", Some("Tools")),
                 (100, "remote_exec", None),
                 (101, "shell", None),
                 (102, "index", None),

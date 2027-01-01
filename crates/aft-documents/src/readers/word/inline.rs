@@ -2,8 +2,40 @@ use std::collections::{HashMap, HashSet};
 
 use super::styles::W;
 use super::{branch, deleted};
-use crate::package::{damaged, Line, Node, Ns, Relationships, Result, UnreadParts};
-use crate::{DocumentError, GapKind, TextBuilder};
+use crate::package::{
+    damaged, Line, Node, Ns, Origin, Positions, Relationships, Result, RunKind, UnreadParts,
+};
+use crate::{DocumentError, EditRefusal, GapKind, TextBuilder};
+
+pub(super) fn control_refusal(node: &Node) -> Option<EditRefusal> {
+    let props = node.child(W, "sdtPr").filter(|_| node.is(W, "sdt"))?;
+    if ["date", "dropDownList", "comboBox"]
+        .iter()
+        .any(|name| props.child(W, name).is_some())
+        || props.child(Ns::Word2010, "checkbox").is_some()
+    {
+        Some(EditRefusal::FormField)
+    } else if ["dataBinding", "docPartObj", "docPartList"]
+        .iter()
+        .any(|name| props.child(W, name).is_some())
+    {
+        Some(EditRefusal::Computed)
+    } else {
+        None
+    }
+}
+
+pub(super) fn math(node: &Node) -> bool {
+    node.ns == Ns::Math && matches!(node.name.as_str(), "oMath" | "oMathPara")
+}
+
+pub(super) fn unrendered(node: &Node) -> bool {
+    node.ns == W
+        && matches!(
+            node.name.as_str(),
+            "altChunk" | "subDoc" | "contentPart" | "control"
+        )
+}
 
 #[derive(Default)]
 pub(super) struct Counts {
@@ -11,6 +43,7 @@ pub(super) struct Counts {
     pictures: u32,
     objects: u32,
     charts: u32,
+    unrendered: u32,
 }
 
 impl Counts {
@@ -20,6 +53,7 @@ impl Counts {
             (GapKind::Picture, self.pictures),
             (GapKind::EmbeddedObject, self.objects),
             (GapKind::Chart, self.charts),
+            (GapKind::UnreadPart, self.unrendered),
         ] {
             if count != 0 {
                 out.gap(kind, None, count);
@@ -121,6 +155,8 @@ pub(super) struct Inline<'a, 'notes> {
     field: Vec<bool>,
     allow_refs: bool,
     limit: usize,
+    positions: Option<&'a Positions>,
+    blocked: Option<EditRefusal>,
 }
 
 impl<'a, 'notes> Inline<'a, 'notes> {
@@ -140,7 +176,42 @@ impl<'a, 'notes> Inline<'a, 'notes> {
             field: Vec::new(),
             allow_refs,
             limit,
+            positions: None,
+            blocked: None,
         }
+    }
+
+    pub(super) fn with_positions(mut self, positions: Option<&'a Positions>) -> Self {
+        self.positions = positions;
+        self
+    }
+
+    fn run(&self, node: &Node, line: &mut Line, text: &str, kind: RunKind) {
+        if let Some(span) = self.positions.and_then(|positions| positions.get(node)) {
+            let blocked = self
+                .blocked
+                .clone()
+                .or_else(|| (!self.field.is_empty()).then_some(EditRefusal::Computed));
+            line.push_origin(
+                text,
+                Origin::Run {
+                    span,
+                    offset: 0,
+                    len: text.len(),
+                    kind,
+                    blocked,
+                },
+            );
+        } else {
+            line.push(text);
+        }
+    }
+
+    fn protected(&mut self, node: &Node, line: &mut Line, reason: EditRefusal) -> Result<()> {
+        let previous = self.blocked.replace(reason);
+        let result = self.children(node, line);
+        self.blocked = previous;
+        result
     }
 
     pub(super) fn count_deleted(&mut self) {
@@ -157,22 +228,29 @@ impl<'a, 'notes> Inline<'a, 'notes> {
         Ok(())
     }
 
-    fn node(&mut self, node: &Node, line: &mut Line) -> Result<()> {
+    pub(super) fn node(&mut self, node: &Node, line: &mut Line) -> Result<()> {
         if deleted(node) {
             self.count_deleted();
         } else if node.is(Ns::Mc, "AlternateContent") {
             if let Some(choice) = branch(node) {
-                self.children(choice, line)?;
+                self.protected(choice, line, EditRefusal::AlternateContent)?;
             }
+        } else if math(node) {
+            if self.visible() {
+                Self::equation(node, line);
+            }
+        } else if unrendered(node) {
+            self.count_unrendered();
         } else if node.ns != W {
             self.children(node, line)?;
         } else {
             match node.name.as_str() {
                 "p" | "pPr" | "rPr" | "txbxContent" | "sectPr" | "instrText" | "delInstrText"
                 | "delText" => {}
-                "t" if self.visible() => line.push(&node.text()),
-                "tab" | "ptab" if self.visible() => line.push("\t"),
-                "br" | "cr" if self.visible() => line.push("<br>"),
+                "t" if self.visible() => self.run(node, line, &node.text(), RunKind::Text),
+                "tab" if self.visible() => self.run(node, line, "\t", RunKind::Tab),
+                "br" | "cr" if self.visible() => self.run(node, line, "<br>", RunKind::Break),
+                "ptab" if self.visible() => line.push("\t"),
                 "softHyphen" if self.visible() => line.character('\u{ad}'),
                 "noBreakHyphen" if self.visible() => line.character('\u{2011}'),
                 "sym" if self.visible() => {
@@ -181,6 +259,13 @@ impl<'a, 'notes> Inline<'a, 'notes> {
                     }
                 }
                 "fldChar" => self.field(node)?,
+                "fldSimple" if self.positions.is_some() => {
+                    self.protected(node, line, EditRefusal::Computed)?
+                }
+                "sdt" => match control_refusal(node).filter(|_| self.positions.is_some()) {
+                    Some(reason) => self.protected(node, line, reason)?,
+                    None => self.children(node, line)?,
+                },
                 "hyperlink" => self.link(node, line)?,
                 "footnoteReference" | "endnoteReference" if self.visible() => {
                     if !self.allow_refs {
@@ -194,7 +279,18 @@ impl<'a, 'notes> Inline<'a, 'notes> {
                         .unread
                         .recover(if footnote { "footnotes" } else { "endnotes" }, number)?
                     {
-                        line.push(&format!("[^{number}]"));
+                        if line.recording() {
+                            line.push_origin(
+                                &format!("[^{number}]"),
+                                Origin::Note {
+                                    footnote,
+                                    id: node.attr(W, "id").unwrap_or_default().into(),
+                                    prefix: false,
+                                },
+                            );
+                        } else {
+                            line.push(&format!("[^{number}]"));
+                        }
                     }
                 }
                 "commentReference" | "commentRangeEnd" if self.allow_refs && self.visible() => {
@@ -206,9 +302,13 @@ impl<'a, 'notes> Inline<'a, 'notes> {
                             if !line.text().is_empty()
                                 && !line.text().ends_with(char::is_whitespace)
                             {
-                                line.push(" ");
+                                line.push_mark(" ", EditRefusal::Comment);
                             }
-                            line.append(&text);
+                            if line.recording() {
+                                line.push_mark(text.text(), EditRefusal::Comment);
+                            } else {
+                                line.append(&text);
+                            }
                         }
                     }
                 }
@@ -218,6 +318,45 @@ impl<'a, 'notes> Inline<'a, 'notes> {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn count_unrendered(&mut self) {
+        self.counts.unrendered += 1;
+    }
+
+    fn equation(node: &Node, line: &mut Line) {
+        if node.is(Ns::Math, "oMathPara") {
+            let mut equations = node.children(Ns::Math, "oMath").peekable();
+            if equations.peek().is_none() {
+                line.push_mark("[equation]", EditRefusal::Equation);
+            }
+            for equation in equations {
+                Self::equation(equation, line);
+            }
+            return;
+        }
+        let mut runs = node
+            .descendants()
+            .filter(|n| n.is(Ns::Math, "t"))
+            .map(Node::text)
+            .filter(|text| !text.is_empty())
+            .peekable();
+        let kind = EditRefusal::Equation;
+        line.push_mark(
+            if runs.peek().is_some() {
+                "[equation: "
+            } else {
+                "[equation"
+            },
+            kind.clone(),
+        );
+        for text in runs {
+            if line.is_cut() {
+                break;
+            }
+            line.push_mark(&text, kind.clone());
+        }
+        line.push_mark("]", kind);
     }
 
     fn visible(&self) -> bool {
@@ -248,7 +387,7 @@ impl<'a, 'notes> Inline<'a, 'notes> {
     }
 
     fn link(&mut self, node: &Node, line: &mut Line) -> Result<()> {
-        let mut label = Line::new(line.remaining());
+        let mut label = Line::positioned(line.remaining(), line.recording());
         self.children(node, &mut label)?;
         if label.is_cut() || label.text().is_empty() {
             line.append(&label);
@@ -262,16 +401,26 @@ impl<'a, 'notes> Inline<'a, 'notes> {
         if link.is_none() && anchor.is_none() {
             line.append(&label);
         } else {
-            line.push("[");
-            for ch in label.text().chars() {
-                if line.is_cut() {
-                    return Ok(());
+            line.push_mark("[", EditRefusal::LinkAddress);
+            if line.recording() {
+                line.escape_into(&label, |ch| match ch {
+                    '[' => Some("\\["),
+                    ']' => Some("\\]"),
+                    '\\' => Some("\\\\"),
+                    _ => None,
+                });
+            } else {
+                for ch in label.text().chars() {
+                    if line.is_cut() {
+                        return Ok(());
+                    }
+                    if matches!(ch, '[' | ']' | '\\') {
+                        line.push("\\");
+                    }
+                    line.character(ch);
                 }
-                if matches!(ch, '[' | ']' | '\\') {
-                    line.push("\\");
-                }
-                line.character(ch);
             }
+            let start = line.text().len();
             line.push("](");
             if let Some(link) = link {
                 url(line, link);
@@ -281,6 +430,9 @@ impl<'a, 'notes> Inline<'a, 'notes> {
                 url(line, anchor);
             }
             line.push(")");
+            if line.recording() {
+                line.mark_from(start, Origin::Mark(EditRefusal::LinkAddress));
+            }
         }
         Ok(())
     }
@@ -311,25 +463,48 @@ impl<'a, 'notes> Inline<'a, 'notes> {
     }
 
     fn note_blocks(&mut self, node: &Node, line: &mut Line, between: &mut bool) -> Result<()> {
-        for child in node.elements() {
+        for block in super::paragraphs::blocks(node) {
             if line.is_cut() {
                 break;
             }
+            let child = match block {
+                super::paragraphs::Block::Other(child) => child,
+                super::paragraphs::Block::Paragraph(group) => {
+                    let mut paragraph = Line::positioned(line.remaining(), line.recording());
+                    for child in group.nodes() {
+                        self.children(child, &mut paragraph)?;
+                    }
+                    if paragraph.is_cut() {
+                        line.append(&paragraph);
+                    } else if !paragraph.text().trim().is_empty() {
+                        if *between {
+                            line.push("<br>");
+                        }
+                        *between = true;
+                        if line.recording() {
+                            let start =
+                                paragraph.text().len() - paragraph.text().trim_start().len();
+                            line.append_slice(&paragraph, start..paragraph.text().trim_end().len());
+                        } else {
+                            line.push(paragraph.text().trim());
+                        }
+                    }
+                    for child in group.nodes() {
+                        self.note_boxes(child, line, between)?;
+                    }
+                    continue;
+                }
+            };
             if deleted(child) {
                 self.count_deleted();
-            } else if child.is(W, "p") {
-                let mut paragraph = Line::new(line.remaining());
-                self.children(child, &mut paragraph)?;
-                if paragraph.is_cut() {
-                    line.append(&paragraph);
-                } else if !paragraph.text().trim().is_empty() {
-                    if *between {
-                        line.push("<br>");
-                    }
-                    *between = true;
-                    line.push(paragraph.text().trim());
+            } else if math(child) {
+                if *between {
+                    line.push("<br>");
                 }
-                self.note_boxes(child, line, between)?;
+                self.node(child, line)?;
+                *between = true;
+            } else if unrendered(child) {
+                self.count_unrendered();
             } else if child.is(Ns::Mc, "AlternateContent") {
                 if let Some(choice) = branch(child) {
                     self.note_blocks(choice, line, between)?;
@@ -379,10 +554,29 @@ impl<'a, 'notes> Inline<'a, 'notes> {
         } else if picture || alt.is_some() {
             self.counts.pictures += 1;
         }
+        // Text boxes with Word paragraphs are read separately. Other drawings
+        // can contain visible text, including SmartArt, WordArt and SVG.
+        if node.descendants().any(|n| {
+            n.is(Ns::Drawing, "t")
+                || n.is(Ns::Vml, "textpath")
+                || n.is(Ns::Drawing, "graphicData")
+                    && n.attr(Ns::None, "uri").is_some_and(|uri| {
+                        !["/picture", "/wordprocessingShape", "/wordprocessingGroup"]
+                            .iter()
+                            .any(|suffix| uri.ends_with(suffix))
+                    })
+                || matches!(n.name.as_str(), "svgBlip" | "relIds" | "model3d")
+        }) {
+            self.count_unrendered();
+        }
         if let Some(alt) = alt {
+            let start = line.text().len();
             line.push(if chart { "[chart: " } else { "[picture: " });
             line.push(alt);
             line.push("]");
+            if line.recording() {
+                line.mark_from(start, Origin::Mark(EditRefusal::Picture));
+            }
         }
     }
 }
@@ -398,7 +592,7 @@ fn symbol(node: &Node) -> Option<char> {
     }
 }
 
-fn safe_url(value: &str) -> bool {
+pub(in crate::readers) fn safe_url(value: &str) -> bool {
     value.split_once(':').is_some_and(|(scheme, _)| {
         ["https", "http", "mailto", "ftp"]
             .iter()
@@ -406,7 +600,7 @@ fn safe_url(value: &str) -> bool {
     })
 }
 
-fn url(line: &mut Line, value: &str) {
+pub(in crate::readers) fn url(line: &mut Line, value: &str) {
     for ch in value.chars() {
         if line.is_cut() {
             break;

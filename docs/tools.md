@@ -52,7 +52,7 @@ own tools. Model Runner sessions use their assigned tool catalog instead.
 
 | Tool | Description | Key Params |
 |------|-------------|------------|
-| `read` | File read, directory listing, image/PDF detection | `path`, `startLine`, `endLine`, `offset`, `limit` |
+| `read` | File and document text, directory listing, pictures | `path`, `startLine`, `endLine`, `offset`, `limit` |
 | `write` | Write file with auto-dirs, backup, format, inline diagnostics | `path`, `content` |
 | `edit` | Find/replace, symbol replace, batch, glob | `path`, `oldString`, `newString`, `symbol`, `content`, `edits[]` |
 | `patch` | `*** Begin Patch` multi-file patch format | `patchText` |
@@ -104,11 +104,9 @@ views: use `read`, not `outline` or `zoom`. Diff failures never use cached data.
 ```
 
 Returns line-numbered content (e.g. `1: const x = 1`). Directories return sorted entries with
-trailing `/` for subdirectories. Binary files return a size-only message. Image and PDF files
-return metadata suitable for UI preview. On text/image-only chat protocols, a PDF reply says
-plainly that the chat cannot receive it and suggests rendering its pages to images. A PDF too
-large for the 3 MiB tool-result limit gets the same recovery with its size. Output is capped at
-50KB.
+trailing `/` for subdirectories. PDF, Office, EPUB and email files return their
+[text](#documents). Images return a picture when the chat can receive one. Other binary files
+return a size-only message. Output is capped at 50KB.
 
 If the file does not exist, the reply names the nearest folder that exists and up to three similar
 names in it, but only when a read of that folder needs no question. It looks at the first 2,000
@@ -122,6 +120,58 @@ check each file whose content they return, including reads at a Git revision. A 
 leaves out denied entries and reports why. URL targets don't use file-read permission.
 
 For search, see [personal chat permissions](#personal-chat-permissions).
+
+#### Documents
+
+`read`, `aft_outline`, `aft_zoom`, `grep` and `aft_search` show the text of documents instead of
+their bytes, with line numbers and places:
+
+| Format | Endings | Places |
+|---|---|---|
+| PDF | `.pdf` | pages, bookmarks |
+| Word | `.docx`, `.docm`, `.dotx` | headings |
+| Excel | `.xlsx`, `.xlsm`, `.xltx`, `.xls` | sheets, cells such as `Budget!B12` |
+| PowerPoint | `.pptx`, `.pptm`, `.ppsx` | slides |
+| LibreOffice | `.odt`, `.ott`, `.ods`, `.odp`, `.otp` | headings, sheets, slides |
+| EPUB | `.epub` | chapters |
+| Email | `.eml`, `.mbox` | messages |
+
+```json
+// The text of a contract, with line numbers
+{ "path": "contracts/lease.pdf" }
+
+// Just one part of a document (aft_zoom)
+{ "batch": [{ "target": "budget.xlsx", "symbols": "Budget!A1:D20" }] }
+```
+
+- `aft_outline` lists the pages, headings, sheets, slides, chapters or messages with their line
+  ranges. `aft_zoom` takes one of those names, `page 4`, or cells.
+- Outside Git repositories, `grep` and `aft_search` search documents by themselves. Inside one,
+  name the document in `path` (or, for `grep`, in `include`): repositories often hold test files
+  that nobody wants in the results.
+- A scanned PDF page has no text. On a Mac, AFT reads its words on the device and marks them as
+  coming from a scan, because letters and numbers can be wrong; set
+  [`documents.scans`](module/aft.md) to `false` to turn that off. Elsewhere, the PDF itself goes to
+  the model when the chat can receive it.
+- A file that is only in iCloud Drive, OneDrive or Dropbox is downloaded only when `read`, `edit`
+  or another tool names exactly that file.
+- The text comes from a separate program that gives up every other file, the network and other
+  programs before it looks at a document (on Windows it has limits on memory and time). Files
+  over 64 MiB, encrypted files and damaged files are refused with the reason. Old Word and
+  PowerPoint files, RTF and Apple iWork documents are refused with a way to convert them.
+
+**Changing Word and Excel files.** `edit`, `apply_patch` and line-tag edits change `.docx` and
+`.xlsx` files by the text that `read` shows: a paragraph, a table cell, or a cell in its row of a
+sheet. Everything else in the file stays as it was, and undo brings the original bytes back.
+
+- With Track Changes on in a Word document, the edit is tracked, so you can accept or reject it
+  there. Otherwise it's made directly.
+- AFT doesn't calculate. Formulas whose inputs changed show no saved result until Excel opens the
+  file.
+- AFT refuses a change that it can't carry over safely and says why, for example to an equation,
+  a picture, somebody else's comment or a protected cell. It also refuses a file that is open in
+  Word, Excel, PowerPoint or LibreOffice, which would overwrite the change with its next save.
+- `write` never replaces a document with plain text.
 
 #### Reading at a git revision (`ref`)
 

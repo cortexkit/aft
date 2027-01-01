@@ -79,6 +79,15 @@ def is_group(node: dict) -> bool:
     return bool(node.get("properties")) and node.get("x-ck-kind") != "json"
 
 
+def singleton_in_section(path: str, node: dict) -> tuple[str, dict] | None:
+    """The object retains its JSON path without becoming its own page section."""
+    if node.get("x-ck-section") and is_group(node) and not node.get("description"):
+        members = children(path, node)
+        if len(members) == 1:
+            return members[0]
+    return None
+
+
 def children(path: str, node: dict) -> list[tuple[str, dict]]:
     """Settings below a node. A list entry or a name you choose adds no path step."""
     if node.get("x-ck-kind") == "json":
@@ -195,6 +204,9 @@ class Generator:
         return self.notes.get(path, {})
 
     def setting(self, path: str, node: dict, inherited: str) -> None:
+        if singleton := singleton_in_section(path, node):
+            self.setting(*singleton, inherited)
+            return
         note = self.note(path)
         if note.get("legacy"):
             if not node.get("x-ck-hidden"):
@@ -242,7 +254,9 @@ class Generator:
     def sections(self, visible: list[tuple[str, dict]]) -> str:
         grouped: dict[str, list[str]] = {}
         for name, node in visible:
-            grouped.setdefault(node.get("x-ck-section") or node["title"], []).append(code(f"/{name}"))
+            path = f"/{name}"
+            singleton = singleton_in_section(path, node)
+            grouped.setdefault(node.get("x-ck-section") or node["title"], []).append(code(singleton[0] if singleton else path))
         lines = ["The Settings page in the Alfonso apps shows these settings in the same order:", ""]
         return "\n".join(lines + [f"- **{title}:** {', '.join(keys)}" for title, keys in grouped.items()])
 

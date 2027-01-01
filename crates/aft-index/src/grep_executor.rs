@@ -663,6 +663,7 @@ pub struct ResolvedRoot {
     authorized_task_artifact: bool,
     held_source: Option<HeldTextSource>,
     external_read_request: Option<(String, String, Option<PathBuf>)>,
+    document_walk: Option<Arc<FallbackFiles>>,
 }
 
 #[derive(Clone)]
@@ -911,6 +912,7 @@ fn resolve_grep_scope_for_root(
                 authorized_task_artifact,
                 held_source: held.map(|(_, source)| HeldTextSource(source)),
                 external_read_request,
+                document_walk: None,
             }
         })
         .collect::<Vec<_>>();
@@ -954,6 +956,7 @@ pub fn grep_root_for_test(ctx: &impl IndexHost, search_root: &Path, pattern: &st
             authorized_task_artifact: false,
             held_source: None,
             external_read_request: None,
+            document_walk: None,
         }],
         multi_root: false,
         per_root_max: 16,
@@ -1496,6 +1499,7 @@ fn fallback_for_root(
         root.ignored_target,
         order,
         check.as_deref(),
+        root.document_walk.as_deref(),
     )
 }
 
@@ -3023,7 +3027,13 @@ fn walk_files_unbounded(
     })
 }
 
-fn for_each_bounded_fallback_walk_file_with_limits<F>(
+#[derive(Debug)]
+struct FallbackFiles {
+    files: Vec<(PathBuf, bool, usize)>,
+    progress: FallbackWalkProgress,
+}
+
+fn collect_fallback_walk(
     filter_root: &Path,
     search_root: &Path,
     filters: &PathFilters,
@@ -3031,14 +3041,10 @@ fn for_each_bounded_fallback_walk_file_with_limits<F>(
     path_exclusion: Option<GrepPathExclusion>,
     max_files: usize,
     budget: Duration,
-    on_file: &mut F,
     ignored_target: bool,
     classify_members: bool,
     shallow_first: bool,
-) -> FallbackWalkProgress
-where
-    F: FnMut(&PathBuf, bool),
-{
+) -> FallbackFiles {
     let started = Instant::now();
     let filter_root = filter_root.to_path_buf();
     let project_root = project_root.to_path_buf();
@@ -3049,7 +3055,7 @@ where
         search_root,
         Some(Instant::now() + budget),
         (
-            Vec::<(PathBuf, bool)>::new(),
+            Vec::<(PathBuf, bool, usize)>::new(),
             FallbackWalkProgress::default(),
         ),
         move |search_root, snapshot| {
@@ -3062,7 +3068,7 @@ where
                 path_exclusion,
                 max_files,
                 budget,
-                &mut |path| {
+                &mut |path, entry| {
                     // This walker does not follow linked directories. A
                     // regular file with one name can be judged by path alone.
                     let single_name = classify_members
@@ -3070,8 +3076,8 @@ where
                             aft_base::file_identity::symlink_metadata_with_link_count(path),
                             Ok((metadata, 1)) if metadata.is_file()
                         );
-                    files.push((path.clone(), single_name));
-                    snapshot.update(|state| state.0.push((path.clone(), single_name)));
+                    files.push((path.clone(), single_name, entry));
+                    snapshot.update(|state| state.0.push((path.clone(), single_name, entry)));
                     if !entry_delay.is_zero() {
                         std::thread::sleep(entry_delay);
                     }
@@ -3099,13 +3105,10 @@ where
         time_limit: progress.bound == Some(WalkBound::TimeBudget),
         count: 1,
     });
-    for (file, single_name) in files {
-        on_file(&file, single_name);
-    }
-    progress
+    FallbackFiles { files, progress }
 }
 
-fn walk_each_file_unbounded<F: FnMut(&PathBuf)>(
+fn walk_each_file_unbounded<F: FnMut(&PathBuf, usize)>(
     filter_root: &Path,
     search_root: &Path,
     filters: &PathFilters,
@@ -3117,7 +3120,7 @@ fn walk_each_file_unbounded<F: FnMut(&PathBuf)>(
     ignored_target: bool,
     shallow_first: bool,
     cancellation: Option<&crate::executor::JobCancellation>,
-    snapshot: &crate::bounded_io::WalkProgress<(Vec<(PathBuf, bool)>, FallbackWalkProgress)>,
+    snapshot: &crate::bounded_io::WalkProgress<(Vec<(PathBuf, bool, usize)>, FallbackWalkProgress)>,
 ) -> FallbackWalkProgress {
     let started = Instant::now();
     let mut files_seen = 0usize;
@@ -3204,7 +3207,7 @@ fn walk_each_file_unbounded<F: FnMut(&PathBuf)>(
                     counts,
                 };
             }
-            on_file(&path);
+            on_file(&path, counts.entries_visited);
         } else {
             counts.filtered += 1;
         }
@@ -3304,6 +3307,7 @@ pub(crate) fn fallback_grep_counted(
         ignored_target,
         order,
         None,
+        None,
     )
 }
 
@@ -3338,6 +3342,7 @@ pub fn fallback_grep_with_limits(
         false,
         GrepScanOrder::Arrival,
         None,
+        None,
     )
 }
 
@@ -3357,6 +3362,7 @@ fn fallback_grep_with_limits_counted(
     ignored_target: bool,
     order: GrepScanOrder,
     can_read: Option<&dyn Fn(&Path, bool) -> bool>,
+    document_walk: Option<&FallbackFiles>,
 ) -> GrepResult {
     #[cfg(any(test, feature = "test-support"))]
     note_fallback_walk_for_test();
@@ -3445,36 +3451,50 @@ fn fallback_grep_with_limits_counted(
         matches.extend(partial);
     };
 
-    let progress = for_each_bounded_fallback_walk_file_with_limits(
-        filter_root,
-        search_root,
-        filters,
-        project_root,
-        path_exclusion,
-        max_files,
-        budget,
-        &mut |path: &PathBuf, single_name| {
-            if stop_scan.load(Ordering::Relaxed)
-                || (can_read.is_some() && scan_deadline.passed())
-                || can_read.is_some_and(|check| !check(path, single_name))
-            {
-                return;
-            }
-            if order == GrepScanOrder::Path {
-                ordered.push(path.clone());
-                return;
-            }
-            batch.push(path.clone());
-            if batch.len() >= 256 {
-                flush_batch(&mut batch, &mut matches);
-            }
-        },
-        ignored_target,
-        can_read.is_some(),
-        // Search uses arrival order to select candidates. Grep orders its
-        // scan by path and can safely discover shallow files first.
-        order == GrepScanOrder::Path,
-    );
+    let walked;
+    let walk = if let Some(walk) = document_walk {
+        walk
+    } else {
+        walked = collect_fallback_walk(
+            filter_root,
+            search_root,
+            filters,
+            project_root,
+            path_exclusion,
+            max_files,
+            budget,
+            ignored_target,
+            can_read.is_some(),
+            // Search uses arrival order to select candidates. Grep orders its
+            // scan by path and can safely discover shallow files first.
+            order == GrepScanOrder::Path,
+        );
+        &walked
+    };
+    let mut progress = walk.progress.clone();
+    for (path, single_name, _) in &walk.files {
+        // The shared walk ran before document paths were removed from the
+        // text filters. Keep those names out of the scan, not off disk.
+        if document_walk.is_some() && !filters.matches(filter_root, path) {
+            progress.counts.eligible -= 1;
+            progress.counts.filtered += 1;
+            continue;
+        }
+        if stop_scan.load(Ordering::Relaxed)
+            || (can_read.is_some() && scan_deadline.passed())
+            || can_read.is_some_and(|check| !check(path, *single_name))
+        {
+            continue;
+        }
+        if order == GrepScanOrder::Path {
+            ordered.push(path.clone());
+            continue;
+        }
+        batch.push(path.clone());
+        if batch.len() >= 256 {
+            flush_batch(&mut batch, &mut matches);
+        }
+    }
     flush_batch(&mut batch, &mut matches);
     // A path-ordered scan searches the walked files sorted by path, in
     // batches, in parallel within a batch, and stops after the batch that
@@ -4884,6 +4904,7 @@ mod tests {
             false,
             GrepScanOrder::Path,
             None,
+            None,
         );
         let peak = crate::search_index::path_order_held_rows_for_test::take(&root);
         // Every file of a batch keeping all 100,100 lines the cap needs would
@@ -4999,6 +5020,7 @@ mod tests {
                 authorized_task_artifact: false,
                 held_source: None,
                 external_read_request: None,
+                document_walk: None,
             }],
             multi_root: false,
             per_root_max: 10,
@@ -5024,6 +5046,7 @@ mod tests {
                 authorized_task_artifact: false,
                 held_source: None,
                 external_read_request: None,
+                document_walk: None,
             }],
             multi_root: false,
             per_root_max: 10,
@@ -5231,6 +5254,7 @@ mod tests {
             &mut counts,
             false,
             GrepScanOrder::Path,
+            None,
             None,
         );
         assert_eq!(result.walk_bound, Some(WalkBound::FileLimit(direct.len())));
@@ -5615,6 +5639,7 @@ mod tests {
                 authorized_task_artifact: false,
                 held_source: None,
                 external_read_request: None,
+                document_walk: None,
             }],
             multi_root: false,
             per_root_max: 10,

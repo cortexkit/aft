@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aft_base::clock_pass::{begin_age_pass, Pass};
 use aft_base::held_entry::{EntryKind, HeldEntry};
+use aft_base::office_lock::{check_office_lock, OfficeWrite};
 use serde::{Deserialize, Serialize};
 
 use crate::backup::restore_files::rollback_created_dirs;
@@ -3277,6 +3278,7 @@ fn restore_paths_atomically(
     let mut linked = HashMap::<_, Vec<&Path>>::new();
     let mut unchanged = Vec::new();
     for path in paths {
+        check_office_lock(path, OfficeWrite::Restore)?;
         let stored = checkpoint
             .file_contents
             .get(path)
@@ -3330,8 +3332,22 @@ fn restore_paths_atomically(
             }
             Ok(())
         };
+        let check_ready = || {
+            check_office_lock(path, OfficeWrite::Restore)?;
+            for other in link_checks.get(path.as_path()).into_iter().flatten() {
+                check_office_lock(other, OfficeWrite::Restore)?;
+            }
+            Ok(())
+        };
         let mut write = RestoreWrite::Untouched;
-        if let Err(e) = write_restored_file(path, snapshot, &mut created_dirs, &look, &mut write) {
+        if let Err(e) = write_restored_file(
+            path,
+            snapshot,
+            &mut created_dirs,
+            &look,
+            &check_ready,
+            &mut write,
+        ) {
             let mut rollback_errors = Vec::new();
             if write != RestoreWrite::Untouched {
                 let before = &pre_restore_snapshot[path];
@@ -3523,6 +3539,7 @@ fn roll_back_restored_file(
             snapshot,
             &mut Vec::new(),
             &still_ours,
+            &|| Ok(()),
             &mut RestoreWrite::Untouched,
         );
     }
@@ -3562,6 +3579,7 @@ fn write_restored_file(
     snapshot: &CheckpointFile,
     created_dirs: &mut Vec<PathBuf>,
     look: &dyn Fn() -> Result<(), AftError>,
+    check_ready: &dyn Fn() -> Result<(), AftError>,
     write: &mut RestoreWrite,
 ) -> Result<(), AftError> {
     let entry = HeldEntry::with_folders(path, created_dirs).map_err(|error| AftError::IoError {
@@ -3569,7 +3587,15 @@ fn write_restored_file(
         message: format!("failed to create checkpoint restore parent directories: {error}"),
     })?;
 
-    let missing = || check_restore_version(path, &None);
+    let unchanged = || {
+        look()?;
+        check_ready()
+    };
+    let look = &unchanged;
+    let missing = || {
+        check_restore_version(path, &None)?;
+        check_ready()
+    };
     match &snapshot.kind {
         CheckpointFileKind::Regular { bytes } => {
             let look = if matches!(entry.kind(), Ok(Some(EntryKind::Link))) {
@@ -3624,6 +3650,7 @@ fn write_restored_file(
             })? {
                 *write = RestoreWrite::Removed;
             }
+            check_ready()?;
             entry
                 .create_link(target, *target_is_dir)
                 .map_err(|error| AftError::IoError {

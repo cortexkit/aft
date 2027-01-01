@@ -216,7 +216,7 @@ mod document;
 
 enum ZoomInput {
     Source(ZoomSource<'static>),
-    Document(super::document::Outcome),
+    Document(super::document::Outcome, super::document::scans::Notice),
 }
 
 #[derive(Default)]
@@ -402,6 +402,7 @@ fn resolve_zoom_file(
     ctx: &AppContext,
     file: &str,
     revision: Option<&RevisionSession>,
+    scan_params: &serde_json::Value,
 ) -> Result<(PathBuf, ZoomInput), Response> {
     let path = match revision {
         Some(revision) => {
@@ -432,14 +433,50 @@ fn resolve_zoom_file(
 
     #[cfg(test)]
     ZOOM_FILE_READS.with(|count| count.set(count.get() + 1));
-    if let Some(input) = super::document::probe(&path, true) {
+    if let Some(input) = super::document::probe_named(&path, true) {
         crate::run_tool_call::read_trace::note_file(input.size);
-        let root = crate::root_cache::cache_root(&ctx.config());
-        let outcome = input.resolve(
-            &root,
-            super::document::Mode::Read(super::document::deadline()),
-        );
-        return Ok((path, ZoomInput::Document(outcome)));
+        let config = ctx.config();
+        let root = crate::root_cache::cache_root(&config);
+        if matches!(input.format, aft_documents::Format::Unsupported(_)) {
+            if let Some(response) = input.conversion_response(&root, &req.id) {
+                return Err(response);
+            }
+        } else {
+            let (outcome, scans) = input.resolve_open(
+                &root,
+                super::document::deadline(),
+                config.documents_scans,
+                req.session(),
+                |text| {
+                    if let Some(targets) = req
+                        .params
+                        .get("targets")
+                        .and_then(serde_json::Value::as_array)
+                    {
+                        // A batch can name the same PDF more than once. Give the
+                        // whole batch one view of its lines, not one per selector.
+                        let mut pages = Vec::new();
+                        for (index, target) in targets.iter().enumerate() {
+                            if let Ok((target_file, symbols, _)) = zoom_target_fields(target, index)
+                            {
+                                if target_file == file {
+                                    pages.extend(document::selected_pages(
+                                        &serde_json::json!({"symbols": symbols}),
+                                        text,
+                                    ));
+                                }
+                            }
+                        }
+                        pages.sort_unstable();
+                        pages.dedup();
+                        pages
+                    } else {
+                        document::selected_pages(scan_params, text)
+                    }
+                },
+            );
+            return Ok((path, ZoomInput::Document(outcome, scans)));
+        }
     }
     crate::parser::downloaded::check_file_size(&path).map_err(|error| {
         crate::data_layer::grammar::error_response_for_path(&req.id, &error, &path)
@@ -490,7 +527,13 @@ fn zoom_one_target_response(
         return handle_github_zoom(req, ctx, file, symbol);
     }
     if !memo.files.contains_key(file) {
-        match resolve_zoom_file(req, ctx, file, memo.revision) {
+        match resolve_zoom_file(
+            req,
+            ctx,
+            file,
+            memo.revision,
+            &serde_json::json!({"symbols": [symbol]}),
+        ) {
             Ok(resolved) => {
                 memo.files.insert(file.to_string(), resolved);
             }
@@ -500,7 +543,9 @@ fn zoom_one_target_response(
     let (path, source) = &memo.files[file];
     let source = match source {
         ZoomInput::Source(source) => source,
-        ZoomInput::Document(outcome) => return document::one(req, file, path, outcome, symbol),
+        ZoomInput::Document(outcome, scans) => {
+            return document::one(req, file, path, outcome, symbol, scans)
+        }
     };
 
     zoom_one_symbol(
@@ -650,7 +695,7 @@ fn zoom_target_symbol_names(
     if !memo.files.contains_key(file) {
         memo.files.insert(
             file.to_string(),
-            resolve_zoom_file(req, ctx, file, memo.revision)?,
+            resolve_zoom_file(req, ctx, file, memo.revision, &target_req.params)?,
         );
     }
     // A fetched URL's cache path carries its actual document language. Parsing
@@ -659,7 +704,7 @@ fn zoom_target_symbol_names(
     capture::resolved_target(path);
     let lang = match input {
         ZoomInput::Source(_) => detect_language(path),
-        ZoomInput::Document(_) => Some(LangId::Markdown),
+        ZoomInput::Document(..) => Some(LangId::Markdown),
     };
     let names = parse_zoom_symbol_names(&target_req.params, lang)?;
     if names.is_empty() {
@@ -859,7 +904,13 @@ fn same_file_zoom_targets(req: &RawRequest, file: &str) -> Vec<serde_json::Value
 pub fn handle_zoom(req: &RawRequest, ctx: &AppContext) -> Response {
     let _fetch_temp = super::url_resolution::FetchTempScope::enter();
     capture::run(req, ctx, || {
-        super::url_output::cap_zoom_response(req, ctx, handle_zoom_inner(req, ctx))
+        let mut response = super::document::scans::with_budget(|| {
+            super::url_output::cap_zoom_response(req, ctx, handle_zoom_inner(req, ctx))
+        });
+        if response.success && aft_documents::SCANS_SUPPORTED {
+            document::warn_once(&mut response.data);
+        }
+        response
     })
 }
 
@@ -1154,15 +1205,15 @@ fn zoom_at(req: &RawRequest, ctx: &AppContext, revision: Option<&RevisionSession
         .map(|v| v as usize);
 
     // Read source file early because both symbol mode and line-range mode need it.
-    let (path, source) = match resolve_zoom_file(req, ctx, file, revision) {
+    let (path, source) = match resolve_zoom_file(req, ctx, file, revision, &req.params) {
         Ok(file) => file,
         Err(resp) => return resp,
     };
     capture::resolved_target(&path);
     let source = match source {
         ZoomInput::Source(source) => source,
-        ZoomInput::Document(outcome) => {
-            return document::target(req, file, &path, outcome, start_line, end_line)
+        ZoomInput::Document(outcome, scans) => {
+            return document::target(req, file, &path, outcome, start_line, end_line, &scans)
         }
     };
 

@@ -203,6 +203,18 @@ pub(super) struct SweepHit {
     pub definition: bool,
 }
 
+impl SweepHit {
+    pub(super) fn is_exact(&self) -> bool {
+        self.exact
+    }
+
+    pub(super) fn row_json(&self) -> serde_json::Value {
+        let mut row = super::grep_match_to_json(&self.grep, self.kind.result_source());
+        row["exact"] = serde_json::json!(self.exact);
+        row
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct SweepOutcome {
     /// Every hit found, already in ranked order.
@@ -757,16 +769,7 @@ pub(super) fn reply(
     }
     text.push_str(&outcome.coverage_line(root));
 
-    let results = page
-        .iter()
-        .map(|hit| {
-            let mut value = super::grep_match_to_json(&hit.grep, hit.kind.result_source());
-            // Ranked aft_search results carry an `exact` field saying whether
-            // the result holds the query verbatim; these results keep it.
-            value["exact"] = serde_json::json!(hit.exact);
-            value
-        })
-        .collect();
+    let results = page.iter().map(|hit| hit.row_json()).collect();
     let envelope = if outcome.fully_covered() {
         (more_available || rendered < shown).then(|| {
             ListEnvelope::new(

@@ -418,13 +418,21 @@ impl<'s> TextSegment<'s> {
     /// When a read fails.
     pub fn keys(&self) -> Result<Vec<ContentKey>, SegmentError> {
         (0..self.units.len())
-            .map(|ordinal| {
-                let (key, _) = self.units.entry(ordinal)?;
-                let bytes = <[u8; Digest128::LEN]>::try_from(key.as_slice())
-                    .map_err(|_| self.malformed("a text unit key is not a content key"))?;
-                Ok(ContentKey::from_digest(Digest128::from_bytes(bytes)))
-            })
+            .map(|ordinal| self.key(ordinal))
             .collect()
+    }
+
+    /// The content key of the unit at `ordinal`. Ordinals follow the order of
+    /// the keys.
+    ///
+    /// # Errors
+    ///
+    /// When a read fails.
+    pub fn key(&self, ordinal: u32) -> Result<ContentKey, SegmentError> {
+        let (key, _) = self.units.entry(ordinal)?;
+        let bytes = <[u8; Digest128::LEN]>::try_from(key.as_slice())
+            .map_err(|_| self.malformed("a text unit key is not a content key"))?;
+        Ok(ContentKey::from_digest(Digest128::from_bytes(bytes)))
     }
 
     /// The ordinal of `key`, including text stored without postings.

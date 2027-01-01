@@ -13,6 +13,52 @@ fn register_watch_rejects_unknown_task() {
     assert_eq!(result, Err("task_not_found"));
 }
 
+/// A restart can cut the answer to a registration, and the caller then repeats
+/// it. The match must still be told only once.
+#[test]
+fn register_watch_twice_with_the_same_arguments_keeps_one_watch() {
+    let registry = BgTaskRegistry::default();
+    let dir = tempfile::tempdir().unwrap();
+    let task_id = registry
+        .spawn(
+            SpawnPlan::Unsandboxed,
+            LONG_RUNNING_COMMAND,
+            "session".to_string(),
+            dir.path().to_path_buf(),
+            HashMap::new(),
+            crate::bash_background::HardKill::After(Duration::from_secs(30)),
+            None,
+            dir.path().to_path_buf(),
+            10,
+            true,
+            false,
+            Some(dir.path().to_path_buf()),
+        )
+        .unwrap();
+    let watch = |pattern, once, each_line| {
+        registry
+            .register_watch_delivery(task_id.clone(), pattern, once, each_line)
+            .unwrap()
+    };
+    let text = || WatchPattern::Substring("READY".into());
+
+    let first = watch(text(), true, false);
+    assert_eq!(watch(text(), true, false), first);
+    assert_eq!(registry.active_watch_count(&task_id), 1);
+
+    for other in [
+        watch(text(), false, false),
+        watch(text(), false, true),
+        watch(WatchPattern::regex("READY").unwrap(), true, false),
+    ] {
+        assert_ne!(other, first);
+    }
+    assert_eq!(registry.active_watch_count(&task_id), 4);
+    registry
+        .kill_with_status(&task_id, "session", BgTaskStatus::Killed)
+        .unwrap();
+}
+
 #[test]
 fn register_watch_on_terminal_task_scans_existing_output() {
     let frames = Arc::new(Mutex::new(Vec::new()));

@@ -7,6 +7,7 @@ impl Checkout {
             return None;
         }
         live.building = true;
+        live.build_comparisons = 0;
         Some(BuildReservation {
             live: Arc::clone(&self.live),
         })

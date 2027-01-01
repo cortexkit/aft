@@ -172,6 +172,33 @@ fn tool_provider_pdf_not_shown_on_a_text_and_image_only_route() {
 }
 
 #[test]
+fn tool_provider_damaged_pdf_retains_the_diagnosis_without_rendering_advice() {
+    let mut result = read_pdf_result(46);
+    let diagnosis = "The file is damaged or incomplete, so AFT can't read its text.";
+    let content = format!(
+        "{}\n{diagnosis}",
+        result.response.data["content"].as_str().unwrap()
+    );
+    result.text.clone_from(&content);
+    result.response.data["content"] = json!(content);
+    result.response.data["document_notice"] = json!(diagnosis);
+    result.response.data["document_damaged"] = json!(true);
+    for body in [
+        project_pdf_reply(&result, true),
+        replay_pdf_reply(&result, opted_in(BindTrust::FirstParty)),
+    ] {
+        assert_eq!(body["content"][0]["text"], diagnosis, "{body}");
+        assert_eq!(body["structuredContent"]["content"], diagnosis, "{body}");
+        assert_eq!(
+            body["structuredContent"]["attachments"],
+            json!([]),
+            "{body}"
+        );
+    }
+    assert!(result.response.data["attachments"][0]["data"].is_string());
+}
+
+#[test]
 fn tool_provider_oversized_pdf_names_the_real_recovery_on_every_route() {
     let mut result = read_pdf_result(3 * 1024 * 1024 + 300 * 1024);
     for tool_result_body in [false, true] {

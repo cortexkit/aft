@@ -3,6 +3,7 @@ use std::ffi::{CString, OsString};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+#[cfg(target_os = "linux")]
 use std::time::Instant;
 
 pub const ENTRY_ARG: &str = "--aft-program-input-image";

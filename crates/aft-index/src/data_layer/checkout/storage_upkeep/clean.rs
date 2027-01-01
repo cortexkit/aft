@@ -6,8 +6,8 @@ use super::*;
 use aft_store::ids::Generation;
 use aft_store::segment::ErrorKind;
 
-mod units;
-use units::{Needed, Sections};
+pub(super) mod units;
+use units::Needed;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Limits {
@@ -85,7 +85,6 @@ pub(super) enum Survey {
     Stopped,
 }
 
-#[derive(Debug)]
 pub(super) struct Plan {
     cache: Arc<BlockCache>,
     segments: Vec<Arc<Segment>>,
@@ -171,7 +170,7 @@ pub(super) enum Written {
     TooMany(usize),
 }
 
-fn unix_ms(at: SystemTime) -> u64 {
+pub(super) fn unix_ms(at: SystemTime) -> u64 {
     at.duration_since(SystemTime::UNIX_EPOCH)
         .ok()
         .and_then(|duration| u64::try_from(duration.as_millis()).ok())
@@ -191,6 +190,8 @@ pub(super) fn could_free_enough(snapshot: &Snapshot, limits: Limits) -> bool {
 
 pub(super) fn survey(
     snapshot: &Snapshot,
+    layer: &DataLayer,
+    dir: &Path,
     limits: Limits,
     room: u64,
     most_victims: usize,
@@ -246,19 +247,25 @@ pub(super) fn survey(
             None => open(entry.id)?,
         });
     }
-    let mut sections = Vec::with_capacity(opened.len());
-    for segment in &opened {
-        if stop() {
-            return Ok(Survey::Stopped);
-        }
-        sections.push(Sections::open(segment)?);
-    }
-    let Some(needed) = Needed::read(snapshot, &sections, stop)? else {
-        return Ok(Survey::Stopped);
+    let family = unread::Family {
+        layer,
+        dir,
+        snapshot,
+        stop,
     };
+    if !family.learn(&cache)? {
+        return Ok(Survey::Stopped);
+    }
+    let every = family_units::OpenSegments {
+        entries: entries.to_vec(),
+        opened: opened.iter().cloned().map(Some).collect(),
+    };
+    let needed = Needed::of(layer, dir, snapshot, &every)?;
+    drop(every);
     let mut victims = Vec::new();
     for (place, len) in candidates {
-        let live = sections[place].estimate(needed.counts(place));
+        let held = family_units::Sections::open(&opened[place])?.held();
+        let live = units::estimate(&opened[place], held, needed.counts(place));
         if live < len.saturating_sub(live) {
             victims.push(Victim { place, len, live });
         }
@@ -337,7 +344,7 @@ impl Plan {
         pending
             .writer()
             .stop_when(move || Instant::now() >= deadline || checkpoint().is_err());
-        let units = self.needed.moved(places);
+        let units = self.needed.moved(&self.segments, places)?;
         if let Err(error) = fold::write_units(pending.writer(), &self.segments, units) {
             return unfinished(error.kind()).ok_or_else(|| DataError::store(error));
         }
@@ -433,6 +440,9 @@ impl Plan {
             if build_running(layer, family.dir()) {
                 return Ok(Written::Busy);
             }
+            let carried =
+                self.needed
+                    .carried_over(&staged, bytes_written, &self.segments, &victims)?;
             // Close the pending file before the writer renames it. The
             // source files stay open until the old snapshot is released.
             drop(staged);
@@ -454,6 +464,11 @@ impl Plan {
                     ..Publication::default()
                 },
             )?;
+            for (state, facts) in carried {
+                layer
+                    .facts
+                    .put(family.dir(), state, state_facts::Fact::Reads(facts));
+            }
             drop(self.segments);
             drop(snapshot);
             crate::data_layer::runtime::release_older_generations(family.dir(), generation);

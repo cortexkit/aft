@@ -40,9 +40,15 @@ impl Published {
         let graph_built = graph_version.is_some();
         let mut files = Vec::new();
         let mut unparsed = BTreeSet::new();
+        let mut documents = Vec::new();
         for (index, record) in state.paths().iter().enumerate() {
+            if record.kind != PathKind::Symlink
+                && super::super::text_scope::is_document_path(&record.path)
+            {
+                documents.push(index);
+            }
             if !graph_built && !only_graph_differs {
-                break;
+                continue;
             }
             let Some(fragment) = state.fragment(index) else {
                 if is_unparsed(record)
@@ -95,6 +101,7 @@ impl Published {
             segments,
             texts: sections,
             membership,
+            documents,
             graph: Arc::new(graph),
             graph_version,
             graph_built,

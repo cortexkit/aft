@@ -15,6 +15,9 @@
   "/format_on_edit": {
     "note": "It finds the formatter from your project's own files, such as `biome.json`, `.prettierrc`, `Cargo.toml` or `go.mod`."
   },
+  "/documents/scans": {
+    "note": "Currently reads scanned PDF pages on macOS. Recognition runs on your device. A project can turn it off, but can't turn it on if you turned it off."
+  },
   "/validate_on_edit": {
     "default": "not set: no extra check"
   },

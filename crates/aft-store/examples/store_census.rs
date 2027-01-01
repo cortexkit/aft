@@ -22,7 +22,7 @@
 //! Which segment a checkout reads each unit from follows the readers' rule:
 //! the newest segment in manifest order that holds it (text units, content
 //! records, call-graph fragments), and for vectors the rule
-//! `needed_vector_segments` in the data layer applies. Content records are
+//! `VectorReach` in the data layer applies. Content records are
 //! keyed by the data layer's extractor version, given as
 //! `AFT_EXTRACTOR_VERSION` or defaulting to the one below; with the wrong
 //! one no record is found and the report says so.
@@ -513,7 +513,7 @@ fn main() {
     let locator = TextLocator::build(&texts).unwrap();
     let max_indexed_len = aft_store::scan::ScanPolicy::default().max_indexed_len;
 
-    // Vector holders, newest last, by model, as `needed_vector_segments`.
+    // Vector holders, newest last, by model, as `VectorReach`.
     let mut map_holders = HashMap::<(ModelId, ChunkMapKey), usize>::new();
     let mut text_holders = HashMap::<(ModelId, TextDigest), usize>::new();
     let mut models = Vec::new();

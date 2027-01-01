@@ -112,7 +112,7 @@ impl Child {
     }
 
     pub fn display(&self) -> String {
-        self.relative.to_string_lossy().replace('\\', "/")
+        display_relative(Path::new(""), &self.relative)
     }
 }
 
@@ -188,11 +188,13 @@ pub fn session_for_root(root: &Path) -> Option<Arc<dyn ParentView>> {
 #[doc(hidden)]
 pub fn display_relative(root: &Path, path: &Path) -> String {
     let relative = path.strip_prefix(root).unwrap_or(path);
-    let text = relative.to_string_lossy().replace('\\', "/");
+    let text = relative.to_string_lossy();
+    #[cfg(windows)]
+    let text = text.replace('\\', "/");
     if text.is_empty() {
         ".".into()
     } else {
-        text
+        text.into()
     }
 }
 

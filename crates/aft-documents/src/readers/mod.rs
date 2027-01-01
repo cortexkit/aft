@@ -3,6 +3,7 @@
 
 pub mod epub;
 pub mod mail;
+pub(crate) mod odf;
 pub mod pdf;
 pub mod sheets;
 pub mod slides;

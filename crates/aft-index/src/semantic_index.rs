@@ -1296,8 +1296,8 @@ impl QueryBudget {
         }
     }
 
-    #[cfg(test)]
-    fn timeout_ms(self) -> u64 {
+    /// The budget remaining after resolving configuration and test overrides.
+    pub(crate) fn timeout_ms(self) -> u64 {
         self.timeout_ms
     }
 }

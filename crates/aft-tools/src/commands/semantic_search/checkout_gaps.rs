@@ -465,6 +465,7 @@ mod tests {
             hybrid_boosted: false,
             exact: false,
             textual_evidence: false,
+            document_place: None,
             fusion_score: 0.0,
             snippet: String::new(),
         }

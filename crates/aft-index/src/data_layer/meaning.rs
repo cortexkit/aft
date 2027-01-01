@@ -188,6 +188,7 @@ pub(crate) struct Meaning {
     model_probe: Mutex<ModelProbe>,
     /// The paths whose files a fill must not embed.
     read_deny: Arc<aft_base::read_deny::Live>,
+    pub(super) hold_notes: Arc<std::sync::atomic::AtomicBool>,
     /// The plane for `config`, made by the first fill round under it.
     plane: Mutex<Option<Configured>>,
     /// Whether a text view needs a plane at all, cached by text generation.
@@ -1165,6 +1166,7 @@ impl Meaning {
                 config.max_files,
             )
             .reusing_old_index(old)
+            .holding_notes(Arc::clone(&self.hold_notes))
             .leaving_out(Arc::clone(&self.read_deny)),
         );
         *slot = Some(Configured {

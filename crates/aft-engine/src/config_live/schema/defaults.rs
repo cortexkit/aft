@@ -44,6 +44,7 @@ pub(super) fn values() -> Value {
         "edit_mode": if config.hashline_enabled {"hashline"} else {"default"},
         "format_on_edit": config.format_on_edit,
         "revision_reads": config.revision_reads,
+        "documents": {"scans": config.documents_scans},
         "formatter_timeout_secs": config.formatter_timeout_secs,
         "type_checker_timeout_secs": config.type_checker_timeout_secs,
         "validate_on_edit": config.validate_on_edit,

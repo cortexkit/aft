@@ -17,6 +17,19 @@ mod tests;
 use serde_json::{json, Map, Value};
 pub use structured::project_structured;
 
+fn select_document_details(reply: &Value, details: &mut Map<String, Value>) {
+    select(
+        reply,
+        &[
+            ("document_notes", "document_notes"),
+            ("document_edit_notes", "document_edit_notes"),
+            ("document_places", "document_places"),
+            ("document_places_truncated", "document_places_truncated"),
+        ],
+        details,
+    );
+}
+
 pub use aft_base::protocol::HARNESS_DISPLAY_META_KEY as KEY;
 pub const CAPABILITY: &str = "harness-display/v1";
 const MAX_BYTES: usize = 256 * 1024;

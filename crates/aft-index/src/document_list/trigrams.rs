@@ -1,41 +1,22 @@
 use crate::pattern_compile::CompiledPattern;
 
-const BITS: usize = 4096;
-const HEX: &[u8; 16] = b"0123456789abcdef";
+pub(super) use aft_documents::trigrams::of_document;
+use aft_documents::trigrams::{bit, BITS};
 
-fn bit(bytes: &[u8]) -> usize {
-    let value = u32::from_be_bytes([
-        0,
-        bytes[0].to_ascii_lowercase(),
-        bytes[1].to_ascii_lowercase(),
-        bytes[2].to_ascii_lowercase(),
-    ]);
-    (value.wrapping_mul(0x9e37_79b9) >> (32 - BITS.ilog2())) as usize
-}
-
-/// A compact, ASCII-folded membership filter. Collisions can only make grep
-/// load extra text; the filter cannot rule out a matching literal.
-pub(super) fn of_text(text: &str) -> String {
-    let mut nibbles = [0; BITS / 4];
-    for window in text.as_bytes().windows(3) {
-        let bit = bit(window);
-        nibbles[bit / 4] |= 1 << (bit % 4);
-    }
-    nibbles
-        .into_iter()
-        .map(|nibble| HEX[nibble] as char)
-        .collect()
-}
-
-/// Regexes and short literals always go to the matcher. ASCII folding agrees
-/// with the literal matcher; Unicode-insensitive matching uses regex instead.
+/// Regexes and short literals always go to the matcher. The folded filter
+/// only rejects candidates; the matcher still applies the requested case rules.
 pub fn for_pattern(pattern: &CompiledPattern) -> Vec<usize> {
     let CompiledPattern::Literal(literal) = pattern else {
         return Vec::new();
     };
+    std::str::from_utf8(&literal.needle)
+        .map(|text| for_folded(&aft_documents::fold::text(text)))
+        .unwrap_or_default()
+}
+
+pub(crate) fn for_folded(text: &str) -> Vec<usize> {
     let mut visited = [false; BITS];
-    literal
-        .needle
+    text.as_bytes()
         .windows(3)
         .filter_map(|window| {
             let bit = bit(window);
@@ -59,17 +40,18 @@ pub(super) fn may_match(saved: &str, required: &[usize]) -> bool {
 mod tests {
     use super::*;
     use crate::pattern_compile::LiteralSearch;
+    use aft_documents::trigrams::of_fields;
 
     #[test]
-    fn document_trigrams_retain_unicode_and_fold_only_ascii() {
-        let saved = of_text("Entries un café\nBudget approval");
+    fn document_trigrams_filter_on_folded_unicode() {
+        let saved = of_fields(["Entries un café\nİŞ Bütçesi Straße ﬁnances", "Résumé"]);
         let required = |needle: &str| {
             for_pattern(&CompiledPattern::Literal(LiteralSearch {
                 needle: needle.as_bytes().to_vec(),
                 case_insensitive_ascii: true,
             }))
         };
-        for needle in ["CAFé", "budget", "un", "Budget approval"] {
+        for needle in ["CAFE", "un", "ış butcesi", "strasse", "finances", "resume"] {
             assert!(may_match(&saved, &required(needle)), "{needle}");
         }
         assert!(!may_match(&saved, &required("missing invoice")));

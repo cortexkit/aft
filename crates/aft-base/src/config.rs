@@ -281,12 +281,36 @@ impl SemanticBackend {
     }
 }
 
+/// Ordered from least to most permissive so a project can only narrow consent.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DocumentMeaning {
+    Off,
+    #[default]
+    OnDevice,
+    Provider,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SemanticBackendConfig {
     /// Runtime-only local model location selected with the artifact root.
     #[serde(skip)]
     pub local_cache_dir: Option<PathBuf>,
     pub backend: SemanticBackend,
+    #[serde(default)]
+    pub documents: DocumentMeaning,
     /// Only Synapse selected as the default backend can fall back to Fastembed.
     #[serde(skip)]
     pub synapse_builtin_fallback: bool,
@@ -346,6 +370,14 @@ fn default_semantic_query_instruction() -> String {
 }
 
 impl SemanticBackendConfig {
+    /// Code's producer does not change when the user changes document consent.
+    pub fn for_code(&self) -> Self {
+        Self {
+            documents: DocumentMeaning::default(),
+            ..self.clone()
+        }
+    }
+
     pub fn display_base_url(&self) -> Option<&str> {
         self.base_url_template
             .as_deref()
@@ -380,6 +412,7 @@ impl Default for SemanticBackendConfig {
         Self {
             local_cache_dir: None,
             backend: SemanticBackend::Fastembed,
+            documents: DocumentMeaning::default(),
             synapse_builtin_fallback: false,
             model: DEFAULT_SEMANTIC_MODEL.to_string(),
             base_url: None,
@@ -1236,6 +1269,8 @@ pub struct Config {
     /// a file as it is at a git revision (default: false). While it is off,
     /// the argument is neither advertised nor accepted.
     pub revision_reads: bool,
+    /// Recognize and show text from scanned pages where a recogniser is available.
+    pub documents_scans: bool,
     /// Whether the hashline edit/read surface is enabled for eligible sessions.
     /// Resolved from the public `edit_mode` enum in aft.jsonc.
     pub hashline_enabled: bool,
@@ -1396,6 +1431,7 @@ impl Default for Config {
             format_on_edit: false,
             user_formatting: UserFormatting::default(),
             revision_reads: false,
+            documents_scans: true,
             hashline_enabled: false,
             validate_on_edit: None,
             formatter: HashMap::new(),

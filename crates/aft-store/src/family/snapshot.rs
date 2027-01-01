@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use super::lease::LeaseFile;
 use super::manifest::Manifest;
-use super::record::{self, Kind};
+use super::record::{self, Kind, RecordError};
 use super::{Family, FamilyError, Layout};
 use crate::cache::BlockCache;
 use crate::checkout::CheckoutState;
@@ -64,6 +64,10 @@ pub(super) fn take(family: &Family) -> Result<Snapshot, FamilyError> {
                 _lease: None,
             });
         }
+        #[cfg(test)]
+        if let Some(after_manifest) = super::tests::BEFORE_SNAPSHOT_LEASE.take() {
+            after_manifest();
+        }
         let lease = family.owner()?.lease(family.id, generation)?;
         let horizon = family
             .newest_horizon()?
@@ -71,6 +75,18 @@ pub(super) fn take(family: &Family) -> Result<Snapshot, FamilyError> {
         if horizon > generation {
             // A reclamation may already be removing this generation's files.
             continue;
+        }
+        // Removing the last checkout can remove the horizon, too. If the
+        // lease went into a recreated family, its generation may be reused
+        // for a different manifest. Verify the one we read under the lease.
+        let path = family.layout.manifest(generation);
+        match record::read(&path, Kind::Manifest, family.id, generation.get())
+            .and_then(|payload| Manifest::decode(generation, &payload))
+        {
+            Ok(current) if current == manifest => {}
+            Ok(_) | Err(RecordError::Invalid(_) | RecordError::FamilyMismatch { .. }) => continue,
+            Err(RecordError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(FamilyError::record(&path, error)),
         }
         return Ok(Snapshot {
             manifest,

@@ -150,19 +150,29 @@ pub fn handle_edit_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
     let link = language_link(ctx, Path::new(file), &path);
     let language_path = link.as_deref().unwrap_or(&path);
 
-    let (source, observation) = match edit::read_edit_source(&path) {
-        Ok(s) => s,
+    if path.is_file() {
+        if let Err(error) = super::edit_target::check_plain_path(&path) {
+            return Response::from_error(&req.id, &error);
+        }
+    }
+    let (bytes, observation) = match edit::read_edit_bytes(&path) {
+        Ok(read) => read,
         Err(e) => {
-            return edit::text_target::refusal(&e).map_or_else(
-                || Response::error(&req.id, "file_not_found", format!("{}: {}", file, e)),
-                |error| Response::from_error(&req.id, error),
-            );
+            return Response::error(&req.id, "file_not_found", format!("{}: {}", file, e));
         }
     };
     if let Err(response) = super::edit_approval::observe(&req.id, &path, &observation) {
         return response;
     }
     super::edit_approval::remember_targets([(Path::new(file), path.as_path())]);
+    if let Err(error) = super::edit_target::check_plain_operation(&path, &bytes)
+        .and_then(|()| edit::text_target::require_text(&path, &bytes))
+    {
+        return Response::from_error(&req.id, &error);
+    }
+    let source = std::str::from_utf8(&bytes)
+        .expect("text target was checked")
+        .to_owned();
 
     // Resolve symbol
     let matches = match crate::parser::resolve_symbol_with_stored_grammar(

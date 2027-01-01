@@ -132,6 +132,7 @@ const EXCLUDED_ROOT_DIRS: &[(&str, &str)] = &[
     ("callgraph", "rebuildable index"),
     (CHECKPOINTS_DIR, CHECKPOINTS_REASON),
     ("diagnostics", "diagnostic files with paths and query text"),
+    (aft_index::document_plane::DIRECTORY, "rebuildable index"),
     ("dsym", "rebuildable debug symbols"),
     ("git-hooks", "generated per machine"),
     ("index", "rebuildable index"),
@@ -1015,6 +1016,12 @@ pub mod tests {
                 "excluded",
                 "filetree",
                 "diagnostics",
+            ),
+            (
+                "aft/excluded-document-vectors-v1",
+                "excluded",
+                "filetree",
+                "document-vectors-v1",
             ),
             ("aft/excluded-dsym", "excluded", "filetree", "dsym"),
             (

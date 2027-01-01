@@ -69,10 +69,12 @@ class StepFromReleaseTests(unittest.TestCase):
         db.close()
         floor = self.root / "reader-floor.json"
         floor.write_bytes(b"new floor")
-        wal = self.root / "aft.db-wal"
-        wal.write_bytes(b"new wal")
+        sidecars = [self.root / (database.name + suffix) for suffix in ("-wal", "-shm", "-journal")]
+        for sidecar in sidecars:
+            sidecar.write_bytes(b"new sidecar")
         SCRIPT["restore_database"](database, copy)
-        self.assertFalse(wal.exists())
+        for sidecar in sidecars:
+            self.assertFalse(sidecar.exists(), sidecar.name)
         self.assertEqual(floor.read_bytes(), b"new floor")
         with sqlite3.connect(database) as db:
             self.assertEqual(db.execute("SELECT value FROM fixture").fetchall(), [("old",)])

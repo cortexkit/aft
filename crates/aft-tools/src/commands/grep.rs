@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 pub(crate) mod capture;
-mod documents;
+pub(super) mod documents;
 mod path_patterns;
 use std::path::{Path, PathBuf};
 
@@ -64,7 +64,7 @@ mod contract_tests {
 
 /// Matching lines the engine keeps for one request: every row the offset
 /// limit can reach, plus one page.
-fn store_cap(project_root: &Path, page_size: usize) -> usize {
+pub(super) fn store_cap(project_root: &Path, page_size: usize) -> usize {
     #[cfg(test)]
     if let Some(cap) = work_probe::store_cap(project_root) {
         return cap;
@@ -261,7 +261,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         .as_ref()
         .map(|saved| serde_json::json!(saved.path()));
 
-    let (scope, missing_roots) = match grep_executor::resolve_partial_grep_scope(
+    let (mut scope, missing_roots) = match grep_executor::resolve_partial_grep_scope(
         ctx,
         saved_path.as_ref().or_else(|| req.params.get("path")),
         max_results,
@@ -326,7 +326,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         .then(|| {
             grep_executor::documents::search(
                 ctx,
-                &scope,
+                &mut scope,
                 &project_root,
                 &filters,
                 &params,
@@ -341,11 +341,11 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         .flatten();
     let document_filters = document_result
         .as_ref()
-        .filter(|result| !result.handled_paths.is_empty())
+        .filter(|result| !result.report.handled_paths.is_empty())
         .map(|result| {
             filters
                 .clone()
-                .without_files(result.handled_paths.iter().cloned())
+                .without_files(result.report.handled_paths.iter().cloned())
         });
     let search_filters = document_filters.as_ref().unwrap_or(&filters);
     let single_file_checkout_status = scope
@@ -394,7 +394,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     }
     let documents_in_scope = document_result
         .as_ref()
-        .is_some_and(|documents| !documents.handled_paths.is_empty());
+        .is_some_and(|documents| !documents.report.handled_paths.is_empty());
     if let Some(documents) = document_result.as_mut() {
         result = documents.merge(result, &project_root, max_results);
     }
@@ -633,22 +633,11 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         ));
     }
     if let Some(documents) = &document_result {
-        documents::disclose(&mut body, documents, &project_root);
-    }
-    if document_enabled
-        && result.total_matches == 0
-        && !documents_in_scope
-        && !scope.explicit_single_file
-    {
-        if let Some(note) = grep_executor::documents::omitted(
-            ctx,
-            &scope,
-            &filters,
-            &project_root,
-            &params,
-            &named_formats,
-        ) {
-            documents::append(&mut body, &note);
+        documents::disclose(&mut body, &documents.report, &project_root);
+        if result.total_matches == 0 {
+            if let Some(note) = documents.report.omitted.note(true) {
+                documents::append(&mut body, &note);
+            }
         }
     }
 
@@ -762,7 +751,7 @@ fn saved_output_candidate(params: &serde_json::Value) -> Option<&str> {
     })
 }
 
-fn closed_cortexkit_data_path(path: &Path, _: &Path) -> bool {
+pub(super) fn closed_cortexkit_data_path(path: &Path, _: &Path) -> bool {
     crate::project_content::is_cortexkit_data_outside_carveouts(path)
 }
 

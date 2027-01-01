@@ -248,7 +248,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
             ReasonEntry {
                 reason: Reason::Walk,
                 kind: ReasonKind::Bounding,
-                predicate_name: "bounded_walk_search_envelope, fallback_search_envelope, walk_hit_limit, execute_fallback_scoped, collect_fallback_files, WalkedFiles, handle_external_unindexed_fallback, ExternalFallbackBody, external_fallback_response, external_exact::sweep, walk_truncated",
+                predicate_name: "bounded_walk_search_envelope, fallback_search_envelope, walk_hit_limit, execute_fallback_scoped, collect_fallback_files, WalkedFiles, handle_external_unindexed_fallback, ExternalFallbackBody, external_fallback_response, with_mixed, external_exact::sweep, walk_truncated",
             },
             ReasonEntry {
                 reason: Reason::Depth,
@@ -268,7 +268,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
             ReasonEntry {
                 reason: Reason::Cap,
                 kind: ReasonKind::Selecting,
-                predicate_name: "SearchTrailer::shared_envelope_projection, StopState::S1MoreAtDepth, StopState::S2Exhausted, more_available, handle_external_semantic_or_hybrid_search, handle_external_grep_search, handle_semantic_or_hybrid_search, handle_grep_search, from_matches, run_engine_ranking, recut_page, blast_radius_annotation_for_result, enrich_snippets_from_source_reference, enrich_snippets_from_source_with_context, read_bounded_snippet_line, truncate_chars, split_semantic_results, split_semantic_from_data, handle_split_search, search_with_disclosure, reply",
+                predicate_name: "SearchTrailer::shared_envelope_projection, StopState::S1MoreAtDepth, StopState::S2Exhausted, more_available, handle_external_semantic_or_hybrid_search, handle_external_grep_search, handle_semantic_or_hybrid_search, handle_grep_search, from_matches, run_engine_ranking, recut_page, blast_radius_annotation_for_result, enrich_snippets_from_source_reference, enrich_snippets_from_source_with_context, read_bounded_snippet_line, truncate_chars, split_semantic_results, split_semantic_from_data, handle_split_search, search_with_disclosure, reply, page",
             },
         ],
     },
@@ -443,6 +443,32 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
     },
     SurfaceEntry {
         requires: None,
+        command: "read",
+        mode: "document",
+        list_id: "payload.document_scan_pages",
+        unit: Unit::Items,
+        narrow: &["startLine", "endLine"],
+        reasons: &[ReasonEntry {
+            reason: Reason::Cap,
+            kind: ReasonKind::Selecting,
+            predicate_name: "append, MAX_DISPLAY_SCAN_NOTE_BYTES",
+        }],
+    },
+    SurfaceEntry {
+        requires: None,
+        command: "zoom",
+        mode: "document",
+        list_id: "payload.document_scan_pages",
+        unit: Unit::Items,
+        narrow: &["symbols", "startLine", "endLine"],
+        reasons: &[ReasonEntry {
+            reason: Reason::Cap,
+            kind: ReasonKind::Selecting,
+            predicate_name: "append, MAX_DISPLAY_SCAN_NOTE_BYTES",
+        }],
+    },
+    SurfaceEntry {
+        requires: None,
         command: "inspect",
         mode: "",
         list_id: "payload.details",
@@ -512,6 +538,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         enclosing_item: "handle_single_file_edit_match",
         location_or_primitive: "take(AMBIGUOUS_OCCURRENCE_LIST_LIMIT)",
         reason: "An ambiguous edit is a refusal, not a result list: its structured occurrence rows stop at the same eight the error message lists, and the message states the exact match count and how many more were not listed.",
+    },
+    ExclusionEntry {
+        file: "commands/edit_target.rs",
+        enclosing_item: "attach_report",
+        location_or_primitive: "DOCUMENT_PLACE_PREVIEW_LIMIT",
+        reason: "The document edit reply labels a sample of changed lines with their place. The diff is not cut by this limit and document_places_truncated identifies the shorter location preview.",
     },
     ExclusionEntry {
         file: "commands/batch.rs",
@@ -989,7 +1021,7 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "long or multiline AST capture values are referenced by their line range in the matched excerpt with an ellipsized first-line character preview; no match or capture entries are omitted, and the complete values remain in the structured response",
     },
     ExclusionEntry {
-        file: "subc_format.rs",
+        file: "subc_format/zoom.rs",
         enclosing_item: "append_zoom_annotation_calls",
         location_or_primitive: "ZOOM_CALL_ANNOTATION_LIMIT .take()",
         reason: "aft_zoom displays at most 15 file-local call references per annotation section and counts omitted references with +N more; all annotation entries remain in the structured response",

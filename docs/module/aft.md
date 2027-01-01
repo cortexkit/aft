@@ -423,7 +423,7 @@ The Settings page in the Alfonso apps shows these settings in the same order:
 - **Search by meaning:** `/semantic`
 - **Code health:** `/inspect`
 - **Language servers:** `/lsp`
-- **Tools:** `/revision_reads`, `/url_fetch_allow_private`
+- **Tools:** `/revision_reads`, `/url_fetch_allow_private`, `/documents/scans`
 - **Remote runs:** `/remote_exec`
 - **Shell environment:** `/shell`
 - **Always-indexed folders:** `/index`
@@ -1139,6 +1139,15 @@ A CortexKit safety level sets these AFT settings:
 - **Set in:** your user settings only
 - **Applies:** after AFT restarts
 
+### `/semantic/documents`
+
+**Search by meaning in documents.** Choose where to search documents by meaning. Notes already sent to your provider continue to use it until a document model is on this device.
+
+- **Values:** `off` (By words only), `on_device` (Keep on my devices), `provider` (May use my provider)
+- **Default:** `on_device`
+- **Set in:** user or project settings; a project can only choose a stricter value
+- **Applies:** at once
+
 ### `/semantic/model`
 
 **Embedding model.** Choose the embedding model; Local AI Engine uses its default model when none is set. For an OpenAI-compatible or Ollama server, name a model that the server has. A new model makes AFT build the index again.
@@ -1531,6 +1540,15 @@ A CortexKit safety level sets these AFT settings:
 - **Values:** `true` or `false`
 - **Default:** `false`
 - **Set in:** your user settings only
+- **Applies:** at once
+
+### `/documents/scans`
+
+**Read text in scans and photos.** Read text in scans and photos. Currently reads scanned PDF pages on macOS. Recognition runs on your device. A project can turn it off, but can't turn it on if you turned it off.
+
+- **Values:** `true` or `false`
+- **Default:** `true`
+- **Set in:** user or project settings; a project can only turn it off
 - **Applies:** at once
 
 ### `/remote_exec`

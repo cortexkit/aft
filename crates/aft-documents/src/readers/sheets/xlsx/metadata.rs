@@ -362,7 +362,7 @@ fn relationships(
     }
 }
 
-fn relationship_path(owner: &str) -> String {
+pub(super) fn relationship_path(owner: &str) -> String {
     if owner.is_empty() {
         "_rels/.rels".into()
     } else if let Some((folder, file)) = owner.rsplit_once('/') {

@@ -47,12 +47,16 @@ pub fn select_edit_schema_for_capture(guard: Option<&BindingGuard>) -> EditSchem
 }
 
 /// Agent-visible description for the legacy edit tool.
-pub const LEGACY_EDIT_DESCRIPTION: &str = "Edit a file by finding and replacing text, or by targeting named symbols. To write or overwrite a whole file, use the `write` tool — `edit` requires an explicit edit mode and will not silently overwrite a file from `content` alone.";
+pub const LEGACY_EDIT_DESCRIPTION: &str = concat!(
+    "Edit a file by finding and replacing text, or by targeting named symbols. To write or overwrite a whole file, use the `write` tool — `edit` requires an explicit edit mode and will not silently overwrite a file from `content` alone. ",
+    "Word (.docx) and Excel (.xlsx) files are edited by the text you read in them: a paragraph, or a cell in its table row. The rest of the file stays as it is."
+);
 
 /// Agent-visible description for the hashline edit tool.
 pub const HASHLINE_EDIT_DESCRIPTION: &str = concat!(
     "Apply a hashline patch. Arguments are exactly `{patch}` where `patch` is a non-empty string. ",
-    "Server-owned preview control is outside this schema.\n\n",
+    "Server-owned preview control is outside this schema.\n",
+    "Word (.docx) and Excel (.xlsx) files are edited by the text you read in them: a paragraph, or a cell in its table row. The rest of the file stays as it is.\n\n",
     "Quick reference:\n",
     "- Header: `[path#TAG]`; TAG is exactly four hexadecimal digits from a current tagged read. ",
     "Read every addressed row and gap boundary; REM and MV require a whole-file tagged read. ",

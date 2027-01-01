@@ -125,7 +125,7 @@ pub(crate) fn is_prose_query(query: &str) -> bool {
 }
 
 /// A query that is one quoted literal from end to end, such as `"not found"`.
-fn is_whole_quoted(query: &str) -> bool {
+pub(super) fn is_whole_quoted(query: &str) -> bool {
     let trimmed = query.trim();
     let mut characters = trimmed.chars();
     match (characters.next(), characters.next_back()) {
@@ -277,10 +277,10 @@ pub(crate) fn rerank_block_zero(
             let candidate_wait = super::waits::time(super::waits::SearchWait::RerankCandidates);
             // The lanes leave denied files out. This is the last check before
             // a candidate's text can go to a service.
-            if members
-                .iter()
-                .any(|entry| read_deny::holds(&entry.result.path))
-            {
+            if members.iter().any(|entry| {
+                read_deny::holds(&entry.result.path)
+                    || super::document_lane::held_code_note(&entry.result.path)
+            }) {
                 return Ok(HeadOutcome::Skipped("candidate source incomplete".into()));
             }
             let texts = members
@@ -305,6 +305,12 @@ pub(crate) fn rerank_block_zero(
                 .iter()
                 .map(|text| RerankDoc { text: &text.text })
                 .collect::<Vec<_>>();
+            let _note_send = super::document_lane::code_note_send_guard(
+                members.iter().map(|entry| entry.result.path.as_path()),
+            );
+            if !read_deny::may_send() {
+                return Ok(HeadOutcome::Skipped("candidate source incomplete".into()));
+            }
             let deadline = Instant::now() + settings.timeout;
             let scores = super::waits::timed(super::waits::SearchWait::RerankBackend, || {
                 selected.backend.score(prose, &docs, deadline)

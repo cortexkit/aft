@@ -307,12 +307,16 @@ pub(super) fn run_process(
     build_git_sha: Option<&'static str>,
     build_git_sha_absence_reason: Option<&'static str>,
 ) -> std::process::ExitCode {
+    use std::ffi::OsStr;
+
     let mut args = std::env::args_os().skip(1);
-    if args
-        .next()
-        .is_some_and(|arg| arg == aft_documents::process::ENTRY_ARG)
-    {
+    let first = args.next();
+    if first.as_deref() == Some(OsStr::new(aft_documents::process::ENTRY_ARG)) {
         return aft_documents::process::run_entry(&args.collect::<Vec<_>>());
+    }
+    #[cfg(target_os = "macos")]
+    if first.as_deref() == Some(OsStr::new(aft_documents::process::RECOGNISER_ENTRY_ARG)) {
+        return aft_documents::process::run_recogniser_entry(&args.collect::<Vec<_>>());
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(code) = aft::local_secret::program_door::dispatch_shim(std::env::args_os()) {

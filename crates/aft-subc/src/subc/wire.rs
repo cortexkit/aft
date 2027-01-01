@@ -2078,7 +2078,13 @@ fn complete_image_dimensions(result: &mut ToolCallResult) -> Result<(), String> 
 /// The original result remains available for retention, including its attachment.
 fn pdf_not_shown_projection(result: &ToolCallResult, byte_size: usize) -> ToolCallResult {
     let omission = aft_tools::response_finalize::pdf_not_shown(&result.response.id, byte_size);
-    let approved = omission.data["content"].as_str().unwrap();
+    let approved = if result.response.data["document_damaged"] == true {
+        result.response.data["document_notice"]
+            .as_str()
+            .unwrap_or_else(|| omission.data["content"].as_str().unwrap())
+    } else {
+        omission.data["content"].as_str().unwrap()
+    };
     let text = result.response.data["content"]
         .as_str()
         .filter(|claim| !claim.is_empty())
@@ -2092,7 +2098,8 @@ fn pdf_not_shown_projection(result: &ToolCallResult, byte_size: usize) -> ToolCa
         if let Some(parts) = fields.get_mut("attachments").and_then(Value::as_array_mut) {
             parts.retain(|part| part["kind"] != "pdf" && part["mime"] != "application/pdf");
         }
-        for key in ["content", "complete", "byte_size"] {
+        fields.insert("content".to_owned(), approved.into());
+        for key in ["complete", "byte_size"] {
             fields.insert(key.to_owned(), omission.data[key].clone());
         }
     }

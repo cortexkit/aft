@@ -2921,9 +2921,10 @@ fn refuse_legacy_daemon(processes: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub const CACHE_DOMAINS: [&str; 9] = [
+pub const CACHE_DOMAINS: [&str; 10] = [
     "grammars",
     "documents",
+    "document-vectors-v1",
     "views",
     "blobs",
     "callgraph",

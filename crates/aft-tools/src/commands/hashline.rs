@@ -18,11 +18,13 @@ use crate::hashline::syntax::{
     HashlineRejection, Operation, Patch, PatchSection,
 };
 use crate::hashline::transaction::{
-    execute_with_deferred_tags, plan_transaction, preview_transaction, ExecuteContext, FileOutcome,
-    FileRole, MvDestinationInput, TransactionEnvelope, TransactionSectionInput,
+    execute_with_replacements, plan_transaction, preview_transaction, BinaryReplacement,
+    ExecuteContext, FileOutcome, FileRole, MvDestinationInput, PlannedStep, TransactionEnvelope,
+    TransactionSectionInput,
 };
 use crate::protocol::{RawRequest, Response};
 
+use super::edit_target;
 use super::github_comments::{is_github_resource_path, load_comment_edit_target};
 use super::patch_diagnostics;
 
@@ -124,6 +126,7 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
     };
     let result = guard.with_binding_mut(|binding| -> Result<_, EditFailure> {
         let mut baselines = BTreeMap::<PathBuf, Baseline>::new();
+        let mut documents = BTreeMap::new();
         let resolved = resolve_patch_sections(binding.snapshots_mut(), &patch, |requested| {
             // Deleting a file or moving it away always needs the usual permission.
             let _usual = patch
@@ -135,9 +138,20 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
                 .then(aft_base::settings_approval::usual_permission);
             let path = resolve_write_path(req, ctx, &root, requested)?;
             if !baselines.contains_key(&path) {
-                if let Ok(bytes) = crate::edit::mutation::read_regular(&path) {
+                if aft_documents::Format::from_name(&path).is_some() {
+                    let source = edit_target::read(ctx, &path)
+                        .map_err(|error| EditFailure::Access(error.response(req, requested)))?;
+                    baselines.insert(path.clone(), Baseline::from_bytes(source.text.into_bytes()));
+                    if let Some(document) = source.document {
+                        documents.insert(path.clone(), (document, source.observation));
+                    }
+                } else if let Ok(bytes) = crate::edit::mutation::read_regular(&path) {
                     baselines.insert(path.clone(), Baseline::from_bytes(bytes));
                 }
+            }
+            if _usual.is_some() && documents.contains_key(&path) {
+                let error = edit_target::refused("Use line tags to edit this document in place. Move or remove the file separately.");
+                return Err(EditFailure::Access(Response::from_error(&req.id, &error)));
             }
             let writes_text = patch.sections.iter().any(|section| {
                 section.header.requested_path == requested && removal_action(section).is_none()
@@ -154,6 +168,11 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
         }
 
         for section in &resolved {
+            let fingerprint = documents.get(&section.canonical_path)
+                .map(|(document, _)| *blake3::hash(document.bytes()).as_bytes());
+            if section.snapshot.container_fingerprint != fingerprint {
+                return Err(HashlineRejection::stale_verification("The file changed since the tagged read. Read it again before editing.").into());
+            }
             if !baselines.contains_key(&section.canonical_path) {
                 let bytes = crate::edit::mutation::read_regular(&section.canonical_path).map_err(
                     |error| {
@@ -251,6 +270,24 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
 
         let register_snapshot = binding.registers().clone();
         let (snapshots, registers) = binding.stores_mut();
+        let mut plan = plan_transaction(&inputs, &register_snapshot)?;
+        let mut replacements = BTreeMap::new();
+        for step in &mut plan.steps {
+            if let PlannedStep::Mutate(file) = step {
+                if let Some((document, _)) = documents.get(&file.canonical_path) {
+                    let wanted = std::str::from_utf8(&file.final_bytes).map_err(|_| {
+                        let error = edit_target::refused("Document text must be valid UTF-8.");
+                        EditFailure::Access(Response::from_error(&req.id, &error))
+                    })?;
+                    let edited = document.prepare(&file.canonical_path, wanted, &file.line_changes)
+                        .map_err(|error| EditFailure::Access(Response::from_error(&req.id, &error)))?;
+                    if preview {
+                        file.final_bytes = edited.text.text.as_bytes().to_vec();
+                    }
+                    replacements.insert(file.canonical_path.clone(), edited);
+                }
+            }
+        }
         let paths = inputs.iter().flat_map(|input| {
             std::iter::once(input.canonical_path)
                 .chain(input.mv_destination.as_ref().map(|dest| dest.write_path))
@@ -303,20 +340,43 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
         };
         let mutation =
             (!preview).then(|| crate::runtime_drain::record_leaf_file_mutation(ctx, paths));
-        let plan = plan_transaction(&inputs, &register_snapshot)?;
         let envelope = if preview {
             preview_transaction(plan)
         } else {
-            execute_with_deferred_tags(plan, &mut execute, &defer_tag)
+            let check_ready = edit_target::check_office_lock;
+            execute_with_replacements(plan, &mut execute,
+                &|path| !documents.contains_key(path) && defer_tag(path),
+                &|path| {
+                    let (document, observed) = documents.get(path)?;
+                    let edited = replacements.get(path)?;
+                    Some(BinaryReplacement {
+                        original: document.bytes(), observed: observed.seen(),
+                        replacement: &edited.bytes, text: edited.text.text.as_bytes(),
+                        check_ready: &check_ready,
+                    })
+                })
         };
+        let mut document_files = Vec::new();
+        for file in &envelope.files {
+            if let Some(edited) = replacements.get(&file.canonical_path) {
+                if !preview && file.mutation_state == MutationState::Applied {
+                    edit_target::keep(ctx, edited);
+                } else if !preview {
+                    continue;
+                }
+                let mut details = serde_json::json!({"path": file.requested_path});
+                edit_target::attach_report(&mut details, &documents[&file.canonical_path].0, edited);
+                document_files.push(details);
+            }
+        }
         // Keep the file-mutation record open until formatting finishes, so the
         // index sees the final text. Do not retain it while a checker or LSP runs.
         let mutation = mutation.filter(|_| envelope.files.iter().any(post_write::pending));
-        Ok((envelope, display_baselines, mutation))
+        Ok((envelope, display_baselines, mutation, documents, document_files))
     });
 
     match result {
-        Ok((mut envelope, baselines, mutation)) => {
+        Ok((mut envelope, baselines, mutation, documents, document_files)) => {
             let post_write = mutation.map(|mutation| {
                 post_write::finish(
                     ctx,
@@ -359,8 +419,31 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
                 );
             }
             // A slow server must not hold the binding, file or backup-store locks.
+            if !document_files.is_empty() {
+                if let Some(rows) = payload
+                    .pointer_mut("/metadata/files")
+                    .and_then(Value::as_array_mut)
+                {
+                    let by_path: BTreeMap<_, _> = document_files
+                        .iter()
+                        .filter_map(|details| Some((details["path"].as_str()?, details)))
+                        .collect();
+                    // The renderer emits one metadata row for each display
+                    // file in order, even when the diff exceeds its budget.
+                    for (row, file) in rows.iter_mut().zip(&display_files) {
+                        if let Some(details) = by_path.get(file.requested_path.as_str()) {
+                            row["document_edits"] = serde_json::json!([details]);
+                        }
+                    }
+                }
+                payload["document_files"] = serde_json::json!(document_files);
+            }
             if !envelope.preview {
-                if let Some(lsp) = notify_language_servers(ctx, &req.params, &envelope, &root) {
+                if let Some(lsp) =
+                    notify_language_servers(ctx, &req.params, &envelope, &root, &|path| {
+                        documents.contains_key(path)
+                    })
+                {
                     lsp.append_to(&mut payload);
                 }
             }
@@ -384,6 +467,7 @@ fn notify_language_servers(
     params: &Value,
     envelope: &TransactionEnvelope,
     root: &Path,
+    is_document: &dyn Fn(&Path) -> bool,
 ) -> Option<patch_diagnostics::PatchDiagnostics> {
     let wants_diagnostics = patch_diagnostics::wants_diagnostics(params);
     let mut final_writes = BTreeMap::new();
@@ -394,6 +478,9 @@ fn notify_language_servers(
             continue;
         }
         let path = file.canonical_path.as_path();
+        if is_document(path) {
+            continue;
+        }
         // The mutation guard publishes final membership. Config files also
         // need notifications for changes that keep the same path present.
         let change = if file.remove_file {

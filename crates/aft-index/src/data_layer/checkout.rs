@@ -27,7 +27,7 @@ use aft_store::ids::{CheckoutId, ContentKey, Digest128, FamilyId, SegmentId};
 use aft_store::scan::{ContentKind, ContentSink, PathScan, Scan, ScanError, ScanPolicy};
 use aft_store::segment::{KnownSection, Segment};
 use aft_store::text::{
-    ContentTrigrams, Located, OverlayEntry, PathText, Query, Scope, TextLocator, TextMembership,
+    ContentTrigrams, OverlayEntry, PathText, Query, Scope, TextLocator, TextMembership,
     TextOverlay, TextSections, TextSectionsBuilder, TextSegment, TextStatus,
 };
 
@@ -69,6 +69,7 @@ pub mod exactness;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod exactness_port;
+mod family_units;
 mod fold;
 mod grammar;
 mod kept_graph;
@@ -78,18 +79,18 @@ mod other_version;
 use other_version::Turn;
 mod published;
 mod recording;
-use recording::{changed_members, differing_members, same_member, with_changes};
+use recording::{changed_members, differing_members, same_member};
 mod refresh;
 #[cfg(any(test, feature = "test-support"))]
 mod refresh_test_access;
 pub use refresh::{RefreshCounts, SupersededOverlay};
 pub(crate) mod resume;
-mod segments_read;
 mod sibling;
 use sibling::{BuildCourse, Built, SiblingStart};
 pub(crate) mod staged_records;
+mod state_facts;
+use state_facts::Graph;
 mod status_view;
-use segments_read::SegmentsRead;
 mod storage_upkeep;
 pub use storage_upkeep::{
     clean_local_vectors, StorageUpkeep, UpkeepReport, UpkeepRequest, VectorCleanup,
@@ -102,6 +103,8 @@ mod text_query;
 mod unread_graph;
 mod whole_builds;
 use text_build::TextBuild;
+#[cfg(test)]
+mod build_recording_tests;
 #[cfg(test)]
 mod grammar_parity_tests;
 #[cfg(test)]
@@ -396,6 +399,9 @@ pub struct DataLayer {
     /// read, published or not. Entries of dropped checkouts are pruned as
     /// checkouts are bound.
     bound: Mutex<Vec<(PathBuf, std::sync::Weak<RwLock<Live>>)>>,
+    /// What the published states of each family read, as far as this process
+    /// has found out.
+    facts: state_facts::FactStore,
 }
 
 impl DataLayer {
@@ -500,6 +506,7 @@ pub struct Checkout {
     /// that precedes the rest of a checkout's first build.
     readiness: (Mutex<u64>, std::sync::Condvar),
     document_fill: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    build_comparison: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub(super) resolver_waiters: Arc<super::callgraph::resolver_pool::Waiters>,
     todo_counts: Mutex<TodoCountMemo>,
     used: storage_upkeep::UseMark,
@@ -650,10 +657,10 @@ struct Live {
     state: Option<Arc<CheckoutState>>,
     /// Each path changed since the publication.
     changes: BTreeMap<Vec<u8>, Change>,
-    /// Paths reported while nothing was published, with their change
-    /// counts: a build's scan covers those reported before it started, and
-    /// the rest are recorded once it publishes.
-    early: BTreeMap<Vec<u8>, u64>,
+    /// Reports received during a build scan, even if they did not change
+    /// the view being served while the scan ran.
+    build_reports: Option<recording::BuildReports>,
+    build_comparisons: usize,
     /// The call graph with the files resolved since the publication laid
     /// over it; `None` until the first refresh.
     graph: Option<Arc<OverlaySlices<Arc<StoredSlices>>>>,
@@ -963,13 +970,15 @@ pub struct DeltaReport {
     pub text_units: usize,
     /// Segments this checkout's text, content and call graph read from
     /// afterwards. Vector segments and other checkouts' segments are not
-    /// counted: a fold of this checkout's segments leaves them.
+    /// counted: a fold of this checkout's segments leaves them. Zero while
+    /// another checkout's state was not read yet, since that one may read
+    /// any of them; every segment when it can never be read.
     pub segments: usize,
     /// Every segment this checkout's text, content and call graph read from
     /// afterwards, those other checkouts read too included.
     pub read_segments: usize,
-    /// What the new segment left out because another checkout already reads
-    /// it.
+    /// What the new segment left out because a segment of the family already
+    /// holds it.
     pub shared: SharedUnits,
     /// Segments no checkout read any more, and other checkouts whose folder
     /// is gone, left out of the new generation as a build leaves them out.
@@ -1071,6 +1080,7 @@ impl Checkout {
             refresh_counts: refresh::RefreshCounters::default(),
             readiness: (Mutex::new(0), std::sync::Condvar::new()),
             document_fill: Mutex::new(None),
+            build_comparison: Mutex::new(None),
             resolver_waiters: Default::default(),
             todo_counts: Mutex::new(TodoCountMemo::default()),
             used: storage_upkeep::UseMark::default(),
@@ -1173,40 +1183,17 @@ impl Checkout {
         }
         self.layer.engines.touch(&self.engine);
         let _order = self.recording.lock().expect("no panics while holding it");
-        // An ignore file changes which files under its folder are members,
-        // so that folder is scanned again whole; one at the root (or Git's
-        // own exclude file) means the whole checkout.
-        let mut whole = false;
-        let mut scoped = Vec::with_capacity(paths.len());
-        for path in paths {
-            match self.ignore_scope(path) {
-                IgnoreScope::None => scoped.push(path.clone()),
-                IgnoreScope::Folder(folder) => {
-                    scoped.push(path.clone());
-                    scoped.push(folder);
-                }
-                IgnoreScope::Whole => whole = true,
-            }
-        }
+        let scopes = self.recording_scopes(paths);
         // A build may publish while this scan runs. The scan's state is
         // built from the publication it started from, so it is applied only
         // if that publication is still served, and scanned again otherwise.
+        let mut reports = Some(paths);
         loop {
-            let Some((base, generation)) = self.recording_base(paths) else {
+            let Some((base, generation)) = self.recording_base(reports.take()) else {
                 return Ok(());
             };
-            let sink = ChangeSink::default();
-            let (state, mut changed, updated) = if whole {
-                let scanned = scan(&self.root, &self.layer.policy, Some(&base), &sink)
-                    .map_err(|error| DataError::Scan(error.to_string()))?;
-                let changed = changed_members(&base, &scanned.state);
-                (scanned.state, changed, None)
-            } else {
-                let scanned = scan_paths(&self.root, &self.layer.policy, &base, &scoped, &sink)
-                    .map_err(|error| DataError::Scan(error.to_string()))?;
-                (scanned.state, scanned.changed, Some(scanned.updated))
-            };
-            let mut read = sink.finish();
+            let (state, mut changed, updated, mut read) =
+                self.scan_recording(&base, scopes.as_deref())?;
             if retry_grammar {
                 for path in paths {
                     let Some(record) = state.get(path) else {
@@ -1417,11 +1404,7 @@ impl Checkout {
         // A change recorded before the scan starts is in what the scan
         // reads; one recorded later may not be.
         note_source_work(&self.root, |work| work.cold_builds += 1);
-        let covered = self
-            .live
-            .read()
-            .expect("no panics while holding it")
-            .sequence;
+        let (_reports, covered) = self.track_build_reports();
         // What this checkout's published state was when the scan started:
         // if another process publishes a newer one before this build does,
         // this build's scan may be the older one.
@@ -1712,7 +1695,12 @@ impl Checkout {
         let started = Instant::now();
         #[cfg(test)]
         wait_while_publication_held_for_test(&self.root);
-        let bound = self.bound_states();
+        // What the others read decides what this build shares. Found out before
+        // the writer is taken, since every other checkout waits for that.
+        self.fill_others(
+            &self.family.snapshot().map_err(DataError::store)?,
+            self.checkout,
+        )?;
         let mut session = self.writer()?;
         if self.superseded_by(session.base().checkout(self.checkout), &started_from)? {
             // Another process published this checkout after the scan began.
@@ -1757,10 +1745,19 @@ impl Checkout {
         let written = session
             .write_checkout_state(self.checkout, &state)
             .map_err(DataError::store)?;
-        // The new segment holds everything this checkout's new state needs,
-        // so an older segment stays only while another checkout reads from
-        // it. A checkout whose folder is gone reads nothing any more.
-        let unneeded = self.unneeded(&state, false, &bound)?;
+        // The new segment holds everything this checkout's new state needs
+        // and does not share, so an older segment stays only while another
+        // checkout reads from it. A checkout whose folder is gone reads
+        // nothing any more.
+        let reading = self.reading_after(
+            &session,
+            &snapshot,
+            &[segment],
+            self.checkout,
+            &state,
+            Graph::Current,
+        )?;
+        let unneeded = reading.unneeded;
         report.retired_segments = unneeded.segments.len();
         report.retired_checkouts = unneeded.checkouts.len();
         #[cfg(any(test, feature = "test-support"))]
@@ -1776,6 +1773,7 @@ impl Checkout {
                 retire_checkouts: unneeded.checkouts,
             },
         )?;
+        self.note_facts(written, reading.facts);
         let graph_published = Instant::now();
         // The publication is in the manifest, so nothing in the workspace is
         // needed any more. The staged records' files close first (see the
@@ -1807,7 +1805,7 @@ impl Checkout {
             .iter()
             .map(|entry| entry.len)
             .sum();
-        self.serve_new(snapshot, covered)?;
+        self.serve_scanned(snapshot, covered)?;
         if let Some(earlier) = earlier {
             self.keep_after_publication(earlier, written);
         }
@@ -1919,7 +1917,10 @@ impl Checkout {
         report.text_units = collected.text.len();
         report.scan_ms = elapsed_ms(started);
         collected.text.spill()?;
-        let bound = self.bound_states();
+        self.fill_others(
+            &self.family.snapshot().map_err(DataError::store)?,
+            self.checkout,
+        )?;
         let mut session = self.writer()?;
         if session.base().checkout(self.checkout) != started_from.as_ref() {
             drop(session);
@@ -1938,7 +1939,15 @@ impl Checkout {
         // A checkout without a call graph is built this way every time, so
         // what it no longer reads is retired here as a full build retires
         // it.
-        let unneeded = self.unneeded(&scanned.state, false, &bound)?;
+        let reading = self.reading_after(
+            &session,
+            &snapshot,
+            &[segment],
+            self.checkout,
+            &scanned.state,
+            Graph::None,
+        )?;
+        let unneeded = reading.unneeded;
         report.retired_segments = unneeded.segments.len();
         report.retired_checkouts = unneeded.checkouts.len();
         attempt.publish(
@@ -1950,6 +1959,7 @@ impl Checkout {
                 retire_checkouts: unneeded.checkouts,
             },
         )?;
+        self.note_facts(written, reading.facts);
         // As in a full build: the publication stands whether or not
         // reclamation runs, and the next one tries again.
         match session.reclaim() {
@@ -1968,16 +1978,14 @@ impl Checkout {
             .iter()
             .map(|entry| entry.len)
             .sum();
-        self.serve_new(snapshot, covered)?;
+        self.serve_scanned(snapshot, covered)?;
         Ok(true)
     }
 
-    /// Serves this checkout's publication in `snapshot`, which a build
-    /// whose scan started at change `covered` just made. The scan read every
-    /// file as it was once the scan started, so the build covers every
-    /// change recorded before then. A change recorded while it ran may be
-    /// newer than what it read, so it stays laid over the new publication.
-    /// Returns the publication it serves.
+    /// Serves a publication made from recorded changes through `covered`.
+    /// A later change remains laid over it. Unlike an independent build
+    /// scan, a delta starts from the same recorded state that queries saw,
+    /// so a report comparing equal to that state cannot hide a change.
     fn serve_new(&self, snapshot: Snapshot, covered: u64) -> Result<Arc<Published>, DataError> {
         self.touch_memory();
         self.forget_other_version();
@@ -1985,51 +1993,8 @@ impl Checkout {
             self.open_published(snapshot)?
                 .ok_or_else(|| DataError::Store("the published state is missing".to_string()))?,
         );
-        let late = {
-            let mut live = self.write_live();
-            live.changes.retain(|_, change| change.sequence > covered);
-            let kept = live.changes.keys().cloned().collect::<BTreeSet<_>>();
-            // The changes the scan may have missed stay laid over the new
-            // publication, and so does the state they describe.
-            live.state = if kept.is_empty() {
-                None
-            } else {
-                Some(Arc::new(with_changes(&published.state, &live.changes)))
-            };
-            let mut unparsed = published.unparsed.clone();
-            for (path, change) in &live.changes {
-                if change.failed() {
-                    unparsed.insert(path.clone());
-                } else {
-                    unparsed.remove(path);
-                }
-            }
-            live.unparsed = Arc::new(unparsed);
-            live.published = Some(Arc::clone(&published));
-            live.generation += 1;
-            // The new publication's graph replaces the old one and whatever
-            // was laid over it; the next refresh starts from it. So every
-            // change kept laid over it is pending in the call graph again,
-            // even one a refresh resolved while the build ran: that refresh
-            // laid its answer over the old publication's graph.
-            live.graph = None;
-            live.refreshed = None;
-            let mut text = (*live.text).clone();
-            text.retain(|path| kept.contains(path));
-            live.text = Arc::new(text);
-            live.text_members = Arc::default();
-            live.callgraph_pending = Arc::new(kept);
-            let early = std::mem::take(&mut live.early);
-            early
-                .into_iter()
-                .filter(|(_, sequence)| *sequence > covered)
-                .map(|(path, _)| path)
-                .collect::<Vec<_>>()
-        };
+        self.write_live().install_publication(&published, covered);
         self.notify_readiness_change();
-        // Paths reported before anything was published, after the scan
-        // started: the scan may have read them before they changed.
-        self.record_paths(&late)?;
         if let Some(fill) = self.document_fill.lock().unwrap().clone() {
             fill();
         }
@@ -2072,41 +2037,25 @@ impl Checkout {
         text: &mut TextBuild,
         mut sections: Option<&mut super::graph_store::SectionsWriter<'_>>,
     ) -> Result<SharedUnits, DataError> {
-        let Some(read) = self.read_by_others(snapshot)? else {
-            return Ok(SharedUnits::default());
-        };
-        // The units this build writes, which `shared_holders` counts by the
-        // segment the others read each from.
+        // The units this build writes.
         let mut units = Vec::with_capacity(text.len());
         text.retain(|key| {
             units.push(ReadUnit::Text(key));
             true
         });
-        let mut fragments = Vec::new();
         if let Some(sections) = sections.as_deref_mut() {
-            sections.leave_out(
-                |key| {
-                    units.push(ReadUnit::Record(key));
-                    false
-                },
-                |key| {
-                    fragments.push(ReadUnit::Fragment(key));
-                    false
-                },
-            );
+            units.append(&mut family_units::units_of(sections));
         }
-        let mut kept = fold::shared_holders(&read, units.into_iter().chain(fragments));
+        let mut shared = self.read_by_others(snapshot, self.checkout, units)?;
+        let mut kept = shared.best_holders();
         let entries = snapshot.manifest().segments();
         kept.retain(|holder| !damaged.contains(&entries[*holder].id));
+        shared.retain(|holder| kept.contains(&holder));
         let before = text.len();
-        text.retain(|key| {
-            !read
-                .holder(ReadUnit::Text(key))
-                .is_some_and(|holder| kept.contains(&holder))
-        });
-        let mut shared = read.leave_out(None, sections, |holder| kept.contains(&holder));
-        shared.text_units = before - text.len();
-        Ok(shared)
+        text.retain(|key| !shared.holds(ReadUnit::Text(key)));
+        let mut left = shared.leave_out(None, sections);
+        left.text_units = before - text.len();
+        Ok(left)
     }
 
     /// See the `memory_epoch` field: equal values mean nothing the checkout
@@ -2257,22 +2206,27 @@ impl Checkout {
             )));
         }
 
-        // What another checkout already reads stays where it reads it from,
-        // as a build leaves it. Written again here, it would be newest in
-        // this segment, and that checkout would read it from here; once
-        // this checkout edited it away, the other one would keep this
-        // segment in the store alone, without ever counting it as its own.
+        // What a live segment already holds stays there, whoever reads it.
+        // Written again here, it would be newest in this segment, and the
+        // others would read it from here; once this checkout edited it away,
+        // they would keep this segment in the store alone, without ever
+        // counting it as their own. To know it, the few units to be written
+        // are looked up in the segments; no other checkout's state is read.
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "reuse");
         let mut snapshot = self.family.snapshot().map_err(DataError::store)?;
-        let mut others = self.other_readers(&snapshot)?;
+        let mut wanted = family_units::units_of(&mut sections);
+        text_units.retain(|key| {
+            wanted.push(ReadUnit::Text(key));
+            true
+        });
+        let mut stored = self.stored_units(&snapshot, &wanted)?;
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "pack");
-        others.pack_unread(&mut sections);
+        sections.pack(|key| !stored.holds(ReadUnit::Fragment(key)));
 
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "writer");
-        let bound = self.bound_states();
         let mut session = self.writer()?;
         let started_from = over.or_else(|| {
             let snapshot = published.snapshot();
@@ -2288,29 +2242,26 @@ impl Checkout {
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "write");
         if session.base().generation() != snapshot.generation() {
-            // Another checkout published meanwhile, and may read other units.
+            // Another checkout published meanwhile, and segments may have
+            // come or gone with it.
             snapshot = self.family.snapshot().map_err(DataError::store)?;
-            others = self.other_readers(&snapshot)?;
+            stored = self.stored_units(&snapshot, &wanted)?;
         }
         // The other process may have retired what only our graph read.
         let mut segments = match over {
             Some(_) => self.store_missing(&mut session, &snapshot, &published)?,
             None => Vec::new(),
         };
-        let mut shared = others.units().map_or_else(SharedUnits::default, |read| {
-            read.leave_out(Some(&mut text_units), None, |_| true)
-        });
+        let mut shared = stored.leave_out(Some(&mut text_units), None);
         let mut pending = session.create_segment().map_err(DataError::store)?;
         text_units
             .write(pending.writer())
             .map_err(DataError::store)?;
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "sections");
-        if let Some(read) = others.units() {
-            let left = read.leave_out(None, Some(&mut sections), |_| true);
-            shared.records = left.records;
-            shared.fragments = left.fragments;
-        }
+        let left = stored.leave_out(None, Some(&mut sections));
+        shared.records = left.records;
+        shared.fragments = left.fragments;
         let fragments = sections.finish(pending.writer(), None)?;
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "state");
@@ -2332,21 +2283,27 @@ impl Checkout {
         let written = session
             .write_checkout_state(self.checkout, &state)
             .map_err(DataError::store)?;
-        // The new segment holds only what changed, so a segment whose every
-        // unit its readers now take from a newer one (an earlier publication
-        // of the same files, say) is read by no checkout. Builds are the
-        // only other place such a segment leaves, and a checkout that keeps
+        // The new segment holds only what changed, so an earlier publication
+        // of the same files may have no reader left. A checkout that keeps
         // editing the same files reads few segments and so is seldom built
         // again: without this, every publication of its changes stayed in
-        // the store, one more open file each.
+        // the store until the next storage upkeep, one more open file each.
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "retirement");
-        let unneeded = self.unneeded_with(&snapshot, &others, &state, &bound)?;
+        let reading = self.reading_after(
+            &session,
+            &snapshot,
+            &segments,
+            self.checkout,
+            &state,
+            Graph::Current,
+        )?;
+        let unneeded = reading.unneeded;
         let retired_segments = unneeded.segments.len();
         let retired_checkouts = unneeded.checkouts.len();
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "commit");
-        let published_as = attempt.commit_delta(
+        attempt.commit_delta(
             session,
             &Publication {
                 add_segments: segments,
@@ -2357,26 +2314,15 @@ impl Checkout {
         )?;
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "accounting");
+        self.note_facts(written, reading.facts);
         let snapshot = self.family.snapshot().map_err(DataError::store)?;
-        let read = self.segments_read_by(&snapshot, &[&state])?;
-        // A segment another checkout reads too holds what this checkout
-        // shares with it; a build of this checkout leaves those units where
-        // they are, so it is not counted. When another checkout's state
-        // cannot be read, every segment this checkout reads is.
-        let others_read = self.read_by_others_after(&snapshot, published_as, segment, &others)?;
-        drop(others);
         let report = DeltaReport {
             paths: changes.len(),
             fragments: fragments.len(),
             records: record_count,
             text_units: text_unit_count,
-            segments: read
-                .needed
-                .iter()
-                .zip(&others_read)
-                .filter(|(own, other)| **own && !**other)
-                .count(),
-            read_segments: read.needed.iter().filter(|own| **own).count(),
+            segments: reading.own_segments,
+            read_segments: reading.segments,
             shared,
             retired_segments,
             retired_checkouts,
@@ -2844,6 +2790,8 @@ struct Published {
     /// its [`TextSegment`]s from them without reading the segments again.
     texts: Vec<(usize, TextSections)>,
     membership: TextMembership,
+    /// Positions of document names, shared by every search on this publication.
+    documents: Vec<usize>,
     graph: Arc<StoredSlices>,
     /// The graph's producer, checked against the paths before opening its records.
     graph_version: Option<String>,
@@ -2970,6 +2918,10 @@ impl CheckoutView {
     #[must_use]
     pub fn state(&self) -> &CheckoutState {
         &self.published.state
+    }
+
+    pub(crate) fn published_documents(&self) -> &[usize] {
+        &self.published.documents
     }
 
     /// Names what text answers this view gives: it differs between two
@@ -3501,53 +3453,6 @@ enum ReadUnit {
     Fragment(FragmentKey),
 }
 
-/// The units the family's other checkouts read, each with the place in the
-/// manifest of the segment they read it from: the newest that holds it.
-#[derive(Default)]
-struct ReadByOthers {
-    text: HashMap<ContentKey, usize>,
-    records: HashMap<RecordKey, usize>,
-    fragments: HashMap<FragmentKey, usize>,
-}
-
-impl ReadByOthers {
-    /// Where the other checkouts read `unit` from, if they read it.
-    fn holder(&self, unit: ReadUnit) -> Option<usize> {
-        match unit {
-            ReadUnit::Text(key) => self.text.get(&key),
-            ReadUnit::Record(key) => self.records.get(&key),
-            ReadUnit::Fragment(key) => self.fragments.get(&key),
-        }
-        .copied()
-    }
-
-    /// Leaves out of a new segment the units the other checkouts read from
-    /// a segment `keep` accepts, and returns how many of each it left out.
-    /// The checkout writing the segment then reads them from where the
-    /// others do.
-    fn leave_out(
-        &self,
-        text: Option<&mut TextSectionsBuilder>,
-        sections: Option<&mut super::graph_store::SectionsWriter<'_>>,
-        keep: impl Fn(usize) -> bool,
-    ) -> SharedUnits {
-        let shared = |unit| self.holder(unit).is_some_and(&keep);
-        let mut left = SharedUnits::default();
-        if let Some(text) = text {
-            let before = text.len();
-            text.retain(|key| !shared(ReadUnit::Text(key)));
-            left.text_units = before - text.len();
-        }
-        if let Some(sections) = sections {
-            (left.records, left.fragments) = sections.leave_out(
-                |key| shared(ReadUnit::Record(key)),
-                |key| shared(ReadUnit::Fragment(key)),
-            );
-        }
-        left
-    }
-}
-
 /// Keeps the bytes of every text file a change scan reads, for the text
 /// overlay and the call graph.
 #[derive(Default)]
@@ -3572,21 +3477,8 @@ impl ContentSink for ChangeSink {
     }
 }
 
-/// What a build leaves out of its publication.
-/// The family's other checkouts' states (see [`Checkout::other_states`]).
-enum OtherStates {
-    Read {
-        states: Vec<CheckoutState>,
-        /// Each state's checkout, in the same order.
-        ids: Vec<CheckoutId>,
-        gone: Vec<CheckoutId>,
-    },
-    /// One of them cannot be read: it could need any segment.
-    Unreadable { gone: Vec<CheckoutId> },
-}
-
-/// What a build left out of its new segment, or a publication of changes
-/// out of its own, because another checkout already reads it.
+/// What a build left out of its new segment because another checkout already
+/// reads it, or a publication of changes because a segment already holds it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct SharedUnits {
     pub text_units: usize,
@@ -4198,6 +4090,7 @@ impl MemoryParts {
             segments,
             texts,
             membership,
+            documents,
             graph,
             graph_built: _,
             unparsed,
@@ -4213,8 +4106,10 @@ impl MemoryParts {
             + state.heap_bytes(seen)
             + segments.heap_bytes(seen)
             + lease.heap_bytes(seen);
-        self.text +=
-            texts.heap_bytes(seen) + membership.heap_bytes(seen) + path_texts.heap_bytes(seen);
+        self.text += texts.heap_bytes(seen)
+            + membership.heap_bytes(seen)
+            + path_texts.heap_bytes(seen)
+            + documents.heap_bytes(seen);
         self.callgraph +=
             graph.heap_bytes(seen) + unparsed.heap_bytes(seen) + dead_code.heap_bytes(seen);
     }
@@ -4312,7 +4207,10 @@ impl Checkout {
             let text_overlay = live.text.heap_bytes(seen);
             parts.text += text_overlay + live.text_members.heap_bytes(seen);
             parts.shared += live.state.heap_bytes(seen)
-                + live.early.heap_bytes(seen)
+                + live
+                    .build_reports
+                    .as_ref()
+                    .map_or(0, |reports| reports.heap_bytes(seen))
                 + [&live.failure, &live.comparison.failure]
                     .into_iter()
                     .flatten()

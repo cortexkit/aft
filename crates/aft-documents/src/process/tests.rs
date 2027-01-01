@@ -183,7 +183,12 @@ fn document_process_queue_holds_a_limited_number_of_bytes() {
     // When the reader goes on, a caller that still waits gets its turn.
     let late = submit(&reader, root, b"made-up:late", deadline()).unwrap();
     assert!(late.is_some());
-    assert_eq!(queued(), (0, 0));
+    // The worker leaves the queue a moment after it has answered.
+    let end = deadline();
+    while queued() != (0, 0) {
+        assert!(Instant::now() < end, "{:?}", queued());
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
@@ -220,12 +225,37 @@ fn document_process_crash_and_hang_end_reader_and_are_cached() {
 }
 
 #[test]
+fn document_edit_worker_crash_and_hang_refuse_without_preventing_the_next_read() {
+    let reader = DocumentReader::new(IDLE_TIMEOUT, Duration::from_secs(2));
+    let directory =
+        aft_base::private_storage::create_temp_dir_in(&std::env::temp_dir(), "aft-doc-edit")
+            .unwrap();
+    let mut before = submit(&reader, directory.path(), b"made-up:warm", deadline())
+        .unwrap()
+        .unwrap();
+    for (marker, control) in [
+        ("made-up:crash", "made-up:after-crash"),
+        ("made-up:hang", "made-up:after-hang"),
+    ] {
+        let result = reader.edit(
+            Format::Word,
+            marker.as_bytes().to_vec(),
+            EditRequest::new("old", "new"),
+            deadline(),
+        );
+        assert_eq!(result.unwrap_err(), EditRefusal::ReaderEnded);
+        let after = submit(&reader, directory.path(), control.as_bytes(), deadline())
+            .unwrap()
+            .unwrap();
+        assert_ne!(child_pid(&before), child_pid(&after));
+        before = after;
+    }
+}
+
+#[test]
 fn document_process_stops_allocating_at_the_memory_limit() {
     let mut reader = Reader::start(deadline()).unwrap();
-    let request = || Request {
-        format: Format::Word,
-        limits: Limits::default(),
-    };
+    let request = || Request::native(Format::Word, Limits::default());
     assert!(reader
         .read(request(), b"made-up:warm".to_vec(), deadline())
         .is_ok());
@@ -243,10 +273,7 @@ fn document_process_stops_allocating_at_the_memory_limit() {
 #[test]
 fn pdf_page_panic_is_an_unread_part_and_the_child_keeps_reading() {
     let mut reader = Reader::start(deadline()).unwrap();
-    let request = Request {
-        format: Format::Pdf,
-        limits: Limits::default(),
-    };
+    let request = Request::native(Format::Pdf, Limits::default());
     let bytes = crate::readers::pdf::tests::page_panic_pdf();
     let result = reader.read(request, bytes, deadline()).unwrap();
     assert!(result.text.contains("A page before the panic"));
@@ -259,10 +286,7 @@ fn pdf_page_panic_is_an_unread_part_and_the_child_keeps_reading() {
 fn pdf_stream_bombs_fail_one_read_without_ending_the_process() {
     use crate::readers::pdf::tests::{object_stream_pdf, page_stream_pdf, simple_pdf};
 
-    let request = || Request {
-        format: Format::Pdf,
-        limits: Limits::default(),
-    };
+    let request = || Request::native(Format::Pdf, Limits::default());
     for (name, fixture) in [
         ("page content", page_stream_pdf as fn(usize) -> Vec<u8>),
         ("compressed catalog", object_stream_pdf),
@@ -324,10 +348,7 @@ fn document_process_idle_timeout_releases_child() {
 
 #[test]
 fn document_process_measure_start_and_transfer() {
-    let request = || Request {
-        format: Format::Word,
-        limits: Limits::default(),
-    };
+    let request = || Request::native(Format::Word, Limits::default());
     let small = b"made-up:warm".to_vec();
     let mut sample = vec![b'x'; 10 << 20];
     sample[..small.len()].copy_from_slice(&small);

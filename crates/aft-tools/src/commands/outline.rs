@@ -375,10 +375,7 @@ fn outline_single_file(
     file: &str,
     redirect_to: Option<&str>,
 ) -> Response {
-    if let Some(input) = super::document::probe(&path, false) {
-        capture::single_file();
-        let response = document_outline(req, ctx, input, &path, file);
-        capture::single_done(response.data["complete"] == true);
+    if let Some(response) = document::outline_named(req, ctx, &path, file) {
         return response;
     }
     if let Err(error) = crate::data_layer::grammar::prepare_for_read(ctx, &path) {
@@ -1630,7 +1627,7 @@ struct OutlineFileContentStats {
 
 mod document;
 mod files_read;
-use document::{document_outline, DocumentSummaries};
+use document::DocumentSummaries;
 #[cfg(test)]
 mod files_tests;
 

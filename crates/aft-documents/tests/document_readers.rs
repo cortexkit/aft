@@ -389,6 +389,77 @@ fn document_mail_mime_charsets_plain_over_html_and_attached_message() {
 }
 
 #[test]
+fn document_mail_mixed_related_and_signed_bodies_in_wire_order() {
+    let raw = concat!(
+        "Subject: Dispatch\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; boundary=signed; protocol=application/pgp-signature\r\n\r\n",
+        "--signed\r\nContent-Type: multipart/mixed; boundary=mixed\r\n\r\n",
+        "--mixed\r\nContent-Type: text/plain\r\n\r\nNotes below.\r\n",
+        "--mixed\r\nContent-Type: multipart/alternative; boundary=first\r\n\r\n",
+        "--first\r\nContent-Type: text/html\r\n\r\n<p>Duplicate notes.</p>\r\n",
+        "--first\r\nContent-Type: text/plain\r\n\r\nPreferred notes.\r\n--first--\r\n",
+        "--mixed\r\nContent-Type: multipart/related; boundary=related\r\n\r\n",
+        "--related\r\nContent-Type: multipart/alternative; boundary=second\r\n\r\n",
+        "--second\r\nContent-Type: text/plain\r\n\r\n\r\n",
+        "--second\r\nContent-Type: text/html\r\n\r\n<p>Remaining balance: 200.</p>\r\n--second--\r\n",
+        "--related\r\nContent-Type: text/plain\r\n\r\nRelated instructions.\r\n--related--\r\n",
+        "--mixed\r\nContent-Type: text/html\r\nContent-Transfer-Encoding: base64\r\n\r\n%%%%\r\n",
+        "--mixed\r\nContent-Type: message/rfc822\r\n\r\nSubject: Forwarded\r\n\r\nEnclosed instructions.\r\n",
+        "--mixed\r\nContent-Type: text/plain\r\n\r\nFinal note.\r\n--mixed--\r\n",
+        "--signed\r\nContent-Type: application/pgp-signature\r\n\r\nSignature data\r\n--signed--\r\n",
+    );
+    let result = read(Format::Email, raw.as_bytes(), &Limits::default()).unwrap();
+    let lines = result.text.lines().collect::<Vec<_>>();
+    let mut previous = 0;
+    for expected in [
+        "Notes below.",
+        "Preferred notes.",
+        "Remaining balance: 200.",
+        "Related instructions.",
+        "Final note.",
+        "Enclosed instructions.",
+    ] {
+        let line = lines.iter().position(|line| *line == expected);
+        assert!(
+            line.is_some_and(|line| line > previous),
+            "{expected}: {result:?}"
+        );
+        previous = line.unwrap();
+    }
+    assert!(!result.text.contains("Duplicate notes."), "{result:?}");
+    assert!(!result.text.contains("Signature data"), "{result:?}");
+    assert!(
+        result.gaps.iter().any(|gap| gap.kind == GapKind::UnreadPart
+            && gap
+                .place
+                .as_deref()
+                .is_some_and(|place| place.contains("text/html"))),
+        "{result:?}"
+    );
+    assert_eq!(
+        result.parts[1].locator,
+        Locator::Message {
+            offset: raw.find("Subject: Forwarded").unwrap() as u64,
+        }
+    );
+}
+
+#[test]
+fn document_mail_shows_an_invitations_page_instead_of_its_calendar_data() {
+    let raw = concat!(
+        "Subject: Planning\r\nMIME-Version: 1.0\r\n",
+        "Content-Type: multipart/alternative; boundary=invite\r\n\r\n",
+        "--invite\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\n",
+        "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n",
+        "--invite\r\nContent-Type: text/html\r\n\r\n<p>See you on Monday.</p>\r\n--invite--\r\n",
+    );
+    let text = read(Format::Email, raw.as_bytes(), &Limits::default())
+        .unwrap()
+        .text;
+    assert!(text.contains("See you on Monday."), "{text}");
+    assert!(!text.contains("VCALENDAR"), "{text}");
+}
+
+#[test]
 fn document_mail_html_no_fetch_markdown_and_deep_nesting() {
     let raw = format!(
         "Subject: HTML\nContent-Type: text/html; charset=UTF-8\n\n{}\
@@ -535,6 +606,27 @@ fn document_mail_mbox_keeps_readable_messages_around_a_bad_message() {
 }
 
 #[test]
+fn document_ods_keeps_inline_breaks_and_paragraph_boundaries_inside_a_cell() {
+    let bytes = zip(&[
+        ("mimetype", "application/vnd.oasis.opendocument.spreadsheet"),
+        (
+            "META-INF/manifest.xml",
+            r#"<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"/>"#,
+        ),
+        (
+            "content.xml",
+            r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet><table:table table:name="Test"><table:table-row><table:table-cell office:value-type="string"><text:p>One<text:line-break/>Two</text:p><text:p>Three</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#,
+        ),
+    ]);
+    let text = read(Format::OpenSheet, &bytes, &Limits::default()).unwrap();
+    assert!(
+        text.text.contains("| 1 | One<br>Two<br>Three |"),
+        "{}",
+        text.text
+    );
+}
+
+#[test]
 fn document_ods_dense_repeat_preflight_ignores_blank_tail() {
     let content = |cell: &str| {
         format!(
@@ -611,6 +703,24 @@ fn document_mail_accepts_an_exported_unix_envelope_and_empty_header_section() {
     )
     .unwrap();
     assert!(headerless.text.contains("A message with no headers."));
+}
+
+#[test]
+fn document_xls_keeps_a_break_inside_a_cell() {
+    // Replace one byte of an existing BIFF string without changing the
+    // string length, record lengths or workbook stream offsets.
+    let mut bytes = include_bytes!("files/calc.xls").to_vec();
+    let at = bytes
+        .windows(b"One merged cell".len())
+        .position(|s| s == b"One merged cell")
+        .unwrap();
+    bytes[at + b"One".len()] = b'\n';
+    let document = read(Format::OldExcel, &bytes, &Limits::default()).unwrap();
+    assert!(
+        document.text.contains("One<br>merged cell"),
+        "{}",
+        document.text
+    );
 }
 
 #[test]

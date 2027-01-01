@@ -220,6 +220,22 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
         })
         .unwrap_or_default();
 
+    for path in paths
+        .iter()
+        .map(Path::new)
+        .filter(|path| aft_documents::Format::from_name(path).is_some())
+    {
+        let path = match validate_content_path(ctx, &req.id, path) {
+            Ok(path) => path,
+            Err(resp) => return resp,
+        };
+        if path.is_file() {
+            if let Err(error) = super::edit_target::check_plain_path(&path) {
+                return Response::from_error(&req.id, &error);
+            }
+        }
+    }
+
     let dry_run = req
         .params
         .get("dry_run")

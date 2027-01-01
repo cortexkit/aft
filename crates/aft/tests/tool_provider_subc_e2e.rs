@@ -517,8 +517,11 @@ async fn scope_watch_real_daemon_confirms_end_after_route_close_without_polling(
         .unwrap_or_else(|error| panic!("background bash request: {error}; fixture logs:\n{}", fixture_logs(&home)));
     let reply: Value = serde_json::from_slice(&reply).unwrap();
     assert_ne!(reply["isError"], true, "bash launch refused: {reply}");
+    // A live watch snapshot already establishes liveness, so there is no
+    // initial describe. An Ended event is not proof on its own: confirm it
+    // with one describe before allowing cleanup to kill the task.
     health_at(&health_file, |health| {
-        health["descriptions"] == 1 && health["watched"] == 1 && health["polled"] == 0
+        health["descriptions"] == 0 && health["watched"] == 1 && health["polled"] == 0
     })
     .await;
     consumer
@@ -527,11 +530,11 @@ async fn scope_watch_real_daemon_confirms_end_after_route_close_without_polling(
         .unwrap();
     tokio::time::sleep(Duration::from_millis(5500)).await;
     let before_end = health_at(&health_file, |health| {
-        health["descriptions"] == 1 && health["watched"] == 1
+        health["descriptions"] == 0 && health["watched"] == 1
     })
     .await;
     assert_eq!(
-        before_end["descriptions"], 1,
+        before_end["descriptions"], 0,
         "route close and 55 fallback intervals must not poll a healthy watch"
     );
     assert_eq!(
@@ -540,7 +543,7 @@ async fn scope_watch_real_daemon_confirms_end_after_route_close_without_polling(
     );
     std::fs::write(home.join("scope-owner.end"), b"end").unwrap();
     health_at(&health_file, |health| {
-        health["watched"] == 0 && health["polled"] == 0 && health["descriptions"] == 2
+        health["watched"] == 0 && health["polled"] == 0 && health["descriptions"] == 1
     })
     .await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
@@ -557,7 +560,7 @@ async fn scope_watch_real_daemon_confirms_end_after_route_close_without_polling(
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    println!("real daemon scope.watch: one initial describe, no polling after route close, one confirming describe on end");
+    println!("real daemon scope.watch: no initial describe, no polling after route close, one confirming describe on end");
     consumer.close().await;
 }
 

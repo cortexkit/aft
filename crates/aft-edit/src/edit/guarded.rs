@@ -69,6 +69,21 @@ pub(crate) fn replace_text_seen(
     })
 }
 
+/// Replace a file from a non-text editor after comparing its original version.
+/// The caller holds the file's mutation lock and has verified the replacement.
+#[doc(hidden)]
+pub fn replace_bytes_seen(
+    path: &Path,
+    content: &[u8],
+    seen: &mutation::Version,
+    check_ready: impl Fn() -> Result<(), AftError>,
+) -> Result<SourceWriteOutcome, ReplaceError> {
+    write_if(path, content, None, None, || {
+        last_look(path, || seen.check_exact_bytes(path))?;
+        check_ready()
+    })
+}
+
 /// If filesystem metadata cannot reliably show whether the file changed, compare the actual bytes.
 #[doc(hidden)]
 pub fn check_seen_with_content(path: &Path, seen: &mutation::Version) -> Result<(), AftError> {

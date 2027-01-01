@@ -66,6 +66,15 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
     let link = language_link(ctx, Path::new(file), &path);
     let metadata = path.metadata();
     let existed = metadata.is_ok();
+    if !existed {
+        if let Err(error) = super::edit_target::check_new_target(&path) {
+            return Response::from_error(&req.id, &error);
+        }
+    } else if metadata.as_ref().is_ok_and(|info| info.is_file()) {
+        if let Err(error) = super::edit_target::check_plain_path(&path) {
+            return Response::from_error(&req.id, &error);
+        }
+    }
 
     // Capture pre-write content when the file exists so we can detect no-op
     // writes (file content byte-identical to original) and emit honest
@@ -92,6 +101,9 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
             edit::EditObservation::missing(path.as_path()),
         )
     };
+    if let Err(error) = super::edit_target::check_plain_operation(&path, &original_bytes) {
+        return Response::from_error(&req.id, &error);
+    }
     if let Err(error) = edit::text_target::require_text(path.as_path(), &original_bytes) {
         return Response::from_error(&req.id, &error);
     }
