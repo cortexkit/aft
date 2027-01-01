@@ -226,17 +226,18 @@ fn run(page: OpenPage, flight: &Flight, engine: &mut Engine) -> Outcome {
     let Some(simple) = simple else {
         return Outcome::default();
     };
-    let Some((raster, whole)) = reader
+    let Some((raster, picture)) = reader
         .model_raster((*page.pdf).clone(), &page.base, page.number, deadline)
         .and_then(|raster| raster.layout(simple.turns))
     else {
         return Outcome::default();
     };
     let mut model = engine.for_page(lane, fingerprint.clone());
-    let Ok(layout) = model.blocks(&whole, deadline) else {
+    let Ok(layout) = model.blocks(&picture, deadline) else {
         return Outcome::default();
     };
-    let size = (whole.width, whole.height);
+    let size = (picture.width, picture.height);
+    let found = layout.len();
     let blocks = page_model::select_blocks(layout, size, simple.unknown_letters);
     flight.pending.store(
         blocks
@@ -261,7 +262,7 @@ fn run(page: OpenPage, flight: &Flight, engine: &mut Engine) -> Outcome {
             flight.pending.fetch_sub(1, Ordering::AcqRel);
         }
     }
-    let rendered = page_model::join(&simple, size, &readings);
+    let joined = page_model::join(&simple, size, &readings);
     reader.keep_model_page(
         &page.cache,
         page.content,
@@ -269,7 +270,8 @@ fn run(page: OpenPage, flight: &Flight, engine: &mut Engine) -> Outcome {
         SavedPage {
             fingerprint,
             blocks_version: page_model::BLOCKS_VERSION,
-            rendered,
+            whole: readings.len() == found && joined.as_ref().is_some_and(|j| j.used_all),
+            rendered: joined.map(|joined| joined.text),
             blocks: blocks.iter().map(|block| block.rect).collect(),
         },
         &page.base,

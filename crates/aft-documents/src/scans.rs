@@ -233,7 +233,9 @@ impl ScanLayer {
             .filter_map(|(&page, model)| {
                 let result = self.0.get(&page)?;
                 let text = model.rendered.as_ref()?.clone();
-                let (partial, metrics) = match result {
+                // What the first reading couldn't read doesn't count where the
+                // model read the whole page.
+                let (unread, metrics) = match result {
                     ScanPage::Text {
                         partial, metrics, ..
                     } => (*partial, *metrics),
@@ -244,7 +246,7 @@ impl ScanLayer {
                     page,
                     ScanPage::Text {
                         text,
-                        partial,
+                        partial: unread && !model.whole,
                         metrics,
                         geometry: None,
                     },

@@ -513,7 +513,7 @@ mod tests {
             lines: vec![("First reading".into(), [0.1, 0.1, 0.8, 0.8])],
         };
         let word = "Müller_INV&[<Söhne>]";
-        let rendered = page_model::join(
+        let joined = page_model::join(
             &simple,
             (10, 10),
             &[Reading {
@@ -533,7 +533,8 @@ mod tests {
             SavedPage {
                 fingerprint: "fake-form-model".into(),
                 blocks_version: page_model::BLOCKS_VERSION,
-                rendered,
+                whole: false,
+                rendered: joined.map(|joined| joined.text),
                 blocks: vec![block.rect],
             },
             &base,

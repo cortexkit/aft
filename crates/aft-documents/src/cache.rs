@@ -656,6 +656,7 @@ mod tests {
         key.keep_page_model("macos-sample-1", 1, crate::page_model::SavedPage {
             fingerprint: "page-model-v1".into(), blocks_version: 1,
             rendered: Some("[table, read by a model]\n| Orchard | Count |\n| --- | --- |\n| quince | 437 |".into()),
+            whole: true,
             blocks: vec![crate::page_model::Rect([3, 5, 120, 110])],
         }, &base).unwrap();
         let layered = key.scans("macos-sample-1").unwrap();

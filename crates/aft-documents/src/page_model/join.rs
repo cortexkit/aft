@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::{numbers, table, Block, Kind, SimplePage};
+use super::{math, numbers, table, Block, Kind, SimplePage};
 
 const MAX_PAGE_TEXT: usize = 256 * 1024;
 const MAX_OFFER_COLUMNS: usize = 16;
@@ -11,7 +11,14 @@ pub struct Reading {
     pub text: String,
 }
 
-pub fn join(page: &SimplePage, size: (u32, u32), readings: &[Reading]) -> Option<String> {
+pub struct Joined {
+    pub text: String,
+    /// Each reading has its place in the text.
+    pub used_all: bool,
+}
+
+pub fn join(page: &SimplePage, size: (u32, u32), readings: &[Reading]) -> Option<Joined> {
+    let mut used = 0;
     let mut at = BTreeMap::<usize, Vec<String>>::new();
     let mut removed = HashSet::new();
     let mut inserted_bytes = 0;
@@ -19,8 +26,9 @@ pub fn join(page: &SimplePage, size: (u32, u32), readings: &[Reading]) -> Option
         if text.is_empty() || text.len() > MAX_PAGE_TEXT || !block.rect.fits(size.0, size.1) {
             continue;
         }
+        let text = math::plain(text);
         let [left, top, right, bottom] = block.rect.0;
-        let inside: Vec<_> = page
+        let mut inside: Vec<_> = page
             .lines
             .iter()
             .enumerate()
@@ -32,7 +40,11 @@ pub fn join(page: &SimplePage, size: (u32, u32), readings: &[Reading]) -> Option
                     .then_some(i)
             })
             .collect();
-        if inside.iter().any(|i| removed.contains(i)) {
+        // Neighbouring blocks can overlap by a line, which then belongs to the
+        // first one. Mostly the same lines mean that one region was read twice.
+        let found = inside.len();
+        inside.retain(|i| !removed.contains(i));
+        if inside.len() * 2 < found {
             continue;
         }
         let position = inside.first().copied().unwrap_or_else(|| {
@@ -43,14 +55,24 @@ pub fn join(page: &SimplePage, size: (u32, u32), readings: &[Reading]) -> Option
         });
         let (rendered, replace) = match block.kind {
             Kind::Table => {
-                let Some(table) = table::parse(text) else {
+                let Some(table) = table::parse(&text) else {
                     continue;
                 };
                 let cmp = numbers::compare(
                     inside.iter().map(|&i| page.lines[i].0.as_str()),
                     table.cells(),
                 );
-                if cmp.rejected() {
+                // A page in letters that the first reader doesn't know has no
+                // first reading to compare with.
+                if page.unknown_letters {
+                    let note = if table.cells().any(|cell| cell.contains(char::is_numeric)) {
+                        "No second reading has checked the numbers in this table.\n"
+                    } else {
+                        ""
+                    };
+                    let markdown = table.markdown();
+                    (format!("[table, read by a model]\n{markdown}{note}"), true)
+                } else if cmp.rejected() {
                     ("[Table not used: more than a quarter of the numbers differ from the first reading.]\n".to_owned(), false)
                 } else {
                     let (markdown, sign_notice) =
@@ -80,6 +102,7 @@ pub fn join(page: &SimplePage, size: (u32, u32), readings: &[Reading]) -> Option
         }
         at.entry(position).or_default().push(rendered);
         if replace {
+            used += 1;
             removed.extend(inside);
         }
     }
@@ -96,7 +119,10 @@ pub fn join(page: &SimplePage, size: (u32, u32), readings: &[Reading]) -> Option
             out.push('\n');
         }
     }
-    (out.len() <= MAX_PAGE_TEXT).then(|| out.trim_end_matches('\n').to_owned())
+    (out.len() <= MAX_PAGE_TEXT).then(|| Joined {
+        text: out.trim_end_matches('\n').to_owned(),
+        used_all: used == readings.len(),
+    })
 }
 
 /// PaddleOCR-VL 1.8 writes the Turkish lira sign as the Indian rupee sign. The
@@ -177,6 +203,10 @@ mod tests {
     use super::*;
     use crate::page_model::Rect;
 
+    fn join(page: &SimplePage, size: (u32, u32), readings: &[Reading]) -> Option<String> {
+        super::join(page, size, readings).map(|joined| joined.text)
+    }
+
     fn line(text: &str, x: f32, y: f32) -> (String, [f32; 4]) {
         (text.into(), [x, y, x + 0.1, y + 0.025])
     }
@@ -231,6 +261,43 @@ mod tests {
     }
 
     #[test]
+    fn page_model_join_keeps_both_tables_when_their_blocks_share_a_line() {
+        let page = SimplePage {
+            turns: 0,
+            unknown_letters: false,
+            lines: vec![
+                line("Due", 0.1, 0.1),
+                line("02.11.2025", 0.3, 0.1),
+                line("Material 888,00", 0.1, 0.2),
+                line("Total 3.025,84", 0.1, 0.3),
+            ],
+        };
+        let block = |top, bottom, order| Block {
+            kind: Kind::Table,
+            rect: Rect([0, top, 1000, bottom]),
+            order,
+            score: 0.9,
+        };
+        let reading = |block, text: &str| Reading {
+            block,
+            text: text.into(),
+        };
+        let due = "<table><tr><td>Due</td><td>02.11.2025</td></tr></table>";
+        let bill = "<table><tr><td>Material</td><td>888,00</td></tr><tr><td>Total</td><td>3.025,84</td></tr></table>";
+        let readings = [
+            reading(block(50, 150, 0), due),
+            // Starts in the middle of the line above it.
+            reading(block(105, 400, 1), bill),
+            reading(block(160, 400, 2), bill),
+        ];
+        assert_eq!(
+            join(&page, (1000, 1000), &readings).unwrap(),
+            "[table, read by a model]\n| Due | 02.11.2025 |\n| --- | --- |\n\
+             [table, read by a model]\n| Material | 888,00 |\n| --- | --- |\n| Total | 3.025,84 |"
+        );
+    }
+
+    #[test]
     fn page_model_offer_needs_four_rows_of_three_aligned_boxes() {
         let mut page = SimplePage {
             turns: 0,
@@ -271,6 +338,29 @@ mod tests {
             assert!(joined.contains(&format!("1.240,00 {sign}")), "{joined}");
             assert_eq!(joined.contains("mixes them up"), notice, "{joined}");
         }
+    }
+
+    #[test]
+    fn page_model_table_in_unknown_letters_is_used_and_says_that_nobody_compared_it() {
+        let page = SimplePage {
+            turns: 0,
+            unknown_letters: true,
+            lines: Vec::new(),
+        };
+        let block = Block {
+            kind: Kind::Table,
+            rect: Rect([0, 0, 10, 10]),
+            order: 0,
+            score: 0.9,
+        };
+        let text = "<table><tr><td>Σύνολο</td><td>1.244,25 €</td></tr></table>".into();
+        let joined = super::join(&page, (10, 10), &[Reading { block, text }]).unwrap();
+        assert!(joined.used_all);
+        assert_eq!(
+            joined.text,
+            "[table, read by a model]\n| Σύνολο | 1.244,25 € |\n| --- | --- |\n\
+             No second reading has checked the numbers in this table."
+        );
     }
 
     #[test]

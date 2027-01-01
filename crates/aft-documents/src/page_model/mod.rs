@@ -1,6 +1,7 @@
 //! Bounded, on-device model reading of blocks in an already opened scan.
 
 mod join;
+mod math;
 mod numbers;
 mod pixels;
 mod table;
@@ -8,7 +9,7 @@ mod table;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
-pub use join::{join, looks_like_table, Reading};
+pub use join::{join, looks_like_table, Joined, Reading};
 pub use pixels::{GrayPage, Png};
 
 /// A rectangle in upright raster coordinates, with exclusive right and bottom.
@@ -74,6 +75,9 @@ pub struct SavedPage {
     pub fingerprint: String,
     pub blocks_version: u32,
     pub rendered: Option<String>,
+    /// Every block that the layout found was read by the model.
+    #[serde(default)]
+    pub whole: bool,
     pub blocks: Vec<Rect>,
 }
 

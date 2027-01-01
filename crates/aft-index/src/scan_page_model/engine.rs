@@ -232,9 +232,9 @@ impl Layout for Page<'_> {
                     .ok_or(Fault::Invalid)? as f32;
                 let kind = match row["kind"].as_str().ok_or(Fault::Invalid)? {
                     "table" => Kind::Table,
-                    "title" | "formula" | "picture" | "header" | "footer" | "footnote" => {
-                        Kind::Other
-                    }
+                    "formula" | "picture" => Kind::Other,
+                    // Headings, page headers and footnotes, too. They are only
+                    // asked for where the first reader doesn't know the letters.
                     _ => Kind::Text,
                 };
                 if !rect.fits(image.width, image.height) {
