@@ -349,7 +349,7 @@ fn document_search_pattern_lists_every_line_of_a_text_file_beside_a_document() {
         "many.txt\n      1: DuplicateItem\n",
         "      +7 more in this file",
         "once.txt:2\n      DuplicateItem 222",
-        "notes.docx:1 [document]\n      1: DuplicateItem in a document",
+        "notes.docx:2 [Field notes]\n      2: DuplicateItem in a document",
         "Besides documents, 3 files match (16 matching lines)",
     ] {
         assert!(text.contains(listed), "{listed}\n---\n{text}");
