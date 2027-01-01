@@ -38,16 +38,35 @@ pub(super) struct Paddle {
 
 fn session(bytes: &[u8], threads: usize) -> Result<Session, Failure> {
     let open = || {
-        Session::builder()?
+        let builder = Session::builder()?
             .with_intra_threads(threads)?
             .with_inter_threads(1)?
             .with_parallel_execution(false)?
             .with_intra_op_spinning(false)?
             .with_no_environment_execution_providers()?
-            .with_memory_pattern(false)?
-            .commit_from_memory(bytes)
+            .with_memory_pattern(false)?;
+        #[cfg(target_os = "linux")]
+        let builder = linux_allocator(builder)?;
+        builder.commit_from_memory(bytes)
     };
     open().map_err(|_| Failure::Session)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_allocator(
+    builder: ort::session::builder::SessionBuilder,
+) -> ort::Result<ort::session::builder::SessionBuilder> {
+    #[cfg(feature = "test-support")]
+    if std::env::var_os("AFT_TEST_SCAN_CPU_ARENA_ON").is_some() {
+        return Ok(builder);
+    }
+    // The CPU arena can reserve hundreds of MiB beyond the tensors it uses.
+    // Allocate tensors on demand so the document reader's address-space cap
+    // also leaves room for later pages with different sizes.
+    builder.with_execution_providers([ort::ep::CPU::default()
+        .with_arena_allocator(false)
+        .build()
+        .error_on_failure()])
 }
 
 fn infer<T>(

@@ -128,6 +128,11 @@ impl Supervisor {
         {
             Ok(Some(page)) => {
                 self.deaths = 0;
+                if matches!(page, ScanPage::Failed(ScanDiagnostic::Paddle(_))) {
+                    // This page can stay unreadable, but don't leave the next
+                    // one in a runtime whose previous inference ran out of room.
+                    self.retire();
+                }
                 Ok(Some(page))
             }
             Ok(None) => {

@@ -137,6 +137,8 @@ pub(super) fn respond(out: &mut impl Write, pixels: Raster) -> io::Result<()> {
                 }),
             )
         }
+        #[cfg(any(target_os = "linux", windows))]
+        13 => return write_reply(out, Reply::Failed(ScanDiagnostic::Paddle(2))),
         #[cfg(target_os = "macos")]
         11 => {
             let mut attempts = quality::Rotations::default();
@@ -238,6 +240,32 @@ fn start_fixture(root: &Path) -> Recogniser {
     #[cfg(any(target_os = "linux", windows))]
     let reader = Recogniser::start(root, false, &unused_paths(), deadline, || true);
     reader.unwrap()
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn scan_inference_failure_leaves_the_page_unreadable_and_starts_fresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut supervisor = Supervisor::default();
+    let mut starts = 0;
+    let mut read = |case| {
+        supervisor.read(
+            dir.path(),
+            false,
+            || {
+                starts += 1;
+                Ok(unused_paths())
+            },
+            raster(case),
+            || true,
+        )
+    };
+    assert!(matches!(
+        read(13),
+        Ok(Some(ScanPage::Failed(ScanDiagnostic::Paddle(2))))
+    ));
+    assert!(matches!(read(0), Ok(Some(ScanPage::Text { .. }))));
+    assert_eq!(starts, 2, "the second page must use a fresh recogniser");
 }
 
 #[test]

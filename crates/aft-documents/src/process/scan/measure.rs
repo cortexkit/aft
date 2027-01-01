@@ -20,6 +20,10 @@ fn start(
     command
         .env("AFT_TEST_SCAN_CHILD_TRACE", "1")
         .stderr(Stdio::inherit());
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("AFT_TEST_SCAN_CPU_ARENA_ON").is_some() {
+        command.env("AFT_TEST_SCAN_CPU_ARENA_ON", "1");
+    }
     Recogniser::start_command(
         root,
         idle,
@@ -54,6 +58,7 @@ pub fn measure_recogniser(
     let mut files = std::fs::read_dir(rasters)?.collect::<Result<Vec<_>, _>>()?;
     files.sort_by_key(|file| file.file_name());
     let mut rows = Vec::new();
+    let mut peak = None;
     for file in files {
         let path = file.path();
         if path.extension().is_none_or(|ext| ext != "grey") {
@@ -84,6 +89,8 @@ pub fn measure_recogniser(
             }
             Ok(Some(ScanPage::Failed(reason))) => {
                 rows.push(json!({"file": name, "error": reason.to_string(), "text": "", "finish": "error", "s": seconds}));
+                peak = peak.max(child.peak_bytes());
+                child = self::start(executable, paths, rasters, idle)?;
                 continue;
             }
             Ok(None) => return Err(io::Error::other("scan measurement was interrupted")),
@@ -94,5 +101,5 @@ pub fn measure_recogniser(
     if rows.is_empty() {
         return Err(io::Error::other("no scan measurement inputs"));
     }
-    Ok(json!({"rows": rows, "load_s": load_s, "peak": child.peak_bytes()}))
+    Ok(json!({"rows": rows, "load_s": load_s, "peak": peak.max(child.peak_bytes())}))
 }
