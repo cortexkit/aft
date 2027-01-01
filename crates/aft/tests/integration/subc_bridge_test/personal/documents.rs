@@ -119,6 +119,7 @@ impl Session {
         let storage = home.path().join("storage");
         fs::create_dir(&storage).unwrap();
         let (module, mut stream) = Module::start(home.path(), root.path(), &storage, "60000").await;
+        let hashline = config["edit_mode"] == "hashline";
         bind_chat_configured(
             &mut stream,
             root.path(),
@@ -130,6 +131,9 @@ impl Session {
             config,
         )
         .await;
+        if hashline {
+            request_head_catalog(&mut stream, CH, 411).await;
+        }
         Self {
             stream,
             _module: module,
@@ -198,10 +202,14 @@ fn assert_diff(ask: &Value, doc: Document, fragments: &[&str]) {
 }
 
 fn assert_path(ask: &Value, doc: Document) {
+    assert_question_path(ask, doc.name());
+}
+
+fn assert_question_path(ask: &Value, name: &str) {
     assert!(
         ask["patterns"].as_array().unwrap().iter().any(|path| {
             path.as_str()
-                .is_some_and(|path| Path::new(path).ends_with(doc.name()))
+                .is_some_and(|path| Path::new(path).ends_with(name))
         }),
         "{ask}"
     );
@@ -252,11 +260,15 @@ impl Edit {
             }
             Self::Tags => {
                 let read = session.read(doc).await;
-                let tag_start = format!("[{name}#");
-                let (_, tail) = read
-                    .split_once(&tag_start)
+                let header = read
+                    .lines()
+                    .find(|line| {
+                        line.strip_prefix('[')
+                            .and_then(|line| line.strip_suffix(']'))
+                            .and_then(|line| line.rsplit_once('#'))
+                            .is_some_and(|(path, _)| Path::new(path).ends_with(name))
+                    })
                     .unwrap_or_else(|| panic!("missing line tag: {read}"));
-                let (tag, _) = tail.split_once(']').unwrap();
                 let line = read
                     .lines()
                     .find(|line| line.ends_with(&before))
@@ -271,7 +283,7 @@ impl Edit {
                     .unwrap_or_else(|_| panic!("missing line number: {line}"));
                 (
                     "edit",
-                    json!({"patch":format!("[{name}#{tag}]\nPUT {number}:\n+{after}\n")}),
+                    json!({"patch":format!("{header}\nPUT {number}:\n+{after}\n")}),
                 )
             }
         }
@@ -592,49 +604,63 @@ async fn personal_document_refusals_do_not_ask() {
 
 async fn history_operation(op: &str) {
     let mut session = Session::start("opencode", minimal_bind_doc(), |_| {}).await;
-    for doc in DOCUMENTS {
-        let path = session.root.path().join(doc.name());
-        let original = doc.bytes(BEFORE, false);
+    for doc in DOCUMENTS.map(Some).into_iter().chain([None]) {
+        let name = doc.map_or("notes.txt", Document::name);
+        let path = session.root.path().join(name);
+        let original = doc.map_or_else(
+            || BEFORE.as_bytes().to_vec(),
+            |doc| doc.bytes(BEFORE, false),
+        );
         fs::write(&path, &original).unwrap();
         if op == "restore" {
             let corr = session
                 .send(
                     "safety",
-                    json!({"op":"checkpoint","name":doc.name(),"files":[doc.name()]}),
+                    json!({"op":"checkpoint","name":name,"files":[name]}),
                 )
                 .await;
-            let (reverse, _) = session.ask(corr, "edit").await;
-            allow(&mut session.stream, reverse).await;
             session.reply(corr, true).await;
         }
-        let (tool, args) = Edit::One.arguments(&mut session, doc).await;
-        let corr = session.send(tool, args).await;
+        let corr = session
+            .send(
+                "edit",
+                json!({"path":name,"edits":[replace("violet","golden")]}),
+            )
+            .await;
         let (reverse, _) = session.ask(corr, "edit").await;
         allow(&mut session.stream, reverse).await;
         session.reply(corr, true).await;
         let edited = fs::read(&path).unwrap();
         let args = if op == "restore" {
-            json!({"op":op,"name":doc.name()})
+            json!({"op":op,"name":name})
         } else {
             json!({"op":op})
         };
-        let lock = session.root.path().join(format!("~${}", doc.name()));
-        fs::write(&lock, "").unwrap();
-        let blocked = session.send("safety", args.clone()).await;
-        let reply = session.reply(blocked, false).await;
-        assert!(
-            tool_result_text(&reply).contains("is open in"),
-            "{op} {doc:?}: {}",
-            tool_result_text(&reply)
+        if doc.is_some() {
+            let lock = session.root.path().join(format!("~${name}"));
+            fs::write(&lock, "").unwrap();
+            let blocked = session.send("safety", args.clone()).await;
+            let reply = session.reply(blocked, false).await;
+            assert!(
+                tool_result_text(&reply).contains("is open in"),
+                "{op} {name}: {}",
+                tool_result_text(&reply)
+            );
+            assert!(fs::read(&path).unwrap() == edited);
+            fs::remove_file(lock).unwrap();
+        }
+        let saved = doc.map_or_else(
+            || b"A golden compass from the editor.".to_vec(),
+            |doc| doc.bytes(AFTER, true),
         );
-        assert!(fs::read(&path).unwrap() == edited);
-        fs::remove_file(lock).unwrap();
+        assert!(saved != edited);
+        let mut history_checkpoint = None;
         for action in ["decline", "cancel", "stop", "accept"] {
             let corr = session.send("safety", args.clone()).await;
             let (reverse, ask) = session.ask(corr, "edit").await;
-            assert_path(&ask, doc);
+            assert_question_path(&ask, name);
             if op == "restore" {
-                assert_eq!(ask["metadata"]["checkpoint"], doc.name(), "{ask}");
+                assert_eq!(ask["metadata"]["checkpoint"], name, "{ask}");
             } else {
                 assert_eq!(ask["metadata"]["operation"], "undo", "{ask}");
             }
@@ -642,22 +668,18 @@ async fn history_operation(op: &str) {
             match action {
                 "stop" => mutations::stop_pending(&mut session.stream, corr, reverse, false).await,
                 "accept" => {
-                    let visible_save = doc.bytes("A golden compass from Office.", false);
-                    fs::write(&path, &visible_save).unwrap();
-                    allow(&mut session.stream, reverse).await;
-                    let (again, retry) = session.ask(corr, "edit").await;
-                    assert_ne!(reverse, again);
-                    assert_eq!(retry["metadata"], ask["metadata"]);
-                    assert!(fs::read(&path).unwrap() == visible_save);
-                    let saved = doc.bytes("A golden compass from Office.", true);
                     fs::write(&path, &saved).unwrap();
-                    allow(&mut session.stream, again).await;
-                    let (last, retry) = session.ask(corr, "edit").await;
-                    assert_ne!(again, last);
-                    assert_eq!(retry["metadata"], ask["metadata"]);
-                    assert!(fs::read(&path).unwrap() == saved);
-                    allow(&mut session.stream, last).await;
-                    session.reply(corr, true).await;
+                    allow(&mut session.stream, reverse).await;
+                    let reply = session.reply(corr, true).await;
+                    let text = tool_result_text(&reply);
+                    history_checkpoint = text
+                        .split_once("saved as checkpoint '")
+                        .and_then(|(_, tail)| tail.split_once('\''))
+                        .map(|(name, _)| name.to_owned());
+                    assert!(
+                        history_checkpoint.is_some(),
+                        "{op} {name} lost its recovery checkpoint: {text}"
+                    );
                     break;
                 }
                 _ => {
@@ -680,6 +702,21 @@ async fn history_operation(op: &str) {
         if op == "undo" {
             session.no_history().await;
         }
+        let recovery = session
+            .send(
+                "safety",
+                json!({"op":"restore","name":history_checkpoint.unwrap()}),
+            )
+            .await;
+        let (reverse, ask) = session.ask(recovery, "edit").await;
+        assert_question_path(&ask, name);
+        assert!(fs::read(&path).unwrap() == original);
+        allow(&mut session.stream, reverse).await;
+        session.reply(recovery, true).await;
+        assert!(
+            fs::read(&path).unwrap() == saved,
+            "{op} {name} lost the editor's save"
+        );
     }
     session.finish().await;
 }
@@ -760,15 +797,33 @@ async fn personal_document_read_rules() {
                     Some(rules.clone()),
                 )
                 .await;
-                let (replies, asks) = read_rules::answers(&mut session.stream, &[corr]).await;
-                let reply = tool_result_body(&replies[0]).to_string();
+                let (reverse, ask) = question(&mut session.stream).await;
+                assert_eq!(ask["in_reply_to"], corr, "{ask}");
+                assert_eq!(ask["call_key"], format!("read-rules-{corr}"), "{ask}");
+                assert_eq!(ask["permission"], "read", "{ask}");
+                assert_eq!(
+                    ask["patterns"],
+                    json!([if is_closed { hidden } else { &public }]),
+                    "{ask}"
+                );
+                if is_closed {
+                    send_bash_elicitation_reply(
+                        &mut session.stream,
+                        CH,
+                        reverse,
+                        answer("decline", "denied_by_rule", "deny"),
+                    )
+                    .await;
+                } else {
+                    allow(&mut session.stream, reverse).await;
+                }
+                let frame = session.reply(corr, !is_closed).await;
+                let reply = tool_result_body(&frame).to_string();
                 assert!(
                     !reply.contains("Private heliotrope expedition."),
                     "{tool}: {reply}"
                 );
                 if is_closed {
-                    assert!(tool_result_is_error(&replies[0]), "{tool}: {reply}");
-                    assert!(asks.is_empty(), "closed {tool} reached approval: {asks:?}");
                     assert!(!reply.contains(symbol), "{tool}: {reply}");
                 } else {
                     assert!(reply.contains(witness), "{tool}: {reply}");

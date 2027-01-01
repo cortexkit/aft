@@ -147,24 +147,6 @@ async fn replay_call(
     }
 }
 
-async fn request_head_catalog(stream: &mut tokio::net::TcpStream, channel: u16, corr: u64) {
-    let body = json!({"name":"tool.catalog", "arguments":{"preset":"head"}});
-    let frame = Frame::build(
-        FrameType::Request,
-        Flags::new(false, Priority::Interactive, false),
-        channel,
-        1,
-        corr,
-        serde_json::to_vec(&body).unwrap(),
-    )
-    .unwrap();
-    send_frame(stream, frame).await;
-    let reply = read_frame_timeout(stream, "personal head catalog").await;
-    let catalog = tool_result_body(&reply);
-    assert_eq!(reply.header.corr, corr);
-    assert!(catalog["tools"].is_array(), "{catalog}");
-}
-
 fn replay(app: &'static str, test_name: &'static str) {
     run_subc_bridge_production_test_with_dispatch(
         test_name,

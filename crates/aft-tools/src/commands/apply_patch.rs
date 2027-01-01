@@ -64,11 +64,16 @@ impl PatchAdmission {
         let versions: Vec<_> = paths
             .iter()
             .map(|path| {
-                if aft_documents::Format::from_name(path).is_some() && path.exists() {
+                if !super::edit_approval::active()
+                    && aft_documents::Format::from_name(path).is_some()
+                    && path.exists()
+                {
                     // The document path will compare the exact bounded input
                     // it opened for this hunk, before saving a byte snapshot.
                     edit::mutation::Version::without_content(path)
                 } else {
+                    // A personal preview includes the package bytes. Use the
+                    // same version here so format-only saves invalidate it too.
                     edit::mutation::Version::read(path)
                 }
             })
