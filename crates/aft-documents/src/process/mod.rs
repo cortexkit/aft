@@ -168,6 +168,12 @@ impl DocumentReader {
         scan::foreground();
         let limits = Limits::default();
         crate::edit::check_request(format, bytes.len(), request, &limits)?;
+        if request
+            .changes
+            .is_some_and(|changes| changes.len() > wire::MAX_CHANGES)
+        {
+            return Err(EditRefusal::Limit);
+        }
         if Instant::now() >= deadline {
             return Ok(None);
         }
@@ -183,7 +189,8 @@ impl DocumentReader {
         let size = bytes.len()
             + request.old.len()
             + request.new.len()
-            + author.map_or(0, |author| author.name.len() + author.date.len());
+            + author.map_or(0, |author| author.name.len() + author.date.len())
+            + request.changes.map_or(0, std::mem::size_of_val);
         let (pending, jobs) = self.worker()?;
         let (tx, rx) = mpsc::channel();
         {
@@ -198,6 +205,7 @@ impl DocumentReader {
                     old: request.old.into(),
                     new: request.new.into(),
                     author: author.map(|author| (author.name.into(), author.date.into())),
+                    changes: request.changes.map(<[_]>::to_vec),
                 },
                 deadline,
                 answer: tx,
@@ -272,7 +280,17 @@ impl Job {
     fn size(&self) -> usize {
         match self {
             Self::Read(job) => job.bytes.len(),
-            Self::Edit(job) => job.bytes.len() + job.edit.old.len() + job.edit.new.len(),
+            Self::Edit(job) => {
+                job.bytes.len()
+                    + job.edit.old.len()
+                    + job.edit.new.len()
+                    + job
+                        .edit
+                        .author
+                        .as_ref()
+                        .map_or(0, |(name, date)| name.len() + date.len())
+                    + job.edit.changes.as_deref().map_or(0, std::mem::size_of_val)
+            }
             #[cfg(target_os = "macos")]
             Self::Scan(job) => job.bytes.len(),
         }

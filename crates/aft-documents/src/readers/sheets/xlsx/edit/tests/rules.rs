@@ -315,12 +315,11 @@ pub(super) fn sales(total: bool) -> Vec<u8> {
     };
     let table = format!("<table xmlns='{NS}' id='1' name='Sales' displayName='Sales' ref='A1:B{end}'{totals}><autoFilter ref='A1:B2'/><tableColumns count='2'><tableColumn id='1' name='Item'{labels}/><tableColumn id='2' name='Amount'{amount}/></tableColumns><tableStyleInfo name='TableStyleLight1'/></table>");
     let sheet = format!("<dimension ref='A1:B{end}'/><sheetData><row r='1'><c r='A1' t='inlineStr'><is><t>Item</t></is></c><c r='B1' t='inlineStr'><is><t>Amount</t></is></c></row><row r='2' ht='22' customHeight='1'><c r='A2' t='inlineStr'><is><t>Pencil</t></is></c><c r='B2' s='1'><v>7</v></c></row>{row}</sheetData><tableParts count='1'><tablePart r:id='table'/></tableParts>");
-    let summary =
-        "<sheetData><row r='1'><c r='A1'><f>SUM(Sales[Amount])</f><v>7</v></c></row></sheetData>";
+    let summary = "<sheetData><row r='1'><c r='A1'><f>SUM(Sales[Amount])</f><v>7</v></c><c r='B1'><f>ROWS(Sales[Amount])</f><v>1</v></c><c r='C1'><f>B1*50</f><v>50</v></c><c r='D1'><f>2+2</f><v>4</v></c><c r='E1'><f>ROWS(Amounts)</f><v>1</v></c></row></sheetData>";
     let style = styles("", r#"<xf numFmtId="2"/>"#);
     workbook(
         &[("Budget", &sheet), ("Summary", summary)],
-        "",
+        "<definedNames><definedName name='Amounts'>Sales[Amount]</definedName></definedNames>",
         &[
             (TABLE, "", &table),
             (SHEET_RELS, "", &rels),
@@ -350,6 +349,76 @@ fn excel_edit_extends_table_dimension_filter_and_row_format() {
     assert!(sheet.contains("<c r=\"B3\" s=\"1\" t=\"n\"><v>5</v>"));
     assert!(edited.text.text.contains("| 3 | Paper | 5.00 |"));
     assert!(edited.text.text.contains("| 1 | =SUM(Sales[Amount]) |"));
+}
+
+#[test]
+fn document_excel_growing_table_dirties_empty_columns_and_dependents() {
+    let edited = edit_value(
+        &sales(false),
+        "| 2 | Pencil | 7.00 |\n",
+        "| 2 | Pencil | 7.00 |\n| 3 | Book |  |\n",
+    )
+    .unwrap();
+    assert!(part(&edited.bytes, TABLE).contains("ref='A1:B3'"));
+    assert!(
+        edited
+            .text
+            .text
+            .contains("| =ROWS(Sales[Amount]) | =B1*50 | 4 (=2+2) | =ROWS(Amounts) |"),
+        "{}",
+        edited.text.text
+    );
+    // The row inherits a blank styled B3, but no value is written there.
+    assert!(part(&edited.bytes, SHEET).contains("<c r=\"B3\" s=\"1\"/>"));
+}
+
+#[test]
+fn document_excel_preserves_real_breaks_and_refuses_literal_break_markers() {
+    let bytes = workbook(
+        &[(
+            "Address",
+            concat!(
+                "<sheetData><row r='1'>",
+                "<c r='A1' t='inlineStr'><is><t>Flat 2\nOld Street</t></is></c>",
+                "<c r='B1' t='inlineStr'><is><t>Wrong &lt;br&gt; marker</t></is></c>",
+                "<c r='C1' t='inlineStr'><is><t>Town</t></is></c></row></sheetData>"
+            ),
+        )],
+        "",
+        &[],
+    );
+    let edited = edit_value(&bytes, "Old Street", "New Street").unwrap();
+    assert!(edited.text.text.contains("Flat 2<br>New Street"));
+    assert!(part(&edited.bytes, SHEET).contains("Flat 2\nNew Street"));
+    let edited = edit_value(&bytes, "Town", "Town<br>Country").unwrap();
+    let xml = part(&edited.bytes, SHEET);
+    assert!(xml.contains("Town\nCountry"));
+    assert!(!xml.contains(" s="), "{xml}");
+    assert!(edit_value(&bytes, "Wrong", "Literal").is_err());
+}
+
+#[test]
+fn document_excel_adds_a_break_using_a_wrap_style_from_its_row() {
+    let style = styles(
+        "",
+        r#"<xf numFmtId="0" applyAlignment="1"><alignment wrapText="1"/></xf>"#,
+    );
+    let bytes = workbook(
+        &[(
+            "Address",
+            concat!(
+                "<sheetData><row r='1'>",
+                "<c r='A1' t='inlineStr'><is><t>Town</t></is></c>",
+                "<c r='B1' s='1' t='inlineStr'><is><t>Wrapped</t></is></c></row></sheetData>"
+            ),
+        )],
+        "",
+        &[(STYLES, "styles", &style)],
+    );
+    let edited = edit_value(&bytes, "Town", "Town<br>Country").unwrap();
+    let sheet = part(&edited.bytes, SHEET);
+    assert!(sheet.contains("r='A1' t='inlineStr' s=\"1\""), "{sheet}");
+    assert_eq!(part(&edited.bytes, STYLES), style);
 }
 
 #[test]

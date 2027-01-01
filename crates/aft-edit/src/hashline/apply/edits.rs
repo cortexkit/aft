@@ -217,7 +217,17 @@ fn coalesce_one_op(edits: Vec<LineEdit>) -> Vec<LineEdit> {
 
 /// Materialize edits in baseline order without shifting the retained suffix
 /// once for every deleted or replaced line.
+#[cfg(test)]
 pub fn materialize_edits(original_lines: &[String], edits: &[LineEdit]) -> Vec<String> {
+    materialize_with_origins(original_lines, edits).0
+}
+
+pub(super) fn materialize_with_origins(
+    original_lines: &[String],
+    edits: &[LineEdit],
+) -> (Vec<String>, Vec<aft_base::line_changes::LineChange>) {
+    use aft_base::line_changes::LineChanges;
+
     let mut by_line: std::collections::BTreeMap<usize, Vec<&LineEdit>> =
         std::collections::BTreeMap::new();
     let mut bof = Vec::new();
@@ -239,32 +249,55 @@ pub fn materialize_edits(original_lines: &[String], edits: &[LineEdit]) -> Vec<S
         }
     }
     let mut out = Vec::with_capacity(original_lines.len());
+    let mut kept = Vec::with_capacity(original_lines.len());
     for (index, current) in original_lines.iter().enumerate() {
         if let Some(bucket) = by_line.get(&(index + 1)) {
-            append_line_bucket(&mut out, Some(current), bucket);
+            if let Some(at) = append_line_bucket(&mut out, Some(current), bucket) {
+                kept.push((index, at));
+            }
         } else {
+            kept.push((index, out.len()));
             out.push(current.clone());
         }
     }
     // The old splice implementation also accepted an anchor just past EOF,
     // while ignoring anchors beyond it.
     if let Some(bucket) = by_line.get(&(original_lines.len() + 1)) {
-        append_line_bucket(&mut out, None, bucket);
+        let _ = append_line_bucket(&mut out, None, bucket);
     }
     // Zero saturates to index zero and was applied after line one. Preserve
     // that edge case against the already transformed first row, not baseline.
-    if let Some(bucket) = by_line.get(&0) {
+    let zero = if let Some(bucket) = by_line.get(&0) {
         let mut rows = std::mem::take(&mut out).into_iter();
         let first = rows.next();
-        append_line_bucket(&mut out, first.as_ref(), bucket);
+        let kept_first = append_line_bucket(&mut out, first.as_ref(), bucket);
+        let count = out.len();
         out.extend(rows);
+        Some((kept_first, count))
+    } else {
+        None
+    };
+    let mut changes = LineChanges::default();
+    for (old, new) in kept {
+        let new = match (zero, new) {
+            (Some((None, _)), 0) => continue,
+            (Some((Some(at), _)), 0) => at,
+            (Some((_, count)), new) => new - 1 + count,
+            (None, new) => new,
+        };
+        changes.keep(old, bof.len() + new);
     }
     bof.extend(out);
     bof.extend(eof);
-    bof
+    let changes = changes.finish(original_lines.len(), bof.len());
+    (bof, changes)
 }
 
-fn append_line_bucket(out: &mut Vec<String>, current: Option<&String>, bucket: &[&LineEdit]) {
+fn append_line_bucket(
+    out: &mut Vec<String>,
+    current: Option<&String>,
+    bucket: &[&LineEdit],
+) -> Option<usize> {
     let deleted = bucket
         .iter()
         .any(|edit| matches!(edit, LineEdit::Delete { .. }));
@@ -285,11 +318,11 @@ fn append_line_bucket(out: &mut Vec<String>, current: Option<&String>, bucket: &
             }
         }
     }
-    if !deleted {
-        if let Some(current) = current {
-            out.push(current.clone());
-        }
-    }
+    let kept = current.filter(|_| !deleted).map(|current| {
+        let at = out.len();
+        out.push(current.clone());
+        at
+    });
     for edit in bucket {
         if let LineEdit::Insert {
             place: InsertPlace::After,
@@ -300,6 +333,7 @@ fn append_line_bucket(out: &mut Vec<String>, current: Option<&String>, bucket: &
             out.push(text.clone());
         }
     }
+    kept
 }
 
 /// Frozen splice oracle, including permissive zero/out-of-range anchors.

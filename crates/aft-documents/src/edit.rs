@@ -7,6 +7,7 @@ pub(crate) mod zip;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 
+use aft_base::line_changes::LineChange;
 use serde::{Deserialize, Serialize};
 
 use crate::{DocumentError, DocumentText, Format, GapKind, Limits};
@@ -33,6 +34,7 @@ pub struct EditRequest<'a> {
     pub old: &'a str,
     pub new: &'a str,
     pub author: Option<EditAuthor<'a>>,
+    pub changes: Option<&'a [LineChange]>,
 }
 
 impl<'a> EditRequest<'a> {
@@ -41,11 +43,17 @@ impl<'a> EditRequest<'a> {
             old,
             new,
             author: None,
+            changes: None,
         }
     }
 
     pub fn with_author(mut self, author: EditAuthor<'a>) -> Self {
         self.author = Some(author);
+        self
+    }
+
+    pub fn with_line_changes(mut self, changes: &'a [LineChange]) -> Self {
+        self.changes = Some(changes);
         self
     }
 }
@@ -129,6 +137,7 @@ pub enum EditRefusal {
     TrackedLastInsert,
     TrackedLastRemove,
     StaleText,
+    AmbiguousLineRemoval,
     Damaged,
     Limit,
     ReaderEnded,
@@ -137,6 +146,7 @@ pub enum EditRefusal {
     NoteMark,
     Comment,
     Picture,
+    Equation,
     LinkAddress,
     TableColumns,
     MergedCell,
@@ -145,6 +155,7 @@ pub enum EditRefusal {
     LastParagraph,
     NewTable,
     Computed,
+    FormField,
     RangeMarker,
     AlternateContent,
     GeneratedText,
@@ -160,6 +171,9 @@ pub enum EditRefusal {
     SheetTableTotalFormula,
     LockedCell,
     OutsideSheetPreview,
+    SheetPreviewRows,
+    SheetPreviewColumns,
+    LiteralCellBreak,
     SheetRows,
     RichCell,
     AmbiguousNumber { first_bits: u64, second_bits: u64 },
@@ -190,6 +204,10 @@ impl EditRefusal {
             problem: problem.into(),
         }))
     }
+
+    pub fn from_sheet_preview(text: &DocumentText) -> Option<Self> {
+        crate::readers::sheets::edit_preview_refusal(text)
+    }
 }
 
 impl fmt::Display for EditRefusal {
@@ -209,6 +227,20 @@ impl fmt::Display for EditRefusal {
         if let Self::InvalidFormula(detail) = self {
             return write!(out, "`{}` isn't a formula that Excel can store: {}. Write function names in English and put commas between arguments, e.g. `=SUM(A1,B1)`.", detail.formula, detail.problem);
         }
+        if matches!(self, Self::SheetPreviewRows | Self::SheetPreviewColumns) {
+            use crate::readers::sheets::{MAX_COLS, MAX_ROWS};
+            let (limit, unit) = if *self == Self::SheetPreviewRows {
+                (MAX_ROWS, "rows")
+            } else {
+                (MAX_COLS, "columns")
+            };
+            let limit = if limit >= 1_000 {
+                format!("{},{:03}", limit / 1_000, limit % 1_000)
+            } else {
+                limit.to_string()
+            };
+            return write!(out, "AFT shows only the first {limit} {unit} of a sheet in this workbook, so it can't change it safely. Change it in Excel.");
+        }
         out.write_str(match self {
             Self::ReadOnlyFormat => "AFT can read this file, but not change it yet.",
             Self::Signed => "AFT can't change a file with a digital signature.",
@@ -219,6 +251,7 @@ impl fmt::Display for EditRefusal {
             Self::TrackedLastInsert => "With Track Changes on, AFT can't add this at the very end without changing the last paragraph's formatting. Add it before the last paragraph.",
             Self::TrackedLastRemove => "With Track Changes on, AFT can't remove this at the very end and preserve the preceding paragraph's formatting.",
             Self::StaleText => "The file no longer shows the expected text. Read it again before editing.",
+            Self::AmbiguousLineRemoval => "These lines look the same but have different formatting. Specify exactly which line to remove.",
             Self::Damaged => "AFT can't change a file that is damaged or incomplete.",
             Self::Limit => "This file or edit is too large for AFT to change safely.",
             Self::ReaderEnded => "AFT couldn't finish checking the change safely.",
@@ -227,6 +260,7 @@ impl fmt::Display for EditRefusal {
             Self::NoteMark => "AFT can't change a note number or remove a paragraph that points to a note.",
             Self::Comment => "AFT can't change or remove someone else's comment.",
             Self::Picture => "AFT can't change a picture label or remove a paragraph that contains a picture.",
+            Self::Equation => "AFT can't change the text inside an equation. Change it in Word.",
             Self::LinkAddress => "AFT can change the words of a link, but not its address.",
             Self::TableColumns => "AFT can't add or remove table columns.",
             Self::MergedCell => "AFT can only change the first cell in a group of merged cells.",
@@ -235,6 +269,7 @@ impl fmt::Display for EditRefusal {
             Self::LastParagraph => "A header or footer has to keep its last paragraph.",
             Self::NewTable => "AFT can add rows to a table, but not a new table yet.",
             Self::Computed => "Word fills in this text and would overwrite the change.",
+            Self::FormField => "AFT can't change this text because it's a form field; change it in Word.",
             Self::RangeMarker => "AFT can't remove a paragraph that holds a bookmark, comment, or editing permission.",
             Self::AlternateContent => "This text has more than one version in Word, so AFT can't change it safely.",
             Self::GeneratedText => "AFT can't change text that only appears in its preview.",
@@ -248,13 +283,14 @@ impl fmt::Display for EditRefusal {
             Self::SheetTableTotalFormula => "AFT can change a totals row label, but not a total stored in the table settings.",
             Self::LockedCell => "This cell is locked on a protected sheet.",
             Self::OutsideSheetPreview => "AFT can't change cells outside the rows and columns shown.",
+            Self::LiteralCellBreak => "AFT can't change a cell that contains literal <br> text. Change it in Excel.",
             Self::SheetRows => "AFT can add rows only at the end and can't remove existing rows.",
             Self::RichCell => "AFT can't keep the different text styles in this cell for that change.",
             Self::FormulaShape => "This formula fills or reads several cells at once. AFT can't write that kind yet; SUMPRODUCT or one formula per cell works.",
             Self::DateEntry => "This cell holds a date. Write it like 2027-04-03, or like 2027-04-03 10:30 with a time.",
             Self::TimeEntry => "This cell holds a time. Write it like 10:30.",
             Self::DurationEntry => "This cell holds a duration. Write it like 36:15.",
-            Self::AmbiguousNumber { .. } | Self::InvalidFormula(_) => unreachable!(),
+            Self::AmbiguousNumber { .. } | Self::InvalidFormula(_) | Self::SheetPreviewRows | Self::SheetPreviewColumns => unreachable!(),
         })
     }
 }

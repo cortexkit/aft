@@ -467,15 +467,16 @@ fn xlsx() -> Vec<u8> {
 }
 
 fn xlsx_with_rows(rows: &str) -> Vec<u8> {
-    let sheet = format!("<worksheet><sheetData>{rows}</sheetData></worksheet>");
+    const S: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let sheet = format!("<worksheet xmlns='{S}'><sheetData>{rows}</sheetData></worksheet>");
     let book = format!(
-        r#"<workbook xmlns:r="{R}"><sheets><sheet name="Budget" sheetId="1" r:id="tab" state="hidden"/></sheets></workbook>"#
+        r#"<workbook xmlns="{S}" xmlns:r="{R}"><sheets><sheet name="Budget" sheetId="1" r:id="tab" state="hidden"/></sheets></workbook>"#
     );
     let rels = format!(
-        r#"<Relationships><Relationship Id="tab" Type="{R}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#
+        r#"<Relationships xmlns="{RELS}"><Relationship Id="tab" Type="{R}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#
     );
     let root = format!(
-        r#"<Relationships><Relationship Id="book" Type="{R}/officeDocument" Target="xl/workbook.xml"/></Relationships>"#
+        r#"<Relationships xmlns="{RELS}"><Relationship Id="book" Type="{R}/officeDocument" Target="xl/workbook.xml"/></Relationships>"#
     );
     zip(&[
         ("_rels/.rels", &root),

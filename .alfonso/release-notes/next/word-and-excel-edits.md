@@ -1,0 +1,7 @@
+- Word equations appear in read and search results, so you can see what deleting a paragraph would remove.
+- Deleting one of two identical lines in Word now leaves the formatting of the other line intact.
+- When an Excel table grows, AFT clears saved totals that depend on the new cells, even when those cells are blank.
+- Line breaks inside spreadsheet cells appear as `<br>`; Excel edits preserve those breaks and can add new ones.
+- AFT leaves Word date pickers, drop-downs and checkboxes to Word rather than changing what they show without changing what they store.
+- Word header and footer search matches are labeled `[header]` and `[footer]` instead of being assigned to a body heading.
+- AFT tells you up front when a workbook can't be edited because the preview leaves out rows or columns.

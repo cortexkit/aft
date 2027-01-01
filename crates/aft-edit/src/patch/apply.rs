@@ -3,6 +3,8 @@
 //! This ports `applyUpdateChunks` and its diagnostics from
 //! `packages/opencode-plugin/src/patch-parser.ts`.
 
+use aft_base::line_changes::{LineChange, LineChanges};
+
 use crate::edit::LineEnding;
 use crate::fuzzy_match::{content_spans, ignored_by_pass, FuzzyMatch, ReindentPlan};
 use crate::patch::matcher::{
@@ -150,6 +152,7 @@ pub fn apply_update_chunks(
 #[derive(Debug)]
 pub struct PatchedText {
     pub content: String,
+    pub line_changes: Vec<LineChange>,
     /// One reply line per kind of loose match, naming its hunks' lines in the
     /// patched text. Empty when every hunk matched exactly.
     pub loose_match_notices: Vec<String>,
@@ -209,7 +212,7 @@ fn loose_replacement(
     new_lines: Vec<String>,
     context: &[(usize, usize)],
     sequence_match: SequenceMatch,
-) -> (Vec<String>, AddedLines) {
+) -> (Vec<String>, AddedLines, Vec<(usize, usize)>) {
     let window = &lines[sequence_match.found..sequence_match.found + sequence_match.line_count];
     // Drop pairs for a trailing blank line the caller removed from the hunk.
     let context: Vec<(usize, usize)> = context
@@ -263,16 +266,16 @@ fn loose_replacement(
         AddedLines::Unremarkable
     };
 
-    let segment = if sequence_match.tier == MatchTier::Reflow {
+    let (segment, context) = if sequence_match.tier == MatchTier::Reflow {
         keep_reflowed_context(window, pattern, shifted, &old_line_of)
     } else {
         let mut segment = shifted;
-        for (old, new) in context {
+        for &(old, new) in &context {
             segment[new] = window[old].to_owned();
         }
-        segment
+        (segment, context)
     };
-    (segment, outcome)
+    (segment, outcome, context)
 }
 
 /// Put the file's own lines back for context in a reflowed hunk. The file
@@ -284,13 +287,14 @@ fn keep_reflowed_context(
     pattern: &[String],
     new_lines: Vec<String>,
     old_line_of: &[Option<usize>],
-) -> Vec<String> {
+) -> (Vec<String>, Vec<(usize, usize)>) {
     let file_spans = content_spans(window.iter().copied());
     let mut pattern_spans = vec![None; pattern.len()];
     for span in content_spans(pattern.iter().map(String::as_str)) {
         pattern_spans[span.line] = Some(span);
     }
     let mut result = Vec::with_capacity(new_lines.len());
+    let mut anchors = Vec::new();
     let mut new = 0;
     while new < new_lines.len() {
         let kept = old_line_of[new].and_then(|old| {
@@ -312,6 +316,7 @@ fn keep_reflowed_context(
         });
         match kept {
             Some((taken, file_lines)) => {
+                anchors.extend(file_lines.clone().zip(result.len()..));
                 result.extend(window[file_lines].iter().map(|line| (*line).to_owned()));
                 new += taken;
             }
@@ -321,7 +326,7 @@ fn keep_reflowed_context(
             }
         }
     }
-    result
+    (result, anchors)
 }
 
 /// Like `apply_update_chunks`, but reports a miss with the chunk's zero-based
@@ -399,6 +404,7 @@ fn apply_chunks(
 
     let line_refs = line_refs(&original_lines);
     let mut replacements: Vec<(usize, usize, Vec<String>)> = Vec::new();
+    let mut contexts = std::collections::BTreeMap::new();
     // Start line, match pass and outcome of every loosely matched hunk.
     let mut loose_matches: Vec<(usize, u8, AddedLines)> = Vec::new();
     let mut line_index = 0;
@@ -480,7 +486,7 @@ fn apply_chunks(
 
         if let Some(sequence_match) = matched {
             if sequence_match.tier != MatchTier::Exact {
-                let (segment, added) = loose_replacement(
+                let (segment, added, context) = loose_replacement(
                     &line_refs,
                     file_path,
                     &pattern,
@@ -490,6 +496,19 @@ fn apply_chunks(
                 );
                 new_slice = segment;
                 loose_matches.push((sequence_match.found, tier_pass(sequence_match.tier), added));
+                contexts.insert(sequence_match.found, context);
+            } else {
+                let context: Vec<_> = chunk
+                    .context
+                    .iter()
+                    .copied()
+                    .filter(|&(old, new)| {
+                        old < sequence_match.line_count
+                            && new < new_slice.len()
+                            && line_refs[sequence_match.found + old] == new_slice[new]
+                    })
+                    .collect();
+                contexts.insert(sequence_match.found, context);
             }
             replacements.push((sequence_match.found, sequence_match.line_count, new_slice));
             line_index = sequence_match.found + sequence_match.line_count;
@@ -542,6 +561,27 @@ fn apply_chunks(
     replacements.sort_by(|left, right| left.0.cmp(&right.0));
     let loose_match_notices = loose_match_notices(&loose_matches, &replacements);
 
+    let mut changes = LineChanges::default();
+    let (mut old, mut new) = (0, 0);
+    for (start, count, replacement) in &replacements {
+        let kept = start.saturating_sub(old);
+        changes.keep_run(old, new, kept);
+        new += kept;
+        if *count > 0 {
+            if let Some(context) = contexts.get(start) {
+                for &(left, right) in context {
+                    changes.keep(start + left, new + right);
+                }
+            }
+        }
+        old = start + count;
+        new += replacement.len();
+    }
+    let kept = original_lines.len() - old;
+    changes.keep_run(old, new, kept);
+    new += kept;
+    let line_changes = changes.finish(original_lines.len(), new);
+
     let mut result = original_lines;
     for (start_idx, old_len, new_segment) in replacements.into_iter().rev() {
         result.splice(start_idx..start_idx + old_len, new_segment);
@@ -558,6 +598,7 @@ fn apply_chunks(
 
     Ok(PatchedText {
         content: result.join(line_ending),
+        line_changes,
         loose_match_notices,
     })
 }

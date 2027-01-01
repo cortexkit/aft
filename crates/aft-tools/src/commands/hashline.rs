@@ -279,7 +279,7 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
                         let error = edit_target::refused("Document text must be valid UTF-8.");
                         EditFailure::Access(Response::from_error(&req.id, &error))
                     })?;
-                    let edited = document.prepare(&file.canonical_path, wanted)
+                    let edited = document.prepare(&file.canonical_path, wanted, &file.line_changes)
                         .map_err(|error| EditFailure::Access(Response::from_error(&req.id, &error)))?;
                     if preview {
                         file.final_bytes = edited.text.text.as_bytes().to_vec();

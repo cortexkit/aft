@@ -74,6 +74,7 @@ const WORK: usize = 6_000_000;
 pub(super) fn affected(
     book: &Book,
     changed: &BTreeSet<CellId>,
+    grown_ranges: &[Target],
     tails: &[Option<(u32, u32)>],
 ) -> Result<BTreeSet<CellId>> {
     let mut budget = WORK;
@@ -85,6 +86,7 @@ pub(super) fn affected(
     let mut queue: VecDeque<_> = changed
         .iter()
         .map(|&(sheet, pos)| (sheet, (pos, pos)))
+        .chain(grown_ranges.iter().copied())
         .collect();
     for (sheet_id, tab) in book.tabs.iter().enumerate() {
         if let Some(sheet) = &tab.sheet {

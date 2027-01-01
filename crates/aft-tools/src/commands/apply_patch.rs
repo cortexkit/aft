@@ -15,7 +15,7 @@ use crate::context::{edit_diagnostics::PostWriteFile, AppContext};
 use crate::edit;
 use crate::edit::guarded::{remove_seen, ReplaceError, ReplacedFiles, NOT_OURS};
 use crate::error::AftError;
-use crate::patch::apply::{apply_update_chunks, apply_update_chunks_reporting};
+use crate::patch::apply::apply_update_chunks_reporting;
 use crate::patch::parser::{parse_patch, Hunk};
 use crate::protocol::{RawRequest, Response};
 
@@ -890,10 +890,11 @@ fn build_preview_response(
                         Err(error) => return Response::error(&req.id, "invalid_request", error),
                     }
                 };
-                let mut after = match apply_update_chunks(
+                let patched = match apply_update_chunks_reporting(
                     &before,
                     &path_string(&resolved_hunk.source.abs),
                     chunks,
+                    |_, _| {},
                 ) {
                     Ok(content) => content,
                     Err(error) => {
@@ -904,6 +905,7 @@ fn build_preview_response(
                         );
                     }
                 };
+                let mut after = patched.content;
                 let target = resolved_hunk
                     .move_dest
                     .as_ref()
@@ -916,7 +918,7 @@ fn build_preview_response(
                         return Response::from_error(&req.id, &error);
                     }
                     if before != after {
-                        let edited = match document.prepare(source, &after) {
+                        let edited = match document.prepare(source, &after, &patched.line_changes) {
                             Ok(edited) => edited,
                             Err(error) => return Response::from_error(&req.id, &error),
                         };
@@ -1188,7 +1190,7 @@ fn apply_update(
             original.clone()
         } else {
             let edited = document
-                .prepare(path, &patched.content)
+                .prepare(path, &patched.content, &patched.line_changes)
                 .map_err(|err| UpdateFailure::not_text(&err))?;
             let mut snapshot_taken = false;
             let written = edit_target::write_admitted(ctx, path, &observation, &edited, || {

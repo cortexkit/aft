@@ -3,7 +3,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-use super::{configure_grep, office, word, AftProcess, R, RELS, W};
+use super::{configure_grep, office, word, xlsx_with_omitted_tail, AftProcess, R, RELS, W};
 
 const NAME: &str = "notes.docx";
 
@@ -26,6 +26,74 @@ fn read(aft: &mut AftProcess) -> Value {
 
 fn batch(edits: Value) -> Value {
     json!({"id":"batch-document", "command":"batch", "file":NAME, "edits": edits, "diff":true})
+}
+
+#[test]
+fn document_edit_deletes_the_addressed_duplicate_paragraph() {
+    use std::io::{Cursor, Read};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join(NAME);
+    let original = office(
+        "wordprocessingml.document",
+        &format!(
+            r#"<w:document xmlns:w="{W}"><w:body>
+        <w:p><w:r><w:t>Start</w:t></w:r></w:p>
+        <w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Signed</w:t></w:r></w:p>
+        <w:p><w:r><w:rPr><w:i/></w:rPr><w:t>Signed</w:t></w:r></w:p>
+        <w:p><w:r><w:t>End</w:t></w:r></w:p></w:body></w:document>"#
+        ),
+        &[],
+    );
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, root.path(), false, &[]);
+    let patch =
+        format!("*** Begin Patch\n*** Update File: {NAME}\n@@\n Start\n-Signed\n*** End Patch");
+    for request in [
+        json!({"id":"duplicate-edit", "command":"tool_call", "name":"edit", "arguments":{"path":NAME, "edits":[{"oldString":"Start\nSigned\n", "newString":"Start\n"}]}}),
+        json!({"id":"duplicate-patch", "command":"apply_patch", "patch_text":patch}),
+        json!(null),
+    ] {
+        fs::write(&path, &original).unwrap();
+        if request.is_null() {
+            configure_hashline(&mut aft, root.path());
+            let (tag, line) = tags(&mut aft, "Signed");
+            ok(
+                &mut aft,
+                json!({"id":"duplicate-tagged", "command":"hashline_edit", "patch":format!("[{NAME}#{tag}]\nCUT {line}")}),
+            );
+        } else {
+            ok(&mut aft, request);
+        }
+        let mut archive = zip::ZipArchive::new(Cursor::new(fs::read(&path).unwrap())).unwrap();
+        let mut xml = String::new();
+        archive
+            .by_name("content/main.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        assert!(
+            xml.contains("<w:i/></w:rPr><w:t>Signed</w:t>") && !xml.contains("<w:b/>"),
+            "{xml}"
+        );
+    }
+}
+
+#[test]
+fn document_edit_refuses_a_workbook_with_omitted_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("long.xlsx");
+    let original = xlsx_with_omitted_tail();
+    fs::write(&path, &original).unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, root.path(), false, &[]);
+    let reply = send(
+        &mut aft,
+        json!({"id":"edit-long-workbook", "command":"tool_call", "name":"edit", "arguments":{"path":"long.xlsx", "edits":[{"oldString":"| 1 | grey |", "newString":"| 1 | green |"}]}}),
+    );
+    assert_eq!(reply["success"], false, "{reply}");
+    assert!(reply.to_string().contains("AFT shows only the first 20,000 rows of a sheet in this workbook, so it can't change it safely. Change it in Excel."), "{reply}");
+    assert_eq!(fs::read(path).unwrap(), original);
 }
 
 #[test]

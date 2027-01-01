@@ -39,6 +39,56 @@ impl Patches {
         out.extend_from_slice(&xml[last..]);
         Ok(out)
     }
+
+    /// Undo only the supplied replacements in a reread element. The replaced
+    /// bytes must be exactly those expected, and the recovered element must
+    /// match the original byte for byte.
+    pub(crate) fn prove_reversible_region(
+        mut self,
+        xml: &[u8],
+        original: Range<usize>,
+        actual: &[u8],
+    ) -> Result<bool, EditRefusal> {
+        self.0.sort_by_key(|(range, _)| (range.start, range.end));
+        let mut old = original.start;
+        let mut new = 0;
+        for (range, value) in self.0 {
+            if old > range.start || range.start > range.end || range.end > original.end {
+                return Err(EditRefusal::ProofStructure);
+            }
+            let end = new + range.start - old;
+            if actual.get(new..end) != xml.get(old..range.start)
+                || actual.get(end..end + value.len()) != Some(value.as_bytes())
+            {
+                return Ok(false);
+            }
+            old = range.end;
+            new = end + value.len();
+        }
+        Ok(actual.get(new..) == xml.get(old..original.end))
+    }
+
+    /// Apply a proof's edits to one original XML element, not the whole part.
+    pub(crate) fn project(
+        self,
+        xml: &[u8],
+        original: Range<usize>,
+    ) -> Result<Vec<u8>, EditRefusal> {
+        let element = xml
+            .get(original.clone())
+            .ok_or(EditRefusal::ProofStructure)?;
+        let mut relative = Self::default();
+        for (range, value) in self.0 {
+            if range.start < original.start || range.end > original.end {
+                return Err(EditRefusal::ProofStructure);
+            }
+            relative.replace(
+                range.start - original.start..range.end - original.start,
+                value,
+            );
+        }
+        relative.apply(element, u64::MAX)
+    }
 }
 
 /// Escape new text, without interpreting Markdown or changing surrounding XML.

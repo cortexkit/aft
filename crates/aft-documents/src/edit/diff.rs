@@ -1,5 +1,7 @@
 use std::ops::Range;
 
+use aft_base::line_changes::LineChange;
+
 use super::EditRefusal;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -12,6 +14,40 @@ pub(crate) struct Hunk {
 /// positional order. A deleted or inserted suffix never steals another pair.
 pub(crate) fn lines(old: &[&str], new: &[&str]) -> Result<Vec<Hunk>, EditRefusal> {
     hunks(old, new)
+}
+
+/// Validate the write caller's coordinates against the exact displayed text.
+/// Return the untouched pairs so the writer can compare their original XML.
+pub(crate) fn kept_lines(
+    old: &[&str],
+    new: &[&str],
+    changes: &[LineChange],
+) -> Result<Vec<(usize, usize)>, EditRefusal> {
+    let mut kept = Vec::new();
+    let (mut a, mut b) = (0, 0);
+    let end = LineChange {
+        old: old.len()..old.len(),
+        new: new.len()..new.len(),
+    };
+    for edit in changes.iter().chain(std::iter::once(&end)) {
+        let left = old
+            .get(a..edit.old.start)
+            .ok_or(EditRefusal::ProofStructure)?;
+        let right = new
+            .get(b..edit.new.start)
+            .ok_or(EditRefusal::ProofStructure)?;
+        if left != right
+            || edit.old.start > edit.old.end
+            || edit.new.start > edit.new.end
+            || edit.old.end > old.len()
+            || edit.new.end > new.len()
+        {
+            return Err(EditRefusal::ProofStructure);
+        }
+        kept.extend((a..edit.old.start).zip(b..edit.new.start));
+        (a, b) = (edit.old.end, edit.new.end);
+    }
+    Ok(kept)
 }
 
 /// Report byte ranges, always at character boundaries, in two display lines.

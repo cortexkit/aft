@@ -180,6 +180,14 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
     };
 
     if let Some(document) = document {
+        let changes = edit_target::changed_lines(
+            &source,
+            &content,
+            resolved
+                .iter()
+                .rev()
+                .map(|edit| (edit.byte_start..edit.byte_end, edit.replacement.len())),
+        );
         let mut result =
             serde_json::json!({"file": file, "edits_applied": edits.len(), "formatted": false});
         if !fuzzy_matches.is_empty() {
@@ -194,7 +202,7 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
             "batch: pre-batch backup",
             &document,
             &observation,
-            &content,
+            (&content, &changes),
             result,
         );
     }

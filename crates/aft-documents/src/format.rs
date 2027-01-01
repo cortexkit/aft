@@ -68,12 +68,15 @@ impl Format {
     /// again whose text it has kept.
     pub fn version(self) -> u32 {
         match self {
+            Self::Word => 4,
             Self::Pdf
-            | Self::Word
             | Self::Email
             | Self::Mailbox
             | Self::PowerPoint
-            | Self::Epub => 3,
+            | Self::Epub
+            | Self::Excel
+            | Self::OldExcel
+            | Self::OpenSheet => 3,
             _ => 2,
         }
     }

@@ -172,6 +172,15 @@ fn excel_edit_refuses_damaged_and_limited_workbooks() {
             .collect::<String>()
     );
     let bytes = workbook(&[("At the limit", &body)], "", &[]);
+    let text = crate::read(Format::Excel, &bytes, &Limits::default()).unwrap();
+    assert_eq!(
+        EditRefusal::from_sheet_preview(&text),
+        Some(EditRefusal::SheetPreviewColumns)
+    );
+    assert!(text
+        .gaps
+        .iter()
+        .any(|gap| gap.kind == crate::GapKind::ColumnsLeftOut && gap.count == 1));
     assert_eq!(
         edit_value(&bytes, "| 1 | 1 |", "| 1 | 6 |").unwrap_err(),
         EditRefusal::OutsideSheetPreview

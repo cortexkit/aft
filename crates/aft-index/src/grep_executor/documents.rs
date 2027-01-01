@@ -270,6 +270,17 @@ fn place(
     byte: usize,
     lines: &WholeLines<'_>,
 ) -> String {
+    if format == Format::Word {
+        // Header/footer paragraphs can themselves have heading styles. Their
+        // XML part still supplies the location, not the body heading hierarchy.
+        if let Some(part) = parts
+            .iter()
+            .rev()
+            .find(|part| matches!(part.kind, PartKind::Header | PartKind::Footer))
+        {
+            return part.label.clone();
+        }
+    }
     let kind = match format {
         Format::Word => PartKind::Heading,
         Format::Excel | Format::OldExcel | Format::OpenSheet => PartKind::Sheet,

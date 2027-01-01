@@ -1,5 +1,6 @@
 use std::io::{self, Read, Write};
 
+use aft_base::line_changes::LineChange;
 use serde::{Deserialize, Serialize};
 
 use crate::edit::MAX_AUTHOR_BYTES;
@@ -16,6 +17,8 @@ pub(crate) const MAX_ANSWER_BYTES: usize = 256 << 20;
 const MAX_HEADER_BYTES: usize = 255;
 const MAX_FILE_BYTES: usize = 64 << 20;
 const MAX_TEXT_BYTES: usize = 32 << 20;
+pub(super) const MAX_CHANGES: usize = 1 << 20;
+const CHANGE_BYTES: usize = 4 * size_of::<u32>();
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Request {
@@ -49,12 +52,15 @@ struct Header {
     edit: Option<[usize; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     author: Option<[usize; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    changes: Option<usize>,
 }
 
 pub(super) struct EditText {
     pub old: String,
     pub new: String,
     pub author: Option<(String, String)>,
+    pub changes: Option<Vec<LineChange>>,
 }
 
 impl EditText {
@@ -66,6 +72,7 @@ impl EditText {
                 .author
                 .as_ref()
                 .map(|(name, date)| EditAuthor { name, date }),
+            changes: self.changes.as_deref(),
         }
     }
 }
@@ -92,10 +99,12 @@ pub(super) fn write_request(
             .as_ref()
             .map(|(name, date)| [name.len(), date.len()])
     });
+    let changes = edit.and_then(|text| text.changes.as_ref().map(Vec::len));
     let header = serde_json::to_vec(&Header {
         request,
         edit: lengths,
         author,
+        changes,
     })?;
     let [old, new] = lengths.unwrap_or_default();
     let [name, date] = author.unwrap_or_default();
@@ -104,10 +113,18 @@ pub(super) fn write_request(
         || old > MAX_TEXT_BYTES
         || new > MAX_TEXT_BYTES
         || name.saturating_add(date) > MAX_AUTHOR_BYTES
+        || changes.unwrap_or_default() > MAX_CHANGES
     {
         return Err(invalid_frame());
     }
-    let length = 1 + header.len() + bytes.len() + old + new + name + date;
+    let length = 1
+        + header.len()
+        + bytes.len()
+        + old
+        + new
+        + name
+        + date
+        + changes.unwrap_or_default() * CHANGE_BYTES;
     out.write_all(&(length as u32).to_le_bytes())?;
     out.write_all(&[header.len() as u8])?;
     out.write_all(&header)?;
@@ -118,6 +135,19 @@ pub(super) fn write_request(
         if let Some((name, date)) = &edit.author {
             out.write_all(name.as_bytes())?;
             out.write_all(date.as_bytes())?;
+        }
+        if let Some(changes) = &edit.changes {
+            for change in changes {
+                for position in [
+                    change.old.start,
+                    change.old.end,
+                    change.new.start,
+                    change.new.end,
+                ] {
+                    let position = u32::try_from(position).map_err(|_| invalid_frame())?;
+                    out.write_all(&position.to_le_bytes())?;
+                }
+            }
         }
     }
     out.flush()
@@ -131,7 +161,12 @@ pub(super) fn read_request(mut input: impl Read) -> io::Result<Option<Incoming>>
     }
     input.read_exact(&mut length[1..])?;
     let length = u32::from_le_bytes(length) as usize;
-    if !(1..=1 + MAX_HEADER_BYTES + MAX_FILE_BYTES + 2 * MAX_TEXT_BYTES + MAX_AUTHOR_BYTES)
+    if !(1..=1
+        + MAX_HEADER_BYTES
+        + MAX_FILE_BYTES
+        + 2 * MAX_TEXT_BYTES
+        + MAX_AUTHOR_BYTES
+        + MAX_CHANGES * CHANGE_BYTES)
         .contains(&length)
     {
         return Err(invalid_frame());
@@ -148,6 +183,7 @@ pub(super) fn read_request(mut input: impl Read) -> io::Result<Option<Incoming>>
         mut request,
         edit,
         author,
+        changes,
     } = serde_json::from_slice(&header[..header_len])?;
     if let Some(scan) = &request.scan {
         if !crate::SCANS_SUPPORTED
@@ -167,12 +203,13 @@ pub(super) fn read_request(mut input: impl Read) -> io::Result<Option<Incoming>>
     if old > request.limits.text_bytes
         || new > request.limits.text_bytes
         || name.saturating_add(date) > MAX_AUTHOR_BYTES
-        || (edit.is_none() && author.is_some())
+        || changes.unwrap_or_default() > MAX_CHANGES
+        || (edit.is_none() && (author.is_some() || changes.is_some()))
     {
         return Err(invalid_frame());
     }
     let file_len = payload_len
-        .checked_sub(old + new + name + date)
+        .checked_sub(old + new + name + date + changes.unwrap_or_default() * CHANGE_BYTES)
         .filter(|len| *len <= MAX_FILE_BYTES)
         .ok_or_else(invalid_frame)?;
     let mut bytes = vec![0; file_len];
@@ -191,6 +228,9 @@ pub(super) fn read_request(mut input: impl Read) -> io::Result<Option<Incoming>>
             } else {
                 None
             },
+            changes: changes
+                .map(|count| read_changes(&mut input, count))
+                .transpose()?,
         })
     } else {
         None
@@ -200,6 +240,22 @@ pub(super) fn read_request(mut input: impl Read) -> io::Result<Option<Incoming>>
         bytes,
         edit,
     }))
+}
+
+fn read_changes(input: &mut impl Read, count: usize) -> io::Result<Vec<LineChange>> {
+    let mut changes = Vec::with_capacity(count);
+    let mut position = || {
+        let mut bytes = [0; size_of::<u32>()];
+        input.read_exact(&mut bytes)?;
+        Ok::<_, io::Error>(u32::from_le_bytes(bytes) as usize)
+    };
+    for _ in 0..count {
+        changes.push(LineChange {
+            old: position()?..position()?,
+            new: position()?..position()?,
+        });
+    }
+    Ok(changes)
 }
 
 struct BoundedAnswer(Vec<u8>);
@@ -334,6 +390,10 @@ mod tests {
             old: "one\0\n".into(),
             new: "iki\n".into(),
             author: Some(("İpek & Émile".into(), "2026-12-31T22:30:00Z".into())),
+            changes: Some(vec![LineChange {
+                old: 0..1,
+                new: 0..1,
+            }]),
         };
         let bytes = b"PK\0\xff";
         let mut frame = Vec::new();
@@ -341,6 +401,7 @@ mod tests {
         let frame = read_request(frame.as_slice()).unwrap().unwrap();
         let edit = frame.edit.unwrap();
         assert_eq!(edit.borrow().author, text.borrow().author);
+        assert_eq!(edit.changes, text.changes);
         assert_eq!((edit.old, edit.new), (text.old, text.new));
         assert_eq!(frame.bytes, bytes);
 

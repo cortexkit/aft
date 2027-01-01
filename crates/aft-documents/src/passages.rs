@@ -21,6 +21,7 @@ impl<'a> Passage<'a> {
     pub fn labels(&self) -> impl Iterator<Item = &'a str> + '_ {
         self.headings.iter().copied().chain(
             self.part
+                .filter(|part| !matches!(part.kind, PartKind::Header | PartKind::Footer))
                 .map(|part| part.label.as_str())
                 .filter(|label| !self.headings.contains(label)),
         )

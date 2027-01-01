@@ -80,6 +80,61 @@ fn edit_refuses_computed_fields_and_bound_controls_but_not_ordinary_neighbours()
 }
 
 #[test]
+fn document_equations_are_visible_but_only_editable_as_whole_paragraphs() {
+    let body = concat!(
+        "<w:p><w:r><w:t>Cost model: </w:t></w:r>",
+        "<m:oMath xmlns:m='http://schemas.openxmlformats.org/officeDocument/2006/math'>",
+        "<m:r><m:t>Net=Revenue</m:t></m:r><m:r><m:t>−Fees</m:t></m:r></m:oMath></w:p>",
+        "<m:oMathPara xmlns:m='http://schemas.openxmlformats.org/officeDocument/2006/math'>",
+        "<m:oMath><m:r><m:t>Total</m:t></m:r></m:oMath><m:oMath/></m:oMathPara>",
+        "<w:p><w:r><w:t>End</w:t></w:r></w:p>"
+    );
+    let bytes = document(body, "", &[]);
+    let read = crate::read(Format::Word, &bytes, &Limits::default()).unwrap();
+    assert_eq!(
+        read.text,
+        "Cost model: [equation: Net=Revenue−Fees]\n[equation: Total][equation]\nEnd\n"
+    );
+    assert!(attempt(body, "", &[], |text| text.replace("Revenue", "Sales")).is_err());
+    let edited = attempt(body, "", &[], |text| {
+        text.replace("Cost model: [equation: Net=Revenue−Fees]\n", "")
+    })
+    .unwrap();
+    assert!(!part(&edited.bytes, "word/document.xml").contains("Net=Revenue"));
+    assert!(edited.text.text.contains("[equation: Total]"));
+}
+
+#[test]
+fn document_without_resolved_ranges_refuses_a_formatted_duplicate_deletion() {
+    let bold = "<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Signed</w:t></w:r></w:p>";
+    let italic = "<w:p><w:r><w:rPr><w:i/></w:rPr><w:t>Signed</w:t></w:r></w:p>";
+    let body = format!("{bold}{italic}");
+    assert_eq!(
+        attempt(&body, "", &[], |_| "Signed\n".into()).unwrap_err(),
+        EditRefusal::AmbiguousLineRemoval
+    );
+    let body = format!("{bold}{bold}");
+    assert!(attempt(&body, "", &[], |_| "Signed\n".into()).is_ok());
+}
+
+#[test]
+fn document_form_fields_refuse_text_edits() {
+    for field in [
+        "<w:date w:fullDate='2027-01-01T00:00:00Z'/>",
+        "<w:dropDownList><w:listItem w:displayText='Original' w:value='original'/></w:dropDownList>",
+        "<w14:checkbox xmlns:w14='http://schemas.microsoft.com/office/word/2010/wordml'><w14:checked w14:val='1'/></w14:checkbox>",
+    ] {
+        for body in [
+            format!("<w:p><w:r><w:t>Plain </w:t></w:r><w:sdt><w:sdtPr>{field}</w:sdtPr><w:sdtContent><w:r><w:t>Original</w:t></w:r></w:sdtContent></w:sdt></w:p>"),
+            format!("<w:sdt><w:sdtPr>{field}</w:sdtPr><w:sdtContent><w:p><w:r><w:t>Original</w:t></w:r></w:p></w:sdtContent></w:sdt>"),
+        ] {
+            let err = attempt(&body, "", &[], |text| text.replace("Original", "Changed")).unwrap_err();
+            assert!(err.to_string().contains("it's a form field; change it in Word"), "{err}");
+        }
+    }
+}
+
+#[test]
 fn edit_refuses_removing_sections_note_links_or_picture_paragraphs() {
     let fixtures = [
         ("<w:p><w:pPr><w:sectPr/></w:pPr><w:r><w:t>section</w:t></w:r></w:p>", EditRefusal::SectionBreak),
@@ -128,7 +183,10 @@ fn edit_reads_and_edits_header_footer_and_note_but_not_a_comment() {
         t.replace("Above", "Top").replace("Below", "Bottom")
     })
     .unwrap();
-    assert!(result.text.text.contains("Header:\nTop\n\nFooter:\nBottom"));
+    assert!(result
+        .text
+        .text
+        .contains("── header ──\nTop\n\n── footer ──\nBottom"));
     assert_eq!(
         attempt(body, &related, &parts, |t| t
             .replace("Other words", "New words"))

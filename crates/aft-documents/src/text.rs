@@ -76,6 +76,8 @@ pub enum PartKind {
     Slide,
     Chapter,
     Message,
+    Header,
+    Footer,
 }
 
 /// The place in the file's own terms. Editing a document starts from it.
@@ -90,6 +92,10 @@ pub enum Locator {
     Paragraph {
         entry: String,
         index: u32,
+    },
+    /// The XML entry for a Word header or footer.
+    WordPart {
+        entry: String,
     },
     /// The first row and column of the sheet's used range, from 1.
     Sheet {
@@ -136,6 +142,8 @@ pub enum GapKind {
     Attachment,
     /// Rows that a very long sheet has beyond the ones in the text.
     RowsLeftOut,
+    /// Columns that a very wide sheet has beyond the ones in the text.
+    ColumnsLeftOut,
     /// A named file or section could not be read; the rest is still present.
     UnreadPart,
     /// The text reached its limit here.
@@ -150,6 +158,7 @@ impl GapKind {
             Self::PageWithoutText
             | Self::ScanUnreadable
             | Self::RowsLeftOut
+            | Self::ColumnsLeftOut
             | Self::UnreadPart
             | Self::TextCut => true,
             Self::Picture

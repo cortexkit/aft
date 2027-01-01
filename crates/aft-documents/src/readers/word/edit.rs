@@ -1,5 +1,6 @@
 mod alternate;
 mod content;
+mod identity;
 mod proof;
 mod revisions;
 mod structure;
@@ -47,13 +48,29 @@ pub(crate) fn edit(
     }
     let old_lines: Vec<_> = request.old.split_terminator('\n').collect();
     let new_lines: Vec<_> = request.new.split_terminator('\n').collect();
-    let (plan, expected) = Plan::build(&old_lines, &new_lines, &places, author.is_some())?;
+    let kept = request
+        .changes
+        .map(|ranges| diff::kept_lines(&old_lines, &new_lines, ranges))
+        .transpose()?;
+    let (plan, expected) = Plan::build(
+        &old_lines,
+        &new_lines,
+        &places,
+        author.is_some(),
+        request.changes,
+    )?;
+    if kept.is_none() {
+        identity::refuse_ambiguous_removal(
+            &bytes, limits, &old_lines, &new_lines, &places, &expected,
+        )?;
+    }
     let mut revisions = author
         .map(|author| Revisions::scan(&bytes, limits, author))
         .transpose()?;
     let parts = plan.parts(&bytes, limits, revisions.as_mut())?;
     let changed: Vec<_> = parts.keys().cloned().collect();
-    let bytes = zip::replace(&bytes, parts, limits.file_bytes)?;
+    let original = bytes;
+    let bytes = zip::replace(&original, parts, limits.file_bytes)?;
     let mut actual = Places::default();
     let text = crate::edit::readback(read_inner(&bytes, limits, Some(&mut actual)))?;
     let rendered: Vec<_> = text.text.split_terminator('\n').collect();
@@ -63,6 +80,16 @@ pub(crate) fn edit(
     let notes = proof::compare(
         &new_lines, &rendered, &expected, &old_lines, &places, &actual,
     )?;
+    if let Some(kept) = kept {
+        identity::prove_kept(
+            (&original, &bytes),
+            &changed,
+            limits,
+            (&places, &actual),
+            &kept,
+            revisions.as_ref(),
+        )?;
+    }
     if let Some(revisions) = revisions {
         revisions::prove_rejected(&bytes, &changed, revisions.ids(), request.old, limits)?;
     }
@@ -123,9 +150,10 @@ impl<'a> Plan<'a> {
         new: &[&'a str],
         places: &'a Places,
         tracked: bool,
+        changes: Option<&[aft_base::line_changes::LineChange]>,
     ) -> Result<(Self, Vec<Expected<'a>>)> {
         let mut plan = Self(BTreeMap::new(), tracked);
-        let edits = proof::alignment(old, new, places)?;
+        let edits = proof::alignment(old, new, places, changes)?;
         let structural = edits.iter().any(|hunk| hunk.old.len() != hunk.new.len());
         let mut expected = Vec::with_capacity(new.len());
         let (mut a, mut b) = (0, 0);

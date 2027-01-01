@@ -118,6 +118,7 @@ pub mod large_read_counts;
 #[doc(hidden)]
 pub mod launch_fds;
 pub mod launch_nonce;
+pub mod line_changes;
 pub mod list_envelope;
 pub mod live_db_files;
 pub mod local_secret_types;
