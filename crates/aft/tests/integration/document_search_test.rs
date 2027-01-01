@@ -239,13 +239,13 @@ fn document_search_degraded_folder_does_not_read_email_as_plain_text() {
     let rows = reply["results"].as_array().unwrap();
     assert!(
         rows.iter().any(|hit| hit["lane"] == "document"
-            && hit["file"].as_str().unwrap().ends_with("receipt.eml")),
+            && hit["file"].as_str().unwrap().ends_with("receipt.eml")
+            && hit["snippet"] == "6: Invoice issued backlogitem."),
         "{reply}"
     );
     assert!(
         rows.iter()
-            .any(|hit| hit["start_line"] == 1
-                && hit["file"].as_str().unwrap().ends_with("plain.eml")),
+            .any(|hit| hit["line"] == 1 && hit["file"].as_str().unwrap().ends_with("plain.eml")),
         "{reply}"
     );
 }
