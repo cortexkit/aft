@@ -166,10 +166,10 @@ their bytes, with line numbers and places:
 - Outside Git repositories, `grep` and `aft_search` search documents by themselves. Inside one,
   name the document in `path` (or, for `grep`, in `include`): repositories often hold test files
   that nobody wants in the results.
-- A scanned PDF page has no text. On a Mac, AFT reads its words on the device and marks them as
-  coming from a scan, because letters and numbers can be wrong; set
-  [`documents.scans`](module/aft.md) to `false` to turn that off. Elsewhere, the PDF itself goes to
-  the model when the chat can receive it.
+- A scanned PDF page has no text. AFT reads its words on the device and marks them as coming from
+  a scan, because letters and numbers can be wrong. On Windows and Linux, the first scan downloads
+  about 38 MB of models for that. Set [`documents.scans`](module/aft.md) to `false` to turn it off;
+  the PDF itself then goes to the model when the chat can receive it.
 - A file that is only in iCloud Drive, OneDrive or Dropbox is downloaded only when `read`, `edit`
   or another tool names exactly that file.
 - The text comes from a separate program that gives up every other file, the network and other
