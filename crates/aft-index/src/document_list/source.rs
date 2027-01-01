@@ -94,7 +94,12 @@ pub enum Prepared {
 }
 
 impl Prepared {
-    pub(crate) fn scan_one(self, cache: &Path, deadline: Instant) -> IdleScan {
+    pub(crate) fn scan_one(
+        self,
+        cache: &Path,
+        _model_storage: &Path,
+        deadline: Instant,
+    ) -> IdleScan {
         let Self::Document {
             format: Format::Pdf,
             content,
@@ -117,6 +122,10 @@ impl Prepared {
             page,
             idle: true,
             deadline,
+            #[cfg(any(target_os = "linux", windows))]
+            prepare: crate::scan_models::prepare,
+            #[cfg(any(target_os = "linux", windows))]
+            model_storage: _model_storage,
         }) {
             Some(_) => {
                 let saved = reader.with_saved_scans(cache, content, base);

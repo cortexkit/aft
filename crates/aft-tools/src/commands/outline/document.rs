@@ -23,6 +23,7 @@ pub(super) fn document_outline(
     let local_scans = aft_documents::SCANS_SUPPORTED && config.documents_scans;
     let (outcome, scans) = input.resolve_open(
         &root,
+        &ctx.storage_dir(),
         document::deadline(),
         local_scans,
         req.session(),

@@ -313,6 +313,13 @@ pub(super) fn run_process() -> std::process::ExitCode {
     if first.as_deref() == Some(OsStr::new(aft_documents::process::RECOGNISER_ENTRY_ARG)) {
         return aft_documents::process::run_recogniser_entry(&args.collect::<Vec<_>>());
     }
+    #[cfg(any(target_os = "linux", windows))]
+    if first.as_deref() == Some(OsStr::new(aft_documents::process::RECOGNISER_ENTRY_ARG)) {
+        return aft_documents::process::run_recogniser_entry(
+            &args.collect::<Vec<_>>(),
+            aft_index::scan_models::open_for_child,
+        );
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(code) = aft::local_secret::program_door::dispatch_shim(std::env::args_os()) {
         std::process::exit(code);

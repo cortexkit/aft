@@ -1,0 +1,74 @@
+use std::io;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use super::pixels::Raster;
+use super::recogniser::Recogniser;
+use super::{portable, PortablePaths};
+use crate::scans::ScanPage;
+
+/// Runs the production child and handshake, but takes raw pages directly so
+/// measurements don't include the PDF renderer, cache or tool response budget.
+#[doc(hidden)]
+pub fn measure_recogniser(
+    executable: &Path,
+    paths: &PortablePaths,
+    rasters: &Path,
+    idle: bool,
+) -> io::Result<Value> {
+    let start = Instant::now();
+    let (command, _listener) = portable::recogniser_command(executable, paths)?;
+    let mut child = Recogniser::start_command(
+        rasters,
+        idle,
+        command,
+        start + Duration::from_secs(90),
+        || true,
+    )?;
+    let load_s = start.elapsed().as_secs_f64();
+    let mut files = std::fs::read_dir(rasters)?.collect::<Result<Vec<_>, _>>()?;
+    files.sort_by_key(|file| file.file_name());
+    let mut rows = Vec::new();
+    for file in files {
+        let path = file.path();
+        if path.extension().is_none_or(|ext| ext != "grey") {
+            continue;
+        }
+        let name = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let raster = Raster::read(&mut io::BufReader::new(std::fs::File::open(&path)?))?;
+        let start = Instant::now();
+        let result = child.read(raster, start + Duration::from_secs(15), || true);
+        let seconds = start.elapsed().as_secs_f64();
+        let (text, lines, confidence, coverage, finish) = match result {
+            Ok(Some(ScanPage::Text { text, metrics, .. })) => {
+                (text, metrics.lines, metrics.lowest, metrics.covered, "stop")
+            }
+            Ok(Some(ScanPage::Rejected(metrics))) => (
+                String::new(),
+                metrics.lines,
+                metrics.lowest,
+                metrics.covered,
+                "rejected",
+            ),
+            Ok(Some(ScanPage::Blank | ScanPage::Unreadable)) => {
+                (String::new(), 0, None, None, "no text")
+            }
+            Ok(Some(ScanPage::Failed(reason))) => {
+                rows.push(json!({"file": name, "error": reason.to_string(), "text": "", "finish": "error", "s": seconds}));
+                continue;
+            }
+            Ok(None) => return Err(io::Error::other("scan measurement was interrupted")),
+            Err(error) => return Err(io::Error::other(error.to_string())),
+        };
+        rows.push(json!({"file": name, "text": text, "lines": lines, "confidence": confidence, "coverage": coverage, "finish": finish, "s": seconds}));
+    }
+    if rows.is_empty() {
+        return Err(io::Error::other("no scan measurement inputs"));
+    }
+    Ok(json!({"rows": rows, "load_s": load_s, "peak": child.peak_bytes()}))
+}

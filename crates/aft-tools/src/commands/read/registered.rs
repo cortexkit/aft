@@ -56,6 +56,7 @@ pub(super) fn read_with_capture(
             return Ok(super::document::read_with_capture(
                 req,
                 &root,
+                &ctx.storage_dir(),
                 input,
                 config.documents_scans,
                 None,

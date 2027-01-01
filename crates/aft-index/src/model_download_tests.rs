@@ -3,7 +3,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use super::download_pinned_files;
+use super::{download_pinned_files, download_snapshot, DownloadError, Snapshot, SnapshotFile};
 use crate::search_state::rerank::onnx::{pinned_snapshot_dir, AllowedModel, PinnedFile};
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -169,6 +169,23 @@ impl Cache {
         download_pinned_files(&pin(), self.0.path(), Some(endpoint))
     }
 
+    fn download_sized(&self, endpoint: &str, bytes: u64) -> Result<(), DownloadError> {
+        let pin = pin();
+        download_snapshot(
+            &Snapshot {
+                name: pin.name,
+                repo: pin.repo,
+                commit: COMMIT,
+                files: &[SnapshotFile {
+                    pin: pin.model_file,
+                    bytes: Some(bytes),
+                }],
+            },
+            self.0.path(),
+            Some(endpoint),
+        )
+    }
+
     #[track_caller]
     fn assert_complete(&self) {
         assert!(std::fs::read(self.model()).unwrap() == model_bytes());
@@ -235,6 +252,33 @@ fn a_file_with_the_wrong_hash_is_refused_and_not_kept() {
     assert!(!cache.model().exists());
     assert!(!cache.part().exists());
     assert_eq!(asked(&ranges), [None]);
+}
+
+#[test]
+fn scan_model_download_refuses_a_response_larger_than_the_pin() {
+    let cache = Cache::new();
+    let (endpoint, ranges) = serve(Serve::Well, None);
+    let result = cache.download_sized(&endpoint, 100_000);
+    assert!(
+        matches!(result, Err(DownloadError::Network(message)) if message.contains("exceeded its pinned size"))
+    );
+    assert!(!cache.model().exists());
+    assert!(std::fs::metadata(cache.part()).unwrap().len() <= 100_000);
+    assert_eq!(asked(&ranges), [None]);
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn scan_model_download_does_not_contact_the_server_without_space_to_finish() {
+    let cache = Cache::with_part(&model_bytes()[..5_000]);
+    let _free = aft_base::disk_full::free_bytes_for_test(cache.0.path(), Some(194_999));
+    let (endpoint, ranges) = serve(Serve::Well, None);
+    assert!(matches!(
+        cache.download_sized(&endpoint, 200_000),
+        Err(DownloadError::Disk(_))
+    ));
+    assert!(asked(&ranges).is_empty());
+    assert_eq!(std::fs::metadata(cache.part()).unwrap().len(), 5_000);
 }
 
 /// The file in `SSL_CERT_FILE` stands in for the computer's certificate list,

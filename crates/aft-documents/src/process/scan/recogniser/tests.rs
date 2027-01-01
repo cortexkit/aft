@@ -6,9 +6,26 @@ fn fixture() {
     let Some(parent) = std::env::var_os("AFT_TEST_SCAN_PARENT") else {
         return;
     };
+    #[cfg(target_os = "macos")]
     let priority = std::env::var_os("AFT_TEST_SCAN_PRIORITY").unwrap();
     println!("aft document fixture");
+    #[cfg(target_os = "macos")]
     let result = run_entry(&[parent, priority]);
+    #[cfg(any(target_os = "linux", windows))]
+    let result = {
+        let _ = parent;
+        #[cfg(windows)]
+        {
+            let mut attached = [0];
+            io::stdin().read_exact(&mut attached).unwrap();
+            assert_eq!(attached, [1]);
+        }
+        if serve(|_| unreachable!("fixture does not call the model")).is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        }
+    };
     std::process::exit(i32::from(result != ExitCode::SUCCESS));
 }
 
@@ -39,7 +56,7 @@ pub(super) fn respond(out: &mut impl Write, pixels: Raster) -> io::Result<()> {
         4 => {
             out.write_all(&[50, 0, 0, 0, b'['])?;
             out.flush()?;
-            unsafe { libc::_exit(1) }
+            std::process::exit(1)
         }
         5 => {
             return write_reply(
@@ -91,10 +108,13 @@ pub(super) fn respond(out: &mut impl Write, pixels: Raster) -> io::Result<()> {
         8 => {
             // SIGTERM gives the real pipe an abnormal end and an exit status
             // without making the system write crash reports during unit tests.
+            #[cfg(unix)]
             unsafe {
                 libc::raise(libc::SIGTERM);
                 libc::_exit(1)
             }
+            #[cfg(windows)]
+            std::process::exit(8);
         }
         9 => {
             return write_reply(
@@ -117,6 +137,7 @@ pub(super) fn respond(out: &mut impl Write, pixels: Raster) -> io::Result<()> {
                 }),
             )
         }
+        #[cfg(target_os = "macos")]
         11 => {
             let mut attempts = quality::Rotations::default();
             attempts.record(
@@ -151,6 +172,7 @@ pub(super) fn respond(out: &mut impl Write, pixels: Raster) -> io::Result<()> {
             attempts.record(2, no_shapes);
             return write_reply(out, selection_reply(attempts.finish()));
         }
+        #[cfg(target_os = "macos")]
         12 => {
             let mut attempts = quality::Rotations::default();
             attempts.record(
@@ -198,18 +220,32 @@ fn raster(case: u8) -> Raster {
     }
 }
 
+#[cfg(any(target_os = "linux", windows))]
+fn unused_paths() -> PortablePaths {
+    PortablePaths {
+        runtime: PathBuf::new(),
+        detection: PathBuf::new(),
+        recognition: PathBuf::new(),
+        dictionary: PathBuf::new(),
+        orientation: None,
+    }
+}
+
+fn start_fixture(root: &Path) -> Recogniser {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    #[cfg(target_os = "macos")]
+    let reader = Recogniser::start(root, false, deadline, || true);
+    #[cfg(any(target_os = "linux", windows))]
+    let reader = Recogniser::start(root, false, &unused_paths(), deadline, || true);
+    reader.unwrap()
+}
+
 #[test]
 fn scan_recogniser_pipe_checks_proof_and_rejects_bad_or_late_replies() {
     let dir = aft_base::private_storage::create_temp_dir_in(&std::env::temp_dir(), "aft-scan-wire")
         .unwrap();
     for (case, expected) in [(0, true), (1, false), (2, false), (3, false), (4, false)] {
-        let mut reader = Recogniser::start(
-            dir.path(),
-            false,
-            Instant::now() + Duration::from_secs(5),
-            || true,
-        )
-        .unwrap();
+        let mut reader = start_fixture(dir.path());
         let delay = if case == 1 {
             Duration::from_millis(150)
         } else {
@@ -232,13 +268,7 @@ fn scan_recogniser_keeps_good_lines_and_checks_page_wide_confidence_coverage_and
     let dir =
         aft_base::private_storage::create_temp_dir_in(&std::env::temp_dir(), "aft-scan-quality")
             .unwrap();
-    let mut reader = Recogniser::start(
-        dir.path(),
-        false,
-        Instant::now() + Duration::from_secs(5),
-        || true,
-    )
-    .unwrap();
+    let mut reader = start_fixture(dir.path());
     let mut read = |case| {
         reader.read(
             raster(case),
@@ -275,18 +305,13 @@ fn scan_recogniser_keeps_good_lines_and_checks_page_wide_confidence_coverage_and
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn scan_recogniser_rejects_rotated_noise_and_chooses_the_more_confident_upside_down_page() {
     let dir =
         aft_base::private_storage::create_temp_dir_in(&std::env::temp_dir(), "aft-scan-rotation")
             .unwrap();
-    let mut reader = Recogniser::start(
-        dir.path(),
-        false,
-        Instant::now() + Duration::from_secs(5),
-        || true,
-    )
-    .unwrap();
+    let mut reader = start_fixture(dir.path());
     let mut read = |case| {
         reader.read(
             raster(case),
@@ -311,10 +336,25 @@ fn scan_recogniser_restarts_after_one_death_and_stops_after_two_consecutive_deat
         aft_base::private_storage::create_temp_dir_in(&std::env::temp_dir(), "aft-scan-deaths")
             .unwrap();
     let mut supervisor = Supervisor::default();
+    #[cfg(target_os = "macos")]
     let mut read = |case| supervisor.read(dir.path(), false, raster(case), || true);
-    assert!(matches!(read(8), Err(Ended::Signal(libc::SIGTERM))));
+    #[cfg(any(target_os = "linux", windows))]
+    let mut read = |case| {
+        supervisor.read(
+            dir.path(),
+            false,
+            || Ok(unused_paths()),
+            raster(case),
+            || true,
+        )
+    };
+    #[cfg(unix)]
+    let exited = |result| matches!(result, Err(Ended::Signal(libc::SIGTERM)));
+    #[cfg(windows)]
+    let exited = |result| matches!(result, Err(Ended::Exit(8)));
+    assert!(exited(read(8)));
     assert!(matches!(read(0), Ok(Some(ScanPage::Text { .. }))));
-    assert!(matches!(read(8), Err(Ended::Signal(libc::SIGTERM))));
-    assert!(matches!(read(8), Err(Ended::Signal(libc::SIGTERM))));
+    assert!(exited(read(8)));
+    assert!(exited(read(8)));
     assert!(matches!(read(0), Err(Ended::Disabled)));
 }

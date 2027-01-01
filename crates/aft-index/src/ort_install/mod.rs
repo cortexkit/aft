@@ -43,6 +43,15 @@ struct RuntimeStorage<'a> {
     module: Option<&'a Path>,
 }
 
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn pinned_scan_runtime(storage: &Path) -> Option<PathBuf> {
+    if let Some(path) = crate::ort_pin::capture_spawn_ort_dylib_path() {
+        let path = PathBuf::from(path);
+        return managed::accepted_hash(&path).then_some(path);
+    }
+    RuntimeStorage::for_route(storage).discover(managed::find_pinned_managed_onnx_runtime)
+}
+
 impl<'a> RuntimeStorage<'a> {
     fn for_route(route: &'a Path) -> Self {
         Self {

@@ -77,6 +77,7 @@ impl Observation {
             && self.covered.is_none_or(|share| share >= 0.75)
     }
 
+    #[cfg(target_os = "macos")]
     fn rotation_score(&self, upright_had_no_shapes: bool) -> Option<usize> {
         if !(upright_had_no_shapes || self.covered.is_some()) || !self.accepted() {
             return None;
@@ -110,7 +111,7 @@ impl Observation {
         }
     }
 
-    fn metrics(&self) -> ScanMetrics {
+    pub(crate) fn metrics(&self) -> ScanMetrics {
         ScanMetrics {
             lines: self.lines.len(),
             lowest: self
@@ -127,6 +128,7 @@ fn characters(line: &order::Line) -> usize {
     line.text.chars().filter(|ch| !ch.is_whitespace()).count()
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Default)]
 pub(crate) struct Rotations {
     upright_had_no_shapes: bool,
@@ -139,6 +141,7 @@ pub(crate) enum Selected {
     Rejected(ScanMetrics),
 }
 
+#[cfg(target_os = "macos")]
 impl Rotations {
     /// An accepted upright page needs no rotated alternatives. Otherwise the
     /// other orientations compete by the amount of fully confident text.

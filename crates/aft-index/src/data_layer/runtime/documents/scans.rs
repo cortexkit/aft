@@ -63,7 +63,7 @@ impl Work {
             if self.documents_stopped() || !self.scan_round_matches(&settings) {
                 return false;
             }
-            match input.scan_one(&settings.cache, deadline) {
+            match input.scan_one(&settings.cache, &settings.model_storage, deadline) {
                 source::IdleScan::Done => {}
                 source::IdleScan::More => round.remaining.push_front(path),
                 source::IdleScan::Wait => {

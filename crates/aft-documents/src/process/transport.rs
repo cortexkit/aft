@@ -17,7 +17,7 @@ struct Transfer {
 enum Operation {
     Read(mpsc::Sender<io::Result<wire::Answer>>),
     Edit(wire::EditText, mpsc::Sender<io::Result<wire::EditAnswer>>),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Scan(mpsc::Sender<io::Result<super::scan::pixels::Picture>>),
 }
 
@@ -26,7 +26,7 @@ impl Operation {
         match self {
             Self::Read(_) => None,
             Self::Edit(text, _) => Some(text),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Self::Scan(_) => None,
         }
     }
@@ -170,7 +170,7 @@ impl Reader {
             .ok_or_else(|| ended("document reader work was cancelled"))
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(super) fn scan(
         &mut self,
         request: wire::Request,
@@ -283,7 +283,7 @@ fn transfer_frames(
                 tx,
                 written.and_then(|()| wire::read_edit_answer(&mut output)),
             ),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Operation::Scan(tx) => send_answer(
                 tx,
                 written.and_then(|()| super::scan::pixels::Picture::read(&mut output)),

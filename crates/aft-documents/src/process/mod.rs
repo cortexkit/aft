@@ -29,10 +29,16 @@ use crate::{
 pub use child::probe_confinement;
 pub(crate) use child::recover_pdf;
 pub use child::{run_entry, ENTRY_ARG};
-pub use scan::SUPPORTED as SCANS_SUPPORTED;
+#[cfg(all(feature = "test-support", any(target_os = "linux", windows)))]
+pub use scan::measure_recogniser;
 #[cfg(target_os = "macos")]
-pub use scan::{run_recogniser_entry, verify_recogniser_box, RECOGNISER_ENTRY_ARG};
-pub use scan::{scans_can_fill, ScanInput};
+pub use scan::verify_recogniser_box;
+pub use scan::SUPPORTED as SCANS_SUPPORTED;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use scan::{run_recogniser_entry, RECOGNISER_ENTRY_ARG};
+pub use scan::{scans_can_fill, ScanInput, ScanUnavailable};
+#[cfg(any(target_os = "linux", windows))]
+pub use scan::{PortableModels, PortablePaths};
 pub(crate) use wire::MAX_ANSWER_BYTES;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -123,7 +129,7 @@ impl DocumentReader {
         bytes: Vec<u8>,
         deadline: Instant,
     ) -> Result<Option<Arc<DocumentText>>, DocumentError> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         scan::foreground();
         let limits = Limits::default();
         let request = wire::Request::native(format, limits);
@@ -164,7 +170,7 @@ impl DocumentReader {
         request: EditRequest<'_>,
         deadline: Instant,
     ) -> Result<Option<EditedDocument>, EditRefusal> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         scan::foreground();
         let limits = Limits::default();
         crate::edit::check_request(format, bytes.len(), request, &limits)?;
@@ -271,7 +277,7 @@ impl Flight {
 enum Job {
     Read(ReadJob),
     Edit(EditJob),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Scan(scan::RasterJob),
 }
 
@@ -291,7 +297,7 @@ impl Job {
                         .map_or(0, |(name, date)| name.len() + date.len())
                     + job.edit.changes.as_deref().map_or(0, std::mem::size_of_val)
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Self::Scan(job) => job.bytes.len(),
         }
     }
@@ -403,7 +409,7 @@ fn run_queue(rx: mpsc::Receiver<Job>, pending: &Pending, idle: Duration, timeout
                 edit_in_child(edit, &mut child, timeout);
                 continue;
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Job::Scan(scan) => {
                 scan::render(scan, &mut child, timeout);
                 continue;

@@ -57,6 +57,7 @@ pub(in crate::commands) struct Notice {
     changed: bool,
     pending: HashSet<u32>,
     inserted: Vec<(usize, usize)>,
+    unavailable: Option<aft_documents::process::ScanUnavailable>,
 }
 
 impl Notice {
@@ -71,6 +72,10 @@ impl Notice {
     /// Whether a page that was asked for isn't read yet.
     pub fn waits(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    pub fn unavailable_message(&self) -> Option<&'static str> {
+        self.unavailable.map(|reason| reason.message())
     }
 
     pub fn range(&self, mut start: usize, mut end: usize) -> (usize, usize) {
@@ -92,6 +97,9 @@ impl Notice {
         if self.changed {
             value["document_scan_lines_changed"] = json!(true);
             append(value, field, LINES_CHANGED);
+        }
+        if let Some(reason) = self.unavailable_message() {
+            append(value, field, reason);
         }
         if self.pending.is_empty() {
             return;
@@ -201,6 +209,7 @@ impl Input {
     pub(in crate::commands) fn resolve_open(
         self,
         cache: &Path,
+        _model_storage: &Path,
         deadline: Instant,
         enabled: bool,
         session: &str,
@@ -226,6 +235,8 @@ impl Input {
         let first = reader.with_saved_scans(cache, content, Arc::clone(&native));
         let pages = select(&first);
         let mut text = Arc::clone(&first);
+        let mut unavailable = None;
+        let mut refused = HashSet::new();
         for &page in &pages {
             if Instant::now() >= deadline || REMAINING.get() == 0 {
                 break;
@@ -239,14 +250,23 @@ impl Input {
                 page,
                 idle: false,
                 deadline,
+                #[cfg(any(target_os = "linux", windows))]
+                prepare: aft_index::scan_models::prepare,
+                #[cfg(any(target_os = "linux", windows))]
+                model_storage: _model_storage,
             }) {
                 text = updated;
+            } else if let Some(reason) = reader.scan_unavailable(cache, content, page) {
+                unavailable = Some(reason);
+                refused.insert(page);
             }
         }
         let wanted: HashSet<_> = pages.into_iter().collect();
         let pending = text
             .scan_candidates()
-            .filter_map(|p| wanted.contains(&p.number).then_some(p.number))
+            .filter_map(|p| {
+                (wanted.contains(&p.number) && !refused.contains(&p.number)).then_some(p.number)
+            })
             .collect();
         let changed_between_calls = layout_changed(session, content, &text);
         let inserted = if Arc::ptr_eq(&text, &first) {
@@ -261,6 +281,7 @@ impl Input {
                 changed,
                 pending,
                 inserted,
+                unavailable,
             },
         )
     }
@@ -270,6 +291,23 @@ impl Input {
 mod tests {
     use super::*;
     use aft_documents::{Locator, TextBuilder};
+
+    #[test]
+    fn document_scan_download_failure_is_not_reported_as_pending() {
+        let doc = TextBuilder::new(1_000).finish(Format::Pdf, None);
+        let notice = Notice {
+            unavailable: Some(aft_documents::process::ScanUnavailable::Runtime),
+            ..Notice::default()
+        };
+        let mut reply = json!({});
+        notice.append(&mut reply, "content", &doc);
+        assert_eq!(
+            reply["content"],
+            "Reading scans needs AFT's own ONNX Runtime."
+        );
+        assert!(reply.get("document_scan_pages_pending").is_none());
+        assert!(!notice.waits());
+    }
 
     #[test]
     fn document_scan_layout_changes_once_per_session_and_content() {

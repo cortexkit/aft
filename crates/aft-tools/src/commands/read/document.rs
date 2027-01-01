@@ -17,6 +17,7 @@ const SCANS_UNREADABLE: &str =
 pub(super) fn read_with_capture(
     req: &RawRequest,
     root: &Path,
+    model_storage: &Path,
     input: Input,
     recognize_scans: bool,
     capture_source: Option<(&Path, &mut Option<super::CapturedRead>)>,
@@ -39,6 +40,7 @@ pub(super) fn read_with_capture(
     let (outcome, scan_notice) = scans::with_budget(|| {
         input.resolve_open(
             root,
+            model_storage,
             document::deadline(),
             local_scans,
             req.session(),
@@ -78,6 +80,10 @@ pub(super) fn read_with_capture(
             PDF_NO_TEXT => "This PDF has no text layer.".into(),
             SCANS_UNREADABLE => "AFT couldn't read the scanned pages asked for.".into(),
             _ => notice,
+        };
+        let notice = match scan_notice.unavailable_message() {
+            Some(reason) => format!("{notice} {reason}"),
+            None => notice,
         };
         let key = if response.success {
             "content"

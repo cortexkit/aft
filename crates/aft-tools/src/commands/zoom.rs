@@ -439,6 +439,7 @@ fn resolve_zoom_file(
         let root = crate::root_cache::cache_root(&config);
         let (outcome, scans) = input.resolve_open(
             &root,
+            &ctx.storage_dir(),
             super::document::deadline(),
             config.documents_scans,
             req.session(),

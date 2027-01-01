@@ -83,6 +83,7 @@ fn draw(doc: &PdfDocument, index: usize) -> Picture {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn scan_standard_font_raster_can_be_measured_under_reader_confinement() {
         const MODE: &str = "AFT_TEST_HELVETICA_DRAWING";
