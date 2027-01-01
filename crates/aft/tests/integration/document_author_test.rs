@@ -80,6 +80,18 @@ fn xml(path: &Path) -> String {
     text
 }
 
+fn assert_revision_author(path: &Path, escaped_name: &str, minimum: usize) {
+    let xml = xml(path);
+    let authors = xml.matches(":author=").count();
+    assert!(authors >= minimum, "{xml}");
+    assert!(xml.contains(":ins ") && xml.contains(":del "), "{xml}");
+    assert_eq!(
+        xml.matches(&format!(":author=\"{escaped_name}\"")).count(),
+        authors,
+        "{xml}"
+    );
+}
+
 #[test]
 fn document_author_tracks_changes_with_foreign_names_and_reflects_renames() {
     let root = tempfile::tempdir().unwrap();
@@ -93,13 +105,7 @@ fn document_author_tracks_changes_with_foreign_names_and_reflects_renames() {
             for expected in ["Ada &amp; Éva &quot;李&quot;", "Nova"] {
                 document(&file, true, BODY);
                 assert_ok(edit(&ctx, &file, "old text", "changed text", false));
-                let xml = xml(&file);
-                assert!(xml.contains("<w:ins") && xml.contains("<w:del"), "{xml}");
-                assert_eq!(
-                    xml.matches(&format!("w:author=\"{expected}\"")).count(),
-                    xml.matches("w:author=").count(),
-                    "{xml}"
-                );
+                assert_revision_author(&file, expected, 2);
             }
         },
     );
@@ -137,7 +143,7 @@ fn document_author_falls_back_without_a_fonso_or_an_answer() {
             );
         }
         assert_eq!(calls.get(), usize::from(index > 0));
-        assert!(xml(&word).contains("w:author=\"CortexKit\""));
+        assert_revision_author(&word, "CortexKit", 2);
     }
 }
 
@@ -163,8 +169,7 @@ fn document_author_asks_only_once_for_multiple_hunks_in_one_file() {
         },
     );
     assert_eq!(calls.get(), 1);
-    let xml = xml(&word);
-    assert!(xml.matches("w:author=\"Ada\"").count() >= 4, "{xml}");
+    assert_revision_author(&word, "Ada", 4);
 }
 
 #[test]
@@ -187,7 +192,7 @@ fn document_author_uses_the_workers_sponsor_in_word() {
         },
         || assert_ok(edit(&ctx, &word, "old text", "changed text", false)),
     );
-    assert!(xml(&word).contains("w:author=\"Ada\""));
+    assert_revision_author(&word, "Ada", 2);
 }
 
 #[test]
@@ -203,7 +208,7 @@ fn document_author_does_not_ask_for_plain_untracked_preview_or_refused_edits() {
             assert_ok(edit(&ctx, &plain, "old text", "new text", false));
             document(&word, false, BODY);
             assert_ok(edit(&ctx, &word, "old text", "new text", false));
-            assert!(!xml(&word).contains("w:author"));
+            assert!(!xml(&word).contains(":author="));
             document(&word, true, BODY);
             let before = fs::read(&word).unwrap();
             assert_ok(edit(&ctx, &word, "old text", "new text", true));
