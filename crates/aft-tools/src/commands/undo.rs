@@ -426,8 +426,10 @@ pub fn handle_undo(req: &RawRequest, ctx: &AppContext) -> Response {
 }
 
 fn undo(req: &RawRequest, ctx: &AppContext, evicted: &mut Vec<String>) -> Response {
+    use super::edit_approval::{self, UndoSelection};
     let session = req.session();
     let mut save = |paths: &[PathBuf]| save_external_change(ctx, session, paths, evicted);
+    let approval = edit_approval::approved_undo();
 
     let Some(file) = req
         .params
@@ -435,29 +437,27 @@ fn undo(req: &RawRequest, ctx: &AppContext, evicted: &mut Vec<String>) -> Respon
         .or_else(|| req.params.get("filePath"))
         .and_then(|v| v.as_str())
     else {
-        if let Some(reason) = ctx
-            .backup()
-            .lock()
-            .take_latest_skipped_reason_for_undo(req.session(), None)
+        if let Some(response) = skipped_undo(req, &mut ctx.backup().lock(), None, approval.as_ref())
         {
-            return backup_skipped_response(req, reason.as_str());
+            return response;
         }
         let mut without_text = Vec::new();
         for _ in 0..MAX_UNDO_PLAN_ATTEMPTS {
             let plan = {
                 let mut backup = ctx.backup().lock();
-                if super::edit_approval::active() {
-                    let paths = match backup.preview_last_operation_paths(session) {
-                        Ok(paths) => paths,
-                        Err(_) => return super::edit_approval::stale(&req.id),
-                    };
-                    if let Err(response) = super::edit_approval::check_paths(&req.id, paths) {
-                        return response;
+                let plan = backup.plan_last_operation(session);
+                if let Some(UndoSelection::Backups(expected)) = &approval {
+                    match &plan {
+                        Ok(plan) if expected.matches_plan(plan) => {}
+                        Ok(_) | Err(crate::error::AftError::NoUndoHistory { .. }) => {
+                            return edit_approval::stale(&req.id);
+                        }
+                        Err(_) => {}
                     }
+                    plan.map(Some)
+                } else {
+                    plan.and_then(|plan| backup.drop_link_steps(session, plan, &mut without_text))
                 }
-                backup
-                    .plan_last_operation(session)
-                    .and_then(|plan| backup.drop_link_steps(session, plan, &mut without_text))
             };
             let plan = match plan {
                 Ok(Some(plan)) => plan,
@@ -472,15 +472,22 @@ fn undo(req: &RawRequest, ctx: &AppContext, evicted: &mut Vec<String>) -> Respon
                 ctx,
                 plan.touched.iter().map(|path| path.as_path()),
             );
-            let restored =
-                ctx.backup()
-                    .lock()
-                    .restore_planned_operation(req.session(), &plan, &mut save);
+            let restored = {
+                let mut backup = ctx.backup().lock();
+                if approval.is_some() {
+                    backup.restore_approved_operation(session, &plan, &mut without_text, &mut save)
+                } else {
+                    backup.restore_planned_operation(session, &plan, &mut save)
+                }
+            };
             match restored {
                 // The operation changed while it was being authorized: that
                 // decision was about something else, so plan and ask again.
                 // After a step without text was dropped, though, a new plan
                 // could be for an earlier operation.
+                Ok(None) if without_text.is_empty() && approval.is_some() => {
+                    return edit_approval::stale(&req.id)
+                }
                 Ok(None) if without_text.is_empty() => continue,
                 Ok(None) => return backup_skipped_response(req, ONLY_A_LINK),
                 Ok(Some(mut operation)) => {
@@ -519,28 +526,35 @@ fn undo(req: &RawRequest, ctx: &AppContext, evicted: &mut Vec<String>) -> Respon
     };
 
     let mut backup = ctx.backup().lock();
-    if super::edit_approval::active() {
-        let paths = match backup.preview_latest_path(session, &resolved) {
-            Ok(path) => vec![path],
-            Err(_) => return super::edit_approval::stale(&req.id),
-        };
-        if let Err(response) = super::edit_approval::check_paths(&req.id, paths) {
-            return response;
+    if let Some(response) = skipped_undo(
+        req,
+        &mut backup,
+        Some(resolved.as_path()),
+        approval.as_ref(),
+    ) {
+        return response;
+    }
+    if approval.is_none() {
+        match backup.drop_link_step(session, &resolved) {
+            Ok(false) => {}
+            Ok(true) => return backup_skipped_response(req, ONLY_A_LINK),
+            Err(e) => return Response::error(&req.id, e.code(), e.to_string()),
         }
-    }
-    if let Some(reason) =
-        backup.take_latest_skipped_reason_for_undo(req.session(), Some(resolved.as_path()))
-    {
-        return backup_skipped_response(req, reason.as_str());
-    }
-    match backup.drop_link_step(req.session(), &resolved) {
-        Ok(false) => {}
-        Ok(true) => return backup_skipped_response(req, ONLY_A_LINK),
-        Err(e) => return Response::error(&req.id, e.code(), e.to_string()),
     }
 
     let _mutation = crate::runtime_drain::record_file_mutation(ctx, [resolved.as_path()]);
-    match backup.restore_latest_detailed(req.session(), &resolved, &mut save) {
+    let restored = if let Some(UndoSelection::Backups(expected)) = approval {
+        use crate::backup::ApprovedFileUndo;
+        match backup.restore_approved_file(session, &resolved, &expected, &mut save) {
+            Ok(ApprovedFileUndo::Stale) => return edit_approval::stale(&req.id),
+            Ok(ApprovedFileUndo::OnlyLink) => return backup_skipped_response(req, ONLY_A_LINK),
+            Ok(ApprovedFileUndo::Restored(restored)) => Ok(*restored),
+            Err(error) => Err(error),
+        }
+    } else {
+        backup.restore_latest_detailed(session, &resolved, &mut save)
+    };
+    match restored {
         Ok(restored) => {
             let mut result = serde_json::json!({
                 "path": file,
@@ -556,6 +570,32 @@ fn undo(req: &RawRequest, ctx: &AppContext, evicted: &mut Vec<String>) -> Respon
         }
         Err(e) => Response::error(&req.id, e.code(), e.to_string()),
     }
+}
+
+fn skipped_undo(
+    req: &RawRequest,
+    backup: &mut crate::backup::BackupStore,
+    path: Option<&Path>,
+    approval: Option<&super::edit_approval::UndoSelection>,
+) -> Option<Response> {
+    use super::edit_approval::{self, UndoSelection};
+    let session = req.session();
+    let reason = match approval {
+        None => backup.take_latest_skipped_reason_for_undo(session, path)?,
+        Some(UndoSelection::Skipped(approved)) => {
+            let Some(reason) =
+                backup.take_skipped_undo_if(session, path, |current| current == *approved)
+            else {
+                return Some(edit_approval::stale(&req.id));
+            };
+            reason
+        }
+        Some(UndoSelection::Backups(_)) => {
+            backup.preview_skipped_undo(session, path)?;
+            return Some(edit_approval::stale(&req.id));
+        }
+    };
+    Some(backup_skipped_response(req, reason.as_str()))
 }
 
 fn operation_response(req: &RawRequest, operation: crate::backup::RestoredOperation) -> Response {
@@ -641,7 +681,12 @@ fn undo_preview(req: &RawRequest, ctx: &AppContext) -> Response {
     };
 
     let backup = ctx.backup().lock();
-    if let Some(reason) = backup.latest_skipped_reason_for_undo(req.session(), path.as_deref()) {
+    use super::edit_approval::{self, Baseline, UndoSelection};
+    if let Some((id, reason)) = backup.preview_skipped_undo(req.session(), path.as_deref()) {
+        edit_approval::record_history(Baseline::Undo(
+            path.iter().cloned().collect(),
+            UndoSelection::Skipped(id),
+        ));
         return undo_unavailable_preview(req, path.as_slice(), reason.as_str());
     }
 
@@ -649,14 +694,21 @@ fn undo_preview(req: &RawRequest, ctx: &AppContext) -> Response {
         .as_deref()
         .map(|path| {
             backup
-                .preview_latest_path(req.session(), path)
-                .map(|path| vec![path])
+                .preview_latest_head(req.session(), path)
                 .map_err(|error| Response::error(&req.id, error.code(), error.to_string()))
         })
         .unwrap_or_else(|| {
             backup
-                .preview_last_operation_paths(req.session())
+                .preview_last_operation_heads(req.session())
                 .map_err(|error| Response::error(&req.id, error.code(), error.to_string()))
+        })
+        .map(|selection| {
+            let paths: Vec<_> = selection.files.iter().map(|(key, _)| key.clone()).collect();
+            edit_approval::record_history(Baseline::Undo(
+                paths.clone(),
+                UndoSelection::Backups(selection),
+            ));
+            paths
         });
 
     match preview {

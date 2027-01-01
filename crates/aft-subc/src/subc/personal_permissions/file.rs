@@ -23,6 +23,7 @@ pub(in crate::subc) struct Call {
     pub reply_limit: usize,
     pub shutdown: Arc<Notify>,
     pub rust_analyzer_session: Option<crate::lsp::manager::RustAnalyzerSession>,
+    pub permission_wait: Duration,
 }
 
 impl Call {
@@ -109,6 +110,7 @@ impl Call {
     }
 
     fn extend_deadline(&mut self, elapsed: Duration) {
+        self.permission_wait += elapsed;
         self.request.deadline = self
             .request
             .deadline
@@ -319,14 +321,28 @@ fn prepare(
                             }
                         }
                     }
-                    questions.extend(questions::from_arguments(
+                    let mut argument_question = questions::from_arguments(
                         &run.bare_name,
                         &args,
                         &request,
                         root,
                         canonical_root,
                         &named_targets,
-                    ));
+                    );
+                    let baseline = if request.command == "delete_file" && outside.is_none() {
+                        match crate::commands::delete_file::preview_personal_delete(&request, ctx) {
+                            Ok(observation) => {
+                                if let Some(question) = &mut argument_question {
+                                    question.metadata["count"] = json!(observation.entry_count());
+                                }
+                                Some(Baseline::Delete(observation))
+                            }
+                            Err(response) => return response,
+                        }
+                    } else {
+                        None
+                    };
+                    questions.extend(argument_question);
                     if run.bare_name == "bash_write" {
                         questions.extend(questions::terminal_text(
                             &run.identity.harness,
@@ -358,7 +374,7 @@ fn prepare(
                     }
                     let _ = sender.send(Preview {
                         questions,
-                        baseline: None,
+                        baseline,
                     });
                     return outside
                         .unwrap_or_else(|| Response::success(&run.request_id, json!({})));
@@ -465,7 +481,11 @@ fn prepare(
                     }
                     paths.sort();
                     paths.dedup();
-                    Some(Baseline::Paths(paths))
+                    if command == "safety_purge" {
+                        Some(Baseline::Paths(paths))
+                    } else {
+                        baseline
+                    }
                 } else {
                     baseline
                 };
@@ -537,7 +557,15 @@ pub(in crate::subc) fn dispatch(
         .await;
         // A yes covers the preview, not a later edit to the file. Generate
         // the next preview outside the lane that performs writes.
-        for _ in 0..3 {
+        let retries = if run.bare_name == "delete"
+            || (run.bare_name == "safety"
+                && matches!(run.arguments["op"].as_str(), Some("undo" | "restore")))
+        {
+            2
+        } else {
+            3
+        };
+        for _ in 0..retries {
             if response.data["code"] != edit_approval::STALE_APPROVAL || !call.live() {
                 break;
             }
@@ -565,6 +593,9 @@ pub(in crate::subc) fn dispatch(
             );
         }
         if !claim_active_tool_call(&call.active, call.route, call.corr) {
+            call.metrics
+                .step_order
+                .stopped_after_handoff(call.route, call.corr);
             return;
         }
         let (mut text, repeat_text) = completion.map_or_else(
@@ -654,7 +685,7 @@ async fn run_file(
         && (matches!(run.bare_name.as_str(), "grep" | "glob" | "search")
             || (response.data[ASK_RULES_ONLY] != true
                 && matches!(run.identity.harness.as_str(), "opencode" | "opencode2")
-                && matches!(run.bare_name.as_str(), "delete" | "move" | "ast_replace")))
+                && matches!(run.bare_name.as_str(), "move" | "ast_replace")))
     {
         let Some(first) = preview.take() else {
             return unavailable(&run.request_id);
@@ -805,6 +836,23 @@ async fn run_file(
         call.extend_deadline(started.elapsed());
     }
     let mut phase = phase;
+    if let Some(wait) = call.metrics.step_order.wait_for_personal_reader(
+        call.route,
+        call.corr,
+        call.permission_wait,
+    ) {
+        let started = Instant::now();
+        let ready = tokio::select! {
+            biased;
+            result = wait => result.is_ok(),
+            _ = call.connection.cancelled() => false,
+            _ = call.drain.begun() => false,
+        };
+        if !ready {
+            return unavailable(&run.request_id);
+        }
+        phase.note_step_wait(started.elapsed());
+    }
     let mut read_round = 0;
     loop {
         run.reply_deadline = call.request.deadline.map_or_else(

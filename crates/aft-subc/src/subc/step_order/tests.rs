@@ -84,6 +84,8 @@ fn owner_census_step_order_counts_active_maps_and_custody_payload() {
             shell: None,
             handoff: Handoff::default(),
             gate_checked: true,
+            personal_writer: false,
+            personal_reader: None,
         },
     );
     r.unrecorded.insert(

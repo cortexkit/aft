@@ -33,7 +33,7 @@ mod wait_log;
 use build_job::{Limits, Overtaken, Runon};
 pub(super) use census::retained_memory;
 use program_job::Writer;
-use reader::ReaderPosition;
+use reader::{PersonalReader, ReaderPosition, WaitingPersonalReader};
 pub(super) use wait_log::BashPhase;
 use wait_log::{Reason, Tool, WaitLog};
 
@@ -169,6 +169,8 @@ struct Call {
     shell: Option<Box<closed_shell::Shell>>,
     handoff: Handoff,
     gate_checked: bool,
+    personal_writer: bool,
+    personal_reader: Option<PersonalReader>,
 }
 
 /// Whether a dispatched call's reply was taken over by another path (a
@@ -343,6 +345,7 @@ struct Registry {
     calls: HashMap<Request, Call>,
     unrecorded: HashMap<Request, Unrecorded>,
     waiters: HashMap<Request, Waiter>,
+    personal_readers: HashMap<Request, WaitingPersonalReader>,
     /// Running calls that may change files, for the jobs of Code Mode programs.
     writers: HashMap<Request, Writer>,
     checks: HashMap<Request, KeyCheck>,
@@ -534,9 +537,19 @@ impl Registry {
             .iter()
             .map(|request| &self.calls[request].step)
             .collect();
+        // A permission question can stay open longer than the idle retention
+        // time. Its writer is still live, even before a reader arrives.
+        let personal_steps: HashSet<_> = self
+            .calls
+            .values()
+            .filter(|call| call.personal_writer || call.personal_reader.is_some())
+            .map(|call| &call.step)
+            .chain(self.personal_readers.values().map(|waiter| &waiter.step))
+            .collect();
         self.steps.retain(|key, step| {
             now - step.touched < RECENT_IDLE
                 || closed_shell_steps.contains(key)
+                || personal_steps.contains(key)
                 || self
                     .waiters
                     .keys()
@@ -549,6 +562,7 @@ impl Registry {
         shrink_sparse(&mut self.steps);
         shrink_sparse(&mut self.calls);
         shrink_sparse(&mut self.waiters);
+        shrink_sparse(&mut self.personal_readers);
         shrink_sparse(&mut self.recent);
         shrink_sparse(&mut self.unrecorded);
         shrink_sparse(&mut self.checks);
@@ -806,7 +820,7 @@ impl StepOrder {
         // a durable check that there is no existing execution to replay. Until
         // then a refusal can reply without the call taking a position, and
         // that reply must still settle the position for later calls.
-        if body.get("call_key").is_some() {
+        if body.get("call_key").is_some() && !owner.personal_permissions() {
             self.registry.lock().unwrap().note_unrecorded(
                 request(&frame.frame),
                 StepKey(SessionKey::of(owner), step.message_id),
@@ -929,6 +943,11 @@ impl StepOrder {
                     shell: shell.then(Box::default),
                     handoff: Handoff::default(),
                     gate_checked: gate,
+                    personal_writer: owner.personal_permissions() && writes,
+                    personal_reader: (owner.personal_permissions()
+                        && reads_only
+                        && !earlier.is_empty())
+                    .then(|| PersonalReader::new(earlier.clone(), limits, &frame)),
                 },
             );
             new_request
@@ -1132,6 +1151,7 @@ impl StepOrder {
                         Admission::Invalid(_, _) => unreachable!("registered a validated step"),
                     }
                 }
+                registry.release_personal_readers(now);
                 let ready = registry.waiters.iter().find_map(|(&request, waiter)| {
                     let call = &registry.calls[&request];
                     let access = if waiter.reads_only {
@@ -1200,6 +1220,12 @@ impl StepOrder {
                             .filter(|&until| now < until),
                     )
                     .chain(registry.reader_expiry())
+                    .chain(
+                        registry
+                            .personal_readers
+                            .values()
+                            .filter_map(|waiter| waiter.next_deadline(now)),
+                    )
                     .chain(registry.closed_shell_deadline())
                     .min();
                 (until, commands)
@@ -1249,6 +1275,7 @@ impl StepOrder {
     pub(super) fn reply(&self, route: RouteChannel, corr: u64, ty: FrameType) {
         let mut registry = self.registry.lock().unwrap();
         let request = (route, corr);
+        registry.personal_readers.remove(&request);
         let now = Instant::now();
         // A handed-off call settles when its work stops, not at this reply.
         let handed_off = registry
@@ -1541,6 +1568,9 @@ impl StepOrder {
 
     pub(super) fn close_route(&self, route: RouteChannel) -> Result<Vec<Frame>, SubcError> {
         let mut registry = self.registry.lock().unwrap();
+        registry
+            .personal_readers
+            .retain(|request, _| request.0 != route);
         // A handed-off call keeps running after its route closes, so its
         // position still waits for its work to stop. Dropping the others does
         // not finish their positions on a settlement from before they arrived.

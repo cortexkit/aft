@@ -827,6 +827,27 @@ pub(super) fn stop_calls(
             batch.terminals.extend(terminal);
         }
     }
+    for (route, corr, request) in
+        bash_elicitation::reverse::stop_personal_questions(writer, active_calls, key)
+    {
+        seen.insert((route, corr));
+        items.push(call_item(route, corr, outcomes::STOPPED, None));
+        // A stopped question cannot launch its write. Let readers go on even
+        // if the stop receipt is still waiting for commands to stop.
+        metrics.step_order.reply(route, corr, FrameType::Error);
+        if ledger.mark_not_started(route, corr, "cancelled") {
+            batch.terminals.extend(
+                ledger
+                    .withdrawn_frame(route, corr, request.ver, request.flags)
+                    .transpose()
+                    .map_err(SubcError::FrameBuild)?,
+            );
+        } else {
+            batch
+                .terminals
+                .push(queued_call::cancelled_frame(route, corr, request)?);
+        }
+    }
     let active: Vec<_> = active_calls
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

@@ -2,7 +2,7 @@ use std::fs::Metadata;
 use std::path::Path;
 
 #[cfg(not(any(unix, windows)))]
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct EntryVersion;
 
 #[cfg(not(any(unix, windows)))]

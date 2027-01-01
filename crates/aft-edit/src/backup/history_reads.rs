@@ -2,6 +2,54 @@
 
 use super::*;
 
+#[derive(Debug, Clone)]
+pub(super) struct BackupEntryHead {
+    pub(super) order: u128,
+    pub(super) history_generation: HistoryGeneration,
+    pub(super) op_id: Option<String>,
+    pub(super) backup_id: String,
+}
+
+impl BackupEntryHead {
+    pub(super) fn from_entry(entry: &BackupEntry) -> Self {
+        Self {
+            order: entry.order,
+            history_generation: entry.history_generation,
+            op_id: entry.op_id.clone(),
+            backup_id: entry.backup_id.clone(),
+        }
+    }
+
+    pub(super) fn from_row(row: &BackupRow) -> Self {
+        Self {
+            order: row.order,
+            history_generation: generation_from_row(row),
+            op_id: row.op_id.clone(),
+            backup_id: row.backup_id.clone(),
+        }
+    }
+}
+
+/// The selected operation and exact backup entries from a read-only undo preview.
+#[derive(Clone)]
+pub struct UndoHeads {
+    pub operation: Option<String>,
+    pub files: Vec<(PathBuf, String)>,
+}
+
+impl UndoHeads {
+    pub fn matches_plan(&self, plan: &OperationPlan) -> bool {
+        self.operation.as_ref() == Some(&plan.op_id)
+            && self.files.len() == plan.keys.len()
+            && self.files.len() == plan.tops.len()
+            && self
+                .files
+                .iter()
+                .zip(plan.keys.iter().zip(&plan.tops))
+                .all(|((path, id), (key, top))| path == key && id == top)
+    }
+}
+
 impl BackupStore {
     /// Return eligible backup history for `(session, path)` (oldest first).
     pub fn try_history(&self, session: &str, path: &Path) -> Result<Vec<BackupEntry>, AftError> {
@@ -112,11 +160,25 @@ impl BackupStore {
     /// This is intentionally read-only: it inspects DB/disk/in-memory backup metadata
     /// without popping the undo stack or writing restored file contents.
     pub fn preview_latest_path(&self, session: &str, path: &Path) -> Result<PathBuf, AftError> {
+        self.preview_latest_head(session, path).map(|selection| {
+            selection
+                .files
+                .into_iter()
+                .next()
+                .expect("one file previewed")
+                .0
+        })
+    }
+
+    pub fn preview_latest_head(&self, session: &str, path: &Path) -> Result<UndoHeads, AftError> {
         self.history_admission().require_generation()?;
         let session = &*request_session(session)?;
         let key = self.undo_key(session, path);
-        if self.latest_head_for_key(session, &key).is_some() {
-            Ok(key)
+        if let Some(head) = self.latest_head_for_key(session, &key) {
+            Ok(UndoHeads {
+                operation: head.op_id,
+                files: vec![(key, head.backup_id)],
+            })
         } else {
             Err(AftError::NoUndoHistory {
                 path: path.display().to_string(),
@@ -130,6 +192,11 @@ impl BackupStore {
     /// backup metadata. It includes tombstone targets because undoing a create
     /// operation deletes those paths and therefore still requires write permission.
     pub fn preview_last_operation_paths(&self, session: &str) -> Result<Vec<PathBuf>, AftError> {
+        self.preview_last_operation_heads(session)
+            .map(|selection| selection.files.into_iter().map(|(key, _)| key).collect())
+    }
+
+    pub fn preview_last_operation_heads(&self, session: &str) -> Result<UndoHeads, AftError> {
         self.history_admission().require_generation()?;
         let session = &*request_session(session)?;
         let mut heads_by_path: HashMap<PathBuf, BackupEntryHead> = self
@@ -196,20 +263,23 @@ impl BackupStore {
             });
         };
 
-        let mut paths: Vec<PathBuf> = heads_by_path
+        let mut files: Vec<_> = heads_by_path
             .into_iter()
             .filter_map(|(key, head)| {
-                (head.op_id.as_deref() == Some(op_id.as_str())).then_some(key)
+                (head.op_id.as_deref() == Some(op_id.as_str())).then_some((key, head.backup_id))
             })
             .collect();
-        paths.sort();
+        files.sort();
 
-        if paths.is_empty() {
+        if files.is_empty() {
             Err(AftError::NoUndoHistory {
                 path: "operation".to_string(),
             })
         } else {
-            Ok(paths)
+            Ok(UndoHeads {
+                operation: Some(op_id),
+                files,
+            })
         }
     }
 }

@@ -16,6 +16,9 @@ use crate::context::AppContext;
 use crate::edit;
 use crate::protocol::{RawRequest, Response};
 
+mod approval;
+pub use approval::{preview_personal_delete, DeleteApproval};
+
 #[cfg(test)]
 #[path = "delete_file_backed_tests.rs"]
 mod backed_tests;
@@ -455,6 +458,9 @@ fn handle_delete_file_with_skip(
         .unwrap_or(false);
     let mut budget = budget_for_request(ctx);
     let mut open_files = OpenFileCheck::default();
+    if let Err(stale) = approval::check_all(req, ctx, recursive, forced_skip) {
+        return stale;
+    }
 
     let parsed_files = match req.params.get("files") {
         Some(Value::String(raw)) => match serde_json::from_str::<Vec<String>>(raw) {
@@ -528,6 +534,11 @@ fn handle_delete_file_with_skip(
                 // answer an ask and retry, and it reports what was already
                 // deleted and what was never attempted.
                 Err(DeleteError::Refused(mut resp)) => {
+                    // A change during the batch cannot undo an earlier unlink.
+                    // Report the partial result rather than reasking for the batch.
+                    if !deleted.is_empty() && resp.data["code"] == super::edit_approval::STALE_APPROVAL {
+                        resp.data["code"] = serde_json::json!("path_changed");
+                    }
                     if let Some(data) = resp.data.as_object_mut() {
                         // The check for open files can refuse a later member.
                         let refused = data
@@ -705,6 +716,7 @@ fn delete_one_or_dir(
     let metadata = match std::fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            approval::check_target(req, &path, &identity, None)?;
             return Err(Response::error(
                 &req.id,
                 "file_not_found",
@@ -721,9 +733,13 @@ fn delete_one_or_dir(
             .into());
         }
     };
-    let _mutation = crate::runtime_drain::record_file_mutation(ctx, [path.as_path()]);
     let is_symlink = metadata.file_type().is_symlink();
     let is_dir = metadata.is_dir();
+    let seen = super::edit_approval::approved_delete()
+        .is_some()
+        .then(|| super::delete_tree::EntryVersion::observed(&path, &metadata));
+    approval::check_target(req, &path, &identity, seen.as_ref())?;
+    let _mutation = crate::runtime_drain::record_file_mutation(ctx, [path.as_path()]);
     let no_backup = forced_skip.or_else(|| no_backup_reason(ctx, &path, is_dir));
     if no_backup.is_some() {
         crate::backup::check_mutation_storage(&path)
@@ -776,7 +792,7 @@ fn delete_one_or_dir(
         );
     }
 
-    let seen = super::delete_tree::EntryVersion::observed(&path, &metadata);
+    let seen = seen.unwrap_or_else(|| super::delete_tree::EntryVersion::observed(&path, &metadata));
     if let Some(reason) = no_backup {
         // Nothing here would be backed up, so there is no undo whose shape a
         // symlink, hard link, or special file could break: delete the entry
@@ -890,7 +906,14 @@ pub fn handle_delete_deferred_with_restriction(
 ) -> crate::response_finalize::DispatchOutcome {
     use crate::response_finalize::{DispatchOutcome, PendingResponse};
     let writer = crate::concurrent_change::new_writer(req, &ctx);
-    let Some((request, reason)) = external_unbacked_request(req, &ctx) else {
+    let external = || external_unbacked_request(req, &ctx);
+    // Keep the approved locations and their version checks with the delete,
+    // rather than rewriting the paths and sending them to a worker.
+    let Some((request, reason)) = super::edit_approval::approved_delete()
+        .is_none()
+        .then(external)
+        .flatten()
+    else {
         let _writer = crate::concurrent_change::WriteScope::enter(writer);
         // The daemon calls this directly, without the command dispatcher that
         // finishes every other mutation's undo steps.
@@ -1519,6 +1542,7 @@ fn delete_directory(
         .into());
     }
 
+    approval::check_tree(req, path, &manifest)?;
     track_deleted_tree_files(&manifest, path, identity);
     let file_plan = plan_file_backups(&manifest);
     let mut warnings = Vec::new();
@@ -1831,6 +1855,7 @@ fn delete_directory_without_backups(
         .into());
     }
 
+    approval::check_tree(req, path, &manifest)?;
     track_deleted_tree_files(&manifest, path, resolved_root);
     // Reuse preflight instead of enumerating the tree again in remove_dir_all.
     // Descriptor-relative removal never follows links and can stop between

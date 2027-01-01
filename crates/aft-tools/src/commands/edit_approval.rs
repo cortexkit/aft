@@ -27,7 +27,16 @@ pub enum Baseline {
         named_paths: Vec<NamedTarget>,
     },
     Paths(Vec<PathBuf>),
+    Delete(super::delete_file::DeleteApproval),
+    Undo(Vec<PathBuf>, UndoSelection),
+    Restore(Vec<PathBuf>, crate::checkpoint::CheckpointApproval),
     Comment(String, String),
+}
+
+#[derive(Clone)]
+pub enum UndoSelection {
+    Backups(crate::backup::UndoHeads),
+    Skipped(u128),
 }
 
 enum Stage {
@@ -65,8 +74,10 @@ impl Baseline {
     pub fn paths(&self) -> Vec<&Path> {
         match self {
             Self::Files { versions, .. } => versions.keys().map(PathBuf::as_path).collect(),
-            Self::Paths(paths) => paths.iter().map(PathBuf::as_path).collect(),
-            Self::Comment(_, _) => Vec::new(),
+            Self::Paths(paths) | Self::Undo(paths, _) | Self::Restore(paths, _) => {
+                paths.iter().map(PathBuf::as_path).collect()
+            }
+            Self::Delete(_) | Self::Comment(_, _) => Vec::new(),
         }
     }
 
@@ -76,6 +87,37 @@ impl Baseline {
             _ => &[],
         }
     }
+}
+
+pub(super) fn record_history(baseline: Baseline) {
+    STAGE.with_borrow_mut(|stage| {
+        if let Some(Stage::Preview(saved)) = stage {
+            *saved = Some(baseline);
+        }
+    });
+}
+
+pub(super) fn approved_undo() -> Option<UndoSelection> {
+    STAGE.with_borrow(|stage| match stage {
+        Some(Stage::Approved(Baseline::Undo(_, selection))) => Some(selection.clone()),
+        _ => None,
+    })
+}
+
+pub(super) fn approved_restore() -> Option<(Vec<PathBuf>, crate::checkpoint::CheckpointApproval)> {
+    STAGE.with_borrow(|stage| match stage {
+        Some(Stage::Approved(Baseline::Restore(paths, approval))) => {
+            Some((paths.clone(), approval.clone()))
+        }
+        _ => None,
+    })
+}
+
+pub(super) fn approved_delete() -> Option<super::delete_file::DeleteApproval> {
+    STAGE.with_borrow(|stage| match stage {
+        Some(Stage::Approved(Baseline::Delete(approval))) => Some(approval.clone()),
+        _ => None,
+    })
 }
 
 pub(super) fn comment(request_id: &str, address: &str, body: &str) -> Result<(), Response> {

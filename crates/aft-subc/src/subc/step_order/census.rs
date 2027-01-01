@@ -41,6 +41,7 @@ pub(super) fn registry_memory(r: &Registry) -> MemoryEstimate {
         + r.closed_shells.capacity() * size_of::<Request>()
         + slots(&r.unrecorded)
         + slots(&r.waiters)
+        + slots(&r.personal_readers)
         + slots(&r.writers)
         + slots(&r.checks)
         + slots(&r.withdrawing)
@@ -62,6 +63,15 @@ pub(super) fn registry_memory(r: &Registry) -> MemoryEstimate {
                     + waiter.log.as_ref().map_or(0, WaitLog::retained_bytes)
             })
             .sum::<usize>()
+        + r.calls
+            .values()
+            .filter_map(|call| call.personal_reader.as_ref())
+            .map(PersonalReader::retained_bytes)
+            .sum::<usize>()
+        + r.personal_readers
+            .values()
+            .map(WaitingPersonalReader::retained_bytes)
+            .sum::<usize>()
         + r.withdrawing
             .values()
             .map(|charges| charges.capacity() * size_of::<WaitCharge>())
@@ -71,7 +81,7 @@ pub(super) fn registry_memory(r: &Registry) -> MemoryEstimate {
         .count("recent", r.recent.len())
         .count("calls", r.calls.len())
         .count("unrecorded", r.unrecorded.len())
-        .count("waiters", r.waiters.len())
+        .count("waiters", r.waiters.len() + r.personal_readers.len())
         .count("writers", r.writers.len())
         .count("checks", r.checks.len())
         .count("replays", r.replays.len())
