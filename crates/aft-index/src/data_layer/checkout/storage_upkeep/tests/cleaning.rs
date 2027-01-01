@@ -32,9 +32,12 @@ impl Fixture {
     }
 
     /// The left and the right checkout keep a few files of these projects,
-    /// which are gone. Each project left one large segment behind.
+    /// which are gone. Each project left one large segment behind. Of two
+    /// projects, each checkout also keeps a text the other project never
+    /// had: a segment whose units are all in the other one as well would be
+    /// retired rather than cleaned.
     fn from_projects(code_files: u32, projects: [&str; 2]) -> Self {
-        Self::with_live_text(code_files, projects, 0)
+        Self::with_live_text(code_files, projects, u32::from(projects[0] != projects[1]))
     }
 
     fn with_live_text(code_files: u32, projects: [&str; 2], live_text: u32) -> Self {

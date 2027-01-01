@@ -23,7 +23,7 @@
 //! this checkout's state name them too.
 
 use super::family_units::{OpenSegments, Units};
-use super::state_facts::{Fact, Graph, Sketch, StateFacts};
+use super::state_facts::{Fact, Sketch, StateFacts};
 use super::unread_graph::DifferingFiles;
 use super::*;
 use aft_store::family::StateRef;
@@ -641,8 +641,15 @@ impl Checkout {
             }),
             _ => {
                 let snapshot = self.family.snapshot().map_err(DataError::store)?;
-                self.reading_after(&session, &snapshot, &[], self.checkout, &start)?
-                    .facts
+                self.reading_after(
+                    &session,
+                    &snapshot,
+                    &[],
+                    self.checkout,
+                    &start,
+                    Graph::Current,
+                )?
+                .facts
             }
         };
         attempt.publish(

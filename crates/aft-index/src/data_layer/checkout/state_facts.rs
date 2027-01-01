@@ -206,8 +206,8 @@ impl Sketch {
     }
 
     /// About how many files are in only one of the two states. A file with
-    /// another content counts twice, once for each state. Exact for states
-    /// of no more files than a sketch keeps.
+    /// another content counts twice, once for each state. Exact when the two
+    /// together have no more different files than a sketch keeps.
     pub(super) fn differing(&self, other: &Self) -> usize {
         let (mut mine, mut theirs) = (&*self.smallest, &*other.smallest);
         let (mut seen, mut both) = (0_usize, 0_usize);
@@ -408,14 +408,15 @@ mod tests {
 
     #[test]
     fn a_sketch_of_few_files_counts_the_differing_ones_exactly() {
-        let base = tree(100, 0);
-        for changed in [0, 1, 40, 100] {
-            assert_eq!(base.differing(&tree(100, changed)), 2 * changed);
-            assert_eq!(tree(100, changed).differing(&base), 2 * changed);
+        let base = tree(SKETCH / 2, 0);
+        for changed in [0, 1, 40, SKETCH / 2] {
+            let other = tree(SKETCH / 2, changed);
+            assert_eq!(base.differing(&other), 2 * changed);
+            assert_eq!(other.differing(&base), 2 * changed);
         }
         let empty = tree(0, 0);
         assert_eq!(empty.differing(&empty), 0);
-        assert_eq!(empty.differing(&base), 100);
+        assert_eq!(empty.differing(&base), SKETCH / 2);
     }
 
     #[test]

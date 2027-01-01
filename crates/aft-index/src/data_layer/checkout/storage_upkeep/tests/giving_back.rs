@@ -223,7 +223,6 @@ fn after_a_cleaning_the_states_need_not_be_read_again() {
     let mut store = Store::new();
     store.upkeep.limits = EVERYTHING;
     let roots = ["left", "right"].map(|name| store.indexed(name));
-    let left = store.bind(&roots[0]);
     for name in ["src/other.rs", "src/more.rs", "src/util.rs"] {
         for root in &roots {
             edit(
@@ -234,6 +233,7 @@ fn after_a_cleaning_the_states_need_not_be_read_again() {
             );
         }
     }
+    let left = store.bind(&roots[0]);
     let before = answers(&left);
     let report = store.pass(SystemTime::now(), &roots);
     assert!(report.cleaned > 0, "{report:?}");

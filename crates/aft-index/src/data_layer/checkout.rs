@@ -89,6 +89,7 @@ mod sibling;
 use sibling::{BuildCourse, Built, SiblingStart};
 pub(crate) mod staged_records;
 mod state_facts;
+use state_facts::Graph;
 mod status_view;
 mod storage_upkeep;
 pub use storage_upkeep::{
@@ -1771,7 +1772,14 @@ impl Checkout {
         // and does not share, so an older segment stays only while another
         // checkout reads from it. A checkout whose folder is gone reads
         // nothing any more.
-        let reading = self.reading_after(&session, &snapshot, &[segment], self.checkout, &state)?;
+        let reading = self.reading_after(
+            &session,
+            &snapshot,
+            &[segment],
+            self.checkout,
+            &state,
+            Graph::Current,
+        )?;
         let unneeded = reading.unneeded;
         report.retired_segments = unneeded.segments.len();
         report.retired_checkouts = unneeded.checkouts.len();
@@ -1960,6 +1968,7 @@ impl Checkout {
             &[segment],
             self.checkout,
             &scanned.state,
+            Graph::None,
         )?;
         let unneeded = reading.unneeded;
         report.retired_segments = unneeded.segments.len();
@@ -2349,7 +2358,14 @@ impl Checkout {
         // the store until the next storage upkeep, one more open file each.
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "retirement");
-        let reading = self.reading_after(&session, &snapshot, &segments, self.checkout, &state)?;
+        let reading = self.reading_after(
+            &session,
+            &snapshot,
+            &segments,
+            self.checkout,
+            &state,
+            Graph::Current,
+        )?;
         let unneeded = reading.unneeded;
         let retired_segments = unneeded.segments.len();
         let retired_checkouts = unneeded.checkouts.len();

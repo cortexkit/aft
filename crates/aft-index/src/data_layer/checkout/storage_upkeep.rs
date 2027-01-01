@@ -324,6 +324,9 @@ pub struct StorageUpkeep {
     no_cleaning: HashMap<PathBuf, clean::NoCleaning>,
     /// Families in which a generation holds nothing that nobody reads.
     all_read: HashMap<PathBuf, clean::NoCleaning>,
+    /// Families in which a segment of a generation is damaged, so that
+    /// nothing says what anybody reads from it.
+    damaged: HashMap<PathBuf, aft_store::ids::Generation>,
     /// How many victims a family's next attempt may take, after a larger one
     /// used up a whole pass. Otherwise each pass would repeat that attempt.
     most_victims: HashMap<PathBuf, usize>,
@@ -691,8 +694,24 @@ fn visit(
         snapshot: &snapshot,
         stop,
     };
-    if !looked_at.learn(&cache)? {
-        return Ok(Visit::Stopped);
+    if upkeep.damaged.get(dir) == Some(&snapshot.generation()) {
+        return Ok(Visit::Done);
+    }
+    match looked_at.learn(&cache) {
+        Ok(true) => {}
+        Ok(false) => return Ok(Visit::Stopped),
+        Err(error) => {
+            if matches!(error, DataError::Store(_) | DataError::Damaged(_)) {
+                log_cleaning_skipped(
+                    id,
+                    "source segments or checkout states could not be verified",
+                );
+                upkeep
+                    .damaged
+                    .insert(dir.to_path_buf(), snapshot.generation());
+            }
+            return Err(error);
+        }
     }
     let Some(retiring) = to_retire(layer, &family, &snapshot, request, in_use, stop)? else {
         return Ok(Visit::Stopped);
@@ -823,6 +842,7 @@ fn visit(
                     report.removed_families += 1;
                     upkeep.no_cleaning.remove(dir);
                     upkeep.all_read.remove(dir);
+                    upkeep.damaged.remove(dir);
                     layer.facts.forget(dir);
                     upkeep.most_victims.remove(dir);
                 }

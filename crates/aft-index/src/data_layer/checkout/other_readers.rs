@@ -387,7 +387,9 @@ impl Checkout {
 
     /// What `checkout` reads once `state` is its state and the segments
     /// `staged`, which `session` finished, have joined those of `snapshot`;
-    /// and what the publication that does so can leave out.
+    /// and what the publication that does so can leave out. `graph` says whose
+    /// call graph the state names.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn reading_after(
         &self,
         session: &WriteSession<'_>,
@@ -395,12 +397,13 @@ impl Checkout {
         staged: &[SegmentId],
         checkout: CheckoutId,
         state: &CheckoutState,
+        graph: Graph,
     ) -> Result<Reading, DataError> {
         let mut segments = OpenSegments::of(snapshot, &self.layer.cache)?;
         let published = segments.entries.len();
         segments.add_staged(session, staged, &self.layer.cache)?;
         let mut units = Units::open(&segments)?;
-        let facts = units.facts_of(state, Graph::of(state), self.layer.policy.max_indexed_len)?;
+        let facts = units.facts_of(state, graph, self.layer.policy.max_indexed_len)?;
         let others = Readers::of(
             &self.layer.facts,
             self.family.dir(),

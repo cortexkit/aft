@@ -421,7 +421,14 @@ impl Checkout {
         let segment = session.finish_segment(pending).map_err(DataError::store)?;
         // The new segment holds everything the state reads that other
         // checkouts do not read from where it shares, as a build's does.
-        let reading = self.reading_after(session, snapshot, &[segment], checkout, state)?;
+        let reading = self.reading_after(
+            session,
+            snapshot,
+            &[segment],
+            checkout,
+            state,
+            Graph::of(state),
+        )?;
         let unneeded = reading.unneeded;
         let mut report = FoldReport {
             text_units: plan.text.len(),

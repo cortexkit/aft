@@ -634,6 +634,7 @@ impl Checkout {
                 &[graph, delta],
                 self.checkout,
                 &state,
+                Graph::Current,
             )?;
             let unneeded = reading.unneeded;
             attempt.commit_delta(

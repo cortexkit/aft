@@ -461,6 +461,9 @@ fn a_state_nobody_can_read_keeps_its_data() {
     std::fs::remove_dir_all(&unreadable).unwrap();
     std::fs::remove_dir_all(&deleted).unwrap();
     let (_, named) = store.segments();
+    // What this process learned from the state while it was intact would
+    // still hold, so this is one that never read it.
+    store.layer = Arc::new(DataLayer::new(8 << 20, 2));
 
     let report = store.pass(SystemTime::now() + 300 * DAY, &[]);
     assert_eq!((report.gone, report.unused), (1, 0), "{report:?}");
