@@ -56,9 +56,7 @@ struct Round {
 
 impl DataCheckout {
     pub(super) fn configure_documents(&self, ctx: &dyn IndexHost) {
-        if !self.checkout().planes().text
-            || !aft_base::git_probe::repository_absence_confirmed(self.root())
-        {
+        if !self.checkout().planes().text {
             let mut state = self.work.documents.state.lock();
             *state = State::default();
             return;
@@ -254,15 +252,16 @@ impl Work {
 
     fn survey_documents(&self, settings: &Settings) -> Option<Round> {
         let root = self.checkout.root();
-        if !aft_base::git_probe::repository_absence_confirmed(root) {
+        let plain = crate::grep_executor::documents::is_plain(root);
+        let view = self.checkout.view()?;
+        let scope = ViewScope::for_documents(view, root)?;
+        let mut files = scope
+            .document_rows()
+            .filter(|(path, _)| plain || Format::from_name(path).is_some_and(Format::is_mail))
+            .collect::<Vec<_>>();
+        if !plain && files.is_empty() {
             return None;
         }
-        let view = self.checkout.view()?;
-        let scope = ViewScope::of(view, root)?;
-        let mut files = scope
-            .listing_rows()
-            .filter(|(path, _)| Format::from_name(path).is_some())
-            .collect::<Vec<_>>();
         files.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let excess = files.len().saturating_sub(MAX_DOCUMENTS);
         files.truncate(MAX_DOCUMENTS);

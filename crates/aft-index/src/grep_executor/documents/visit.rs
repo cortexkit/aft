@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -19,6 +19,7 @@ pub struct DocumentReport {
     /// Documents whose saved text leaves words out, even if the filter ruled the text out.
     pub partly_searched: Vec<PathBuf>,
     pub incomplete_walk: bool,
+    pub omitted: scope::Omitted,
     pub(super) filtered: usize,
 }
 
@@ -27,15 +28,16 @@ pub struct DocumentReport {
 #[allow(clippy::too_many_arguments)]
 pub fn scan(
     ctx: &impl IndexHost,
-    scope: &GrepScope,
+    scope: &mut GrepScope,
     project: &Path,
     filters: &PathFilters,
     params: &GrepParams,
     named_files: &[PathBuf],
     named_formats: &[Format],
     deadline: Instant,
+    reuse_walk: bool,
     open: impl Fn(&Path, Instant) -> std::io::Result<Option<NativeStat>> + Sync,
-    read: impl Fn(&Path, &Path, Instant, bool) -> std::io::Result<source::Outcome>,
+    read: impl Fn(&Path, &Path, Instant, bool) -> std::io::Result<source::ReadOutcome>,
     may_match: impl Fn(&Path, &DocumentIdentity) -> bool + Sync,
     visit: impl Fn(&Path, &DocumentText) + Sync,
 ) -> Option<DocumentReport> {
@@ -48,13 +50,16 @@ pub fn scan(
         named_files,
         named_formats,
         deadline,
+        reuse_walk,
     )?;
-    let canonical_root = ctx
-        .canonical_cache_root_opt()
-        .unwrap_or_else(|| project.to_path_buf());
     let cache = ctx.cache_dir();
     let scans = aft_documents::SCANS_SUPPORTED && ctx.config().documents_scans;
-    let list = DocumentList::load(&cache, &canonical_root);
+    let mut lists = HashMap::new();
+    for candidate in &candidates.files {
+        lists
+            .entry(candidate.list_root.clone())
+            .or_insert_with(|| (DocumentList::load(&cache, &candidate.list_root), false));
+    }
     let io = crate::bounded_io::capture();
     let fence = crate::data_layer::read_fence::capture();
     let cancellation = crate::executor::current_job_cancellation();
@@ -70,8 +75,9 @@ pub fn scan(
                 return Lookup::Outcome(source::Outcome::Pending);
             }
             let path = &candidate.path;
+            let (list, _) = &lists[&candidate.list_root];
             let Some(relative) = path
-                .strip_prefix(&canonical_root)
+                .strip_prefix(&candidate.list_root)
                 .ok()
                 .filter(|relative| list.has_path(relative))
             else {
@@ -104,12 +110,13 @@ pub fn scan(
         })
         .collect();
     let mut result = DocumentReport {
-        handled_paths: HashSet::new(),
+        handled_paths: candidates.excess_mail.into_iter().collect(),
         pending: 0,
         excess: candidates.excess,
         failed: Vec::new(),
         partly_searched: Vec::new(),
         incomplete_walk: candidates.incomplete,
+        omitted: candidates.omitted,
         filtered: 0,
     };
     for (candidate, lookup) in candidates.files.into_iter().zip(warm) {
@@ -117,7 +124,16 @@ pub fn scan(
         let lookup = match lookup {
             Lookup::Cold if stopped() => Lookup::Outcome(source::Outcome::Pending),
             Lookup::Cold => match read(&path, &cache, deadline, scans) {
-                Ok(answer) => looked_up(answer, &path, &stopped, &visit),
+                Ok(source::ReadOutcome { answer, remembered }) => {
+                    if let Some((stamp, identity)) = remembered {
+                        if let Ok(relative) = path.strip_prefix(&candidate.list_root) {
+                            let (list, changed) = lists.get_mut(&candidate.list_root).unwrap();
+                            list.insert(relative.to_path_buf(), stamp, identity);
+                            *changed = true;
+                        }
+                    }
+                    looked_up(answer, &path, &stopped, &visit)
+                }
                 Err(error) => Lookup::Error(error),
             },
             other => other,
@@ -152,6 +168,11 @@ pub fn scan(
             Lookup::Cold => unreachable!(),
         }
         result.handled_paths.insert(path);
+    }
+    for (root, (list, changed)) in lists {
+        if changed {
+            let _ = list.publish(&cache, &root);
+        }
     }
     Some(result)
 }

@@ -51,6 +51,7 @@ pub(super) struct Scope {
     pub(super) named: bool,
     documents: Option<Arc<Documents>>,
     project: PathBuf,
+    has_pattern: bool,
 }
 
 impl Scope {
@@ -70,9 +71,9 @@ impl Scope {
             named,
             documents: None,
             project: project.to_path_buf(),
+            has_pattern: pattern.is_some(),
         };
-        if !named && (file.is_some() || !documents::is_plain(folder.as_deref().unwrap_or(project)))
-        {
+        if !named && file.is_some() {
             return Ok(scope);
         }
         // A bounded walk of a whole disk or home folder would answer from
@@ -104,7 +105,7 @@ impl Scope {
                     .map(|_| project)
             })
             .map(|path| json!(path));
-        let grep_scope = grep_executor::resolve_grep_scope(
+        let mut grep_scope = grep_executor::resolve_grep_scope(
             ctx,
             path.as_ref(),
             blocks::MAX_PUBLIC_TOP_K,
@@ -126,13 +127,14 @@ impl Scope {
             .collect::<Vec<_>>();
         let report = documents::scan(
             ctx,
-            &grep_scope,
+            &mut grep_scope,
             project,
             &Default::default(),
             &params,
             &named_files,
             &[],
             deadline,
+            false,
             grep::documents::stamp,
             grep::documents::read,
             |path, identity| {
@@ -192,6 +194,11 @@ impl Scope {
             }
             if documents.pattern_examined > 0 {
                 response.data["document_pattern_matches"] = json!(documents.pattern_total);
+            }
+            if self.has_pattern && response.data["result_count"] == 0 {
+                if let Some(note) = documents.report.omitted.note(false) {
+                    grep::documents::append(&mut response.data, &note);
+                }
             }
         }
         response

@@ -433,43 +433,50 @@ fn resolve_zoom_file(
 
     #[cfg(test)]
     ZOOM_FILE_READS.with(|count| count.set(count.get() + 1));
-    if let Some(input) = super::document::probe(&path, true) {
+    if let Some(input) = super::document::probe_named(&path, true) {
         crate::run_tool_call::read_trace::note_file(input.size);
         let config = ctx.config();
         let root = crate::root_cache::cache_root(&config);
-        let (outcome, scans) = input.resolve_open(
-            &root,
-            super::document::deadline(),
-            config.documents_scans,
-            req.session(),
-            |text| {
-                if let Some(targets) = req
-                    .params
-                    .get("targets")
-                    .and_then(serde_json::Value::as_array)
-                {
-                    // A batch can name the same PDF more than once. Give the
-                    // whole batch one view of its lines, not one per selector.
-                    let mut pages = Vec::new();
-                    for (index, target) in targets.iter().enumerate() {
-                        if let Ok((target_file, symbols, _)) = zoom_target_fields(target, index) {
-                            if target_file == file {
-                                pages.extend(document::selected_pages(
-                                    &serde_json::json!({"symbols": symbols}),
-                                    text,
-                                ));
+        if matches!(input.format, aft_documents::Format::Unsupported(_)) {
+            if let Some(response) = input.conversion_response(&root, &req.id) {
+                return Err(response);
+            }
+        } else {
+            let (outcome, scans) = input.resolve_open(
+                &root,
+                super::document::deadline(),
+                config.documents_scans,
+                req.session(),
+                |text| {
+                    if let Some(targets) = req
+                        .params
+                        .get("targets")
+                        .and_then(serde_json::Value::as_array)
+                    {
+                        // A batch can name the same PDF more than once. Give the
+                        // whole batch one view of its lines, not one per selector.
+                        let mut pages = Vec::new();
+                        for (index, target) in targets.iter().enumerate() {
+                            if let Ok((target_file, symbols, _)) = zoom_target_fields(target, index)
+                            {
+                                if target_file == file {
+                                    pages.extend(document::selected_pages(
+                                        &serde_json::json!({"symbols": symbols}),
+                                        text,
+                                    ));
+                                }
                             }
                         }
+                        pages.sort_unstable();
+                        pages.dedup();
+                        pages
+                    } else {
+                        document::selected_pages(scan_params, text)
                     }
-                    pages.sort_unstable();
-                    pages.dedup();
-                    pages
-                } else {
-                    document::selected_pages(scan_params, text)
-                }
-            },
-        );
-        return Ok((path, ZoomInput::Document(outcome, scans)));
+                },
+            );
+            return Ok((path, ZoomInput::Document(outcome, scans)));
+        }
     }
     crate::parser::downloaded::check_file_size(&path).map_err(|error| {
         crate::data_layer::grammar::error_response_for_path(&req.id, &error, &path)

@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use aft_base::native_stat::NativeStat;
 use aft_documents::Format;
-use aft_index::document_list::source::Outcome;
+use aft_index::document_list::source::{self, Outcome, ReadOutcome};
 use aft_index::grep_executor::documents::DocumentReport;
 use serde_json::{json, Value};
 
@@ -31,13 +31,18 @@ pub(super) fn include_formats(include: &[String]) -> Vec<Format> {
     formats
 }
 
-fn checked(path: &Path) -> io::Result<Opened> {
+fn checked_file(path: &Path) -> io::Result<(std::fs::File, std::fs::Metadata)> {
     if aft_db::read_fence::refuses(path) || aft_base::read_deny::leaves_out_target(path) {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
     aft_base::cloud_files::require_local(path)?;
     let (file, metadata) = aft_base::project_content::open_with_metadata(path)?;
     aft_base::cloud_files::require_local_metadata(path, &metadata)?;
+    Ok((file, metadata))
+}
+
+fn checked(path: &Path) -> io::Result<Opened> {
+    let (file, metadata) = checked_file(path)?;
     Ok(Opened::from_file(path, file, metadata))
 }
 
@@ -59,19 +64,40 @@ pub(in crate::commands) fn read(
     cache: &Path,
     deadline: Instant,
     scans: bool,
-) -> io::Result<Outcome> {
+) -> io::Result<ReadOutcome> {
+    if Format::from_name(path).is_some_and(Format::is_mail) {
+        let open = optional(crate::bounded_io::with_optional_read(|| {
+            crate::bounded_io::run(path, Some(deadline), |path| {
+                let (file, _) = checked_file(&path)?;
+                source::OpenDocument::from_open_file(file, &path)
+            })
+        }))?;
+        let stamp = open.stamp.clone();
+        let prepared = open.prepare(path, cache, deadline)?;
+        let identity = prepared.extract(cache, deadline);
+        let answer = identity
+            .as_ref()
+            .and_then(|identity| source::known(cache, identity, scans))
+            .unwrap_or(Outcome::Pending);
+        return Ok(ReadOutcome {
+            answer,
+            remembered: stamp.zip(identity),
+        });
+    }
     let input: Option<Input> = optional(crate::bounded_io::with_optional_read(|| {
         crate::bounded_io::run(path, Some(deadline), |path| checked(&path)?.prepare())
     }))?;
-    Ok(
-        match input.map(|input| input.resolve_with_saved_scans(cache, Mode::Read(deadline), scans))
+    Ok(ReadOutcome {
+        answer: match input
+            .map(|input| input.resolve_with_saved_scans(cache, Mode::Read(deadline), scans))
         {
             None => Outcome::NotDocument,
             Some(document::Outcome::Text(text)) => Outcome::Text(text),
             Some(document::Outcome::Pending) => Outcome::Pending,
             Some(document::Outcome::Error(reason)) => Outcome::Failed(reason),
         },
-    )
+        remembered: None,
+    })
 }
 
 pub(in crate::commands) fn disclose(body: &mut Value, documents: &DocumentReport, project: &Path) {
@@ -184,7 +210,7 @@ fn shows_scan_place(value: &Value) -> bool {
         }
 }
 
-pub(super) fn append(body: &mut Value, note: &str) {
+pub(in crate::commands) fn append(body: &mut Value, note: &str) {
     let text = body["text"].as_str().unwrap_or_default();
     body["text"] = json!(format!("{text}\n\n{note}"));
 }

@@ -19,12 +19,21 @@ pub enum Format {
     Email,
     Mailbox,
     Pdf,
+    /// Signature probes for explicitly named files, never candidates for search.
+    Unsupported(crate::UnsupportedProbe),
 }
 
 impl Format {
     /// An ending can nominate a document for discovery but does not prove its format.
     pub fn from_extension(ending: &str) -> Option<Self> {
-        match ending.to_ascii_lowercase().as_str() {
+        let lower;
+        let ending = if ending.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            lower = ending.to_ascii_lowercase();
+            &lower
+        } else {
+            ending
+        };
+        match ending {
             "docx" | "docm" | "dotx" => Some(Self::Word),
             "xlsx" | "xlsm" | "xltx" => Some(Self::Excel),
             "xls" => Some(Self::OldExcel),
@@ -59,7 +68,7 @@ impl Format {
             Self::OldExcel => compound || bare_biff(head),
             Self::Email => is_header(email_headers(head)),
             Self::Mailbox => head.starts_with(b"From "),
-            Self::Pdf => false,
+            Self::Pdf | Self::Unsupported(_) => false,
         };
         signature_matches.then_some(format)
     }
@@ -89,7 +98,12 @@ impl Format {
             Self::Email => "an email",
             Self::Mailbox => "a mailbox file",
             Self::Pdf => "a PDF",
+            Self::Unsupported(_) => "an unsupported file",
         }
+    }
+
+    pub fn is_mail(self) -> bool {
+        matches!(self, Self::Email | Self::Mailbox)
     }
 }
 
