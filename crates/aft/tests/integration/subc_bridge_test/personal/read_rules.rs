@@ -175,8 +175,6 @@ fn personal_read_rules_survive_the_deferred_service_search_and_inspect() {
                 ..
             } = open_fake_daemon_session(input).await;
             let root = ProjectRootId::from_path(&root1).unwrap();
-            // The hold compares paths as AFT spells them; `canonicalize` adds a
-            // `\\?\` prefix on Windows, and the hold would never match.
             let hold = aft_index::data_layer::runtime::hold_builds_for_test(root.as_path());
             std::fs::write(
                 root1.join("open.rs"),
