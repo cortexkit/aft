@@ -19,8 +19,13 @@ from quality import LANGUAGES, aft, docx, rows
 
 
 def load(dataset, language):
-    return {str(ident): (unicodedata.normalize("NFC", " ".join(text.split())), question)
-            for ident, text, question in rows(dataset, language)}
+    questions = {}
+    for ident, text, question in rows(dataset, language):
+        ident = str(ident)
+        if ident in questions:
+            raise ValueError(f"duplicate question id in {dataset}/{language}: {ident}")
+        questions[ident] = (unicodedata.normalize("NFC", " ".join(text.split())), question)
+    return questions
 
 
 def corpus(project, paragraphs):

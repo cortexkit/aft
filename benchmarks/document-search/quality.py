@@ -40,7 +40,8 @@ def rows(dataset, language):
     else:
         for line in download(BELEBELE.format(LANGUAGES[language])).splitlines():
             entry = json.loads(line)
-            yield entry["question_number"], entry["flores_passage"], entry["question"]
+            ident = f'{entry["flores_passage_num"]}.{entry["question_number"]}'
+            yield ident, entry["flores_passage"], entry["question"]
 
 
 def docx(path, paragraphs):
