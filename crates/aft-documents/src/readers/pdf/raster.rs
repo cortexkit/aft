@@ -89,6 +89,13 @@ mod tests {
         if let Some(mode) = std::env::var_os(MODE) {
             let bytes = super::super::tests::unembedded_helvetica();
             if mode == "confined" {
+                // GitHub's runner leaves a socket open in every process it
+                // starts. The reader drops such descriptors before this step.
+                for file in cortexkit_sandbox::open_files().unwrap() {
+                    if file.number > 2 && file.kind == cortexkit_sandbox::OpenFileKind::Socket {
+                        unsafe { libc::close(file.number) };
+                    }
+                }
                 cortexkit_sandbox::confine_self_to_open_files().unwrap();
             }
             let doc = PdfDocument::from_bytes(bytes).unwrap();
