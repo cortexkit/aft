@@ -947,7 +947,9 @@ impl Work {
         let view = self.checkout.view()?;
         let listing = ViewScope::of(view, root)?;
         let mut plain = HashMap::new();
-        let mut files: Vec<_> = listing
+        let is_picture =
+            |path: &Path| Format::candidate(path, scans).is_some_and(Format::is_picture);
+        let (pictures, documents): (Vec<_>, Vec<_>) = listing
             .listing_rows()
             .filter(|(path, _)| {
                 (Format::candidate(path, scans).is_some()
@@ -956,9 +958,16 @@ impl Work {
                     && !aft_base::project_content::is_in_closed_cortexkit_data(path)
                     && document_plane::plain_parent(path, &mut plain)
             })
-            .collect();
-        files.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        files.truncate(MAX_DOCUMENTS);
+            .partition(|(path, _)| is_picture(path));
+        // A picture that already has vectors keeps them, also when the cloud
+        // has taken its file back.
+        let kept: HashSet<_> = old.files().map(|path| root.join(path)).collect();
+        let files = documents_before_pictures(
+            documents,
+            pictures,
+            (MAX_DOCUMENTS, super::documents::scans::MAX_PICTURES),
+            |path| kept.contains(path) || document_plane::picture_can_fill(root, path),
+        );
         let removals = old
             .files()
             .filter(|path| {
@@ -1002,6 +1011,30 @@ impl Work {
             prune_ready: true,
         })
     }
+}
+
+/// Newest first, and every document before the first picture: a folder with
+/// thousands of photos must not take the places of its PDFs. Pictures are
+/// checked only until their own limit is reached, because each check reads the
+/// file's metadata.
+fn documents_before_pictures<T: Ord>(
+    mut documents: Vec<(PathBuf, T)>,
+    mut pictures: Vec<(PathBuf, T)>,
+    (all, most_pictures): (usize, usize),
+    mut eligible: impl FnMut(&Path) -> bool,
+) -> Vec<(PathBuf, T)> {
+    for files in [&mut documents, &mut pictures] {
+        files.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    }
+    documents.truncate(all);
+    let places = most_pictures.min(all - documents.len());
+    documents.extend(
+        pictures
+            .into_iter()
+            .filter(|(path, _)| eligible(path))
+            .take(places),
+    );
+    documents
 }
 
 fn current(state: &State, settings: &Arc<Settings>) -> bool {

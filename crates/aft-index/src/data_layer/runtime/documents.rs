@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-mod scans;
+pub(super) mod scans;
 
 const REQUEST: &str = "data-layer-document-fill";
 const SLICE_FILES: usize = 32;

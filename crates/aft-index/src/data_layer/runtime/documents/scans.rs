@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const MAX_PICTURES: usize = if cfg!(target_os = "macos") {
+pub(in crate::data_layer::runtime) const MAX_PICTURES: usize = if cfg!(target_os = "macos") {
     5000
 } else {
     1000
