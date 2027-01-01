@@ -1,0 +1,1 @@
+- On Windows, the outline of a folder shows a document's title and number of pages, sheets or slides, as on a Mac and Linux.

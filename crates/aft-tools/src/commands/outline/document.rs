@@ -113,6 +113,16 @@ impl DocumentSummary {
     }
 }
 
+/// A list's folder is spelled as Windows resolves it (`\\?\C:\...`), while an
+/// outline walks the folder as the caller wrote it.
+fn below(root: &Path, path: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let root = &crate::path_identity::normalize_path(root);
+    #[cfg(windows)]
+    let path = &crate::path_identity::normalize_path(path);
+    path.strip_prefix(root).ok().map(Path::to_path_buf)
+}
+
 impl DocumentSummaries {
     pub(super) fn new(ctx: &AppContext) -> Arc<Self> {
         Arc::new(Self {
@@ -185,12 +195,12 @@ impl DocumentSummaries {
             .root
             .as_ref()
             .and_then(|root| {
-                let relative = path.strip_prefix(root).ok()?;
+                let relative = below(root, path)?;
                 let list = self
                     .list
                     .get_or_init(|| DocumentList::load(&self.cache, root));
                 let stamp = NativeStat::read_open_file(file, path).ok()?;
-                match source::known(&self.cache, list.known(relative, &stamp)?, self.scans) {
+                match source::known(&self.cache, list.known(&relative, &stamp)?, self.scans) {
                     Some(source::Outcome::Text(text)) if text.format == format => {
                         Some(Outcome::Text(text))
                     }
