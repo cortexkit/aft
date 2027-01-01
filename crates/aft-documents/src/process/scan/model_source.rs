@@ -114,8 +114,14 @@ impl DocumentReader {
             return None;
         }
         job::foreground();
-        let Picture::Image(raster) =
-            job::request_raster(self.worker().ok()?, bytes, page, deadline, None)?
+        let Picture::Image(raster) = job::request_raster(
+            self.worker().ok()?,
+            bytes,
+            Format::Pdf,
+            page,
+            deadline,
+            None,
+        )?
         else {
             return None;
         };

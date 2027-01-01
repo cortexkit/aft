@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{DocumentText, Format, GapKind, Limits, Locator, PartKind, PartSource};
+use crate::{DocumentText, GapKind, Limits, Locator, PartKind, PartSource};
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 pub(crate) mod order;
@@ -78,7 +78,7 @@ impl DocumentText {
             .filter(|part| part.kind == PartKind::Page)
             .peekable();
         std::iter::from_fn(move || {
-            if total == 0 || self.format != Format::Pdf {
+            if total == 0 || !self.format.supports_scans() {
                 return None;
             }
             while let Some(page) = pages.next() {
@@ -133,6 +133,8 @@ pub(crate) struct ScanMetrics {
     pub lowest: Option<f32>,
     pub covered: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alphanumeric: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turns: Option<u8>,
 }
 
@@ -162,6 +164,32 @@ impl std::fmt::Display for ScanDiagnostic {
 }
 
 impl ScanPage {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn without_character_count(mut self) -> Self {
+        match &mut self {
+            Self::Text { metrics, .. } | Self::Rejected(metrics) => metrics.alphanumeric = None,
+            Self::Blank | Self::Unreadable | Self::Failed(_) => {}
+        }
+        self
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn for_picture(self) -> Self {
+        // Isolated marks on photographs can look like letters. Keep four
+        // letters or digits, even when they form one word or receipt number.
+        const MIN_CHARACTERS: usize = 4;
+        let count = match &self {
+            Self::Text { text, .. } => Some(text.chars().filter(|ch| ch.is_alphanumeric()).count()),
+            Self::Rejected(metrics) => metrics.alphanumeric,
+            _ => None,
+        };
+        if count.is_some_and(|count| count < MIN_CHARACTERS) {
+            Self::Blank
+        } else {
+            self
+        }
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     pub(crate) fn needs_geometry(&self) -> bool {
         match self {
@@ -305,7 +333,33 @@ impl ScanLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Part, TextBuilder};
+    use crate::{Format, Part, TextBuilder};
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn pictures_keep_a_short_reference_but_ignore_isolated_letters() {
+        let recognized = |text: &str| {
+            ScanPage::Text {
+                text: text.into(),
+                partial: false,
+                metrics: ScanMetrics::default(),
+                geometry: None,
+            }
+            .for_picture()
+        };
+        assert!(matches!(recognized("f / ı ! ü"), ScanPage::Blank));
+        assert!(matches!(recognized("7316"), ScanPage::Text { .. }));
+        assert!(matches!(recognized("Fünf"), ScanPage::Text { .. }));
+        assert!(matches!(recognized("Işık"), ScanPage::Text { .. }));
+        assert!(matches!(
+            ScanPage::Rejected(ScanMetrics {
+                alphanumeric: Some(0),
+                ..ScanMetrics::default()
+            })
+            .for_picture(),
+            ScanPage::Blank
+        ));
+    }
 
     fn add_page(builder: &mut TextBuilder, number: u32) {
         builder.begin(

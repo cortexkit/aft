@@ -229,11 +229,12 @@ impl Input {
         let mode = Mode::Read(deadline);
         if !enabled
             || !aft_documents::SCANS_SUPPORTED
-            || self.format != Format::Pdf
+            || !self.format.supports_scans()
             || self.oversized
         {
             return (self.resolve(cache, mode), Notice::default());
         }
+        let page_engine = page_engine.filter(|_| self.format == Format::Pdf);
         let content = ContentKey::of(&self.bytes);
         let outcome = resolve_base(cache, self.format, content, mode, || self.bytes.clone());
         let Outcome::Text(native) = outcome else {
@@ -279,7 +280,8 @@ impl Input {
                 model_storage: _model_storage,
             }) {
                 text = updated;
-            } else if let Some(reason) = reader.scan_unavailable(cache, content, page) {
+            } else if let Some(reason) = reader.scan_unavailable(cache, self.format, content, page)
+            {
                 unavailable = Some(reason);
                 refused.insert(page);
             }

@@ -149,6 +149,9 @@ fn text_revision(identity: &DocumentIdentity, settings: &Settings) -> Option<Rev
     else {
         return None;
     };
+    if format.is_picture() && !settings.scans {
+        return None;
+    }
     let recognised = if settings.scans {
         identity
             .with_scan_metadata(&settings.cache)
@@ -548,7 +551,7 @@ impl Work {
         };
         if model.waits_on_battery() {
             let total = round.as_ref().map(|round| round.total).or_else(|| {
-                self.survey_document_vectors(&membership, notes)
+                self.survey_document_vectors(&membership, notes, settings.scans)
                     .map(|round| round.total)
             });
             let ready = membership.ready_files();
@@ -571,7 +574,7 @@ impl Work {
         }
         let Some(mut round) = round
             .take()
-            .or_else(|| self.survey_document_vectors(&membership, notes))
+            .or_else(|| self.survey_document_vectors(&membership, notes, settings.scans))
         else {
             return false;
         };
@@ -839,6 +842,7 @@ impl Work {
         &self,
         old: &crate::document_plane::Membership,
         notes: bool,
+        scans: bool,
     ) -> Option<Round> {
         let root = self.checkout.root();
         let view = self.checkout.view()?;
@@ -847,7 +851,8 @@ impl Work {
         let mut files: Vec<_> = listing
             .listing_rows()
             .filter(|(path, _)| {
-                (Format::from_name(path).is_some() || (notes && document_plane::is_note(path)))
+                (Format::candidate(path, scans).is_some()
+                    || (notes && document_plane::is_note(path)))
                     && !crate::data_layer::read_fence::refuses(path)
                     && !aft_base::project_content::is_in_closed_cortexkit_data(path)
                     && document_plane::plain_parent(path, &mut plain)

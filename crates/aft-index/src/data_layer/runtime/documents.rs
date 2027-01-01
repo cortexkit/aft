@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::SystemTime;
 
 use aft_base::native_stat::NativeStat;
@@ -264,6 +264,7 @@ impl Work {
                 state.scans = Some(scans::Round {
                     remaining: round.scans,
                     list: round.list,
+                    since_write: 0,
                 });
             }
         } else {
@@ -276,11 +277,32 @@ impl Work {
         let root = self.checkout.root();
         let plain = crate::grep_executor::documents::is_plain(root);
         let view = self.checkout.view()?;
-        let scope = ViewScope::for_documents(view, root)?;
-        let mut files = scope
-            .document_rows()
-            .filter(|(path, _)| plain || Format::from_name(path).is_some_and(Format::is_mail))
-            .collect::<Vec<_>>();
+        let scope = ViewScope::for_documents(view, root, settings.scans)?;
+        let mut files = Vec::new();
+        let mut pictures = Vec::new();
+        let mut photo_members = HashSet::new();
+        let mut parents = HashMap::new();
+        for (path, modified) in scope.document_rows(settings.scans) {
+            let Some(format) = Format::candidate(&path, settings.scans) else {
+                continue;
+            };
+            if format.is_picture() {
+                if settings.scans
+                    && plain
+                    && !aft_base::read_deny::holds_target(&path)
+                    && crate::document_plane::plain_parent(&path, &mut parents)
+                {
+                    if let Ok(relative) = path.strip_prefix(root) {
+                        photo_members.insert(relative.to_path_buf());
+                    }
+                    if crate::document_plane::picture_can_fill(root, &path) {
+                        pictures.push((path, modified));
+                    }
+                }
+            } else if plain || format.is_mail() {
+                files.push((path, modified));
+            }
+        }
         if !plain && files.is_empty() {
             return None;
         }
@@ -292,8 +314,8 @@ impl Work {
             .filter_map(|(path, _)| path.strip_prefix(root).ok())
             .collect();
         let mut list = DocumentList::load(&settings.cache, root);
-        let changed = list.retain(|path| members.contains(path));
-        let scans = if settings.scans {
+        let changed = list.retain(|path| members.contains(path) || photo_members.contains(path));
+        let mut scans: VecDeque<_> = if settings.scans {
             files
                 .iter()
                 .filter(|(path, _)| Format::from_name(path) == Some(Format::Pdf))
@@ -302,6 +324,11 @@ impl Work {
         } else {
             VecDeque::new()
         };
+        // Both phases keep newest-first order, but a photo never gets in
+        // front of a scanned PDF page.
+        pictures.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        pictures.truncate(scans::MAX_PICTURES);
+        scans.extend(pictures.into_iter().map(|(path, _)| path));
         Some(Round {
             total: files.len(),
             remaining: files.into(),

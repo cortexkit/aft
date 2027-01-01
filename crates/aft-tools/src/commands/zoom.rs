@@ -433,7 +433,7 @@ fn resolve_zoom_file(
 
     #[cfg(test)]
     ZOOM_FILE_READS.with(|count| count.set(count.get() + 1));
-    if let Some(input) = super::document::probe_named(&path, true) {
+    if let Some(input) = super::document::probe_named(&path, true, ctx.config().documents_scans) {
         crate::run_tool_call::read_trace::note_file(input.size);
         let config = ctx.config();
         let root = crate::root_cache::cache_root(&config);

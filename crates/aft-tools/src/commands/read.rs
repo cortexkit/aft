@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub(crate) mod capture;
+use aft_base::native_stat::NativeStat;
 use std::fs;
 use std::io::{BufRead, Cursor, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -37,6 +38,7 @@ mod image_resize;
 mod image_webp;
 mod missing;
 mod opened_checks;
+mod picture;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use opened_checks::after_authorization_for_test;
 mod ranged_line;
@@ -133,9 +135,19 @@ struct ProcessedImage {
     orientation_applied: bool,
 }
 
-fn open_with_magic(path: &Path) -> std::io::Result<(Vec<u8>, std::fs::File)> {
+fn open_with_magic(
+    path: &Path,
+    scans: bool,
+) -> std::io::Result<(Vec<u8>, std::fs::File, Option<NativeStat>)> {
     let mut file = crate::task_temp_reads::open_observed(path)?;
-    Ok((super::document::head(&mut file)?, file))
+    let stamp = if aft_documents::Format::candidate(path, scans)
+        .is_some_and(aft_documents::Format::is_picture)
+    {
+        NativeStat::read_open_file(&file, path).ok()
+    } else {
+        None
+    };
+    Ok((super::document::head(&mut file)?, file, stamp))
 }
 
 fn sniff_media(bytes: &[u8]) -> Option<SniffedMedia> {
@@ -210,10 +222,13 @@ fn media_file_too_large_response(id: &str, byte_size: u64) -> Response {
 enum PreparedPathRead {
     Response(Response),
     Document(super::document::Input),
+    Picture(Response, super::document::Input, Option<picture::Stamp>),
     Unsupported(super::document::Input),
     Media {
         raw_bytes: Vec<u8>,
         media: SniffedMedia,
+        picture: Option<aft_documents::Format>,
+        stamp: Option<picture::Stamp>,
     },
     /// The opened file is also a protected file. The caller renders the
     /// policy's floor refusal; `fallback` is the opener's own refusal text.
@@ -231,8 +246,12 @@ impl PreparedPathRead {
         capture_source: Option<(&Path, &mut Option<CapturedRead>)>,
     ) -> Response {
         let id = &req.id;
-        let (raw_bytes, media) = match self {
+        let (raw_bytes, media, picture, stamp) = match self {
             Self::Response(response) => return response,
+            Self::Picture(response, input, stamp) => {
+                return picture::start(ctx, input.format, &input.bytes, stamp)
+                    .finish(req, response);
+            }
             Self::Document(input) => {
                 let config = ctx.config();
                 return document::read_with_capture(
@@ -254,11 +273,16 @@ impl PreparedPathRead {
             Self::Floor { fallback, .. } => {
                 return Response::error(id, "denied_floor", fallback);
             }
-            Self::Media { raw_bytes, media } => (raw_bytes, media),
+            Self::Media {
+                raw_bytes,
+                media,
+                picture,
+                stamp,
+            } => (raw_bytes, media, picture, stamp),
         };
         match media {
             SniffedMedia::Pdf => handle_pdf_media(id, raw_bytes),
-            SniffedMedia::Image(kind) => handle_image_media(id, raw_bytes, kind),
+            SniffedMedia::Image(kind) => picture::media(ctx, req, raw_bytes, kind, picture, stamp),
         }
     }
 }
@@ -270,6 +294,7 @@ fn prepare_media_read(
     media: SniffedMedia,
     capture_source: bool,
     captured_source: &mut Option<CapturedRead>,
+    picture_file: Option<(&[u8], &mut std::fs::File, Option<NativeStat>)>,
 ) -> PreparedPathRead {
     capture::media(media, byte_size);
     if byte_size > MAX_FILE_READ_BYTES {
@@ -282,9 +307,33 @@ fn prepare_media_read(
     let source = capture_source
         .then(|| crate::hashline::snapshot::read_source(path).ok())
         .flatten();
-    let bytes = match source.as_ref().filter(|source| source.has_complete_bytes()) {
-        Some(source) => Ok(source.bytes().to_vec()),
-        None => crate::bounded_io::read(path, None),
+    let mut stamp = None;
+    let bytes = if let Some((head, file, before)) = picture_file {
+        // Only the handle supplying the bytes can attest to their identity.
+        match super::document::Input::prepare_if(
+            path,
+            head,
+            file,
+            Some(byte_size),
+            aft_documents::Format::is_picture,
+        ) {
+            Ok(Some(input)) if input.oversized => {
+                return PreparedPathRead::Response(media_file_too_large_response(
+                    &req.id, input.size,
+                ));
+            }
+            Ok(Some(input)) => {
+                stamp = picture::Stamp::verified(path, file, before, input.size);
+                Ok(input.bytes)
+            }
+            Ok(None) => crate::bounded_io::read(path, None),
+            Err(error) => Err(error),
+        }
+    } else {
+        match source.as_ref().filter(|source| source.has_complete_bytes()) {
+            Some(source) => Ok(source.bytes().to_vec()),
+            None => crate::bounded_io::read(path, None),
+        }
     };
     let raw_bytes = match bytes {
         Ok(bytes) => bytes,
@@ -302,7 +351,13 @@ fn prepare_media_read(
             source,
         });
     }
-    PreparedPathRead::Media { raw_bytes, media }
+    let picture = picture::format(path, &raw_bytes);
+    PreparedPathRead::Media {
+        raw_bytes,
+        media,
+        picture,
+        stamp,
+    }
 }
 
 fn handle_pdf_media(id: &str, raw_bytes: Vec<u8>) -> Response {
@@ -2045,8 +2100,15 @@ fn handle_revision_read(req: &RawRequest, ctx: &AppContext, reference: &str) -> 
         Ok(staged) => staged,
         Err(refusal) => return refusal,
     };
-    let mut response =
-        handle_read_path(req, &staged, false, &mut None, &mut None).into_response(req, ctx, None);
+    let mut response = handle_read_path(
+        req,
+        &staged,
+        false,
+        &mut None,
+        &mut None,
+        ctx.config().documents_scans,
+    )
+    .into_response(req, ctx, None);
     session.annotate(&mut response);
     response
 }
@@ -2297,6 +2359,7 @@ fn handle_read_file(
     let legacy = LEGACY_HASHLINE_READ.with(|legacy| legacy.get());
     #[cfg(test)]
     let image_delay = IMAGE_PROCESSING_DELAY.with(|delay| delay.get());
+    let scans = ctx.config().documents_scans;
     let result = capture::io(path.as_path(), move |path| {
         #[cfg(test)]
         LEGACY_HASHLINE_READ.with(|value| value.set(legacy));
@@ -2304,8 +2367,14 @@ fn handle_read_file(
         IMAGE_PROCESSING_DELAY.with(|value| value.set(image_delay));
         let mut captured = None;
         let mut size = None;
-        let mut response =
-            handle_read_path(&owned_req, &path, capture_source, &mut captured, &mut size);
+        let mut response = handle_read_path(
+            &owned_req,
+            &path,
+            capture_source,
+            &mut captured,
+            &mut size,
+            scans,
+        );
         // Raw text is a byte-exact projection, so it cannot substitute a
         // display mark for missing bytes.
         if !matches!(captured, Some(CapturedRead::ZeroGaps)) {
@@ -2364,6 +2433,7 @@ fn handle_read_path(
     capture_source: bool,
     captured_source: &mut Option<CapturedRead>,
     observed_size: &mut Option<u64>,
+    scans: bool,
 ) -> PreparedPathRead {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
@@ -2392,7 +2462,7 @@ fn handle_read_path(
     }
     *observed_size = Some(metadata.len());
 
-    let (magic, mut opened) = match open_with_magic(path) {
+    let (magic, mut opened, before) = match open_with_magic(path, scans) {
         Ok(magic) => magic,
         Err(e) => {
             if let Some(alias) = aft_base::opened_floor::protected_alias(&e) {
@@ -2415,7 +2485,13 @@ fn handle_read_path(
             ));
         }
     };
-    match super::document::Input::prepare(path, &magic, &mut opened, Some(metadata.len())) {
+    match super::document::Input::prepare_if(
+        path,
+        &magic,
+        &mut opened,
+        Some(metadata.len()),
+        |format| !format.is_picture(),
+    ) {
         Ok(Some(document)) => return PreparedPathRead::Document(document),
         Ok(None) => {}
         Err(error) => {
@@ -2432,6 +2508,11 @@ fn handle_read_path(
         return PreparedPathRead::Unsupported(input);
     }
     if let Some(media) = sniff_media(&magic) {
+        let picture_file = (scans && picture::format(path, &magic).is_some()).then_some((
+            magic.as_slice(),
+            &mut opened,
+            before,
+        ));
         return prepare_media_read(
             req,
             path,
@@ -2439,16 +2520,25 @@ fn handle_read_path(
             media,
             capture_source,
             captured_source,
+            picture_file,
         );
     }
 
-    PreparedPathRead::Response(handle_text_or_binary_read(
-        req,
-        path,
-        metadata.len(),
-        capture_source,
-        captured_source,
-    ))
+    let response =
+        handle_text_or_binary_read(req, path, metadata.len(), capture_source, captured_source);
+    if scans && response.success && response.data["binary"] == true {
+        if let Ok(Some(input)) = super::document::Input::prepare_if(
+            path,
+            &magic,
+            &mut opened,
+            Some(metadata.len()),
+            aft_documents::Format::is_picture,
+        ) {
+            let stamp = picture::Stamp::verified(path, &opened, before, input.size);
+            return PreparedPathRead::Picture(response, input, stamp);
+        }
+    }
+    PreparedPathRead::Response(response)
 }
 
 fn handle_text_or_binary_read(

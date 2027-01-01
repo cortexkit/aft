@@ -21,6 +21,10 @@ pub enum Format {
     Email,
     Mailbox,
     Pdf,
+    Jpeg,
+    Png,
+    Webp,
+    Tiff,
     /// Signature probes for explicitly named files, never candidates for search.
     Unsupported(crate::UnsupportedProbe),
 }
@@ -28,6 +32,10 @@ pub enum Format {
 impl Format {
     /// An ending can nominate a document for discovery but does not prove its format.
     pub fn from_extension(ending: &str) -> Option<Self> {
+        Self::candidate_extension(ending, false)
+    }
+
+    pub fn candidate_extension(ending: &str, scans: bool) -> Option<Self> {
         let lower;
         let ending = if ending.bytes().any(|byte| byte.is_ascii_uppercase()) {
             lower = ending.to_ascii_lowercase();
@@ -35,6 +43,7 @@ impl Format {
         } else {
             ending
         };
+        let pictures = scans && crate::SCANS_SUPPORTED;
         match ending {
             "docx" | "docm" | "dotx" => Some(Self::Word),
             "xlsx" | "xlsm" | "xltx" => Some(Self::Excel),
@@ -47,6 +56,10 @@ impl Format {
             "eml" => Some(Self::Email),
             "mbox" => Some(Self::Mailbox),
             "pdf" => Some(Self::Pdf),
+            "jpg" | "jpeg" if pictures => Some(Self::Jpeg),
+            "png" if pictures => Some(Self::Png),
+            "webp" if pictures => Some(Self::Webp),
+            "tif" | "tiff" if pictures => Some(Self::Tiff),
             _ => None,
         }
     }
@@ -55,16 +68,24 @@ impl Format {
         Self::from_extension(name.extension()?.to_str()?)
     }
 
+    pub fn candidate(name: &Path, scans: bool) -> Option<Self> {
+        Self::candidate_extension(name.extension()?.to_str()?, scans)
+    }
+
     /// The format of a file by its name and its first bytes. A PDF or a ZIP with
     /// the standard OpenDocument mimetype header can identify itself by content.
     pub fn detect(name: &Path, head: &[u8]) -> Option<Self> {
+        Self::detect_candidate(name, head, false)
+    }
+
+    pub fn detect_candidate(name: &Path, head: &[u8], scans: bool) -> Option<Self> {
         if head.starts_with(b"%PDF-") {
             return Some(Self::Pdf);
         }
         if let Some(format) = open_document_header(head) {
             return Some(format);
         }
-        let format = Self::from_name(name)?;
+        let format = Self::candidate(name, scans)?;
         let zip = head.starts_with(b"PK\x03\x04");
         // Encrypted Office Open XML uses a compound file, not ZIP. Its directory
         // can be past the header read here, so `read` checks the stream itself.
@@ -75,6 +96,29 @@ impl Format {
             Self::OldExcel => compound || bare_biff(head),
             Self::Email => is_header(email_headers(head)),
             Self::Mailbox => head.starts_with(b"From "),
+            Self::Jpeg => head.starts_with(b"\xff\xd8\xff"),
+            Self::Png => head.starts_with(b"\x89PNG\r\n\x1a\n"),
+            Self::Webp => matches!(
+                head,
+                [
+                    b'R',
+                    b'I',
+                    b'F',
+                    b'F',
+                    _,
+                    _,
+                    _,
+                    _,
+                    b'W',
+                    b'E',
+                    b'B',
+                    b'P',
+                    ..
+                ]
+            ),
+            Self::Tiff => [b"II*\0", b"MM\0*", b"II+\0", b"MM\0+"]
+                .iter()
+                .any(|magic| head.starts_with(*magic)),
             Self::Pdf | Self::Unsupported(_) => false,
         };
         signature_matches.then_some(format)
@@ -103,12 +147,29 @@ impl Format {
             Self::Email => "an email",
             Self::Mailbox => "a mailbox file",
             Self::Pdf => "a PDF",
+            Self::Jpeg | Self::Png | Self::Webp | Self::Tiff => "a picture",
             Self::Unsupported(_) => "an unsupported file",
         }
     }
 
     pub fn is_mail(self) -> bool {
         matches!(self, Self::Email | Self::Mailbox)
+    }
+
+    pub fn is_picture(self) -> bool {
+        matches!(self, Self::Jpeg | Self::Png | Self::Webp | Self::Tiff)
+    }
+
+    pub fn supports_scans(self) -> bool {
+        self == Self::Pdf || self.is_picture()
+    }
+
+    pub fn file_limit(self) -> u64 {
+        if self.is_picture() {
+            crate::PICTURE_FILE_BYTES
+        } else {
+            crate::Limits::default().file_bytes
+        }
     }
 }
 

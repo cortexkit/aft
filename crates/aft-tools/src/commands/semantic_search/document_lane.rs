@@ -98,7 +98,8 @@ impl Scope {
         let folder = folder_scope::folder();
         let named_document = file
             .as_deref()
-            .is_some_and(|path| Format::from_name(path).is_some());
+            .and_then(|path| Format::candidate(path, ctx.config().documents_scans))
+            .is_some();
         let mut scope = Self {
             named: named_document,
             documents: None,
@@ -183,6 +184,7 @@ impl Scope {
             &params,
             &named_files,
             &[],
+            &Default::default(),
             deadline,
             false,
             grep::documents::stamp,
@@ -447,6 +449,7 @@ impl Documents {
     pub(super) fn bounded(&self) -> bool {
         self.pattern_capped
             || self.report.pending > 0
+            || self.report.unknown_pictures() > 0
             || self.report.excess > 0
             || self.report.incomplete_walk
             || !self.report.partly_searched.is_empty()

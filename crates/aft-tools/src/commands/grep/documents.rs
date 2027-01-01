@@ -5,7 +5,7 @@ use std::time::Instant;
 use aft_base::native_stat::NativeStat;
 use aft_documents::Format;
 use aft_index::document_list::source::{self, Outcome, ReadOutcome};
-use aft_index::grep_executor::documents::DocumentReport;
+use aft_index::grep_executor::documents::{DocumentReport, PictureRead, PictureSelection};
 use serde_json::{json, Value};
 
 use crate::commands::document::{self, Input, Mode, Opened};
@@ -29,6 +29,33 @@ pub(super) fn include_formats(include: &[String]) -> Vec<Format> {
         }
     }
     formats
+}
+
+pub(super) fn picture_glob(glob: &str) -> bool {
+    Format::candidate(Path::new(glob), true).is_some_and(Format::is_picture)
+}
+
+pub(super) fn picture_selection(
+    req: &crate::protocol::RawRequest,
+    scope: &crate::grep_executor::GrepScope,
+    include: &[String],
+) -> PictureSelection {
+    let expanded: Vec<_> = include
+        .iter()
+        .flat_map(|glob| super::expand_braces(glob))
+        .collect();
+    let photo_globs: Vec<_> = expanded
+        .iter()
+        .filter(|glob| picture_glob(glob))
+        .cloned()
+        .collect();
+    let only_includes = !photo_globs.is_empty() && expanded.len() == photo_globs.len();
+    let (paths, only_paths) = super::path_patterns::pictures(&req.params, scope);
+    PictureSelection {
+        includes: super::build_path_filters(&photo_globs, &[]).unwrap_or_default(),
+        paths,
+        only: only_includes || only_paths,
+    }
 }
 
 fn checked_file(path: &Path) -> io::Result<(std::fs::File, std::fs::Metadata)> {
@@ -64,8 +91,9 @@ pub(in crate::commands) fn read(
     cache: &Path,
     deadline: Instant,
     scans: bool,
+    picture: Option<PictureRead<'_>>,
 ) -> io::Result<ReadOutcome> {
-    read_with_batch(path, cache, deadline, scans, None)
+    read_with_batch(path, cache, deadline, scans, None, picture)
 }
 
 pub(in crate::commands) fn read_with_batch(
@@ -74,9 +102,18 @@ pub(in crate::commands) fn read_with_batch(
     deadline: Instant,
     scans: bool,
     batch: Option<&source::SearchBatch>,
+    picture: Option<PictureRead<'_>>,
 ) -> io::Result<ReadOutcome> {
-    if Format::from_name(path).is_some_and(Format::is_mail) {
-        // A timeout opening or loading one email leaves it pending. Neither
+    let format = Format::candidate(path, scans);
+    let photo = format.is_some_and(Format::is_picture);
+    if photo && picture.is_none() {
+        return Ok(ReadOutcome {
+            answer: Outcome::Pending,
+            remembered: None,
+        });
+    }
+    if photo || format.is_some_and(Format::is_mail) {
+        // A timeout opening or loading one file leaves it pending. Neither
         // step should replace the matches already found with an I/O error.
         let (stamp, prepared, _bytes) = optional(crate::bounded_io::with_optional_read(|| {
             let open = crate::bounded_io::run(path, Some(deadline), |path| {
@@ -89,14 +126,20 @@ pub(in crate::commands) fn read_with_batch(
             let stamp = open.stamp.clone();
             #[cfg(test)]
             tests::pause_mail_reader(path, deadline);
-            let prepared = if batch.is_some() {
+            let prepared = if batch.is_some() || photo {
                 open.prepare(path, cache, deadline)?
             } else {
                 open.prepare_for_search(path, deadline)?
             };
             Ok((stamp, prepared, bytes))
         }))?;
-        let (answer, identity) = prepared.search(cache, deadline, scans, batch);
+        let (answer, identity) = match picture {
+            Some(PictureRead {
+                model_storage,
+                remaining,
+            }) if photo => prepared.search_picture(cache, deadline, model_storage, remaining),
+            _ => prepared.search(cache, deadline, scans, batch),
+        };
         return Ok(ReadOutcome {
             answer,
             remembered: stamp.zip(identity),
@@ -137,6 +180,23 @@ pub(in crate::commands) fn disclose(body: &mut Value, documents: &DocumentReport
             ),
         );
     }
+    if documents.unknown_pictures() > 0 {
+        body["pictures_without_text"] = json!(documents.unknown_pictures());
+        if documents.pictures_without_text > 0 {
+            let count = documents.pictures_without_text;
+            let (pictures, matches) = if count == 1 {
+                ("picture", "a match there isn't listed")
+            } else {
+                ("pictures", "matches there aren't listed")
+            };
+            append(body, &format!("The text in {count} {pictures} isn't known yet, so {matches}. Search with include \"*.{{jpg,jpeg,png,webp,tif,tiff}}\" to read them, newest first."));
+        }
+        if documents.pictures_to_continue > 0 {
+            let count = documents.pictures_to_continue;
+            let pictures = if count == 1 { "picture" } else { "pictures" };
+            append(body, &format!("The text in {count} more {pictures} isn't known yet. Repeat the search to go on."));
+        }
+    }
     if documents.excess > 0 {
         body["documents_over_limit"] = json!(documents.excess);
         append(body, &format!("{} documents over the {}-document limit weren't searched. Narrow with `path` or `include`.",
@@ -167,6 +227,7 @@ pub(in crate::commands) fn disclose(body: &mut Value, documents: &DocumentReport
         append(body, &note);
     }
     if documents.pending > 0
+        || documents.unknown_pictures() > 0
         || documents.excess > 0
         || !documents.partly_searched.is_empty()
         || documents.incomplete_walk
@@ -210,6 +271,12 @@ fn shows_scan_place(value: &Value) -> bool {
         .get("place")
         .and_then(Value::as_str)
         .is_some_and(|place| {
+            if place == "photo" {
+                return value
+                    .get("file")
+                    .and_then(Value::as_str)
+                    .is_some_and(picture_glob);
+            }
             let Some(page) = place
                 .strip_prefix("page ")
                 .and_then(|page| page.strip_suffix(", scan"))
@@ -330,6 +397,27 @@ mod tests {
         ));
         assert!(!shows_scan_place(
             &json!({"results":[{"text":"[page 4, scan]","place":"page 4"}]})
+        ));
+    }
+
+    #[test]
+    fn pictures_disclose_unknown_text_separately_and_offer_a_useful_next_call() {
+        let mut body = json!({"text": "No matches", "complete": true});
+        let mut report = DocumentReport::default();
+        report.pictures_without_text = 1;
+        disclose(&mut body, &report, Path::new("."));
+        assert_eq!(body["pictures_without_text"], 1);
+        assert_eq!(body["complete"], false);
+        assert!(body.get("documents_pending").is_none());
+        assert!(body["text"].as_str().unwrap().ends_with("The text in 1 picture isn't known yet, so a match there isn't listed. Search with include \"*.{jpg,jpeg,png,webp,tif,tiff}\" to read them, newest first."));
+
+        let mut body = json!({"text": "Some matches"});
+        report.pictures_without_text = 0;
+        report.pictures_to_continue = 40;
+        disclose(&mut body, &report, Path::new("."));
+        assert_eq!(body["pictures_without_text"], 40);
+        assert!(body["text"].as_str().unwrap().ends_with(
+            "The text in 40 more pictures isn't known yet. Repeat the search to go on."
         ));
     }
 

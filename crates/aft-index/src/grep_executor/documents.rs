@@ -49,8 +49,9 @@ struct Accumulator {
     rows: BTreeMap<(PathBuf, u32), GrepMatch>,
 }
 
+pub use scope::PictureSelection;
 pub use scope::{is_plain, Omitted};
-pub use visit::{scan, scan_with_notes, DocumentReport};
+pub use visit::{scan, scan_with_notes, DocumentReport, PictureRead};
 
 /// A grep matcher that shares the original-file access check and text read
 /// with passage ranking.
@@ -134,6 +135,7 @@ pub fn search(
     params: &GrepParams,
     named_files: &[PathBuf],
     named_formats: &[Format],
+    pictures: &PictureSelection,
     pattern: &CompiledPattern,
     deadline: Instant,
     open: impl Fn(&Path, Instant) -> std::io::Result<Option<aft_base::native_stat::NativeStat>> + Sync,
@@ -143,6 +145,7 @@ pub fn search(
             Instant,
             bool,
             Option<&source::SearchBatch>,
+            Option<PictureRead<'_>>,
         ) -> std::io::Result<source::ReadOutcome>
         + Sync,
 ) -> Option<DocumentGrep> {
@@ -155,6 +158,7 @@ pub fn search(
         params,
         named_files,
         named_formats,
+        pictures,
         deadline,
         true,
         open,
@@ -308,7 +312,7 @@ fn place(
         Format::Word | Format::OpenText => PartKind::Heading,
         Format::Excel | Format::OldExcel | Format::OpenSheet => PartKind::Sheet,
         Format::PowerPoint | Format::OpenPresentation => PartKind::Slide,
-        Format::Pdf => PartKind::Page,
+        Format::Pdf | Format::Jpeg | Format::Png | Format::Webp | Format::Tiff => PartKind::Page,
         Format::Epub => PartKind::Chapter,
         Format::Email | Format::Mailbox => PartKind::Message,
         Format::Unsupported(_) => return "document".into(),
@@ -335,7 +339,7 @@ fn place(
             return format!("{label}!{column}{row}");
         }
     }
-    if part.source == Some(PartSource::Scan) {
+    if part.source == Some(PartSource::Scan) && !(format.is_picture() && label == "photo") {
         format!("{label}, scan")
     } else {
         label

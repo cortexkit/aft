@@ -188,7 +188,7 @@ pub(super) fn read_request(mut input: impl Read) -> io::Result<Option<Incoming>>
     if let Some(scan) = &request.scan {
         if !crate::SCANS_SUPPORTED
             || scan.page == 0
-            || request.format != Format::Pdf
+            || !request.format.supports_scans()
             || edit.is_some()
         {
             return Err(invalid_frame());
