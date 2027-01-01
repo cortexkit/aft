@@ -123,6 +123,8 @@ fn odf_tools_read_outline_zoom_grep_search_and_keep_text() {
         assert!(saved.text.contains(phrase));
         let mut list = aft_index::document_list::DocumentList::default();
         let root = directory.canonicalize().unwrap();
+        #[cfg(windows)]
+        let root = aft::windows_path::normalize_windows_path(&root);
         let stamp = aft_base::native_stat::NativeStat::read(&path).unwrap();
         if stamp.reuse_supported {
             list.insert(
