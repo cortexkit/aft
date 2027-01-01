@@ -1,0 +1,1 @@
+- **Grep** searches large folders of individual emails faster the first time on multicore machines.

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use aft_base::atomic_replace::{atomic_replace_with_hooks, NoReplaceHooks, ReplaceSync};
@@ -117,7 +117,26 @@ impl Key {
         }
     }
 
+    pub(crate) fn put_shared(&self, result: &Cached, writes: &Mutex<Writes>) {
+        if is_cacheable(result) {
+            let _ = self.write_and_trim(result, MAX_CACHE_BYTES, |written| {
+                writes.lock().unwrap().should_trim(&self.root, written)
+            });
+        }
+    }
+
     fn write(&self, result: &Cached, budget: u64, writes: &mut Writes) -> io::Result<()> {
+        self.write_and_trim(result, budget, |written| {
+            writes.should_trim(&self.root, written)
+        })
+    }
+
+    fn write_and_trim(
+        &self,
+        result: &Cached,
+        budget: u64,
+        should_trim: impl FnOnce(u64) -> bool,
+    ) -> io::Result<()> {
         let bytes = encode(&result.as_ref().map(Arc::as_ref))?;
         if bytes.len() as u64 > budget {
             return Ok(());
@@ -125,7 +144,7 @@ impl Key {
 
         let (shard, name) = self.location();
         self.lock_shard(&shard, |root, dir| {
-            self.publish(root, dir, OsStr::new(&name), &bytes, budget, writes)
+            Self::publish(root, dir, OsStr::new(&name), &bytes, budget, should_trim)
         })
     }
 
@@ -201,7 +220,9 @@ impl Key {
                     bytes.extend_from_slice(&header);
                     bytes.extend_from_slice(&encode(&layer)?);
                     if bytes.len() as u64 <= MAX_CACHE_BYTES {
-                        self.publish(root, dir, name, &bytes, MAX_CACHE_BYTES, writes)?;
+                        Self::publish(root, dir, name, &bytes, MAX_CACHE_BYTES, |written| {
+                            writes.should_trim(&self.root, written)
+                        })?;
                     }
                 }
             }
@@ -233,18 +254,17 @@ impl Key {
     }
 
     fn publish(
-        &self,
         root: &PinnedDir,
         dir: &PinnedDir,
         name: &OsStr,
         bytes: &[u8],
         budget: u64,
-        writes: &mut Writes,
+        should_trim: impl FnOnce(u64) -> bool,
     ) -> io::Result<()> {
         atomic_replace_with_hooks(dir, name, bytes, ReplaceSync::None, &mut NoReplaceHooks)?;
         // A little overshoot is cheaper than scanning the entire cache after
         // every document, especially when small results arrive together.
-        if writes.should_trim(&self.root, bytes.len() as u64) {
+        if should_trim(bytes.len() as u64) {
             trim(root, budget)?;
         }
         Ok(())
