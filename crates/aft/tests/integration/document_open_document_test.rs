@@ -36,7 +36,8 @@ fn listed<'a>(folder: &'a Value, name: &str) -> &'a Value {
 #[test]
 fn odf_tools_read_outline_zoom_grep_search_and_keep_text() {
     let root = tempfile::tempdir().unwrap();
-    let directory = root.path();
+    // The temporary folder can have a shortened name (`AFT-CI~1`) on Windows.
+    let directory = &aft::path_identity::canonicalize_normalized(root.path());
     assert!(std::process::Command::new("git")
         .args(["init", "--quiet"])
         .arg(directory)
