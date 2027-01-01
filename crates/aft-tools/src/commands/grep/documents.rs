@@ -65,24 +65,38 @@ pub(in crate::commands) fn read(
     deadline: Instant,
     scans: bool,
 ) -> io::Result<ReadOutcome> {
+    read_with_batch(path, cache, deadline, scans, None)
+}
+
+pub(in crate::commands) fn read_with_batch(
+    path: &Path,
+    cache: &Path,
+    deadline: Instant,
+    scans: bool,
+    batch: Option<&source::SearchBatch>,
+) -> io::Result<ReadOutcome> {
     if Format::from_name(path).is_some_and(Format::is_mail) {
         // A timeout opening or loading one email leaves it pending. Neither
         // step should replace the matches already found with an I/O error.
-        let (stamp, prepared) = optional(crate::bounded_io::with_optional_read(|| {
+        let (stamp, prepared, _bytes) = optional(crate::bounded_io::with_optional_read(|| {
             let open = crate::bounded_io::run(path, Some(deadline), |path| {
                 let (file, _) = checked_file(&path)?;
                 source::OpenDocument::from_open_file(file, &path)
             })?;
+            let bytes = batch
+                .map(|batch| batch.reserve(&open, deadline))
+                .transpose()?;
             let stamp = open.stamp.clone();
             #[cfg(test)]
             tests::pause_mail_reader(path, deadline);
-            Ok((stamp, open.prepare(path, cache, deadline)?))
+            let prepared = if batch.is_some() {
+                open.prepare(path, cache, deadline)?
+            } else {
+                open.prepare_for_search(path, deadline)?
+            };
+            Ok((stamp, prepared, bytes))
         }))?;
-        let identity = prepared.extract(cache, deadline);
-        let answer = identity
-            .as_ref()
-            .and_then(|identity| source::known(cache, identity, scans))
-            .unwrap_or(Outcome::Pending);
+        let (answer, identity) = prepared.search(cache, deadline, scans, batch);
         return Ok(ReadOutcome {
             answer,
             remembered: stamp.zip(identity),
