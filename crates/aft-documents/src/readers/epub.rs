@@ -65,18 +65,17 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
             .root
             .as_deref()
             .map(|root| root.child(Ns::Html, "body").unwrap_or(root));
-        let heading = body.and_then(|body| {
-            body.descendants()
-                .find(|node| markdown::heading(node).is_some())
-        });
-        let label = labels
-            .get(original.unwrap_or(chapter.entry))
-            .cloned()
-            .or_else(|| {
-                heading
-                    .map(|node| markdown::label(node, limits.text_bytes.min(4096)))
-                    .filter(|label| !label.is_empty())
+        let heading = body
+            .and_then(|body| {
+                body.descendants()
+                    .find(|node| markdown::heading(node).is_some())
             })
+            .map(|node| markdown::label(node, limits.text_bytes.min(4096)))
+            .filter(|label| !label.is_empty());
+        let navigation_label = labels.get(original.unwrap_or(chapter.entry));
+        let label = navigation_label
+            .cloned()
+            .or_else(|| heading.clone())
             .unwrap_or(place);
         out.begin(
             PartKind::Chapter,
@@ -87,6 +86,9 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<DocumentText> {
                 entry: chapter.entry.to_owned(),
             },
         );
+        if navigation_label.is_some() && navigation_label != heading.as_ref() {
+            out.mark_chapter_label_searchable();
+        }
         let pictures = body.map_or(0, |body| {
             markdown::render(body, &label, limits.text_bytes, &mut out)
         });

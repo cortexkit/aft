@@ -145,6 +145,10 @@ impl DocumentList {
         disk::publish(self, cache, root)
     }
 
+    pub(crate) fn has_path(&self, relative: &Path) -> bool {
+        self.entries.contains_key(relative)
+    }
+
     pub fn known(&self, relative: &Path, current: &NativeStat) -> Option<&DocumentIdentity> {
         let entry = self.entries.get(relative)?;
         if let DocumentIdentity::Document {

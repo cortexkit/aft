@@ -419,16 +419,28 @@ fn document_mail_mixed_related_and_signed_bodies_in_wire_order() {
         "Enclosed instructions.",
     ] {
         let line = lines.iter().position(|line| *line == expected);
-        assert!(line.is_some_and(|line| line > previous), "{expected}: {result:?}");
+        assert!(
+            line.is_some_and(|line| line > previous),
+            "{expected}: {result:?}"
+        );
         previous = line.unwrap();
     }
     assert!(!result.text.contains("Duplicate notes."), "{result:?}");
     assert!(!result.text.contains("Signature data"), "{result:?}");
-    assert!(result.gaps.iter().any(|gap| gap.kind == GapKind::UnreadPart
-        && gap.place.as_deref().is_some_and(|place| place.contains("text/html"))), "{result:?}");
-    assert_eq!(result.parts[1].locator, Locator::Message {
-        offset: raw.find("Subject: Forwarded").unwrap() as u64,
-    });
+    assert!(
+        result.gaps.iter().any(|gap| gap.kind == GapKind::UnreadPart
+            && gap
+                .place
+                .as_deref()
+                .is_some_and(|place| place.contains("text/html"))),
+        "{result:?}"
+    );
+    assert_eq!(
+        result.parts[1].locator,
+        Locator::Message {
+            offset: raw.find("Subject: Forwarded").unwrap() as u64,
+        }
+    );
 }
 
 #[test]

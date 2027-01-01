@@ -7338,10 +7338,10 @@ fn collect_degraded_grep_files(
         let skipped_foreign_mounts = Arc::clone(&skipped_foreign_mounts);
         move |entry| {
             let file_type = entry.file_type();
-            if !filters.admits_walk_entry(
-                entry.path(),
-                file_type.as_ref().is_some_and(std::fs::FileType::is_dir),
-            ) {
+            if !match file_type {
+                Some(kind) if kind.is_dir() => filters.admits_walk_entry(entry.path(), true),
+                _ => filters.matches(&permission_root, entry.path()),
+            } {
                 return false;
             }
             if entry.depth() > 0

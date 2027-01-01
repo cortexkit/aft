@@ -1,6 +1,6 @@
 use mail_parser::{
     decoders::{base64::base64_decode, quoted_printable::quoted_printable_decode},
-    Address, Encoding, HeaderName, Message, MessageParser, MimeHeaders, PartType,
+    Address, Encoding, HeaderName, Message, MessageParser, MessagePart, MimeHeaders, PartType,
 };
 use std::collections::HashSet;
 
@@ -292,6 +292,87 @@ fn plain_and_html(message: &Message<'_>) -> (bool, bool) {
     (plain, html)
 }
 
+fn inline_text(part: &MessagePart<'_>) -> bool {
+    let disposition = part.content_disposition();
+    if disposition.is_some_and(|kind| kind.is_attachment())
+        || (part.attachment_name().is_some() && !disposition.is_some_and(|kind| kind.is_inline()))
+    {
+        return false;
+    }
+    match part.content_type() {
+        None => matches!(part.body, PartType::Text(_) | PartType::Html(_)),
+        Some(kind) => {
+            kind.ctype().eq_ignore_ascii_case("text")
+                && (matches!(kind.subtype(), Some("plain" | "html"))
+                    || matches!(part.body, PartType::Text(_) | PartType::Html(_))
+                    || disposition.is_some_and(|kind| kind.is_inline()))
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Preference {
+    Empty,
+    Unreadable,
+    Html,
+    Plain,
+}
+
+fn body_parts(message: &Message<'_>, id: usize, out: &mut Vec<(usize, Preference)>) -> Preference {
+    let Some(part) = message.parts.get(id) else {
+        return Preference::Empty;
+    };
+    if let PartType::Multipart(children) = &part.body {
+        if part
+            .content_disposition()
+            .is_some_and(|kind| kind.is_attachment())
+        {
+            return Preference::Empty;
+        }
+        if part.is_content_type("multipart", "alternative") {
+            // These children represent the same content. In other multipart
+            // containers, even adjacent plain and HTML bodies are independent.
+            let mut best = Preference::Empty;
+            let mut preferred = Vec::new();
+            for &child in children {
+                let mut candidate = Vec::new();
+                let score = body_parts(message, child as usize, &mut candidate);
+                if score > best {
+                    best = score;
+                    preferred = candidate;
+                }
+            }
+            out.extend(preferred);
+            return best;
+        }
+        return children.iter().fold(Preference::Empty, |best, &child| {
+            best.max(body_parts(message, child as usize, out))
+        });
+    }
+    if !inline_text(part) {
+        return Preference::Empty;
+    }
+    let unknown_encoding = part.content_transfer_encoding().is_some_and(|value| {
+        !["7bit", "8bit", "binary", "base64", "quoted-printable"]
+            .iter()
+            .any(|encoding| value.trim().eq_ignore_ascii_case(encoding))
+    });
+    let score = if part.is_encoding_problem || unknown_encoding {
+        Preference::Unreadable
+    } else {
+        match &part.body {
+            PartType::Text(body) if !body.trim().is_empty() => Preference::Plain,
+            PartType::Html(body) if !body.trim().is_empty() => Preference::Html,
+            PartType::Text(_) | PartType::Html(_) => Preference::Empty,
+            _ => Preference::Unreadable,
+        }
+    };
+    if score != Preference::Empty {
+        out.push((id, score));
+    }
+    score
+}
+
 fn encrypted(message: &Message<'_>) -> bool {
     let (plain, html) = plain_and_html(message);
     if plain || html {
@@ -394,10 +475,27 @@ fn render(message: &Message<'_>, text: &mut TextBuilder, mbox: bool, offset: usi
         }
     }
     text.space();
-    let (plain, _) = plain_and_html(message);
-    if plain {
-        for part in message.text_bodies() {
-            if let PartType::Text(body) = &part.body {
+    let mut bodies = Vec::new();
+    body_parts(message, 0, &mut bodies);
+    for (id, score) in bodies {
+        let part = &message.parts[id];
+        if score == Preference::Unreadable {
+            let kind = if part.is_content_type("text", "html") {
+                "text/html"
+            } else if part.is_content_type("text", "plain") {
+                "text/plain"
+            } else {
+                "text"
+            };
+            text.gap(
+                GapKind::UnreadPart,
+                Some(format!("{label}, MIME part {} ({kind})", id + 1)),
+                1,
+            );
+            continue;
+        }
+        match &part.body {
+            PartType::Text(body) => {
                 for line in body.lines() {
                     let line = if mbox
                         && matches!(part.encoding, Encoding::None)
@@ -413,18 +511,18 @@ fn render(message: &Message<'_>, text: &mut TextBuilder, mbox: bool, offset: usi
                     }
                 }
             }
-        }
-    } else {
-        for part in message.html_bodies() {
-            if let PartType::Html(body) = &part.body {
-                crate::html::to_markdown(body, text, Some(&label));
-            }
+            PartType::Html(body) => crate::html::to_markdown(body, text, Some(&label)),
+            _ => unreachable!("a readable body is plain text or HTML"),
         }
     }
-    if message.attachment_count() > 0 {
+    let mut attachments = message
+        .attachments()
+        .filter(|part| !inline_text(part))
+        .peekable();
+    if attachments.peek().is_some() {
         text.space();
         text.line("Attachments:");
-        for part in message.attachments() {
+        for part in attachments {
             if text.is_full() {
                 return;
             }

@@ -27,6 +27,28 @@ pub struct Part {
     /// 1 for the highest. Parts without a hierarchy have 1.
     pub level: u8,
     pub locator: Locator,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    authored_marker: bool,
+}
+
+impl Part {
+    /// The authored name inside a part marker, not its generated framing or
+    /// detail. Chapter labels copied from a body heading don't need a second hit.
+    pub fn marker_label<'a>(&self, line: &'a str) -> Option<&'a str> {
+        let prefix = match self.kind {
+            PartKind::Sheet => "── sheet ",
+            PartKind::Chapter if self.authored_marker => "── ",
+            _ => return None,
+        };
+        if self.label.is_empty() {
+            return None;
+        }
+        let label = line.strip_prefix(prefix)?.get(..self.label.len())?;
+        (label == self.label
+            || (self.label.contains(['\n', '\r'])
+                && label == self.label.replace(['\n', '\r'], " ")))
+        .then_some(label)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +194,7 @@ impl TextBuilder {
             label: label.clone(),
             level,
             locator,
+            authored_marker: false,
         });
         if kind != PartKind::Heading {
             let shown = if kind == PartKind::Sheet {
@@ -183,6 +206,16 @@ impl TextBuilder {
                 Some(detail) => self.line(&format!("── {shown}: {detail} ──")),
                 None => self.line(&format!("── {shown} ──")),
             };
+        }
+    }
+
+    pub(crate) fn mark_chapter_label_searchable(&mut self) {
+        if let Some(part) = self
+            .parts
+            .last_mut()
+            .filter(|part| part.kind == PartKind::Chapter)
+        {
+            part.authored_marker = true;
         }
     }
 
@@ -242,6 +275,7 @@ impl TextBuilder {
                 label,
                 level,
                 locator,
+                authored_marker: false,
             });
         }
     }

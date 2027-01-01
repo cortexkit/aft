@@ -147,11 +147,15 @@ fn document_search_finds_consecutive_empty_headings_once_each() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("notes.docx");
     let heading = |text| {
-        format!(r#"<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#)
+        format!(
+            r#"<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#
+        )
     };
     let main = format!(
         r#"<w:document xmlns:w="{W}"><w:body>{}<w:p><w:r><w:t>Summary</w:t></w:r></w:p>{}{}</w:body></w:document>"#,
-        heading("Overview"), heading("Appendix"), heading("Bibliography"),
+        heading("Overview"),
+        heading("Appendix"),
+        heading("Bibliography"),
     );
     fs::write(&path, office("wordprocessingml.document", &main, &[])).unwrap();
     let mut aft = AftProcess::spawn();
@@ -196,19 +200,54 @@ fn document_search_finds_empty_sheet_and_epub_navigation_titles() {
 }
 
 #[test]
+fn document_search_and_grep_find_distinct_inline_mail_bodies() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dispatch.eml");
+    fs::write(&path, concat!(
+        "Subject: Accounts\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=report\r\n\r\n",
+        "--report\r\nContent-Type: text/plain\r\n\r\nNotes below.\r\n",
+        "--report\r\nContent-Type: text/html\r\n\r\n<p>Remaining balance: 200.</p>\r\n--report--\r\n",
+    )).unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, dir.path(), false, &[]);
+    for query in ["Accounts", "Notes below", "Remaining balance"] {
+        let literal = grep(&mut aft, query, json!({"path":path}));
+        assert_eq!(literal["total_matches"], 1, "{literal}");
+        assert_eq!(literal["complete"], true, "{literal}");
+        let ranked = search(&mut aft, json!({"path":path, "query":query}));
+        assert_eq!(ranked["result_count"], 1, "{ranked}");
+        assert_eq!(ranked["results"][0]["place"], "message", "{ranked}");
+        assert_eq!(ranked["complete"], true, "{ranked}");
+    }
+}
+
+#[test]
 fn document_search_degraded_folder_does_not_read_email_as_plain_text() {
     let dir = tempfile::tempdir().unwrap();
     let mail = dir.path().join("mail");
     fs::create_dir(&mail).unwrap();
     fs::write(mail.join("receipt.eml"), "From: admin@example.org\nTo: info@example.org\nSubject: March accounts\n\nInvoice issued backlogitem.\n").unwrap();
-    fs::write(mail.join("plain.eml"), "Not an email; another backlogitem.\n").unwrap();
+    fs::write(
+        mail.join("plain.eml"),
+        "Not an email; another backlogitem.\n",
+    )
+    .unwrap();
     let mut aft = AftProcess::spawn();
     configure_grep(&mut aft, dir.path(), false, &[]);
     let reply = search(&mut aft, json!({"path":mail, "query":"backlogitem"}));
     assert_eq!(reply["result_count"], 2, "{reply}");
     let rows = reply["results"].as_array().unwrap();
-    assert!(rows.iter().any(|hit| hit["lane"] == "document" && hit["file"].as_str().unwrap().ends_with("receipt.eml")), "{reply}");
-    assert!(rows.iter().any(|hit| hit["start_line"] == 1 && hit["file"].as_str().unwrap().ends_with("plain.eml")), "{reply}");
+    assert!(
+        rows.iter().any(|hit| hit["lane"] == "document"
+            && hit["file"].as_str().unwrap().ends_with("receipt.eml")),
+        "{reply}"
+    );
+    assert!(
+        rows.iter()
+            .any(|hit| hit["start_line"] == 1
+                && hit["file"].as_str().unwrap().ends_with("plain.eml")),
+        "{reply}"
+    );
 }
 
 #[test]

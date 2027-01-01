@@ -152,8 +152,8 @@ fn match_document(
     let mut lines = WholeLines::fallback(text.as_bytes());
     let mut count = 0;
     let mut next = 0;
-    let visit = |start, end| {
-        if start < next {
+    let mut visit = |start, end, authored_marker| {
+        if !authored_marker && start < next {
             return true;
         }
         let (line, column, line_text, next_line) = lines.line_details(start);
@@ -162,11 +162,12 @@ fn match_document(
             .parts
             .partition_point(|part| part.first_line <= line);
         let previous = &document.parts[..after];
-        if previous
-            .iter()
-            .rev()
-            .take_while(|part| part.first_line == line)
-            .any(|part| part.kind != PartKind::Heading)
+        if !authored_marker
+            && previous
+                .iter()
+                .rev()
+                .take_while(|part| part.first_line == line)
+                .any(|part| part.kind != PartKind::Heading)
         {
             return true;
         }
@@ -213,15 +214,53 @@ fn match_document(
         true
     };
     let stop = || Instant::now() >= deadline;
-    match pattern {
-        CompiledPattern::Literal(literal) => {
-            literal.for_each_text_match(text.as_bytes(), None, stop, visit)
+    find_matches(pattern, text.as_bytes(), stop, |start, end| {
+        visit(start, end, false)
+    });
+    if matches!(
+        document.format,
+        Format::Excel | Format::OldExcel | Format::OpenSheet | Format::Epub
+    ) {
+        // Match authored names on their own so generated words, punctuation
+        // and spacing cannot supply any part of the match.
+        let mut lines = text.lines();
+        let mut previous = 0;
+        for part in document
+            .parts
+            .iter()
+            .filter(|part| matches!(part.kind, PartKind::Sheet | PartKind::Chapter))
+        {
+            if stop() || part.first_line <= previous {
+                break;
+            }
+            let Some(line) = lines.nth((part.first_line - previous - 1) as usize) else {
+                break;
+            };
+            previous = part.first_line;
+            if let Some(label) = part.marker_label(line) {
+                let at = label.as_ptr() as usize - text.as_ptr() as usize;
+                find_matches(pattern, label.as_bytes(), stop, |start, end| {
+                    visit(at + start, at + end, true);
+                    false
+                });
+            }
         }
+    }
+    count
+}
+
+fn find_matches(
+    pattern: &CompiledPattern,
+    text: &[u8],
+    stop: impl FnMut() -> bool,
+    visit: impl FnMut(usize, usize) -> bool,
+) {
+    match pattern {
+        CompiledPattern::Literal(literal) => literal.for_each_text_match(text, None, stop, visit),
         CompiledPattern::Regex { compiled, .. } => {
-            compiled.for_each_text_match(text.as_bytes(), None, stop, visit)
+            compiled.for_each_text_match(text, None, stop, visit)
         }
     };
-    count
 }
 
 fn place(
