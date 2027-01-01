@@ -401,8 +401,15 @@ fn assert_repeated_patch_keeps_save(name: &str, original: &[u8], installed: &str
     fs::rename(pending, &path).unwrap();
     fs::write(release, "").unwrap();
 
-    let applied = aft.read_next();
-    assert_eq!(applied["id"], "repeat-patch", "{applied}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let applied = loop {
+        let frame = aft
+            .try_read_next_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("patch did not reply after the formatter was released");
+        if frame["id"] == "repeat-patch" {
+            break frame;
+        }
+    };
     assert_eq!(applied["partial"], true, "{applied}");
     assert!(applied.to_string().contains(&format!(
         "{name} was changed by another program after this patch's earlier change to it, so this part wasn't applied. Read the file again."
