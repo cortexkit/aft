@@ -4,7 +4,25 @@ use super::super::pixels::Raster;
 use super::image::{self, Point};
 use super::{infer, Failure};
 
-pub(super) fn turns(session: &mut Session, raster: &Raster) -> Result<u8, Failure> {
+pub(super) struct Prediction {
+    pub angle: u8,
+    pub confidence: f32,
+}
+
+impl Prediction {
+    pub fn correction(&self) -> u8 {
+        // A missed rotation is recoverable by turning the source. Confident
+        // upright text must not be displaced by a guess about page direction.
+        const MIN_CONFIDENCE: f32 = 0.90;
+        if self.confidence >= MIN_CONFIDENCE {
+            self.angle
+        } else {
+            0
+        }
+    }
+}
+
+pub(super) fn prediction(session: &mut Session, raster: &Raster) -> Result<Prediction, Failure> {
     // PP-LCNet_x1_0_doc_ori_onnx @ 7330ab7039123e46af2dc03154b9969aa412c61d,
     // inference.yml: resize the short side to 256, then take a 224 center crop.
     const SIDE: usize = 224;
@@ -46,8 +64,45 @@ pub(super) fn turns(session: &mut Session, raster: &Raster) -> Result<u8, Failur
                 .iter()
                 .enumerate()
                 .max_by(|a, b| a.1.total_cmp(b.1))
-                .map(|(index, _)| index as u8)
+                .filter(|(_, score)| (0.0..=1.0).contains(*score))
+                .map(|(index, &confidence)| Prediction {
+                    angle: index as u8,
+                    confidence,
+                })
                 .ok_or(Failure::Orientation)
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Prediction;
+
+    #[test]
+    fn scan_turns_only_with_confident_orientation() {
+        assert_eq!(
+            Prediction {
+                angle: 3,
+                confidence: 0.899
+            }
+            .correction(),
+            0
+        );
+        assert_eq!(
+            Prediction {
+                angle: 2,
+                confidence: 0.90
+            }
+            .correction(),
+            2
+        );
+        assert_eq!(
+            Prediction {
+                angle: 0,
+                confidence: 0.99
+            }
+            .correction(),
+            0
+        );
+    }
 }

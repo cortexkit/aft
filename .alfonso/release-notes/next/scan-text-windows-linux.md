@@ -1,0 +1,1 @@
+- AFT can now read scanned PDF pages on Windows and Linux when its own ONNX Runtime is installed. It downloads the scan models only when it first needs them.

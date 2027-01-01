@@ -29,11 +29,11 @@ use crate::{
 pub use child::probe_confinement;
 pub(crate) use child::recover_pdf;
 pub use child::{run_entry, ENTRY_ARG};
-#[cfg(all(feature = "test-support", any(target_os = "linux", windows)))]
-pub use scan::measure_recogniser;
 #[cfg(target_os = "macos")]
 pub use scan::verify_recogniser_box;
 pub use scan::SUPPORTED as SCANS_SUPPORTED;
+#[cfg(all(feature = "test-support", any(target_os = "linux", windows)))]
+pub use scan::{measure_recogniser, measure_recogniser_start};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use scan::{run_recogniser_entry, RECOGNISER_ENTRY_ARG};
 pub use scan::{scans_can_fill, ScanInput, ScanUnavailable};

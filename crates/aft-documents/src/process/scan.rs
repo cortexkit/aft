@@ -28,7 +28,7 @@ mod paddle;
 #[cfg(any(target_os = "linux", windows))]
 mod portable;
 #[cfg(all(feature = "test-support", any(target_os = "linux", windows)))]
-pub use measure::measure_recogniser;
+pub use measure::{measure_recogniser, measure_recogniser_start};
 #[cfg(any(target_os = "linux", windows))]
 pub use paddle::Models as PortableModels;
 #[cfg(any(target_os = "linux", windows))]
@@ -44,7 +44,7 @@ pub struct PortablePaths {
     pub detection: PathBuf,
     pub recognition: PathBuf,
     pub dictionary: PathBuf,
-    pub orientation: Option<PathBuf>,
+    pub orientation: PathBuf,
 }
 
 /// A provisioning problem is not a recogniser crash or a verdict on the scan.
@@ -117,7 +117,7 @@ pub(super) fn version() -> &'static str {
     }
     #[cfg(any(target_os = "linux", windows))]
     {
-        "pp-ocrv6-small-28fe5895-b8f84f0b-1"
+        "pp-ocrv6-small-28fe5895-b8f84f0b-7330ab7-2"
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {

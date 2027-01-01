@@ -6,6 +6,7 @@ use crate::scans::quality::{self, Observation, Selected};
 
 mod detect;
 mod image;
+mod language;
 mod orientation;
 mod recognize;
 
@@ -25,14 +26,14 @@ pub struct Models {
     pub detection: Vec<u8>,
     pub recognition: Vec<u8>,
     pub dictionary: Vec<u8>,
-    pub orientation: Option<Vec<u8>>,
+    pub orientation: Vec<u8>,
 }
 
 pub(super) struct Paddle {
     detector: Session,
     recognizer: Session,
     dictionary: Vec<String>,
-    orientation: Option<Session>,
+    orientation: Session,
 }
 
 fn session(bytes: &[u8], threads: usize) -> Result<Session, Failure> {
@@ -78,11 +79,7 @@ impl Paddle {
             detector: session(&models.detection, detector_threads)?,
             recognizer: session(&models.recognition, recognizer_threads)?,
             dictionary: recognize::dictionary(&models.dictionary)?,
-            orientation: models
-                .orientation
-                .as_deref()
-                .map(|bytes| session(bytes, 1))
-                .transpose()?,
+            orientation: session(&models.orientation, 1)?,
         })
     }
 
@@ -93,9 +90,7 @@ impl Paddle {
             gray: vec![255; 64 * 64],
         };
         self.detect(&raster, 64, 64)?;
-        if let Some(model) = self.orientation.as_mut() {
-            orientation::turns(model, &raster)?;
-        }
+        orientation::prediction(&mut self.orientation, &raster)?;
         infer(
             &mut self.recognizer,
             [1, 3, recognize::HEIGHT, 320],
@@ -168,51 +163,14 @@ impl Paddle {
         if raster.is_blank() {
             return Ok(None);
         }
-        if let Some(model) = self.orientation.as_mut() {
-            let turns = orientation::turns(model, raster)?;
-            let turned = (turns != 0).then(|| image::turn(raster, turns));
-            let observation = self.observe(turned.as_ref().unwrap_or(raster))?;
-            return Ok(Some(if observation.accepted() {
-                Selected::Accepted(observation)
-            } else {
-                Selected::Rejected(observation.metrics())
-            }));
-        }
-        let upright = self.observe(raster)?;
-        if upright.accepted() {
-            return Ok(Some(Selected::Accepted(upright)));
-        }
-        let mut best = None;
-        for turns in 1..=3 {
-            let observation = self.observe(&image::turn(raster, turns))?;
-            if let Some(score) = turned_score(&observation) {
-                if best.as_ref().is_none_or(|(old, _)| score > *old) {
-                    best = Some((score, observation));
-                }
-            }
-        }
-        Ok(Some(match best {
-            Some((_, observation)) => Selected::Accepted(observation),
-            None => Selected::Rejected(upright.metrics()),
-        }))
+        let prediction = orientation::prediction(&mut self.orientation, raster)?;
+        #[cfg(feature = "test-support")]
+        super::portable::trace_orientation(prediction.angle, prediction.confidence);
+        let turns = prediction.correction();
+        let turned = (turns != 0).then(|| image::turn(raster, turns));
+        let observation = self.observe(turned.as_ref().unwrap_or(raster))?;
+        Ok(Some(language::select(observation)))
     }
-}
-
-fn turned_score(observation: &Observation) -> Option<usize> {
-    // A second pass on rotated noise gets more chances to resemble text. Use
-    // only a rotation with stronger confidence than the ordinary upright rule.
-    let total: usize = observation
-        .lines
-        .iter()
-        .map(|line| line.text.chars().count())
-        .sum();
-    let strong: usize = observation
-        .lines
-        .iter()
-        .filter(|line| line.confidence >= 0.9)
-        .map(|line| line.text.chars().count())
-        .sum();
-    (observation.accepted() && strong * 10 >= total * 9).then_some(strong)
 }
 
 fn detector_size(width: u32, height: u32) -> (usize, usize) {

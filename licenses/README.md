@@ -38,7 +38,7 @@ PaddlePaddle publishes the scan-reading downloads under the
 
 - [PP-OCRv6 small detection](https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/tree/28fe5895c24fd108c19eb3e8479f4ab385fbfc62), commit `28fe5895c24fd108c19eb3e8479f4ab385fbfc62`.
 - [PP-OCRv6 small recognition and its character list](https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/tree/b8f84f0b80c529de40b4fbb3544b84fa7233a513), commit `b8f84f0b80c529de40b4fbb3544b84fa7233a513`.
-- [PP-LCNet document orientation](https://huggingface.co/PaddlePaddle/PP-LCNet_x1_0_doc_ori_onnx/tree/7330ab7039123e46af2dc03154b9969aa412c61d), commit `7330ab7039123e46af2dc03154b9969aa412c61d` (benchmark comparison).
+- [PP-LCNet document orientation](https://huggingface.co/PaddlePaddle/PP-LCNet_x1_0_doc_ori_onnx/tree/7330ab7039123e46af2dc03154b9969aa412c61d), commit `7330ab7039123e46af2dc03154b9969aa412c61d`.
 
 In particular, `aft-subc/src/subc/rich_ui/notices/` contains AFT's notification
 UI, not licensing notices. Its empty component list records that distinction.

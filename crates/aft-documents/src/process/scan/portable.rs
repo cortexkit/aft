@@ -16,6 +16,23 @@ const NOT_CONFINED: u8 = 3;
 const WARMUP: u8 = 5;
 const SESSIONS: u8 = 6;
 
+fn trace_stage(_stage: &'static str) {
+    #[cfg(feature = "test-support")]
+    if std::env::var_os("AFT_TEST_SCAN_CHILD_TRACE").is_some() {
+        eprintln!("scan child {}: {_stage}", std::process::id());
+    }
+}
+
+#[cfg(feature = "test-support")]
+pub(super) fn trace_orientation(angle: u8, confidence: f32) {
+    if std::env::var_os("AFT_TEST_SCAN_CHILD_TRACE").is_some() {
+        eprintln!(
+            "scan child {}: orientation {angle} {confidence:.6}",
+            std::process::id()
+        );
+    }
+}
+
 pub(super) fn recogniser_command(
     executable: &Path,
     paths: &PortablePaths,
@@ -27,11 +44,9 @@ pub(super) fn recogniser_command(
         ("AFT_SCAN_DETECTION", &paths.detection),
         ("AFT_SCAN_RECOGNITION", &paths.recognition),
         ("AFT_SCAN_DICTIONARY", &paths.dictionary),
+        ("AFT_SCAN_ORIENTATION", &paths.orientation),
     ] {
         command.env(name, path);
-    }
-    if let Some(path) = &paths.orientation {
-        command.env("AFT_SCAN_ORIENTATION", path);
     }
     #[cfg(target_os = "linux")]
     let listener = {
@@ -57,7 +72,7 @@ fn paths() -> Option<PortablePaths> {
         detection: absolute("AFT_SCAN_DETECTION")?,
         recognition: absolute("AFT_SCAN_RECOGNITION")?,
         dictionary: absolute("AFT_SCAN_DICTIONARY")?,
-        orientation: absolute("AFT_SCAN_ORIENTATION"),
+        orientation: absolute("AFT_SCAN_ORIENTATION")?,
     })
 }
 
@@ -79,6 +94,7 @@ pub fn run_entry(
         Some("open") => false,
         _ => return ExitCode::FAILURE,
     };
+    trace_stage("starting");
     std::panic::set_hook(Box::new(|_| std::process::exit(1)));
     if platform::protect_child().is_err()
         || child::close_inherited().is_err()
@@ -99,11 +115,13 @@ pub fn run_entry(
     if idle && background_priority().is_err() {
         return ExitCode::from(NOT_CONFINED);
     }
+    trace_stage("opening assets");
     let Some(models) = paths().and_then(|paths| open(&paths)) else {
         return ExitCode::from(STARTUP);
     };
     #[cfg(target_os = "linux")]
     {
+        trace_stage("warming one-thread sessions");
         // Initialize CPU feature detection and both graphs with no worker
         // threads. New workers must inherit the same confinement as this one.
         if Paddle::new(&models, 1)
@@ -112,6 +130,7 @@ pub fn run_entry(
         {
             return ExitCode::from(WARMUP);
         }
+        trace_stage("confining and probing");
         if !single_threaded()
             || cortexkit_sandbox::confine_self_to_open_files().is_err()
             || !super::recogniser::prove_box()
@@ -119,13 +138,16 @@ pub fn run_entry(
             return ExitCode::from(NOT_CONFINED);
         }
     }
+    trace_stage("creating worker sessions");
     let Ok(mut paddle) = Paddle::new(&models, if idle { 2 } else { 4 }) else {
         return ExitCode::from(SESSIONS);
     };
     drop(models);
+    trace_stage("warming worker sessions");
     if paddle.warm().is_err() {
         return ExitCode::from(WARMUP);
     }
+    trace_stage("ready");
     match serve(|pixels| match paddle.read(pixels) {
         Ok(selection) => selection_reply(selection),
         Err(reason) => Reply::Failed(ScanDiagnostic::Paddle(reason as i64)),

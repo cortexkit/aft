@@ -227,7 +227,7 @@ fn unused_paths() -> PortablePaths {
         detection: PathBuf::new(),
         recognition: PathBuf::new(),
         dictionary: PathBuf::new(),
-        orientation: None,
+        orientation: PathBuf::new(),
     }
 }
 

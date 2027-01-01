@@ -138,6 +138,8 @@ pub(crate) struct Rotations {
 
 pub(crate) enum Selected {
     Accepted(Observation),
+    #[cfg(any(target_os = "linux", windows))]
+    Partial(Observation),
     Rejected(ScanMetrics),
 }
 

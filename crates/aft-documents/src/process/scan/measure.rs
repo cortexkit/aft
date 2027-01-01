@@ -1,5 +1,6 @@
 use std::io;
 use std::path::Path;
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -8,6 +9,35 @@ use super::pixels::Raster;
 use super::recogniser::Recogniser;
 use super::{portable, PortablePaths};
 use crate::scans::ScanPage;
+
+fn start(
+    executable: &Path,
+    paths: &PortablePaths,
+    root: &Path,
+    idle: bool,
+) -> io::Result<Recogniser> {
+    let (mut command, _listener) = portable::recogniser_command(executable, paths)?;
+    command
+        .env("AFT_TEST_SCAN_CHILD_TRACE", "1")
+        .stderr(Stdio::inherit());
+    Recogniser::start_command(
+        root,
+        idle,
+        command,
+        Instant::now() + Duration::from_secs(90),
+        || true,
+    )
+}
+
+#[doc(hidden)]
+pub fn measure_recogniser_start(
+    executable: &Path,
+    paths: &PortablePaths,
+    root: &Path,
+    idle: bool,
+) -> io::Result<()> {
+    start(executable, paths, root, idle).map(drop)
+}
 
 /// Runs the production child and handshake, but takes raw pages directly so
 /// measurements don't include the PDF renderer, cache or tool response budget.
@@ -19,14 +49,7 @@ pub fn measure_recogniser(
     idle: bool,
 ) -> io::Result<Value> {
     let start = Instant::now();
-    let (command, _listener) = portable::recogniser_command(executable, paths)?;
-    let mut child = Recogniser::start_command(
-        rasters,
-        idle,
-        command,
-        start + Duration::from_secs(90),
-        || true,
-    )?;
+    let mut child = self::start(executable, paths, rasters, idle)?;
     let load_s = start.elapsed().as_secs_f64();
     let mut files = std::fs::read_dir(rasters)?.collect::<Result<Vec<_>, _>>()?;
     files.sort_by_key(|file| file.file_name());
@@ -41,6 +64,7 @@ pub fn measure_recogniser(
             .and_then(|name| name.to_str())
             .ok_or(io::ErrorKind::InvalidData)?;
         let raster = Raster::read(&mut io::BufReader::new(std::fs::File::open(&path)?))?;
+        eprintln!("scan input: {name}");
         let start = Instant::now();
         let result = child.read(raster, start + Duration::from_secs(15), || true);
         let seconds = start.elapsed().as_secs_f64();

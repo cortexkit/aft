@@ -167,11 +167,15 @@ pub(super) enum Reply {
     Failed(ScanDiagnostic),
     Rejected(ScanMetrics),
     Observation(quality::Observation),
+    #[cfg(any(target_os = "linux", windows))]
+    PartialObservation(quality::Observation),
 }
 
 pub(super) fn selection_reply(selection: Option<quality::Selected>) -> Reply {
     match selection {
         Some(quality::Selected::Accepted(observation)) => Reply::Observation(observation),
+        #[cfg(any(target_os = "linux", windows))]
+        Some(quality::Selected::Partial(observation)) => Reply::PartialObservation(observation),
         Some(quality::Selected::Rejected(metrics)) => Reply::Rejected(metrics),
         None => Reply::Unreadable,
     }
@@ -254,7 +258,18 @@ impl Recogniser {
 
     #[cfg(all(feature = "test-support", target_os = "linux"))]
     pub(super) fn peak_bytes(&self) -> Option<u64> {
-        std::fs::read_to_string(format!("/proc/{}/status", self.child.id()))
+        // A build container's /proc can report different numeric PIDs from
+        // child.id(). The spawning thread's only child is the recogniser.
+        let children = std::fs::read_to_string("/proc/thread-self/children").ok();
+        let pid = children
+            .as_deref()
+            .and_then(|list| {
+                let mut ids = list.split_whitespace();
+                let pid = ids.next()?.parse::<u32>().ok()?;
+                ids.next().is_none().then_some(pid)
+            })
+            .unwrap_or_else(|| self.child.id());
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
             .ok()?
             .lines()
             .find_map(|line| line.strip_prefix("VmHWM:"))?
@@ -430,6 +445,10 @@ fn read_reply(input: &mut impl Read) -> io::Result<Reply> {
     if matches!(&reply, Reply::Observation(observation) if !observation.valid()) {
         return Err(failed());
     }
+    #[cfg(any(target_os = "linux", windows))]
+    if matches!(&reply, Reply::PartialObservation(observation) if !observation.valid()) {
+        return Err(failed());
+    }
     if matches!(&reply, Reply::Rejected(metrics) if metrics.lines > quality::MAX_LINES
         || metrics.lowest.is_some_and(|score| !(0.0..=1.0).contains(&score))
         || metrics.covered.is_some_and(|share| !(0.0..=1.0).contains(&share)))
@@ -445,6 +464,14 @@ fn page(reply: Reply) -> ScanPage {
         Reply::Failed(reason) => ScanPage::Failed(reason),
         Reply::Rejected(metrics) => ScanPage::Rejected(metrics),
         Reply::Observation(observation) => observation.page(),
+        #[cfg(any(target_os = "linux", windows))]
+        Reply::PartialObservation(observation) => {
+            let mut page = observation.page();
+            if let ScanPage::Text { partial, .. } = &mut page {
+                *partial = true;
+            }
+            page
+        }
     }
 }
 

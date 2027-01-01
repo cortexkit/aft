@@ -136,12 +136,13 @@ pub fn prepare(storage: &Path) -> Result<PortablePaths, ScanUnavailable> {
         let cache = std::path::absolute(&cache).map_err(|_| ScanUnavailable::Cache)?;
         let det = provision(&cache, &DET, None)?;
         let rec = provision(&cache, &REC, None)?;
+        let orientation = provision(&cache, &ORIENTATION, None)?;
         Ok(PortablePaths {
             runtime,
             detection: det.join(DET.files[0].pin.path),
             recognition: rec.join(REC.files[0].pin.path),
             dictionary: rec.join(REC.files[1].pin.path),
-            orientation: None,
+            orientation: orientation.join(ORIENTATION.files[0].pin.path),
         })
     };
     let result = provision_all();
@@ -149,14 +150,6 @@ pub fn prepare(storage: &Path) -> Result<PortablePaths, ScanUnavailable> {
         *LAST_DOWNLOAD_FAILURE.lock().unwrap() = Some((cache, Instant::now(), *reason));
     }
     result
-}
-
-#[cfg(feature = "test-support")]
-#[doc(hidden)]
-pub fn prepare_orientation_for_measurement(storage: &Path) -> Result<PathBuf, ScanUnavailable> {
-    let cache =
-        std::path::absolute(storage.join("semantic/models")).map_err(|_| ScanUnavailable::Cache)?;
-    Ok(provision(&cache, &ORIENTATION, None)?.join(ORIENTATION.files[0].pin.path))
 }
 
 /// Called by the child itself. It must load the same opened library the pin
@@ -167,12 +160,7 @@ pub fn open_for_child(paths: &PortablePaths) -> Option<PortableModels> {
         detection: read_verified(&paths.detection, DET.files[0]).ok()?,
         recognition: read_verified(&paths.recognition, REC.files[0]).ok()?,
         dictionary: read_verified(&paths.dictionary, REC.files[1]).ok()?,
-        orientation: paths
-            .orientation
-            .as_ref()
-            .map(|path| read_verified(path, ORIENTATION.files[0]))
-            .transpose()
-            .ok()?,
+        orientation: read_verified(&paths.orientation, ORIENTATION.files[0]).ok()?,
     };
     crate::ort_pin::load_authorized_with(
         |candidate| {

@@ -17,6 +17,37 @@ fn scan_ocr_real_child_measures_two_and_four_threads() {
     let models = aft_index::scan_models::prepare(&storage)
         .unwrap_or_else(|reason| panic!("{}", reason.message()));
     let executable = PathBuf::from(env!("CARGO_BIN_EXE_aft"));
+    if std::env::var_os("AFT_TEST_SCAN_STRESS_STARTUP").is_some() {
+        let mut retries = 0;
+        let mut failed = 0;
+        for i in 0..50 {
+            let idle = i % 2 == 0;
+            eprintln!(
+                "scan startup {}: {} threads",
+                i + 1,
+                if idle { 2 } else { 4 }
+            );
+            let start = || {
+                aft_documents::process::measure_recogniser_start(
+                    &executable,
+                    &models,
+                    &rasters,
+                    idle,
+                )
+            };
+            if let Err(error) = start() {
+                retries += 1;
+                eprintln!("scan startup {} failed: {error}; retrying", i + 1);
+                if let Err(error) = start() {
+                    failed += 1;
+                    eprintln!("scan startup {} retry failed: {error}", i + 1);
+                }
+            }
+        }
+        println!("50 untraced startups; {retries} needed a retry; {failed} failed their retry");
+        assert_eq!(failed, 0);
+        return;
+    }
     for (idle, threads) in [(true, 2), (false, 4)] {
         println!("starting the real scan child with {threads} threads");
         let report =
@@ -43,30 +74,22 @@ fn scan_ocr_real_child_measures_two_and_four_threads() {
             rows.iter().all(|row| row.get("error").is_none()),
             "the scan child did not finish every inference"
         );
+        for row in rows {
+            let file = row["file"].as_str().unwrap();
+            if file.starts_with("blank-") || file.starts_with("el-") {
+                assert_eq!(row["text"], "", "unexpected text from {file}");
+            }
+        }
     }
     if let Some(rotated) = std::env::var_os("AFT_TEST_SCAN_ROTATED_RASTERS") {
         let rotated = PathBuf::from(rotated);
-        let fallback =
+        let classifier =
             aft_documents::process::measure_recogniser(&executable, &models, &rotated, false)
                 .unwrap();
-        let mut with_orientation = models;
-        with_orientation.orientation = Some(
-            aft_index::scan_models::prepare_orientation_for_measurement(&storage)
-                .unwrap_or_else(|reason| panic!("{}", reason.message())),
-        );
-        let classifier = aft_documents::process::measure_recogniser(
-            &executable,
-            &with_orientation,
-            &rotated,
-            false,
+        std::fs::write(
+            output.join("paddle-orientation.json"),
+            serde_json::to_vec(&classifier).unwrap(),
         )
         .unwrap();
-        for (name, value) in [("fallback", fallback), ("orientation", classifier)] {
-            std::fs::write(
-                output.join(format!("paddle-{name}.json")),
-                serde_json::to_vec(&value).unwrap(),
-            )
-            .unwrap();
-        }
     }
 }
