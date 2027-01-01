@@ -53,7 +53,10 @@ pub fn join(page: &SimplePage, size: (u32, u32), readings: &[Reading]) -> Option
                 if cmp.rejected() {
                     ("[Table not used: more than a quarter of the numbers differ from the first reading.]\n".to_owned(), false)
                 } else {
-                    let mut rendered = format!("[table, read by a model]\n{}", table.markdown());
+                    let (markdown, sign_notice) =
+                        lira_sign(table.markdown(), inside.iter().map(|&i| &*page.lines[i].0));
+                    let mut rendered = format!("[table, read by a model]\n{markdown}");
+                    rendered.push_str(sign_notice);
                     if let Some(notice) = cmp.notice() {
                         rendered.push_str(&notice);
                         rendered.push('\n');
@@ -94,6 +97,30 @@ pub fn join(page: &SimplePage, size: (u32, u32), readings: &[Reading]) -> Option
         }
     }
     (out.len() <= MAX_PAGE_TEXT).then(|| out.trim_end_matches('\n').to_owned())
+}
+
+/// PaddleOCR-VL 1.8 writes the Turkish lira sign as the Indian rupee sign. The
+/// first reading of the same block decides; without its word the table says so.
+fn lira_sign<'a>(
+    markdown: String,
+    first_reading: impl Iterator<Item = &'a str>,
+) -> (String, &'static str) {
+    if !markdown.contains('₹') {
+        return (markdown, "");
+    }
+    let (mut lira, mut rupee) = (false, false);
+    for line in first_reading {
+        lira |= line.contains('₺');
+        rupee |= line.contains('₹');
+    }
+    match (lira, rupee) {
+        (true, false) => (markdown.replace('₹', "₺"), ""),
+        (false, true) => (markdown, ""),
+        _ => (
+            markdown,
+            "The sign ₹ can also be ₺ on the page: the model mixes them up.\n",
+        ),
+    }
 }
 
 pub fn looks_like_table(page: &SimplePage) -> bool {
@@ -219,6 +246,31 @@ mod tests {
         assert!(looks_like_table(&page));
         page.lines.pop();
         assert!(!looks_like_table(&page));
+    }
+
+    #[test]
+    fn page_model_lira_sign_follows_the_first_reading() {
+        for (first, sign, notice) in [
+            ("Toplam 1.240,00 ₺", "₺", false),
+            ("Total 1.240,00 ₹", "₹", false),
+            ("Toplam 1.240,00 t", "₹", true),
+        ] {
+            let page = SimplePage {
+                turns: 0,
+                unknown_letters: false,
+                lines: vec![(first.into(), [0.1, 0.1, 0.8, 0.8])],
+            };
+            let block = Block {
+                kind: Kind::Table,
+                rect: Rect([0, 0, 10, 10]),
+                order: 0,
+                score: 0.9,
+            };
+            let text = "<table><tr><td>Toplam</td><td>1.240,00 ₹</td></tr></table>".into();
+            let joined = join(&page, (10, 10), &[Reading { block, text }]).unwrap();
+            assert!(joined.contains(&format!("1.240,00 {sign}")), "{joined}");
+            assert_eq!(joined.contains("mixes them up"), notice, "{joined}");
+        }
     }
 
     #[test]
