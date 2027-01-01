@@ -29,6 +29,191 @@ fn harness_display_shell_status_does_not_repeat_the_raw_command() {
     }
 }
 
+#[test]
+fn personal_routes_keep_each_apps_settings_on_a_shared_root() {
+    crate::subc::with_module_runtime_stack(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(check_personal_route_settings())
+    })
+    .unwrap();
+}
+
+async fn check_personal_route_settings() {
+    let _watcher_disabled = crate::test_env::without_project_watcher();
+    let (_project, root_id) = crate::subc::test_support::test_root("personal-settings");
+    let root = root_id.as_path();
+    let settings = root.join("protocol-user-config.json");
+    let write_settings = |opencode_revision| {
+        std::fs::write(&settings, serde_json::to_vec(&json!({
+            "indexes":{"trigram":false,"semantic":false,"callgraph":false},
+            "lsp":{"auto_install":false,"max_servers":3},
+            "harnesses":{
+                "opencode":{"revision_reads":opencode_revision, "bash":{"compress":opencode_revision},
+                    "disabled_tools": if opencode_revision { vec![] } else { vec!["grep"] },
+                    "indexes":{"trigram":true}, "lsp":{"max_servers":1}},
+                "pi":{"revision_reads":!opencode_revision, "bash":{"compress":!opencode_revision},
+                    "disabled_tools": if opencode_revision { vec!["grep"] } else { vec![] }}
+            }
+        })).unwrap()).unwrap();
+    };
+    write_settings(true);
+    let executor = Arc::new(Executor::new());
+    let _actors = FixtureActors(executor.clone());
+    let (daemon, module) = tokio::io::duplex(64 * 1024);
+    let (read, write) = tokio::io::split(module);
+    let connection = root.join("absent-connection.json");
+    let storage = root.join("storage");
+    let module = run_module_loop(
+        read,
+        write,
+        &connection,
+        crate::test_app(),
+        executor.clone(),
+        |req, ctx| match req.command.as_str() {
+            "configure" => crate::commands::configure::handle_configure(&req, ctx),
+            "outline" => {
+                let config = ctx.config();
+                // Inspect the settings at the same dispatch boundary the native handler uses.
+                let values = (
+                    config.revision_reads,
+                    config.experimental_bash_compress,
+                    config.tool_registered("grep"),
+                    config.indexes.trigram,
+                    config.lsp_max_servers,
+                );
+                Response::success(
+                    &req.id,
+                    json!({"text":format!("{values:?}"), "content_files":[]}),
+                )
+            }
+            _ => panic!("unexpected dispatch: {}", req.command),
+        },
+        Some(settings.clone()),
+        false,
+        usize::MAX,
+        None,
+        &storage,
+        QuiescedLsp::ReapInBackground,
+        None,
+        None,
+        None,
+    );
+    let exercise = async {
+        let mut daemon =
+            crate::subc::remote_calls::wire_tests::edit_lifetime::Peer::start_with_local_settings(
+                daemon,
+            )
+            .await;
+        let host = Principal::Reserved {
+            module_id: "thalamus-harness".into(),
+        };
+        for (channel, harness, bind, corr, expected) in [
+            (1, "opencode", true, 11, true),
+            (2, "pi", true, 12, false),
+            (1, "opencode", false, 13, true),
+            (1, "opencode", false, 14, false),
+            (2, "pi", false, 15, true),
+        ] {
+            if bind {
+                let session = format!("app-{channel}");
+                let scope = subc_protocol::scope::ScopeStamp::new(
+                    host.clone(),
+                    session.clone(),
+                    1,
+                    subc_protocol::scope::ScopeKind::Head,
+                )
+                .with_attributes(subc_protocol::scope::ScopeAttributes::new().with_personal(true));
+                let mut body = serde_json::to_value(ModuleControlRequest::RouteBind {
+                    route_channel: channel,
+                    epoch: 1,
+                    target: RouteTarget::ToolProvider {
+                        module_id: "aft".into(),
+                    },
+                    identity: subc_protocol::BindIdentity::new(harness, session),
+                    principal: Some(host.clone()),
+                    consumer_capabilities: Some(vec!["asks_person/v1".into()]),
+                    admission_facts: Default::default(),
+                    scope: Some(scope),
+                    role_versions: Some([("tool-provider".into(), "v1".into())].into()),
+                    call_mode: None,
+                })
+                .unwrap();
+                stamp_bind_workdir_for_test(&mut body, root);
+                let ack = daemon.call(0, u64::from(channel), body).await;
+                assert_eq!(
+                    ack.header.ty,
+                    FrameType::Response,
+                    "{}",
+                    String::from_utf8_lossy(&ack.body)
+                );
+            }
+            if corr == 14 {
+                write_settings(false);
+                let ctx = executor.actor_context(&root_id).unwrap();
+                let reload = crate::config_live::reload_config_now(&ctx);
+                assert!(
+                    matches!(reload, crate::config_live::ReloadOutcome::Reloaded { .. }),
+                    "{reload:?}"
+                );
+            }
+            let frame = daemon
+                .call(channel, corr, json!({"op":"tool.catalog", "preset":"head"}))
+                .await;
+            assert_eq!(
+                frame.header.ty,
+                FrameType::Response,
+                "{}",
+                String::from_utf8_lossy(&frame.body)
+            );
+            let catalog: Value = serde_json::from_slice(&frame.body).unwrap();
+            let read = catalog["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == "read")
+                .unwrap();
+            assert_eq!(
+                read["input_schema"]["properties"].get("ref").is_some(),
+                expected,
+                "{harness} after bind={bind}"
+            );
+            assert_eq!(
+                catalog["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["name"] == "grep"),
+                expected
+            );
+            let frame = daemon.call(channel, corr + 10, json!({"op":"tool.call","preset":"head","name":"outline","arguments":{"target":"."}})).await;
+            assert_eq!(
+                frame.header.ty,
+                FrameType::Response,
+                "{}",
+                String::from_utf8_lossy(&frame.body)
+            );
+            let reply: Value = serde_json::from_slice(&frame.body).unwrap();
+            let values = (expected, expected, expected, false, 3);
+            assert!(
+                reply["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("{values:?}")),
+                "{harness} after bind={bind}: {reply}"
+            );
+        }
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(module, exercise)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+}
+
 #[tokio::test]
 async fn harness_display_is_negotiated_per_trusted_service_bind() {
     let _watcher_disabled = crate::test_env::without_project_watcher();

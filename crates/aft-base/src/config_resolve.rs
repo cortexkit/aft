@@ -30,6 +30,7 @@ use crate::jsonc::strip_jsonc;
 
 mod local_history;
 mod parsed;
+pub mod personal_settings;
 mod provider_env;
 mod sandbox_programs;
 pub mod schema;
@@ -3923,19 +3924,23 @@ fn apply_resolved_config(
         config.url_fetch_allow_private = value;
     }
     let (embedding, rerank, connection) = match mode {
-        ConfigMode::Standalone => (SemanticBackend::Fastembed, None, None),
+        ConfigMode::Standalone => (
+            SemanticBackend::Fastembed,
+            None,
+            raw.subc
+                .as_ref()
+                .and_then(|subc| subc.connection_file.as_deref())
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from),
+        ),
         ConfigMode::Subc(connection) => (
             SemanticBackend::Synapse,
             Some(RerankBackendKind::Synapse),
-            connection,
+            connection.map(Path::to_path_buf),
         ),
     };
-    config.semantic = resolve_semantic_config(
-        raw.semantic.as_ref(),
-        raw.subc.as_ref(),
-        embedding,
-        connection,
-    );
+    config.semantic = resolve_semantic_config(raw.semantic.as_ref(), embedding, connection);
     config.search = resolve_search_config(raw.search.as_ref(), rerank);
     config.inspect = resolve_inspect_config(raw.inspect.as_ref());
     config.backup = resolve_backup_config(raw.backup.as_ref());
@@ -4066,9 +4071,8 @@ fn resolve_index_config(raw: Option<&RawIndex>, warnings: &mut Vec<ConfigWarning
 
 fn resolve_semantic_config(
     raw: Option<&RawSemantic>,
-    subc: Option<&RawSubc>,
     default_backend: SemanticBackend,
-    daemon_connection: Option<&Path>,
+    connection_file: Option<PathBuf>,
 ) -> SemanticBackendConfig {
     let mut semantic = SemanticBackendConfig::default();
     let backend = raw.and_then(|raw| raw.backend);
@@ -4078,12 +4082,7 @@ fn resolve_semantic_config(
         semantic.synapse_builtin_fallback = backend.is_none();
         semantic.model.clear();
     }
-    semantic.subc_connection_file = subc
-        .and_then(|subc| subc.connection_file.as_deref())
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| daemon_connection.map(Path::to_path_buf));
+    semantic.subc_connection_file = connection_file;
     let Some(raw) = raw else {
         return semantic;
     };

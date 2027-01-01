@@ -53,6 +53,7 @@ fn standalone_query_uses_new_env_key_after_live_reload() {
     config.storage_dir = Some(temp.path().join("storage"));
     let ctx = crate::test_context(Box::new(crate::language::StubProvider), config.clone());
     config_live::stage_configure_sources(ConfigSources {
+        personal_project: false,
         prepared_bind_snapshot_id: None,
         approved_user: None,
         user: TierSource {

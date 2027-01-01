@@ -284,6 +284,13 @@ fn catalog_inner(
     ctx: &AppContext,
     overrides: &tool_provider::text_overrides::Registry,
 ) -> Result<Value, subc_protocol::ErrorBody> {
+    let _personal_config = identity.pin_personal_config(ctx);
+    let config = ctx.config();
+    let disabled = if identity.personal_permissions() {
+        &config.disabled_tools
+    } else {
+        &identity.disabled_tools
+    };
     let normalize_preset = |preset: &mut Value| {
         let effective = identity.tool_preset(preset.as_str());
         if effective != preset.as_str() {
@@ -322,7 +329,7 @@ fn catalog_inner(
         return tool_provider::catalog_for_rich_ui_request(
             request,
             catalog_preset,
-            &identity.disabled_tools,
+            disabled,
             ctx.config().revision_reads,
             worker_wait_max_ms,
             (confined(ctx, identity)?, &identity.harness),
@@ -370,7 +377,7 @@ fn catalog_inner(
         tool_provider::catalog_for_route_with_override(
             request,
             catalog_preset,
-            &identity.disabled_tools,
+            disabled,
             powershell,
             (runon, ctx.config().revision_reads),
             worker_wait_max_ms,

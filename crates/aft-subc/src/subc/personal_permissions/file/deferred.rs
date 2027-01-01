@@ -50,7 +50,10 @@ impl Run {
             }
             phase.mark_job_admitted();
             let _wake = wake.install();
-            let _config = ctx.pin_config();
+            let _config = run
+                .identity
+                .pin_personal_config(ctx)
+                .unwrap_or_else(|| ctx.pin_config());
             let budget = run
                 .io_budget
                 .clone()

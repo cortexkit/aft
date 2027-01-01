@@ -1946,22 +1946,26 @@ mod tests {
     /// Reply text the server renders for the bash family and its companions,
     /// i.e. what a catalog consumer shows the model after a `bash`/`powershell`
     /// call hands back a task id and the model follows up on it.
-    fn server_rendered_bash_reply_texts() -> Vec<String> {
+    fn server_rendered_bash_reply_texts(harness: &str) -> Vec<String> {
         use crate::commands::bash_orchestrate as orchestrate;
+        use aft_base::task_watch_lines::{format_watch_line_batch, LineBatch, RetryGap};
         let task = "bash-0123456789abcdef";
+        let hints = crate::bash_background::BashHintNames::for_harness_label(harness);
         let running_status = |mode: &str| {
-            crate::subc_format::format_response(
+            crate::subc_format::format_response_with_context(
                 "bash_status",
                 &crate::protocol::Response::success(
                     "status",
                     json!({ "task_id": task, "status": "running", "mode": mode }),
                 ),
-                false,
+                &crate::subc_format::FormatContext {
+                    bash_hint_names: hints,
+                    ..Default::default()
+                },
             )
         };
         let mut texts = Vec::new();
         // Both roles' wording: a catalog consumer may be a delegated worker.
-        let hints = crate::bash_background::BashHintNames::CATALOG;
         for worker_session in [false, true] {
             texts.extend([
                 orchestrate::format_background_launch(task, false, worker_session, false, hints),
@@ -1978,7 +1982,25 @@ mod tests {
                 orchestrate::format_module_drain_detach_message(task, worker_session, false, hints),
             ]);
         }
-        texts.extend([running_status("pty"), running_status("pipes")]);
+        texts.extend([
+            running_status("pty"),
+            running_status("pipes"),
+            crate::commands::bash_watch::worker_watch_next_steps(task, hints),
+            format_watch_line_batch(
+                task,
+                &LineBatch {
+                    dropped_lines: 1,
+                    first_dropped_offset: Some(12),
+                    retry_gap: Some(RetryGap {
+                        dropped_notifications: 1,
+                        first_offset: Some(28),
+                        stream: Some("stderr".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ),
+        ]);
         texts
     }
 
@@ -2016,7 +2038,7 @@ mod tests {
                     }
                 }
             }
-            for text in server_rendered_bash_reply_texts() {
+            for text in server_rendered_bash_reply_texts("runner") {
                 sources.push(("server-rendered bash reply".to_string(), text));
             }
 
@@ -2043,6 +2065,43 @@ mod tests {
                     referenced.contains(expected),
                     "scan found no mention of {expected}; the text sources are not being read"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn bash_reply_examples_pass_served_argument_checks_in_every_app() {
+        let calls = regex::Regex::new(r"\b(bash_\w+)\(\{([^{}]*)\}\)").unwrap();
+        let argument = regex::Regex::new(r"(?x)^\s*(\w+):\s*(.*?)\s*$").unwrap();
+        for harness in ["pi", "opencode", "opencode2", "runner", "mcp:claude-code"] {
+            let mut covered = HashSet::new();
+            for text in server_rendered_bash_reply_texts(harness) {
+                for example in calls.captures_iter(&text) {
+                    let name = &example[1];
+                    let args: serde_json::Map<String, Value> = example[2]
+                        .split(',')
+                        .map(|pair| {
+                            let pair = argument.captures(pair).expect("example argument");
+                            let value = match &pair[2] {
+                                "..." => json!("..."),
+                                value => serde_json::from_str(value).expect("example value"),
+                            };
+                            (pair[1].to_owned(), value)
+                        })
+                        .collect();
+                    let call =
+                        serde_json::from_value(json!({"name": name, "arguments": args})).unwrap();
+                    super::super::tool_provider::admit_arguments(
+                        &call,
+                        super::super::tool_provider::CallerRole::Head,
+                        true,
+                    )
+                    .unwrap_or_else(|error| panic!("{harness}: {}: {error:?}", &example[0]));
+                    covered.insert(name.to_owned());
+                }
+            }
+            for tool in ["bash_status", "bash_write", "bash_kill", "bash_watch"] {
+                assert!(covered.contains(tool), "no {tool} example for {harness}");
             }
         }
     }

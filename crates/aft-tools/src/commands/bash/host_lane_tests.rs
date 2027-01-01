@@ -26,6 +26,7 @@ fn context(root: &Path, storage: &Path) -> AppContext {
         config.bash.linux_scope = false;
     });
     stage_configure_sources(ConfigSources {
+        personal_project: false,
         user: TierSource { tier: "user", path: None, text: Some(r#"{"sandbox":{"profile":{"head":"strict","worker":"strict"}}}"#.into()), from_file: false },
         project: TierSource { tier: "project", path: None, text: None, from_file: false },
         connected: ctx.config().as_ref().clone(),

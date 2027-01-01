@@ -437,11 +437,10 @@ impl BgTaskRegistry {
 
         // Push-frame queue dedupe stays per-task to prevent duplicate
         // user-visible completion notifications.
-        let pushed = self
-            .inner
-            .completions
-            .lock()
-            .is_ok_and(|mut queue| queue.push(completion.clone()));
+        let pushed = self.inner.completions.lock().is_ok_and(|mut queue| {
+            completion.launching_identity = self.metadata_effective_owner(metadata);
+            queue.push(completion.clone())
+        });
 
         drop(ack_state);
         drop(notice);
@@ -609,7 +608,7 @@ impl BgTaskRegistry {
     }
 
     pub(super) fn emit_bash_long_running(&self, task: &BgTask, mut frame: BashLongRunningFrame) {
-        frame.launching_identity = task.launching_identity.clone();
+        frame.launching_identity = self.task_effective_owner(task);
         if !self.originating_session_has_live_route(&frame.session_id) {
             return;
         }

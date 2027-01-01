@@ -991,7 +991,7 @@ mod default_kill_tests {
         let executor = Executor::new();
         let (_dir, root) = super::super::test_support::test_root("bash-startup-hint-names");
         for (harness, task_arg) in [
-            ("pi", "task_id"),
+            ("pi", "taskId"),
             ("opencode", "taskId"),
             ("runner", "taskId"),
         ] {
@@ -1867,6 +1867,12 @@ fn submit_admitted_bash(
     let managed_chat = super::route_bind::is_managed_chat_scope(scope_stamp.as_ref());
     let speech_seed = cancel.speech_seed.clone();
     let secret_identity = super::secret_consent::current_identity();
+    let personal_config = secret_identity
+        .as_ref()
+        .and_then(|identity| identity.personal_config(&spawn_ctx));
+    let config = personal_config
+        .clone()
+        .unwrap_or_else(|| spawn_ctx.config());
     let pi_capture = secret_identity
         .as_ref()
         .and_then(|identity| super::tool_dispatch::harness_display::enabled(&spawn_ctx, identity))
@@ -1959,7 +1965,7 @@ fn submit_admitted_bash(
             |availability| availability.offers(tool),
         )
     };
-    let search_registered = server_completion || spawn_ctx.config().aft_search_registered;
+    let search_registered = server_completion || config.aft_search_registered;
     format_context.bash_code_search_hint = arguments
         .get("command")
         .and_then(Value::as_str)
@@ -2125,7 +2131,7 @@ fn submit_admitted_bash(
         15_000.min(blocking_cap_ms.expect("blocking wait cap"))
     } else {
         crate::commands::bash_orchestrate::resolve_foreground_wait_window_ms(
-            spawn_ctx.config().foreground_wait_window_ms,
+            config.foreground_wait_window_ms,
         )
     }
     .min(BASH_STARTUP_MAX_MS);
@@ -2187,8 +2193,7 @@ fn submit_admitted_bash(
         .with_earlier_step_calls(metrics.step_order.overtaken_calls(route, corr)),
     );
     metrics.record_bash_startup_timing(route, corr, &receipt);
-    let changed_files_budget = (spawn_ctx.config().bash.changed_files
-        != crate::config::BashChangedFiles::Off
+    let changed_files_budget = (config.bash.changed_files != crate::config::BashChangedFiles::Off
         && (server_completion
             || !["background", "pty"].iter().any(|key| {
                 raw_args
@@ -2332,6 +2337,7 @@ fn submit_admitted_bash(
             submit_request_id,
             "bash",
             Box::new(move |ctx| {
+                 let _personal_config = personal_config.map(|config| ctx.pin_route_config(config));
                 let _task_identity = crate::bash_background::task_identity_scope(
                     task_identity,
                 );

@@ -6,7 +6,6 @@ use super::*;
 use crate::bash_background::buffer;
 use crate::bash_background::capture_cut::sample_with_cut;
 use crate::bash_background::persistence::ValidatedArtifact;
-use crate::bash_background::TaskIdentity;
 use crate::log_redact::{open_json_secret_value_start, unfinished_key_word_at_end, SecretValues};
 
 impl BgTaskRegistry {
@@ -71,7 +70,7 @@ impl BgTaskRegistry {
             let metadata = read_task_at(&resolved).map_err(|_| unavailable())?;
             if metadata.session_id != session_id
                 || metadata.task_id != task_id
-                || !TaskIdentity::allows_current(metadata.launching_identity.as_ref())
+                || !self.metadata_allows_current(&metadata)
             {
                 return Err(unavailable());
             }

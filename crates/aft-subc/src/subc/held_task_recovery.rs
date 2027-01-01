@@ -16,7 +16,12 @@ struct Session {
 // includes legacy metadata/column disagreements, which are filtered after reading.
 const RECOVERY_CHUNK: usize = 64;
 const RUNNER_PAGE: &str = "SELECT harness,session_id,cwd,task_id,metadata,
-                                project_key,started_at,rowid,status,completion_delivered
+                                 project_key,started_at,rowid,status,completion_delivered,
+                                 EXISTS (SELECT 1 FROM personal_bash_task_claims AS claim
+                                    WHERE claim.harness=bash_tasks.harness
+                                      AND claim.session_id=bash_tasks.session_id
+                                      AND claim.task_id=bash_tasks.task_id
+                                      AND claim.started_at=bash_tasks.started_at)
     FROM bash_tasks INDEXED BY idx_bash_tasks_project_replay
     WHERE (status NOT IN ('completed','failed','killed','timed_out','fate_unknown')
            OR completion_delivered=0
@@ -134,6 +139,7 @@ fn sessions(
                             row.get::<_, i64>(7)?,
                             row.get::<_, String>(8)?,
                             row.get::<_, bool>(9)?,
+                            row.get::<_, bool>(10)?,
                         ))
                     },
                 )?
@@ -142,8 +148,19 @@ fn sessions(
         if rows.is_empty() {
             break;
         }
-        for (harness, session, cwd, task, metadata, project, started, rowid, status, delivered) in
-            rows
+        for (
+            harness,
+            session,
+            cwd,
+            task,
+            metadata,
+            project,
+            started,
+            rowid,
+            status,
+            delivered,
+            claimed,
+        ) in rows
         {
             cursor = (harness.clone(), project, started, task.clone(), rowid);
             if !delivered
@@ -152,7 +169,7 @@ fn sessions(
                     "completed" | "failed" | "killed" | "timed_out" | "fate_unknown"
                 )
             {
-                include(harness, session, cwd, task, metadata, false);
+                include(harness, session, cwd, task, metadata, claimed);
             }
         }
     }

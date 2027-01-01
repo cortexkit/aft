@@ -140,9 +140,7 @@ impl BgTaskRegistry {
                 let metadata = read_task_at(&resolved).ok()?;
                 (metadata.task_id == id
                     && metadata.session_id == session
-                    && super::super::TaskIdentity::allows_current(
-                        metadata.launching_identity.as_ref(),
-                    ))
+                    && self.metadata_allows_current(&metadata))
                 .then_some(metadata)
             });
         let Some(metadata) = metadata else {

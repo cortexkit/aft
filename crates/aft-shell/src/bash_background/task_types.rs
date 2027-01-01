@@ -34,6 +34,7 @@ pub struct BgTask {
     /// Reclaim probes compare it without filesystem calls on the frame loop.
     pub(super) project_root: PathBuf,
     pub(crate) started: Instant,
+    pub(super) recorded_started_at: u64,
     /// Whether this task holds one of the project root's background slots
     /// (`max_background_bash_tasks`): true for a background or PTY launch and
     /// for a task reloaded after a restart, false for a foreground command

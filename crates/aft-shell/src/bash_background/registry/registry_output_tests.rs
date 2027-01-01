@@ -699,7 +699,7 @@ fn recovery_marker_pages_stdout_when_artifacts_are_unreadable() {
 fn recovery_marker_pages_both_streams_as_retained_when_prefix_is_lost() {
     for (harness, expected) in [
         ("opencode", r#"bash_status({taskId: "bash-test", outputOffset: 0, stderrOffset: 0})"#),
-        ("pi", r#"bash_status({task_id: "bash-test", output_offset: 0, stderr_offset: 0})"#),
+        ("pi", r#"bash_status({taskId: "bash-test", outputOffset: 0, stderrOffset: 0})"#),
         ("runner", r#"bash_status({taskId: "bash-test", outputOffset: 0, stderrOffset: 0})"#),
     ] {
         let mut recovery = unreadable_recovery(true, 4096);

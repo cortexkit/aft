@@ -2354,30 +2354,9 @@ impl BashHintNames {
         timeout_ms: "timeoutMs",
     };
 
-    const PI: Self = Self {
-        task_id: "task_id",
-        output_mode: "output_mode",
-        output_offset: "output_offset",
-        stderr_offset: "stderr_offset",
-        timeout_ms: "timeout_ms",
-    };
-
-    pub fn for_harness_label(harness: &str) -> Self {
-        if harness == "pi" {
-            Self::PI
-        } else {
-            Self::CATALOG
-        }
-    }
-
-    /// A daemon route can share its context with other harnesses. Standalone
-    /// calls have no route identity and use the harness chosen by configure.
-    pub fn for_call(configured_harness: impl FnOnce() -> Option<crate::harness::Harness>) -> Self {
-        match TaskIdentity::current() {
-            Some(route) => Self::for_harness_label(&route.harness),
-            None if configured_harness() == Some(crate::harness::Harness::Pi) => Self::PI,
-            None => Self::CATALOG,
-        }
+    /// All hosts now offer the same catalogue arguments, including Pi.
+    pub fn for_harness_label(_harness: &str) -> Self {
+        Self::CATALOG
     }
 }
 

@@ -1,7 +1,9 @@
 //! Trusted-local config observations retained across a bind's configure attempts.
 
 use super::{bind_cache::ObservedFile, *};
-use crate::config_resolve::{resolve_parsed_config_for_harness, ConfigMode};
+use crate::config_resolve::{
+    resolve_config_for_mode, resolve_parsed_config_for_harness, ConfigMode,
+};
 use std::cell::RefCell;
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,6 +45,7 @@ impl std::fmt::Display for ConfigObservationError {
 
 #[derive(Clone, Debug)]
 pub struct PreparedBindConfig {
+    personal_project: bool,
     snapshot_id: u64,
     installer_read_sequence: u64,
     root: PathBuf,
@@ -167,6 +170,7 @@ impl PreparedBindConfig {
             cache.remember(project, Some(root_key));
         }
         Ok(Arc::new(Self {
+            personal_project: false,
             snapshot_id: NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed),
             installer_read_sequence,
             root: root.into(),
@@ -201,6 +205,31 @@ impl PreparedBindConfig {
     pub fn resolved(&self) -> &crate::config::Config {
         &self.resolved
     }
+
+    pub fn personal_project(&self) -> bool {
+        self.personal_project
+    }
+
+    pub fn for_personal_project(&self) -> Arc<Self> {
+        crate::config_resolve::personal_settings::log_shared_overrides(&self.tiers, &self.harness);
+        let mut snapshot = self.clone();
+        snapshot.personal_project = true;
+        let mode = ConfigMode::Subc(None);
+        snapshot.resolved = resolve_config_for_mode(&self.tiers, None, mode).config;
+        if let Some(approved) = &self.approved_user {
+            if let (_, Some(project)) = approved.snapshot_with_project_bash() {
+                project.apply(&mut snapshot.resolved, None);
+            }
+            approved.restore_head_profile_source(&mut snapshot.resolved, None);
+            (
+                snapshot.resolved.lsp_user_max_servers,
+                snapshot.resolved.lsp_user_worker_rust_analyzers,
+            ) = approved.user_lsp_limits();
+            snapshot.resolved.user_formatting =
+                crate::config::UserFormatting::resolve(Some(&approved.user_snapshot()), None, mode);
+        }
+        Arc::new(snapshot)
+    }
     pub fn daemon_managed(&self) -> bool {
         self.approved_user.is_some()
     }
@@ -215,6 +244,7 @@ impl PreparedBindConfig {
             config,
         );
         sources.prepared_bind_snapshot_id = Some(self.snapshot_id);
+        sources.personal_project = self.personal_project;
         if let Some(user) = &self.approved_user {
             sources.approved_user = Some(user.clone());
             sources.owns_user_watch = false;
@@ -451,7 +481,25 @@ mod tests {
     }
 
     #[test]
-    fn prepared_search_defaults_carry_runtime_connection_without_overriding_user_settings() {
+    fn prepared_search_honors_explicit_model_names() {
+        use crate::config_resolve::{resolve_config_for_mode, ConfigMode};
+        let user = ConfigTier {
+            tier: "user".into(),
+            source: "user settings".into(),
+            doc: serde_json::json!({"semantic": {"model": "user-embedder"},
+                 "search": {"rerank": {"model": "user-reranker"}}})
+            .to_string(),
+        };
+        let resolved = resolve_config_for_mode(&[user], None, ConfigMode::Subc(None));
+        assert_eq!(resolved.config.semantic.model, "user-embedder");
+        assert_eq!(
+            resolved.config.search.rerank.unwrap().model.as_deref(),
+            Some("user-reranker")
+        );
+    }
+
+    #[test]
+    fn prepared_search_uses_the_service_connection_even_with_an_old_plugin_setting() {
         use crate::config_resolve::{resolve_config_for_mode, ConfigMode};
         let daemon = Path::new("/daemon/connection.json");
         let override_path = "/user/connection.json";
@@ -464,20 +512,21 @@ mod tests {
         let user = ConfigTier {
             tier: "user".into(),
             source: "user settings".into(),
-            doc: serde_json::json!({"subc": {"connection_file": override_path},
-                "semantic": {"model": "user-embedder"},
-                "search": {"rerank": {"model": "user-reranker"}}})
-            .to_string(),
+            doc: serde_json::json!({"subc": {"connection_file": override_path}}).to_string(),
         };
-        let resolved = resolve_config_for_mode(&[user], None, mode);
+        // An old plugin can still share this file, but cannot redirect AFT's model requests.
+        let resolved = resolve_config_for_mode(std::slice::from_ref(&user), None, mode);
         assert_eq!(
             resolved.config.semantic.subc_connection_file.as_deref(),
-            Some(Path::new(override_path))
+            Some(daemon)
         );
-        assert_eq!(resolved.config.semantic.model, "user-embedder");
+        assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
         assert_eq!(
-            resolved.config.search.rerank.unwrap().model.as_deref(),
-            Some("user-reranker")
+            resolve_config_for_mode(&[user], None, ConfigMode::Subc(None))
+                .config
+                .semantic
+                .subc_connection_file,
+            None
         );
     }
 

@@ -49,6 +49,20 @@ impl BgTaskRegistry {
         session_id: &str,
         requested: &Path,
     ) -> bool {
+        // A cached permission for an exact path is not a cache of who owns
+        // the command. Adoption can transfer a task after that path was seen.
+        if let Some((session_dir, task_id)) = task_artifact_location(requested) {
+            if self.has_personal_claim(session_id, task_id)
+                && !super::super::persistence::resolve_uninitialized_task_layout(
+                    session_dir,
+                    task_id,
+                )
+                .and_then(|resolved| read_task_at(&resolved))
+                .is_ok_and(|metadata| self.metadata_allows_current(&metadata))
+            {
+                return false;
+            }
+        }
         let registered = self.inner.tasks.lock().is_ok_and(|tasks| {
             tasks
                 .artifact_owner(session_id, requested, &SESSION_ARTIFACTS)
@@ -91,13 +105,7 @@ impl BgTaskRegistry {
         }
         // A task record may not have been loaded since the daemon restarted.
         // Check the record named by the output path, not neighboring tasks or files.
-        let parent = requested.parent()?;
-        let (session_dir, task_id) = if parent.file_name()? == "io" {
-            let task_dir = parent.parent()?;
-            (task_dir.parent()?, task_dir.file_name()?.to_str()?)
-        } else {
-            (parent, requested.file_stem()?.to_str()?)
-        };
+        let (session_dir, task_id) = task_artifact_location(requested)?;
         if session_dir.parent()?.file_name()? != "bash-tasks"
             || session_dir.file_name()?.to_str()? != crate::backup::hash_session(session_id)
         {
@@ -437,7 +445,7 @@ impl BgTaskRegistry {
         };
         if scope.is_some_and(|(session, _)| session != metadata.session_id)
             || metadata.task_id != id
-            || !super::super::TaskIdentity::allows_current(metadata.launching_identity.as_ref())
+            || !self.metadata_allows_current(&metadata)
         {
             return Err(unavailable());
         }
@@ -574,7 +582,7 @@ impl BgTaskRegistry {
                         task.session_id == session
                             && dir.is_none_or(|dir| dir == task.paths.dir)
                             && super::super::TaskIdentity::allows_current(
-                                task.launching_identity.as_ref(),
+                                self.task_effective_owner(&task).as_ref(),
                             )
                             && Arc::ptr_eq(&task, &masker)
                     });
@@ -587,5 +595,15 @@ impl BgTaskRegistry {
                 completion_preview::TRUNCATED_PREVIEW_WITHHELD,
             ))
         })
+    }
+}
+
+fn task_artifact_location(path: &Path) -> Option<(&Path, &str)> {
+    let parent = path.parent()?;
+    if parent.file_name()? == "io" {
+        let task = parent.parent()?;
+        Some((task.parent()?, task.file_name()?.to_str()?))
+    } else {
+        Some((parent, path.file_stem()?.to_str()?))
     }
 }

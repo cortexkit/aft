@@ -109,8 +109,8 @@ impl Owners {
                     && caller
                         .identity
                         .as_ref()
-                        .zip(task.launching_identity.as_ref())
-                        .is_none_or(|(a, b)| a.matches_owner(b))
+                        .zip(registry.task_effective_owner(task))
+                        .is_none_or(|(a, b)| a.matches_owner(&b))
                     && caller
                         .scope
                         .as_ref()

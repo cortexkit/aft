@@ -961,6 +961,14 @@ pub(super) fn catalog_for_route_with_override(
     text_override: Option<&text_overrides::Selection>,
 ) -> Result<RenderedCatalog, ErrorBody> {
     let host_tools = mcp_catalog::presetless_tools(harness, request.preset.as_deref());
+    // Pi's own tooling still owns globbing, and its plugin never registered patch.
+    let pi_disabled;
+    let disabled = if personal && harness == "pi" {
+        pi_disabled = [disabled, &["apply_patch".into(), "glob".into()]].concat();
+        &pi_disabled
+    } else {
+        disabled
+    };
     render_catalog(
         request,
         preset,
@@ -1207,7 +1215,8 @@ fn render_catalog_answer(
         options.head.local_secrets,
     ));
     let model = requested_model_id(&request);
-    if let Some(model) = model {
+    // Personal hosts choose between `edit`/`write` and `patch` themselves.
+    if let Some(model) = model.filter(|_| !options.personal) {
         let uses_patch = model_uses_patch(model);
         answer
             .tools
@@ -2586,6 +2595,7 @@ impl LedgerEdge {
         else {
             return Err(decoded);
         };
+        let identity = identity.for_request(executor);
         let Ok(body) = decoded.body() else {
             return Err(decoded);
         };
@@ -2650,7 +2660,7 @@ impl LedgerEdge {
             admit_for_session(
                 &call,
                 identity.tool_scope_kind(),
-                &identity.disabled_tools,
+                identity.disabled_for_request(),
                 crate::bash_background::powershell_available(),
                 &identity.session,
                 admission_trusted(&identity, &call),
@@ -5149,6 +5159,43 @@ mod tests {
             for (key, value) in managed["input_schema"]["properties"].as_object().unwrap() {
                 if !super::super::personal_permissions::unoffered_argument(key) {
                     assert_eq!(properties.get(key), Some(value), "{key}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn personal_catalog_keeps_edit_families_for_the_host_to_choose() {
+        for harness in ["opencode", "pi"] {
+            for model in [None, Some("gpt-5.5"), Some("claude-opus-5-5")] {
+                let body =
+                    model.map_or_else(|| preset_request("head"), |id| model_request("head", id));
+                let (request, preset) = validate_catalog_request(body).unwrap();
+                let answer = catalog_for_route_with_override(
+                    request,
+                    preset,
+                    &[],
+                    false,
+                    (false, false),
+                    crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
+                    (false, false, true, harness),
+                    HeadSettings::from_config(&crate::config::Config::default()),
+                    None,
+                )
+                .unwrap()
+                .answer;
+                let tools = answer["tools"].as_array().unwrap();
+                for (name, expected) in [
+                    ("edit", true),
+                    ("write", true),
+                    ("patch", harness != "pi"),
+                    ("glob", harness != "pi"),
+                ] {
+                    assert_eq!(
+                        tools.iter().any(|tool| tool["name"] == name),
+                        expected,
+                        "{harness} {model:?}: {name}"
+                    );
                 }
             }
         }

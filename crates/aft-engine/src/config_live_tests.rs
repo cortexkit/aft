@@ -32,6 +32,7 @@ impl OutsideProjectFiles {
         config.project_root = Some(root);
         config.storage_dir = Some(dir.path().join("store"));
         let sources = ConfigSources {
+            personal_project: false,
             prepared_bind_snapshot_id: None,
             approved_user: None,
             user: TierSource {
@@ -140,6 +141,7 @@ fn project_filters_change_the_next_compression_after_reload_or_configure() {
             let user_doc = doc(ProjectFilters::Always).to_string();
             std::fs::write(&user, &user_doc).unwrap();
             *ctx.config_live().sources.lock() = Some(ConfigSources {
+                personal_project: false,
                 prepared_bind_snapshot_id: None,
                 approved_user: None,
                 user: TierSource {
@@ -400,6 +402,7 @@ fn local_history_losing_reload_cannot_fence_a_newer_bind() {
     let observed = local_history::HistoryReload::read(
         &TierRead::Use(user),
         None,
+        current.harness.as_ref(),
         current.harness.as_ref(),
         ConfigMode::Standalone,
         ctx.config_live()

@@ -24,6 +24,8 @@ pub struct TierSource {
 /// the files changed and which changed keys are still waiting for a connect.
 #[derive(Debug, Clone)]
 pub struct ConfigSources {
+    /// Personal binds configure shared project services without an app override.
+    pub personal_project: bool,
     pub prepared_bind_snapshot_id: Option<u64>,
     pub approved_user: Option<crate::subc_config::ApprovedUser>,
     pub user: TierSource,
@@ -76,6 +78,7 @@ impl ConfigSources {
             }
         };
         Self {
+            personal_project: false,
             prepared_bind_snapshot_id: None,
             approved_user: None,
             user: source_for("user", user_path),

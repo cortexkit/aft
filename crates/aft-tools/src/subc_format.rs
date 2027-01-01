@@ -6212,7 +6212,7 @@ mod bash_companion_format_tests {
             }),
         );
         for (harness, task_arg, mode_arg) in [
-            ("pi", "task_id", "output_mode"),
+            ("pi", "taskId", "outputMode"),
             ("opencode", "taskId", "outputMode"),
             ("runner", "taskId", "outputMode"),
         ] {
@@ -6237,7 +6237,7 @@ mod bash_companion_format_tests {
             }),
         );
         for (harness, out, err) in [
-            ("pi", "output_offset", "stderr_offset"),
+            ("pi", "outputOffset", "stderrOffset"),
             ("opencode", "outputOffset", "stderrOffset"),
             ("runner", "outputOffset", "stderrOffset"),
         ] {
@@ -6602,10 +6602,10 @@ mod watch_line_format_tests {
     #[test]
     fn retry_gap_wording_golden() {
         for (notices, missing, expected) in [
-            (2, 1, "Some watch notices were lost: a stalled connection dropped 2 of them, and they cannot be recovered. At least 1 match is missing. Read the task output with bash_status({ task_id: \"bash-gap\", stderr_offset: 16 })."),
-            (1, 0, "Some watch notices were lost: a stalled connection dropped 1 of them, and they cannot be recovered. Some matches may be missing. Read the task output with bash_status({ task_id: \"bash-gap\", stderr_offset: 16 })."),
-            (1, 1, "Some watch notices were lost: a stalled connection dropped 1 of them, and they cannot be recovered. At least 1 match is missing. Read the task output with bash_status({ task_id: \"bash-gap\", stderr_offset: 16 })."),
-            (2, 3, "Some watch notices were lost: a stalled connection dropped 2 of them, and they cannot be recovered. At least 3 matches are missing. Read the task output with bash_status({ task_id: \"bash-gap\", stderr_offset: 16 })."),
+            (2, 1, "Some watch notices were lost: a stalled connection dropped 2 of them, and they cannot be recovered. At least 1 match is missing. Read the task output with bash_status({ taskId: \"bash-gap\", stderrOffset: 16 })."),
+            (1, 0, "Some watch notices were lost: a stalled connection dropped 1 of them, and they cannot be recovered. Some matches may be missing. Read the task output with bash_status({ taskId: \"bash-gap\", stderrOffset: 16 })."),
+            (1, 1, "Some watch notices were lost: a stalled connection dropped 1 of them, and they cannot be recovered. At least 1 match is missing. Read the task output with bash_status({ taskId: \"bash-gap\", stderrOffset: 16 })."),
+            (2, 3, "Some watch notices were lost: a stalled connection dropped 2 of them, and they cannot be recovered. At least 3 matches are missing. Read the task output with bash_status({ taskId: \"bash-gap\", stderrOffset: 16 })."),
         ] {
             let batch = LineBatch {
                 retry_gap: Some(RetryGap {
@@ -6652,11 +6652,11 @@ mod watch_line_format_tests {
             ..Default::default()
         };
         assert_eq!(format_watch_line_batch("task", &batch),
-            "7 matching lines dropped. Read them with bash_status({ task_id: \"task\", output_offset: 18240 }).");
+            "7 matching lines dropped. Read them with bash_status({ taskId: \"task\", outputOffset: 18240 }).");
         batch.skipped_long_lines = 2;
         batch.first_dropped_stream = Some("stderr".into());
         assert_eq!(format_watch_line_batch("task", &batch),
-            "7 matching lines dropped. 2 lines longer than 64 KiB were skipped, so the scan is incomplete. Read them with bash_status({ task_id: \"task\", stderr_offset: 18240 }).");
+            "7 matching lines dropped. 2 lines longer than 64 KiB were skipped, so the scan is incomplete. Read them with bash_status({ taskId: \"task\", stderrOffset: 18240 }).");
     }
 }
 
