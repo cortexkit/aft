@@ -2088,6 +2088,7 @@ Clean up:
 | AFT couldn't check the free disk space. | Nothing, unless AFT has other problems. |
 | AFT can't read its data format file, so it can't start. | Check that your account can open the file that doctor names. If it can, send a report with `ck doctor --issue`. |
 | AFT's data needs a newer AFT. | Run `ck upgrade`. |
+| AFT's database is damaged, or `aft.db` is missing or empty while `aft.db-wal` still holds data. | Keep these files for recovery. To start over, stop CortexKit and set aside all files that exist from this set: `aft.db`, `aft.db-wal`, `aft.db-shm` and `aft.db-journal`. Then restart. |
 | AFT can't read its settings file. | Open the file at the line that doctor names, and correct it. |
 | The settings file uses old setting names. | Run `ck doctor --fix`. It saves a copy of the file, changes old names to the new ones, and removes settings that no longer exist. |
 
