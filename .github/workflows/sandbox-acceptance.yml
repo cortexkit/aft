@@ -129,6 +129,14 @@ jobs:
           bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
             cargo test --features test-hooks -p agent-file-tools --test sandbox_launch_probe -- \
             program_door::native_program_door_coexists_with_both_kinds_of_ssh_agent --exact --nocapture
+      - name: Explain the nested user namespace limit with active bubblewrap
+        shell: bash
+        env:
+          AFT_TEST_REQUIRE_BWRAP: '1'
+        run: |
+          bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
+            cargo test --features test-hooks -p agent-file-tools --test sandbox_launch_probe -- \
+            linux_namespace::native_linux_namespace_refusal_explains_the_unshare_limit --exact --nocapture
       - name: Hand a saved password to a program with active bubblewrap
         shell: bash
         env:

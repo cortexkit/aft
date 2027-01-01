@@ -200,6 +200,10 @@ impl AtLaunchPrograms {
         self.calls.insert(name.into(), false);
     }
 
+    pub(super) fn asks_by_name(&self, name: &str) -> bool {
+        self.calls.get(name) == Some(&true)
+    }
+
     pub(super) fn find(
         &self,
         metadata: &PersistedTask,
@@ -333,6 +337,10 @@ fn absolute_paths(line: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+pub(in crate::bash_background) fn start_by_name(program: &str) -> String {
+    format!("Start `{program}` by its name, without a path: the person is asked, and only it runs outside.")
+}
+
 pub(super) fn notice(
     program: &str,
     socket: bool,
@@ -354,7 +362,7 @@ pub(super) fn notice(
         };
         let line = format!("{service} is closed to commands in the sandbox.");
         return if by_name {
-            let line = format!("{line} Start `{program}` by its name, without a path: the person is asked, and only it runs outside.");
+            let line = format!("{line} {}", start_by_name(program));
             if advice.has_argument() {
                 format!("{line} If another program talks to {service} itself, ask for the whole command with `escape_sandbox`.")
             } else {
@@ -365,7 +373,10 @@ pub(super) fn notice(
         };
     }
     if by_name {
-        return format!("The login of `{program}` is closed to commands in the sandbox. Start `{program}` by its name, without a path: the person is asked, and only it runs outside.");
+        return format!(
+            "The login of `{program}` is closed to commands in the sandbox. {}",
+            start_by_name(program)
+        );
     }
     advice.explain(NOTICE.replace("{program}", program), WAY_OUT)
 }

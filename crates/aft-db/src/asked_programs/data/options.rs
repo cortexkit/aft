@@ -507,6 +507,37 @@ pub(super) const GCLOUD: GlobalOptions = GlobalOptions {
     ],
     ..GlobalOptions::NONE
 };
+// Persistent flags in Buildah's cmd/buildah/main.go (mainInit).
+pub(super) const BUILDAH: GlobalOptions = GlobalOptions {
+    switches: &[
+        "--debug",
+        "--transient-store",
+        "--help",
+        "-h",
+        "--version",
+        "-v",
+    ],
+    with_value: &[
+        "--experimental-timeout",
+        "--registries-conf",
+        "--registries-conf-dir",
+        "--short-name-alias-conf",
+        "--root",
+        "--runroot",
+        "--cgroup-manager",
+        "--storage-driver",
+        "--imagestore",
+        "--storage-opt",
+        "--userns-uid-map",
+        "--userns-gid-map",
+        "--default-mounts-file",
+        "--log-level",
+        "--cpu-profile",
+        "--memory-profile",
+    ],
+    ..GlobalOptions::NONE
+};
+
 pub(super) const KUBECTL: GlobalOptions = GlobalOptions {
     switches: &[
         "--insecure-skip-tls-verify",

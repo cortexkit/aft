@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) mod places;
 mod program_hints;
+pub(super) use program_hints::start_by_name;
 pub(crate) use program_hints::DoorHints;
 #[cfg(unix)]
 pub(crate) use program_hints::ProgramFloor;
@@ -218,6 +219,34 @@ pub(super) fn find_program_floor(
         .programs
         .as_ref()?
         .find(metadata, lines, enforced, closed.escape_advice)
+}
+
+/// A literal leading program path bypassed a program-start question.
+pub(super) fn leading_program_to_start_by_name(metadata: &PersistedTask) -> Option<&'static str> {
+    let word = metadata.command.split_whitespace().next()?;
+    let word = word
+        .strip_prefix('\'')
+        .and_then(|word| word.strip_suffix('\''))
+        .or_else(|| {
+            word.strip_prefix('"')
+                .and_then(|word| word.strip_suffix('"'))
+        })
+        .unwrap_or(word);
+    let (path, name) = word.rsplit_once('/')?;
+    if path.contains([
+        '\'', '"', '\\', '$', '`', ';', '|', '&', '(', ')', '<', '>', '*', '?', '[',
+    ]) {
+        return None;
+    }
+    let entry = aft_db::asked_programs::lookup(name)?;
+    let programs = metadata
+        .closed_logins
+        .as_ref()?
+        .places
+        .as_ref()?
+        .programs
+        .as_ref()?;
+    programs.asks_by_name(name).then_some(entry.invocation.name)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

@@ -754,6 +754,8 @@ pub struct BgTaskSnapshot {
     #[serde(skip)]
     pub windows_msys_refusal: Option<super::sandbox_refusal::WindowsMsysRefusal>,
     #[serde(skip)]
+    pub linux_namespace_refusal: Option<super::sandbox_refusal::LinuxNamespaceRefusal>,
+    #[serde(skip)]
     pub settings_protection_notice: bool,
     #[serde(
         rename = "_bash_changed_files",

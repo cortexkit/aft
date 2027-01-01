@@ -10,7 +10,7 @@ fn asks(name: &str, args: &[&str]) -> bool {
 #[test]
 fn census_rows_and_second_entries_are_separate() {
     use Group::*;
-    assert_eq!(PROGRAMS.len(), 111);
+    assert_eq!(PROGRAMS.len(), 112);
     for (group, count) in [
         (CodeHosts, 3),
         (Clouds, 19),
@@ -18,7 +18,7 @@ fn census_rows_and_second_entries_are_separate() {
         (Hosting, 23),
         (PasswordManagers, 11),
         (Publishing, 12),
-        (ContainersAndVms, 15),
+        (ContainersAndVms, 16),
         (Mac, 5),
         (Linux, 3),
         (Administrator, 3),
@@ -113,6 +113,8 @@ const RUNS_PROJECT_CODE: &[(&str, &str, &str)] = &[
     ("docker", "docker build executes a project's Dockerfile", "https://docs.docker.com/reference/dockerfile/#run"),
     ("docker-compose", "docker compose run COMMAND", "https://docs.docker.com/reference/cli/docker/compose/run/"),
     ("podman", "podman build executes a project's Containerfile", "https://docs.podman.io/en/latest/markdown/podman-build.1.html"),
+    ("buildah", "buildah build (also bud) executes a project's Containerfile", "https://github.com/podman-container-tools/buildah/blob/main/docs/buildah-build.1.md"),
+    ("buildah", "buildah run executes a command in the working container", "https://github.com/podman-container-tools/buildah/blob/main/docs/buildah-run.1.md"),
     ("nerdctl", "nerdctl build or run", "https://github.com/containerd/nerdctl/blob/main/docs/command-reference.md"),
     ("orb", "orb COMMAND", "https://docs.orbstack.dev/machines/commands"),
     ("limactl", "limactl shell NAME COMMAND", "https://lima-vm.io/docs/reference/limactl_shell/"),
@@ -144,6 +146,106 @@ fn documented_project_code_runners_are_marked() {
         .map(|row| row.primary.name)
         .collect();
     assert_eq!(documented, marked);
+}
+
+#[test]
+fn buildah_only_skips_the_linux_question_without_a_login_when_it_needs_no_namespace() {
+    let entry = lookup("buildah").unwrap();
+    let decide = |args: &[&str]| {
+        entry.login_decision(
+            args,
+            [],
+            Path::new("/repo"),
+            cfg!(target_os = "macos"),
+            |_| false,
+            |_| false,
+        )
+    };
+    // The persistent pre-run hook and its exceptions, including the sshfs names:
+    // https://github.com/podman-container-tools/buildah/blob/main/cmd/buildah/main.go
+    // https://github.com/podman-container-tools/buildah/blob/main/cmd/buildah/sftp.go
+    for args in [
+        &["build", "."][..],
+        &["bud", "."],
+        &["run", "working", "true"],
+        &["images"],
+        &["unshare", "true"],
+        &["--storage-driver", "vfs", "build", "."],
+    ] {
+        assert!(entry.asks_for_call(args), "{args:?}");
+        let expected = if cfg!(target_os = "linux") {
+            LoginDecision::Ask
+        } else {
+            LoginDecision::InsideNoLogin
+        };
+        assert_eq!(decide(args), expected, "{args:?}");
+    }
+    for args in [
+        &[][..],
+        &["help"],
+        &["version"],
+        &["mount"],
+        &["mount-sshfs"],
+        &["umount-sshfs"],
+        &["--storage-driver=vfs", "mount"],
+        &["--debug"],
+    ] {
+        assert_eq!(decide(args), LoginDecision::InsideNoLogin, "{args:?}");
+    }
+    assert!(!entry.asks_for_call(&["--help"]));
+    assert!(!entry.asks_for_call(&["--version"]));
+    // https://github.com/podman-container-tools/buildah/blob/main/docs/buildah-login.1.md
+    assert!(entry.is_sign_in(&["login", "example.test"]));
+    assert_eq!(decide(&["login", "example.test"]), LoginDecision::Ask);
+}
+
+#[test]
+fn buildah_uses_the_documented_registry_login_and_environment() {
+    let program = lookup("buildah").unwrap().program;
+    let names = |key: &str| match key {
+        "XDG_RUNTIME_DIR" => Some("/run/user/1000".into()),
+        "XDG_CONFIG_HOME" => Some("/home/user/conf".into()),
+        "REGISTRY_AUTH_FILE" => Some("auth.json".into()),
+        _ => None,
+    };
+    let paths: BTreeSet<_> = program
+        .login_places()
+        .flat_map(|place| {
+            place.locations().flat_map(|location| {
+                location.paths(Path::new("/home/user"), Path::new("/repo"), names)
+            })
+        })
+        .collect();
+    // Login man page: default runtime path and REGISTRY_AUTH_FILE override.
+    // https://github.com/podman-container-tools/buildah/blob/main/docs/buildah-login.1.md
+    assert!(paths.contains(Path::new("/run/user/1000/containers/auth.json")));
+    assert!(paths.contains(Path::new("/repo/auth.json")));
+    assert_eq!(
+        program.pointing_kind("REGISTRY_AUTH_FILE"),
+        Some(PointingKind::Path)
+    );
+    let entry = lookup("buildah").unwrap();
+    let pointed = |closed| {
+        entry.login_decision(
+            &["build", "."],
+            [("REGISTRY_AUTH_FILE", Some(OsStr::new("auth.json")))],
+            Path::new("/repo"),
+            cfg!(target_os = "macos"),
+            |path| closed && path == Path::new("/repo/auth.json"),
+            |_| false,
+        )
+    };
+    assert_eq!(pointed(true), LoginDecision::AskWithPointers);
+    assert_eq!(pointed(false), LoginDecision::InsidePointing);
+    // The credential lookup also checks containers/auth.json and Docker's auth file.
+    // https://github.com/containers/image/blob/main/docs/containers-auth.json.5.md
+    assert!(paths.contains(Path::new("/home/user/.config/containers/auth.json")));
+    assert!(paths.contains(Path::new("/home/user/conf/containers/auth.json")));
+    assert!(paths.contains(Path::new("/home/user/.docker/config.json")));
+    // https://github.com/podman-container-tools/buildah/blob/main/docs/buildah-build.1.md (--isolation)
+    assert!(program.env.is_choosing("BUILDAH_ISOLATION"));
+    // https://github.com/podman-container-tools/buildah/blob/main/docs/buildah.1.md (--storage-driver)
+    assert!(program.env.is_choosing("STORAGE_DRIVER"));
 }
 
 #[test]

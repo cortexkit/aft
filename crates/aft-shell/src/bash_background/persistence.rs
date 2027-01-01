@@ -506,6 +506,8 @@ pub struct PersistedTask {
     pub macos_exec_refusal: Option<super::sandbox_refusal::MacosExecRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows_msys_refusal: Option<super::sandbox_refusal::WindowsMsysRefusal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_namespace_refusal: Option<super::sandbox_refusal::LinuxNamespaceRefusal>,
     /// Settings files changed while the service was known to protect them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub settings_protection_notice: bool,
@@ -946,6 +948,7 @@ impl PersistedTask {
             saved_key_write_refused: false,
             macos_exec_refusal: None,
             windows_msys_refusal: None,
+            linux_namespace_refusal: None,
             settings_protection_notice: false,
             saved_key_lines: Vec::new(),
             approval_lines: Vec::new(),
@@ -1200,6 +1203,7 @@ impl From<BashTaskRow> for PersistedTask {
             saved_key_write_refused: false,
             macos_exec_refusal: None,
             windows_msys_refusal: None,
+            linux_namespace_refusal: None,
             settings_protection_notice: false,
             saved_key_lines: Vec::new(),
             approval_lines: Vec::new(),
