@@ -1,0 +1,1 @@
+- **Open projects on Linux** use fewer background threads, even when you keep hundreds of checkouts open.

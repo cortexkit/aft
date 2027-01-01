@@ -41,6 +41,17 @@ struct InboxState {
     attachment_root: OnceLock<PathBuf>,
     queue: Mutex<Queue>,
     ready: Condvar,
+    #[cfg(target_os = "linux")]
+    worker: OnceLock<crate::watcher_backend::workers::Signal>,
+}
+
+impl InboxState {
+    #[cfg(target_os = "linux")]
+    fn kick_worker(&self) {
+        if let Some(worker) = self.worker.get() {
+            worker.wake();
+        }
+    }
 }
 
 struct Queue {
@@ -88,6 +99,8 @@ impl Drop for SenderKind {
             queue.sender_count -= 1;
             if queue.sender_count == 0 {
                 state.ready.notify_all();
+                #[cfg(target_os = "linux")]
+                state.kick_worker();
             }
         }
     }
@@ -140,6 +153,8 @@ impl RawEventSender {
             queue.events.push_back(event);
             state.ready.notify_one();
         }
+        #[cfg(target_os = "linux")]
+        state.kick_worker();
         Ok(())
     }
 }
@@ -179,7 +194,14 @@ impl RawInboxWaker {
         if queue.receiver_alive && !queue.wake_pending {
             queue.wake_pending = true;
             self.0.ready.notify_all();
+            #[cfg(target_os = "linux")]
+            self.0.kick_worker();
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn connect(&self, worker: crate::watcher_backend::workers::Signal) {
+        let _ = self.0.worker.set(worker);
     }
 }
 
@@ -203,6 +225,8 @@ pub fn raw_event_channel_with_capacity(capacity: usize) -> (RawEventSender, RawE
             wake_pending: false,
         }),
         ready: Condvar::new(),
+        #[cfg(target_os = "linux")]
+        worker: OnceLock::new(),
     });
     (
         RawEventSender(SenderKind::Inbox(Arc::clone(&state)), None),
@@ -239,14 +263,24 @@ impl RawEventReceiver {
             |q| !q.wake_pending && q.waiting_for_event(),
             timeout,
         );
+        self.poll_queue(&mut queue)
+            .unwrap_or(Err(mpsc::RecvTimeoutError::Timeout))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn poll(&self) -> Option<Result<RawEvent, mpsc::RecvTimeoutError>> {
+        self.poll_queue(&mut self.state.queue.lock())
+    }
+
+    fn poll_queue(&self, queue: &mut Queue) -> Option<Result<RawEvent, mpsc::RecvTimeoutError>> {
         // Prefer the wake when both are ready, leaving queued events for later receives.
         if std::mem::take(&mut queue.wake_pending) {
-            return Err(mpsc::RecvTimeoutError::Timeout);
+            return Some(Err(mpsc::RecvTimeoutError::Timeout));
         }
         match queue.pop_event(self.state.max_events) {
-            Some(event) => Ok(event),
-            None if queue.sender_count == 0 => Err(mpsc::RecvTimeoutError::Disconnected),
-            None => Err(mpsc::RecvTimeoutError::Timeout),
+            Some(event) => Some(Ok(event)),
+            None if queue.sender_count == 0 => Some(Err(mpsc::RecvTimeoutError::Disconnected)),
+            None => None,
         }
     }
 

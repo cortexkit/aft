@@ -1,0 +1,1 @@
+- **Meaning Search** uses fewer background threads when the Local AI Engine is unreachable and stops retrying when you close the project.

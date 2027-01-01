@@ -23,12 +23,34 @@ pub(super) enum Message {
 }
 
 #[derive(Debug)]
-pub(super) struct Wake(Sender<()>);
+pub(super) struct Wake {
+    channel: Sender<()>,
+    #[cfg(target_os = "linux")]
+    worker: std::sync::OnceLock<super::workers::Signal>,
+}
 
 impl Wake {
     pub(super) fn signal(&self) -> bool {
         // A pending wake already sends the backend around to check its controls.
-        !matches!(self.0.try_send(()), Err(TrySendError::Disconnected(())))
+        let alive = !matches!(
+            self.channel.try_send(()),
+            Err(TrySendError::Disconnected(()))
+        );
+        #[cfg(target_os = "linux")]
+        self.kick_worker();
+        alive
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn connect(&self, worker: super::workers::Signal) {
+        let _ = self.worker.set(worker);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn kick_worker(&self) {
+        if let Some(worker) = self.worker.get() {
+            worker.wake();
+        }
     }
 }
 
@@ -43,7 +65,11 @@ impl NativeSender {
     /// False means the queue dropped these events and recorded the loss instead.
     pub(super) fn send(&self, events: Events) -> Result<bool, ()> {
         match self.data.try_send(events) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                #[cfg(target_os = "linux")]
+                self.wake.kick_worker();
+                Ok(true)
+            }
             Err(TrySendError::Full(_)) => {
                 if !self.loss.swap(true, Ordering::AcqRel) {
                     self.wake.signal();
@@ -64,7 +90,11 @@ pub(super) struct Mailbox {
 pub(super) fn channel() -> (NativeSender, Mailbox, Arc<Wake>) {
     let (data, input) = crossbeam_channel::bounded(NATIVE_QUEUE_CAPACITY);
     let (signal, wake) = crossbeam_channel::bounded(1);
-    let signal = Arc::new(Wake(signal));
+    let signal = Arc::new(Wake {
+        channel: signal,
+        #[cfg(target_os = "linux")]
+        worker: std::sync::OnceLock::new(),
+    });
     let loss = Arc::new(AtomicBool::new(false));
     let tx = NativeSender {
         data,
