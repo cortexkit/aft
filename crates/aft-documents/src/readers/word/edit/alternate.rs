@@ -186,6 +186,7 @@ fn word_line(node: &Node, positions: &Positions, limit: usize) -> Result<(String
     let line = PlacedLine {
         entry: "".into(),
         span: positions.get(node),
+        joined: Vec::new(),
         block: Block::Paragraph,
         pieces: line.into_pieces(),
     };

@@ -170,7 +170,7 @@ fn cell(
                             &mut display
                         })
                         .push(
-                            if tag.name().as_ref() == b"text:line-break" {
+                            if tag.name().as_ref() == "text:line-break" {
                                 '\n'
                             } else {
                                 ' '

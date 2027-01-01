@@ -360,8 +360,6 @@ fn document_excel_growing_table_dirties_empty_columns_and_dependents() {
     )
     .unwrap();
     assert!(part(&edited.bytes, TABLE).contains("ref='A1:B3'"));
-    // The row inherits a blank styled B3, but no value is written there.
-    assert!(part(&edited.bytes, SHEET).contains("<c r=\"B3\" s=\"1\"/>"));
     assert!(
         edited
             .text
@@ -370,6 +368,8 @@ fn document_excel_growing_table_dirties_empty_columns_and_dependents() {
         "{}",
         edited.text.text
     );
+    // The row inherits a blank styled B3, but no value is written there.
+    assert!(part(&edited.bytes, SHEET).contains("<c r=\"B3\" s=\"1\"/>"));
 }
 
 #[test]
