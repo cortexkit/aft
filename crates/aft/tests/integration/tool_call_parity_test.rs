@@ -456,13 +456,12 @@ fn parity_waits_for_real_maintenance_drain_between_calls() {
         thread::sleep(Duration::from_millis(10));
     };
     assert!(direct.success, "{direct:?}");
-    let expected = formatted_text_from_direct_response(
-        "inspect",
-        &arguments,
-        &root,
-        &serde_json::to_value(direct).unwrap(),
-    );
-    assert!(!expected.contains("Watcher changes pending"));
+    let pending_line =
+        "- Files: recent file changes aren't applied yet, so results may miss them. Retry.";
+    let direct = serde_json::to_value(direct).unwrap();
+    let expected = formatted_text_from_direct_response("inspect", &arguments, &root, &direct);
+    assert!(!expected.lines().any(|line| line == pending_line));
+    assert!(!has_pending_watcher_changes(&direct));
     assert!(!ctx.watcher_query_has_pending_changes());
 
     let executor = Executor::new();
@@ -535,11 +534,14 @@ fn parity_waits_for_real_maintenance_drain_between_calls() {
                 );
                 let ToolCallOutcome::Unary(result) = outcome;
                 assert!(result.response.success, "{}", result.text);
+                let mut wire = serde_json::to_value(result.response).unwrap();
                 if let Some(maintenance) = maintenance {
                     assert!(
-                        result.text.contains("Watcher changes pending"),
-                        "a real drain must produce the production trailer"
+                        result.text.lines().any(|line| line == pending_line),
+                        "a real drain must produce the inspect gap: {}",
+                        result.text
                     );
+                    assert!(has_pending_watcher_changes(&wire), "{wire}");
                     release.send(()).unwrap();
                     assert!(maintenance.blocking_recv().unwrap().success);
                     let deadline = Instant::now() + Duration::from_secs(15);
@@ -549,7 +551,6 @@ fn parity_waits_for_real_maintenance_drain_between_calls() {
                     }
                     assert!(!ctx.watcher_query_has_pending_changes());
                 }
-                let mut wire = serde_json::to_value(result.response).unwrap();
                 wire["text"] = Value::String(result.text);
                 wire
             }
