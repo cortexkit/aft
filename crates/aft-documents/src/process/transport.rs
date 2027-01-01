@@ -8,6 +8,10 @@ use crate::cache::Cached;
 
 use super::{child, ended, platform, wire, DocumentError};
 
+#[cfg(all(feature = "test-support", not(test)))]
+pub(super) static TEST_EXECUTABLE: std::sync::OnceLock<std::path::PathBuf> =
+    std::sync::OnceLock::new();
+
 struct Transfer {
     request: wire::Request,
     bytes: Vec<u8>,
@@ -42,7 +46,12 @@ pub(super) struct Reader {
 
 impl Reader {
     pub(super) fn start(deadline: Instant) -> io::Result<Self> {
-        let mut command = Command::new(aft_base::pinned_executable::path()?);
+        #[cfg(all(feature = "test-support", not(test)))]
+        let executable = TEST_EXECUTABLE.get().cloned();
+        #[cfg(any(not(feature = "test-support"), test))]
+        let executable = None;
+        let mut command =
+            Command::new(executable.map_or_else(aft_base::pinned_executable::path, Ok)?);
         command
             .env_clear()
             // pdf_oxide caps each decoded stream, not the sum of its internal

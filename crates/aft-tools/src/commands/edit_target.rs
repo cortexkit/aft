@@ -18,9 +18,7 @@ use crate::error::AftError;
 use crate::protocol::{RawRequest, Response};
 
 use super::document::{self, Input, Mode, Opened, Outcome};
-
-/// Who made a tracked change, as Word shows it beside the change.
-const AUTHOR: &str = "CortexKit";
+use super::document_author::{self, PendingAuthor};
 
 pub(super) enum ReadError {
     Io(io::Error),
@@ -242,6 +240,7 @@ impl Document {
         path: &Path,
         new: &str,
         changes: &[LineChange],
+        author: Option<&mut PendingAuthor>,
     ) -> Result<EditedDocument, AftError> {
         if let Some(reason) = EditRefusal::from_sheet_preview(&self.reading) {
             return Err(refused(reason));
@@ -258,18 +257,32 @@ impl Document {
         };
         // Word writes the local time and still ends it with Z.
         let date = format!("{}Z", aft_base::local_time::now());
-        DocumentReader::global()
-            .edit(
+        let deadline = document::deadline();
+        let prepare = |name: Option<&str>| {
+            let mut request = EditRequest::new(&self.reading.text, new).with_line_changes(changes);
+            if let Some(name) = name {
+                request = request.with_author(EditAuthor { name, date: &date });
+            }
+            DocumentReader::global().edit(
                 self.reading.format,
                 self.bytes.to_vec(),
-                EditRequest::new(&self.reading.text, new)
-                    .with_line_changes(changes)
-                    .with_author(EditAuthor {
-                        name: AUTHOR,
-                        date: &date,
-                    }),
-                document::deadline(),
+                request,
+                deadline,
             )
+        };
+        let answer = match author
+            .filter(|_| self.reading.format == Format::Word && document_author::available())
+        {
+            Some(author) => match prepare(author.known()) {
+                Err(EditRefusal::TrackingOn) => {
+                    // The isolated reader has checked tracking and planned the change.
+                    prepare(Some(author.resolve(deadline)))
+                }
+                answer => answer,
+            },
+            None => prepare(Some(document_author::DEFAULT)),
+        };
+        answer
             .map_err(refused)?
             .ok_or_else(|| refused(EditRefusal::ReaderEnded))
     }
@@ -382,7 +395,8 @@ pub(super) fn finish(
         edit::attach_preview_diff(&mut result, &req.params, file, old, new);
         return Response::success(&req.id, result);
     }
-    let edited = match document.prepare(path, new, changes) {
+    let mut author = PendingAuthor::default();
+    let edited = match document.prepare(path, new, changes, (!preview).then_some(&mut author)) {
         Ok(edited) => edited,
         Err(error) => return Response::from_error(&req.id, &error),
     };

@@ -10,6 +10,8 @@
 
 use super::*;
 
+mod document_author;
+
 /// Run `work` as tool `tool` with `arguments` on `identity`, under that
 /// route's access policy, then pass its result to `finish` while the policy
 /// is still installed. `work` does not run when the confinement admission
@@ -49,7 +51,12 @@ pub fn with_tool_call_policy<T, R>(
         let _server_caller = server_caller_guard(ctx, identity, trust);
         let run = || {
             finish(remote_policy::with_call_policy(
-                ctx, identity, request_id, tool, arguments, work,
+                ctx,
+                identity,
+                request_id,
+                tool,
+                arguments,
+                |arguments| document_author::with_author(ctx, identity, || work(arguments)),
             ))
         };
         if matches!(trust, BindTrust::Untrusted) {

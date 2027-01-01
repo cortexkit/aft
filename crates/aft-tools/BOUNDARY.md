@@ -62,6 +62,7 @@ The daemon may call the tools; the tools do not depend on the daemon. This inven
 | `commands::configure::handle_cache_recovery` | function | Public API | Configure and daemon standing recovery use one cache recovery procedure. |
 | `commands::configure::ignore_rules_load_pending` | function | Public API | The daemon and configure tests determine whether initial ignore rules are still unpublished. |
 | `commands::configure::load_ignore_rules_if_unpublished` | function | Public API | The daemon uses the same initial publication operation exercised by configure tests. |
+| `commands::document_author::with_lookup` | function | Hook | The daemon provides a lookup for tracked Word edits without giving tools access to daemon routes or identity services. |
 | `commands::edit_match::register_edit_no_match_reporter` | function | Hook | The edit handlers report failed matches without owning the daemon's display scope. |
 | `commands::delete_file::handle_delete_deferred_with_restriction` | function | Public API | The dispatcher and daemon both pass a transport-owned delete restriction. |
 | `commands::inspect::handle_inspect_deferred_with_reply_deadline` | function | Public API | Normal and daemon inspect calls use the same deferred handler with transport timing. |
