@@ -1842,6 +1842,7 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
                     // itself from the changed paths, so the data layer hears
                     // of it only here; recording it rescans its folder.
                     index_store_paths.extend(paths.iter().cloned());
+                    ctx.data_note_external_ignore_paths(&paths);
                     ctx.lsp_note_watcher_ignore_change(&paths);
                     if state.rescan_required {
                         state.rescan_ignore_checked = false;

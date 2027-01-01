@@ -1,0 +1,8 @@
+- Search and callers follow a quick save and undo even if an index build reads the temporary version.
+- Changing a shared Git exclude file or global ignore rules updates search results without another edit.
+- An in-place edit to a hard-linked file updates search results for all of its indexed names.
+- Search follows edits to Unix filenames with literal backslashes or bytes that aren’t UTF-8.
+- The first search index includes files already reported by the watcher, or says that changes are still pending.
+- Opening a search index while its storage is removed and recreated no longer returns the removed copy.
+- Index cleanup leaves a live reader’s files in place if its older manifest is missing or damaged.
+- Index cleanup reclaims checkout state left behind by a crash before publication.

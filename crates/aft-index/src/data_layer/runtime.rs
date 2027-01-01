@@ -2197,6 +2197,14 @@ impl DataCheckout {
             grammar_driving: Arc::new(AtomicBool::new(false)),
             fill_retry: std::sync::Mutex::default(),
         });
+        work.checkout.set_build_comparison(Arc::new({
+            let work = Arc::downgrade(&work);
+            move || {
+                if let Some(work) = work.upgrade() {
+                    work.start_rescan_after_loss();
+                }
+            }
+        }));
         let quiet = timers.map(|(quiet_period, _)| {
             let work = Arc::downgrade(&work);
             let timer = QuietTimer::new(quiet_period, move || {
@@ -2817,13 +2825,13 @@ fn record(work: &Arc<Work>, root: &Path, paths: &[PathBuf]) -> usize {
         let Ok(relative) = path.strip_prefix(root) else {
             continue;
         };
-        let Some(relative) = relative.to_str().map(|text| text.replace('\\', "/")) else {
+        let Ok(relative) = aft_store::scan::path_bytes(relative) else {
             continue;
         };
         if relative.is_empty() {
             continue;
         }
-        relative_paths.push(relative.into_bytes());
+        relative_paths.push(relative);
     }
     if relative_paths.is_empty() {
         return 0;
@@ -2906,11 +2914,12 @@ impl MissingSourceJob {
             let missing = paths
                 .into_iter()
                 .filter_map(|path| {
-                    let relative = path.strip_prefix(checkout.root()).ok()?.to_str()?;
+                    let relative = path.strip_prefix(checkout.root()).ok()?;
                     // A delete and recreation can race the grep read. An error
                     // other than missing is not proof of a delete either.
                     crate::search_index::path_missing_on_disk(&path)
-                        .then(|| relative.replace('\\', "/").into_bytes())
+                        .then(|| aft_store::scan::path_bytes(relative).ok())
+                        .flatten()
                 })
                 .collect::<Vec<_>>();
             if missing.is_empty() {

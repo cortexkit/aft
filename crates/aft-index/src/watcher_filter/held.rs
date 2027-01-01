@@ -30,19 +30,13 @@ impl<'a> HeldPaths<'a> {
             let Some(relative) = path
                 .strip_prefix(view.root())
                 .ok()
-                .and_then(Path::to_str)
+                .and_then(|path| aft_store::scan::path_bytes(path).ok())
                 .filter(|relative| !relative.is_empty())
             else {
                 return false;
             };
-            #[cfg(windows)]
-            let relative = &relative.replace('\\', "/");
             let state = view.current_state();
-            state.get(relative.as_bytes()).is_some()
-                || state
-                    .directory_records(relative.as_bytes())
-                    .next()
-                    .is_some()
+            state.get(&relative).is_some() || state.directory_records(&relative).next().is_some()
         })
     }
 
