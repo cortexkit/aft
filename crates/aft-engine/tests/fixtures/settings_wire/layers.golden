@@ -160,6 +160,7 @@
 /semantic/api_key: user
 /semantic/backend: user
 /semantic/base_url: user
+/semantic/documents: lower_only ["off","on_device","provider"]
 /semantic/max_batch_size: all
 /semantic/max_files: all
 /semantic/max_input_tokens: all

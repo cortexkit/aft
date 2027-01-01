@@ -550,3 +550,173 @@ fn methods_added_after_starting_from_a_sibling_reach_what_a_whole_build_says() {
         "put() {}",
     );
 }
+
+/// States of `count` checkouts that exist only in the store. The one at
+/// `index` differs from `files` in `index * step` of its files.
+fn stored_states(
+    repository: &Repository,
+    base: &Folder,
+    count: usize,
+    step: usize,
+) -> Vec<StateRef> {
+    use crate::data_layer::checkout::publication_tests::publish_state;
+    let state = base.checkout.view().unwrap().state().clone();
+    let version = state.graph_extractor().unwrap().to_string();
+    let fragments = (0..state.paths().len())
+        .map(|position| state.fragment(position))
+        .collect::<Vec<_>>();
+    (0..count)
+        .map(|index| {
+            let mut paths = state.paths().to_vec();
+            for record in paths.iter_mut().take(index * step) {
+                record.content = ContentKey::of(format!("{index} changed").as_bytes());
+            }
+            let root = repository.store.path().join(format!("root-{index}"));
+            std::fs::create_dir_all(&root).unwrap();
+            let changed = CheckoutState::new(Vec::new(), state.conversion, paths)
+                .unwrap()
+                .with_root(&root)
+                .with_fragments_for(fragments.clone(), &version)
+                .unwrap();
+            let id = CheckoutId::from_digest(Digest128::of(root.as_os_str().as_encoded_bytes()));
+            publish_state(&base.checkout, id, &changed);
+            let snapshot = base.checkout.family.snapshot().unwrap();
+            *snapshot.manifest().checkout(id).unwrap()
+        })
+        .collect()
+}
+
+/// A tree of more files than may differ for a state to count as close.
+fn wide_tree() -> BTreeMap<String, String> {
+    (0..4 * CLOSE)
+        .map(|index| (format!("notes/{index}.txt"), format!("note {index}\n")))
+        .chain([(
+            "main.ts".to_string(),
+            "export function main() {}\n".to_string(),
+        )])
+        .collect()
+}
+
+impl Repository {
+    /// The checkout `folder` as an AFT that was just started binds it.
+    fn restarted(&self, folder: &Folder) -> Checkout {
+        let layer = Arc::new(DataLayer::new(8 << 20, 2));
+        Checkout::bind(layer, self.store.path(), family(), folder.dir.path()).unwrap()
+    }
+}
+
+fn published_at(checkout: &Checkout, state: &StateRef, seconds: u64) {
+    let file = checkout.family.dir().join(format!(
+        "checkouts/{}/STATE-{}",
+        state.checkout, state.number
+    ));
+    std::fs::File::options()
+        .write(true)
+        .open(file)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+        .unwrap();
+}
+
+fn look(checkout: &Checkout, now: &CheckoutState) -> (Option<Sibling>, usize) {
+    use crate::data_layer::checkout::publication_tests::counting_state_decodes;
+    let snapshot = checkout.family.snapshot().unwrap();
+    counting_state_decodes(|| {
+        Search::new(checkout, &snapshot)
+            .closest(now, usize::MAX - 1)
+            .unwrap()
+    })
+}
+
+#[test]
+fn a_search_among_many_unknown_states_looks_at_eight_and_starts_with_the_newest() {
+    let repository = Repository::new();
+    let base = repository.built(&wide_tree());
+    let now = base.checkout.view().unwrap().state().clone();
+    // Each differs in more files than the one before, and all but the first
+    // in too many to be close.
+    let states = stored_states(&repository, &base, 12, CLOSE / 4 + 1);
+    let checkout = repository.restarted(&base);
+    for (index, state) in states.iter().enumerate() {
+        published_at(&checkout, state, 1_000_000 + index as u64);
+    }
+    let (found, looks) = look(&checkout, &now);
+    assert_eq!(looks, LOOKS);
+    assert_eq!(
+        found.unwrap().published_as,
+        states[4],
+        "the closest of the eight published last"
+    );
+
+    // The closest one of all was published last now, and ends the search.
+    published_at(&checkout, &states[0], 2_000_000);
+    let (found, looks) = look(&checkout, &now);
+    assert_eq!((looks, found.unwrap().published_as), (1, states[0]));
+}
+
+#[test]
+fn a_search_among_known_states_reads_the_closest_one_first() {
+    let repository = Repository::new();
+    let base = repository.built(&wide_tree());
+    let now = base.checkout.view().unwrap().state().clone();
+    let states = stored_states(&repository, &base, 20, 12);
+    let checkout = repository.restarted(&base);
+    for (index, state) in states.iter().enumerate() {
+        published_at(&checkout, state, 1_000_000 + index as u64);
+    }
+    checkout
+        .fill_others(&checkout.family.snapshot().unwrap(), checkout.checkout)
+        .unwrap();
+    let (found, looks) = look(&checkout, &now);
+    assert_eq!((looks, found.unwrap().published_as), (1, states[0]));
+
+    // A state without a usable call graph isn't even read.
+    let without = states
+        .iter()
+        .map(|state| {
+            let snapshot = checkout.family.snapshot().unwrap();
+            let stored = snapshot.checkout_state(state.checkout).unwrap().unwrap();
+            let text = CheckoutState::new(Vec::new(), stored.conversion, stored.paths().to_vec())
+                .unwrap()
+                .with_root(stored.root().unwrap());
+            (state.checkout, text)
+        })
+        .collect::<Vec<_>>();
+    for (id, text) in without {
+        crate::data_layer::checkout::publication_tests::publish_state(&checkout, id, &text);
+    }
+    checkout
+        .fill_others(&checkout.family.snapshot().unwrap(), checkout.checkout)
+        .unwrap();
+    let (found, looks) = look(&checkout, &now);
+    assert!(found.is_none());
+    assert_eq!(looks, 0);
+}
+
+/// A new worktree of a family with many others, in a process that knows none
+/// of them yet.
+#[test]
+fn a_new_worktree_reads_at_most_eight_states_and_answers_as_a_whole_build() {
+    use crate::data_layer::checkout::publication_tests::counting_state_decodes;
+    let repository = Repository::new();
+    let base = repository.built(&tree("alpha"));
+    stored_states(&repository, &base, 20, 0);
+    let mut files = tree("alpha");
+    files.insert("f9.ts".into(), "export function f9() {}\n".into());
+    let new = repository.folder(&files);
+    let checkout = repository.restarted(&new);
+    let (built, decodes) = counting_state_decodes(|| checkout.build().unwrap());
+    assert_eq!(built.started_from_sibling, Some(1), "{built:?}");
+    assert!(decodes <= LOOKS, "{decodes} states");
+    assert_eq!(new.whole_builds(), 0);
+    new.assert_equals_a_whole_build(&checkout);
+
+    // Its own state is known from then on, as it published it itself.
+    let snapshot = checkout.family.snapshot().unwrap();
+    let own = snapshot.manifest().checkout(checkout.checkout).unwrap();
+    assert!(checkout
+        .layer
+        .facts
+        .get(checkout.family.dir(), own)
+        .is_some());
+}

@@ -23,6 +23,9 @@ pub enum DocumentError {
     },
     /// The reader doesn't support this variant of the format.
     NotSupported,
+    NeedsConversion {
+        format: crate::Conversion,
+    },
 }
 
 impl std::fmt::Display for DocumentError {
@@ -48,6 +51,7 @@ impl std::fmt::Display for DocumentError {
                 out.write_str("AFT couldn't read this file's text within its limits.")
             }
             Self::NotSupported => out.write_str("AFT can't read the text of this kind of file."),
+            Self::NeedsConversion { format } => out.write_str(format.advice()),
         }
     }
 }

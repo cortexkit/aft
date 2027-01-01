@@ -571,6 +571,7 @@ fn wake_paused_fills(lane: String) {
 struct Work {
     checkout: Arc<Checkout>,
     documents: documents::Fill,
+    document_vectors: document_vectors::Fill,
     runner: Runner,
     missing_sources: parking_lot::Mutex<MissingSources>,
     stopped: AtomicBool,
@@ -584,6 +585,8 @@ struct Work {
     refresh_requested: AtomicBool,
     /// A build is queued or running.
     building: Arc<AtomicBool>,
+    /// Somebody asked for a build, and none has started for it yet.
+    build_requested: AtomicBool,
     /// Counts build tasks through their final follow-up scheduling, including
     /// tasks that overlap after clearing their `building` flags.
     #[cfg(any(test, feature = "test-support"))]
@@ -662,8 +665,8 @@ pub fn hold_builds_for_test(root: &Path) -> BuildHold {
     build_holds_for_test()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(root.to_path_buf());
-    BuildHold(root.to_path_buf())
+        .insert(crate::path_identity::normalize_path(root));
+    BuildHold(crate::path_identity::normalize_path(root))
 }
 
 /// See [`hold_builds_for_test`].
@@ -734,6 +737,9 @@ impl Work {
         {
             return false;
         }
+        if requested {
+            self.build_requested.store(true, Ordering::Release);
+        }
         {
             let retry = self
                 .retry
@@ -760,18 +766,27 @@ impl Work {
         self.runner.run(BUILD_REQUEST, Pool::Build, move || {
             #[cfg(any(test, feature = "test-support"))]
             let _build_task = build_task;
-            if work.stopped.load(Ordering::Acquire)
-                || (!requested && !work.background_refresh.load(Ordering::Acquire))
-            {
-                return;
-            }
             #[cfg(any(test, feature = "test-support"))]
             while build_holds_for_test()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(work.checkout.root())
+                .contains(&crate::path_identity::normalize_path(work.checkout.root()))
             {
                 std::thread::sleep(Duration::from_millis(5));
+            }
+            if work.stopped.load(Ordering::Acquire) {
+                return;
+            }
+            // Somebody may have asked while this build, which nobody asked for,
+            // was still queued. That request found a build and queued no other.
+            let requested = work.build_requested.swap(false, Ordering::AcqRel);
+            if !requested && !work.background_refresh.load(Ordering::Acquire) {
+                drop(reservation);
+                drop(flag);
+                if work.build_requested.load(Ordering::Acquire) {
+                    work.start_build(true);
+                }
+                return;
             }
             let result = work.checkout.build_reserved(false, reservation);
             drop(flag);
@@ -1661,6 +1676,7 @@ impl Work {
                 work.start_fill();
                 return;
             }
+            work.probe_document_model(true);
             let round = if work.meaning.empty_before_fill(&work.checkout) {
                 Round::Idle
             } else {
@@ -1694,6 +1710,8 @@ impl Work {
             }
             if more || work.fill_requested.load(Ordering::Acquire) != requested {
                 work.start_fill();
+            } else {
+                work.code_fill_yielded();
             }
         });
     }
@@ -2145,7 +2163,9 @@ impl DataCheckout {
             },
             checkout,
             documents: documents::Fill::default(),
+            document_vectors: document_vectors::Fill::default(),
             building: Arc::new(AtomicBool::new(false)),
+            build_requested: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
             build_tasks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             folding: Arc::new(AtomicBool::new(false)),
@@ -3387,7 +3407,10 @@ pub fn memory_figure_walks_for_test() -> usize {
 pub mod publication_fixture;
 
 mod busy_retry;
+#[path = "runtime/document_vectors.rs"]
+mod document_vectors;
 mod documents;
+pub use document_vectors::{DocumentProgress, DocumentSearch};
 mod gap_retry;
 mod own_turn;
 pub(in crate::data_layer) mod pool;
@@ -4400,6 +4423,39 @@ pub(crate) mod tests {
         let hold = hold_builds_for_test(&root);
         let checkout = DataCheckout::open(&root, storage.path(), None).unwrap();
         (project, storage, checkout, hold)
+    }
+
+    /// A checkout that only builds when it's asked, with a build still queued from
+    /// when it built by itself, for example after its watcher started.
+    fn held_build_that_nobody_asked_for() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Arc<DataCheckout>,
+        BuildHold,
+    ) {
+        let held = held_cold_checkout();
+        let work = &held.2.work;
+        assert!(held.2.first_text_building());
+        // The bind asked for the held build. Nobody did, from here on.
+        work.build_requested.store(false, Ordering::Release);
+        work.background_refresh.store(false, Ordering::Release);
+        held
+    }
+
+    #[test]
+    fn a_request_is_not_lost_behind_a_queued_build_that_nobody_wants_any_more() {
+        let (_project, _storage, checkout, hold) = held_build_that_nobody_asked_for();
+        checkout.request_refresh();
+        drop(hold);
+        wait_until(|| checkout.view().is_some());
+    }
+
+    #[test]
+    fn a_queued_build_that_nobody_wants_any_more_does_not_run() {
+        let (_project, _storage, checkout, hold) = held_build_that_nobody_asked_for();
+        drop(hold);
+        wait_until(|| !checkout.first_text_building());
+        assert!(checkout.view().is_none());
     }
 
     #[test]

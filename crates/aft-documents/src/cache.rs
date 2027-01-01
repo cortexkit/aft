@@ -68,11 +68,14 @@ impl Key {
             Format::Excel => "excel",
             Format::OldExcel => "xls",
             Format::OpenSheet => "ods",
+            Format::OpenText => "odt",
+            Format::OpenPresentation => "odp",
             Format::PowerPoint => "powerpoint",
             Format::Epub => "epub",
             Format::Email => "email",
             Format::Mailbox => "mailbox",
             Format::Pdf => "pdf",
+            Format::Unsupported(probe) => probe.cache_key(),
         };
         (
             hash[..2].to_owned(),

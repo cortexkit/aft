@@ -199,19 +199,7 @@ impl Checkout {
     /// checkout's published state reads any more.
     pub(in crate::data_layer) fn publish_as_older_version_for_test(&self) {
         super::tests::publish_legacy_graph(self, EXTRACTOR_VERSION, Some(EXTRACTOR_VERSION));
-        let snapshot = self.family.snapshot().unwrap();
-        let state = snapshot.checkout_state(self.checkout).unwrap().unwrap();
-        let unneeded = self.unneeded(&state, true, &[]).unwrap();
-        assert!(!unneeded.segments.is_empty());
-        let mut session = self.writer().unwrap();
-        let outcome = session
-            .publish(&Publication {
-                remove_segments: unneeded.segments,
-                ..Publication::default()
-            })
-            .unwrap();
-        assert_eq!(outcome.sync, aft_store::family::PublishSync::Synced);
-        session.reclaim().unwrap();
+        assert!(super::publication_tests::retire_as_older_versions_do(self) > 0);
     }
 
     /// Whether the store's publication holds a call graph this build reads.

@@ -1,1 +1,0 @@
-- The program that reads your documents gives up every other file, the network and other programs before it looks at one. A document that is built to attack its reader finds nothing there. On Windows, the reader still only has limits on memory and time.

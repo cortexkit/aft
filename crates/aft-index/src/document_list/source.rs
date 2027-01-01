@@ -196,6 +196,49 @@ pub enum Outcome {
     Failed(DocumentError),
 }
 
+/// A checked read may also supply the evidence to reuse its result on a later call.
+pub struct ReadOutcome {
+    pub answer: Outcome,
+    pub remembered: Option<(NativeStat, DocumentIdentity)>,
+}
+
+/// A note is admitted by the same final open as an extracted document. Keep
+/// its original source lines; a file with a text extension is not necessarily UTF-8.
+pub fn read_note(path: &Path, deadline: Instant) -> io::Result<String> {
+    read_note_with_stamp(path, deadline).map(|(text, _)| text)
+}
+
+pub(crate) fn read_note_with_stamp(
+    path: &Path,
+    deadline: Instant,
+) -> io::Result<(String, Option<NativeStat>)> {
+    let mut source = OpenDocument::open_search(path, deadline)?;
+    aft_base::bounded_io::run(path, Some(deadline), move |path| {
+        const MAX_NOTE_BYTES: u64 = 10 << 20;
+        if source.size > MAX_NOTE_BYTES {
+            return Err(io::Error::from(io::ErrorKind::FileTooLarge));
+        }
+        let mut bytes = Vec::new();
+        (&mut source.file)
+            .take(source.size + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != source.size
+            || source.stamp.as_ref().is_some_and(|stamp| {
+                NativeStat::read_open_file(&source.file, &path)
+                    .as_ref()
+                    .ok()
+                    != Some(stamp)
+            })
+            || bytes.contains(&0)
+        {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        let text =
+            String::from_utf8(bytes).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        Ok((text.replace("\r\n", "\n"), source.stamp))
+    })
+}
+
 /// The caller has just admitted and opened the original file. Only now can
 /// its unchanged stamp stand in for reading and hashing the bytes again.
 pub fn known(cache: &Path, identity: &DocumentIdentity, scans: bool) -> Option<Outcome> {

@@ -9814,10 +9814,25 @@ mod tests {
         (dir, root, ctx)
     }
 
+    /// Lets the held build run until its text is published. A call-graph hold
+    /// has to keep it from finishing.
+    fn publish_text_of_held_build(ctx: &AppContext, hold: impl Sized) {
+        let checkout = ctx.data_checkout().unwrap();
+        let generation = checkout.checkout().readiness_generation();
+        drop(hold);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while checkout.first_text_building()
+            || checkout.checkout().readiness_generation() == generation
+        {
+            assert!(Instant::now() < deadline, "the build publishes its text");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn first_text_index_search_returns_promptly_at_text_publication() {
         let (_dir, root, ctx) = first_text_index_fixture();
-        let _hold =
+        let hold =
             aft_engine::test_bridge::display_data::data_layer::runtime::hold_builds_for_test(&root);
         let _graph_hold =
             aft_engine::test_bridge::display_data::data_layer::checkout::hold_call_graph_for_test(
@@ -9836,9 +9851,7 @@ mod tests {
         // parked on the condition variable yet.
         waiting.recv().expect("search entered the first-text wait");
         let checkout = ctx.data_checkout().unwrap();
-        let generation = checkout.checkout().readiness_generation();
-        assert!(checkout.checkout().publish_text_first().unwrap());
-        assert_ne!(checkout.checkout().readiness_generation(), generation);
+        publish_text_of_held_build(&ctx, hold);
         let response = worker.join().expect("search completes at text publication");
         assert!(response.success, "{:?}", response.data);
         assert!(
@@ -10025,8 +10038,12 @@ mod tests {
         use crate::response_finalize::{DeferredResponseWake, DispatchOutcome};
         use tokio::time::timeout_at;
         let (_dir, root, ctx) = first_text_index_fixture();
-        let _hold =
+        let hold =
             aft_engine::test_bridge::display_data::data_layer::runtime::hold_builds_for_test(&root);
+        let _graph_hold =
+            aft_engine::test_bridge::display_data::data_layer::checkout::hold_call_graph_for_test(
+                &root,
+            );
         aft_engine::test_bridge::display_data::surfaces::bind_for_test(&ctx);
         assert!(first_text_index_wait_needed(&ctx));
         let executor = Executor::new();
@@ -10088,12 +10105,7 @@ mod tests {
             Lane::Mutating,
             "publish-text".into(),
             Box::new(move |_| {
-                assert!(publish_ctx
-                    .data_checkout()
-                    .unwrap()
-                    .checkout()
-                    .publish_text_first()
-                    .unwrap());
+                publish_text_of_held_build(&publish_ctx, hold);
                 Response::success("publish-text", serde_json::json!({}))
             }),
         );

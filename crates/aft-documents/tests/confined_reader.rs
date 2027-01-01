@@ -4,13 +4,34 @@
 
 use std::process::ExitCode;
 
+/// Answers a test runner's question for the tests as Rust's own harness does,
+/// which is asked again for the ignored ones only. Cargo's long form ends with
+/// a count; `--format terse` has none.
+fn list(args: &[std::ffi::OsString], tests: &[&str]) {
+    let has = |word: &str| args.iter().any(|arg| arg == word);
+    let tests = if has("--ignored") { &[] } else { tests };
+    for test in tests {
+        println!("{test}: test");
+    }
+    if !has("terse") {
+        let plural = if tests.len() == 1 { "" } else { "s" };
+        println!("\n{} test{plural}, 0 benchmarks", tests.len());
+    }
+}
+
 #[cfg(not(unix))]
 fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.iter().any(|arg| arg == "--list") {
+        list(&args, &[]);
+    }
     ExitCode::SUCCESS
 }
 
 #[cfg(unix)]
 const PROBE_ARG: &str = "--probe-confinement";
+#[cfg(unix)]
+const TEST_NAME: &str = "every_format_is_read_by_a_confined_process";
 
 #[cfg(unix)]
 fn main() -> ExitCode {
@@ -28,6 +49,10 @@ fn main() -> ExitCode {
             return aft_documents::process::probe_confinement(parent);
         }
     }
+    if args.iter().any(|arg| arg == "--list") {
+        list(&args, &[TEST_NAME]);
+        return ExitCode::SUCCESS;
+    }
     let probe = std::process::Command::new(std::env::current_exe().unwrap())
         .args([PROBE_ARG, &std::process::id().to_string()])
         .stdin(std::process::Stdio::null())
@@ -44,7 +69,7 @@ fn main() -> ExitCode {
     if let Some(path) = std::env::var_os("AFT_TEST_SCAN_PDF") {
         confined::measure_scans(path);
     }
-    println!("confined_reader: every format is read by a confined process");
+    println!("{TEST_NAME}: passed");
     ExitCode::SUCCESS
 }
 
@@ -232,6 +257,20 @@ mod confined {
             }
         }
         (correct, total)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn children() -> Vec<i32> {
+        let mut pids = [0i32; 64];
+        let count = unsafe {
+            libc::proc_listchildpids(
+                libc::getpid(),
+                pids.as_mut_ptr().cast(),
+                std::mem::size_of_val(&pids) as i32,
+            )
+        };
+        assert!(count >= 0);
+        pids[..count as usize].to_vec()
     }
 
     #[cfg(target_os = "macos")]

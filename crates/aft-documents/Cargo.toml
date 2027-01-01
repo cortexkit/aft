@@ -1,6 +1,6 @@
 [package]
 name = "aft-documents"
-version = "0.87.0"
+version = "0.88.0"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT"
@@ -11,8 +11,8 @@ description = "Text and places from Word, Excel, PowerPoint, EPUB, email and PDF
 test-support = []
 
 [dependencies]
-aft-base = { path = "../aft-base", version = "0.87.0" }
-aft-store = { path = "../aft-store", version = "0.87.0" }
+aft-base = { path = "../aft-base", version = "0.88.0" }
+aft-store = { path = "../aft-store", version = "0.88.0" }
 calamine = "=0.41.0"
 cfb = "=0.17.0"
 flate2 = "1"

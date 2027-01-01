@@ -31,6 +31,9 @@ enum Damage {
     /// Rubbish instead of the root page of this table or index.
     Page(&'static str),
     Empty,
+    OrphanedWal {
+        missing: bool,
+    },
     /// Only the first half of the file is left.
     Truncated,
 }
@@ -81,6 +84,14 @@ impl Fixture {
 }
 
 fn seed_database(path: &Path, damage: Damage) {
+    if let Damage::OrphanedWal { missing } = damage {
+        if !missing {
+            fs::write(path, []).unwrap();
+        }
+        fs::write(path.with_file_name("aft.db-wal"), b"remaining log bytes").unwrap();
+        fs::write(path.with_file_name("aft.db-shm"), b"shared memory bytes").unwrap();
+        return;
+    }
     if matches!(damage, Damage::Empty) {
         fs::write(path, []).unwrap();
         return;
@@ -111,7 +122,7 @@ fn seed_database(path: &Path, damage: Damage) {
             bytes[(page - 1) * page_size..page * page_size].fill(0xa7);
         }
         Damage::Truncated => bytes.truncate(bytes.len() / 2),
-        Damage::Empty => unreachable!(),
+        Damage::Empty | Damage::OrphanedWal { .. } => unreachable!(),
     }
     fs::write(path, bytes).unwrap();
 }
@@ -377,6 +388,51 @@ fn damaged_database_page_that_opening_reads_keeps_the_module_reading() {
 #[test]
 fn damaged_database_cut_in_half_keeps_the_module_reading() {
     runtime().block_on(cannot_be_opened(Damage::Truncated));
+}
+
+#[test]
+fn damaged_database_orphaned_wal_stays_untouched_in_module_and_standalone() {
+    for (missing, state) in [(true, "missing"), (false, "empty")] {
+        let fixture = Fixture::new(Damage::OrphanedWal { missing });
+        let cause = format!("aft.db is {state}, but its log aft.db-wal still holds data");
+        let assert_preserved = || {
+            let names = if missing {
+                vec!["aft.db-shm", "aft.db-wal"]
+            } else {
+                vec!["aft.db", "aft.db-shm", "aft.db-wal"]
+            };
+            assert_eq!(fixture.files(), names);
+            if !missing {
+                assert_eq!(fs::read(&fixture.db).unwrap(), b"");
+            }
+            assert_eq!(
+                fs::read(fixture.storage.join("aft.db-wal")).unwrap(),
+                b"remaining log bytes"
+            );
+            assert_eq!(
+                fs::read(fixture.storage.join("aft.db-shm")).unwrap(),
+                b"shared memory bytes"
+            );
+        };
+        runtime().block_on(async {
+            let mut session = Session::start(&fixture).await;
+            session.damage_in_health(&fixture, "failing", SUMMARY).await;
+            let health = session.health().await;
+            assert!(
+                health["detail"].as_str().unwrap().contains(&cause),
+                "{health}"
+            );
+            session.bind(&fixture).await;
+            session.works("read", &fixture).await;
+            assert_refused(&session.call("edit", &fixture).await, REFUSAL);
+        });
+        assert_preserved();
+
+        let mut aft = standalone(&fixture);
+        assert_refused(&aft.send(&edit_request(&fixture)), REFUSAL);
+        assert!(aft.shutdown().success());
+        assert_preserved();
+    }
 }
 
 #[test]

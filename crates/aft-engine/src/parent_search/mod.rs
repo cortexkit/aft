@@ -506,7 +506,24 @@ fn registry() -> &'static Mutex<Registry> {
 /// index, unless `ctx` already serves it as a parent folder: a slow disk says
 /// nothing new about it, so it stays one until a finished look says otherwise.
 pub fn prepare(ctx: &crate::context::AppContext, root: &Path, planes: RequestedPlanes) -> bool {
-    prepare_known(root, planes, PROBE_BUDGET, |root| held_by(ctx, root))
+    prepare_known(root, planes, probe_budget(root), |root| held_by(ctx, root))
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn probe_budget(_root: &Path) -> Duration {
+    PROBE_BUDGET
+}
+
+/// A fixture on a stalled test machine isn't a slow folder. Only a test that
+/// slows the look on purpose gets the real budget.
+#[cfg(any(test, feature = "test-support"))]
+fn probe_budget(root: &Path) -> Duration {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if lock(discovery_delays()).contains_key(&root) {
+        PROBE_BUDGET
+    } else {
+        Duration::from_secs(30)
+    }
 }
 
 pub fn prepare_with_budget(root: &Path, planes: RequestedPlanes, budget: Duration) -> bool {

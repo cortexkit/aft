@@ -90,6 +90,13 @@ mod tests {
         if let Some(mode) = std::env::var_os(MODE) {
             let bytes = super::super::tests::unembedded_helvetica();
             if mode == "confined" {
+                // GitHub's runner leaves a socket open in every process it
+                // starts. The reader drops such descriptors before this step.
+                for file in cortexkit_sandbox::open_files().unwrap() {
+                    if file.number > 2 && file.kind == cortexkit_sandbox::OpenFileKind::Socket {
+                        unsafe { libc::close(file.number) };
+                    }
+                }
                 cortexkit_sandbox::confine_self_to_open_files().unwrap();
             }
             let doc = PdfDocument::from_bytes(bytes).unwrap();
@@ -107,7 +114,9 @@ mod tests {
                 .env(MODE, mode).stdin(std::process::Stdio::null()).output().unwrap();
             assert!(
                 run.status.success(),
-                "{mode} Helvetica measurement did not run"
+                "{mode} Helvetica measurement did not run: {} {}",
+                run.status,
+                String::from_utf8_lossy(&run.stderr)
             );
             let output = String::from_utf8_lossy(&run.stdout);
             let result = output

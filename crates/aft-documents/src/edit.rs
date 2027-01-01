@@ -305,7 +305,9 @@ impl From<DocumentError> for EditRefusal {
                 Self::Limit
             }
             DocumentError::ReaderEnded { .. } => Self::ReaderEnded,
-            DocumentError::NotSupported => Self::ReadOnlyFormat,
+            DocumentError::NotSupported | DocumentError::NeedsConversion { .. } => {
+                Self::ReadOnlyFormat
+            }
         }
     }
 }

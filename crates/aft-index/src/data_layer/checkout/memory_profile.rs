@@ -50,6 +50,7 @@ impl DataLayer {
             policy: crate::data_layer::content::scan_policy(),
             engines: Arc::new(engines::EngineKeeper::new()),
             bound: Mutex::new(Vec::new()),
+            facts: state_facts::FactStore::default(),
         }
     }
 

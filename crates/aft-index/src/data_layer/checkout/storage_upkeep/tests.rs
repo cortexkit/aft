@@ -2,6 +2,7 @@ use super::super::composed_checks::{callers_of, candidates_for, family, write};
 use super::*;
 
 mod cleaning;
+mod giving_back;
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const KEEP_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -370,20 +371,19 @@ fn a_checkout_in_use_is_never_retired_and_counts_as_used() {
 #[test]
 fn a_repository_in_an_open_folder_of_repositories_is_in_use() {
     let mut store = Store::new();
-    let root = store.indexed("repositories/one");
-    let folder = root.parent().unwrap().to_path_buf();
-    let kind = crate::data_layer::bound_checkouts::note_root;
-    kind(&canonicalize_normalized(&folder), RootKind::Repositories);
-    // The state records the root as it was bound, so ask by that spelling.
-    let canonical = canonicalize_normalized(&root);
-    if canonical != root {
-        let checkout = store.bind(&canonical);
-        checkout.build().unwrap();
-        assert!(checkout.view().is_some());
-    }
+    let project = store.project("repositories/one");
+    // A folder's repositories are bound by the path the system resolves,
+    // which on Windows starts with `\\?\`.
+    let root = std::fs::canonicalize(&project).unwrap();
+    let folder = canonicalize_normalized(project.parent().unwrap());
+    crate::data_layer::bound_checkouts::note_root(&folder, RootKind::Repositories);
+    let checkout = store.bind(&root);
+    checkout.build().unwrap();
+    assert!(checkout.view().is_some() && store.holds(&root));
+    drop(checkout);
     let later = SystemTime::now() + 300 * DAY;
     store.pass(later, &[folder]);
-    assert!(store.holds(&canonical));
+    assert!(store.holds(&root));
 }
 
 #[test]
@@ -460,6 +460,9 @@ fn a_state_nobody_can_read_keeps_its_data() {
     std::fs::remove_dir_all(&unreadable).unwrap();
     std::fs::remove_dir_all(&deleted).unwrap();
     let (_, named) = store.segments();
+    // What this process learned from the state while it was intact would
+    // still hold, so this is one that never read it.
+    store.layer = Arc::new(DataLayer::new(8 << 20, 2));
 
     let report = store.pass(SystemTime::now() + 300 * DAY, &[]);
     assert_eq!((report.gone, report.unused), (1, 0), "{report:?}");

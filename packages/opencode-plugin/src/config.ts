@@ -199,6 +199,7 @@ const SemanticConfigSchema = z.object({
    * task text. Never changes document vectors or the index fingerprint.
    */
   query_instruction: z.string().trim().min(1).optional(),
+  documents: z.enum(["off", "on_device", "provider"]).optional(),
   /** Maximum batch size used by the semantic pipeline. */
   max_batch_size: z.number().int().positive().optional(),
   /**
@@ -1531,6 +1532,9 @@ function mergeSemanticConfig(
   // Undefined fields must NOT overwrite user-level values via spread.
   const projectSemantic: Record<string, unknown> = {};
   if (overrideSemantic) {
+    const documents = overrideSemantic.documents;
+    if (documents === "off" || (documents === "on_device" && baseSemantic?.documents !== "off"))
+      projectSemantic.documents = documents;
     if (overrideSemantic.model !== undefined) projectSemantic.model = overrideSemantic.model;
     if (overrideSemantic.timeout_ms !== undefined)
       projectSemantic.timeout_ms = overrideSemantic.timeout_ms;

@@ -247,7 +247,7 @@ fn depth(node: &Node) -> Result<usize> {
     }
 }
 
-fn formatted(number: i64, format: &str) -> String {
+pub(in crate::readers) fn formatted(number: i64, format: &str) -> String {
     match format {
         "decimalZero" => format!("{number:02}"),
         "upperLetter" | "lowerLetter" if (1..=702).contains(&number) => {

@@ -85,6 +85,8 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
     files_to_scan.extend(collect_rs_files(&index_dir.join("search_state")));
     files_to_scan.extend(collect_rs_files(&index_dir.join("search_index")));
     files_to_scan.push(index_dir.join("data_layer/callgraph_store_adapter.rs"));
+    files_to_scan.push(index_dir.join("document_plane/disk.rs"));
+    files_to_scan.push(index_dir.join("data_layer/runtime/document_vectors.rs"));
     files_to_scan.push(shell_dir.join("bash_background/scoped_tasks.rs"));
     files_to_scan.push(shell_dir.join("bash_changed_files.rs"));
     files_to_scan.push(shell_dir.join("bash_background/registry/wake_sessions.rs"));
@@ -131,6 +133,8 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
         "REFORMATTED_EXCERPT_MAX_",
         "*count >= MAX_HEAD_PASSAGES_PER_FILE",
         "position < request.interval_end()",
+        "by_word.len() == HEAD",
+        "by_meaning.len() == HEAD",
     ];
 
     let mut discovered = Vec::new();
@@ -163,6 +167,11 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
             // Scan their explicit budget checks; this file's other maintenance
             // limits do not govern lists returned to callers.
             if rel_path == "runtime_drain.rs" && !trimmed.contains("budget.exhausted()") {
+                continue;
+            }
+            if rel_path == "data_layer/runtime/document_vectors.rs"
+                && !trimmed.contains("files.truncate(")
+            {
                 continue;
             }
             // URL normalization may trim whitespace, but only these bounds

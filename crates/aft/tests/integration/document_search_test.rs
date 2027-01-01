@@ -1,6 +1,6 @@
 use super::{
-    configure_grep, grep, office, slides, word_with_body, xlsx_with_omitted_tail, xlsx_with_rows,
-    zip, AftProcess, R, RELS, W,
+    configure_grep, grep, office, slides, tool, word_with_body, xlsx_with_omitted_tail,
+    xlsx_with_rows, zip, AftProcess, R, RELS, W,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -12,6 +12,174 @@ fn search(aft: &mut AftProcess, params: Value) -> Value {
         .unwrap()
         .extend(params.as_object().unwrap().clone());
     aft.send(&request.to_string())
+}
+
+fn git(root: &std::path::Path, args: &[&str]) {
+    let run = std::process::Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+}
+
+fn wait_for_text_index(aft: &mut AftProcess) {
+    let start = std::time::Instant::now();
+    loop {
+        let status = aft.send(r#"{"id":"document-index-status","command":"status"}"#);
+        if status["search_index"]["status"] == "ready" {
+            break;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(30),
+            "{status}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn document_search_reports_omitted_documents_in_a_named_git_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    git(&root, &["init", "--quiet"]);
+    fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
+    for folder in ["docs", "untracked", "ignored"] {
+        fs::create_dir(root.join(folder)).unwrap();
+        fs::write(
+            root.join(folder).join("notes.pdf"),
+            include_bytes!("../fixtures/document-two-pages.pdf"),
+        )
+        .unwrap();
+        fs::write(root.join(folder).join("book.epub"), super::epub()).unwrap();
+    }
+    fs::write(root.join("docs/code.rs"), "fn unrelated() {}\n").unwrap();
+    git(&root, &["add", "docs", ".gitignore"]);
+    let mut warm = AftProcess::spawn();
+    configure_grep(&mut warm, &root, true, &[]);
+    wait_for_text_index(&mut warm);
+    let mut cold = AftProcess::spawn();
+    configure_grep(&mut cold, &root, false, &[]);
+    let outside = tempfile::tempdir().unwrap();
+    let mut external = AftProcess::spawn();
+    configure_grep(&mut external, outside.path(), false, &[]);
+
+    let mut sessions = [warm, cold, external];
+    let mut failures = Vec::new();
+    for (session, label, path) in [
+        (0, "absolute with ready index", json!(root.join("docs"))),
+        (0, "relative with ready index", json!("docs")),
+        (1, "relative with no index", json!("untracked")),
+        (1, "ignored with no index", json!(root.join("ignored"))),
+        (2, "external with no index", json!(root.join("untracked"))),
+    ] {
+        for name in ["grep", "search"] {
+            let reply = tool(
+                &mut sessions[session],
+                name,
+                json!({"path":path, "pattern":"copper telescope"}),
+            );
+            if !reply["text"].as_str().is_some_and(|text| {
+                text.contains("2 documents (EPUB, PDF) weren't searched")
+                    && text.contains(if name == "grep" {
+                        "`include`"
+                    } else {
+                        "`path`"
+                    })
+            }) {
+                failures.push(format!("{label} {name}: {reply}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn document_search_in_git_uses_the_same_mail_lines_as_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    git(&root, &["init", "--quiet"]);
+    let mail = concat!(
+        "Delivered-To: admin@example.org\r\nX-Provider: Test\r\nX-Spam: no\r\n",
+        "From: admin@example.org\r\nTo: info@example.org\r\nSubject: Die =?utf-8?q?Gr=C3=B6=C3=9Fe?= der Welt\r\n",
+        "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nInvoice issued backlogitem.\r\n",
+    );
+    fs::write(root.join("receipt.eml"), mail).unwrap();
+    fs::write(
+        root.join("saved.mbox"),
+        format!("From admin@example.org Tue Jan  5 15:10:00 2027\n{mail}"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("plain.eml"),
+        "Not an email; another backlogitem.\n",
+    )
+    .unwrap();
+    fs::write(root.join("plain.mbox"), "No mailbox here; a backlogitem.\n").unwrap();
+    fs::write(root.join("normal.rs"), "// A code backlogitem.\n").unwrap();
+    git(&root, &["add", "."]);
+    for indexed in [false, true] {
+        let mut aft = AftProcess::spawn();
+        configure_grep(&mut aft, &root, indexed, &[]);
+        if indexed {
+            wait_for_text_index(&mut aft);
+        }
+        let literal = tool(&mut aft, "grep", json!({"pattern":"backlogitem"}));
+        assert_eq!(literal["total_matches"], 5, "{literal}");
+        let ranked = tool(&mut aft, "search", json!({"pattern":"Die Größe der Welt"}));
+        assert_eq!(ranked["result_count"], 2, "{ranked}");
+        for name in [
+            "receipt.eml",
+            "saved.mbox",
+            "plain.eml",
+            "plain.mbox",
+            "normal.rs",
+        ] {
+            let hit = literal["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|hit| hit["file"].as_str().unwrap().ends_with(name))
+                .unwrap();
+            if ["plain.eml", "plain.mbox", "normal.rs"].contains(&name) {
+                assert_eq!(hit["line"], 1, "{hit}");
+                assert!(hit.get("place").is_none(), "{hit}");
+            } else {
+                let read = tool(&mut aft, "read", json!({"path":root.join(name)}));
+                let expected = format!("{}: Invoice issued backlogitem.", hit["line"]);
+                assert!(
+                    read["content"].as_str().unwrap().contains(&expected),
+                    "{read}; {hit}"
+                );
+                assert!(hit["place"].is_string(), "{hit}");
+            }
+        }
+        assert!(!ranked.to_string().contains("Gr=C3=B6=C3=9Fe"), "{ranked}");
+        let ranked = tool(&mut aft, "search", json!({"query":"Die Größe der Welt"}));
+        assert_eq!(ranked["result_count"], 2, "{ranked}");
+        assert!(
+            ranked["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|hit| hit["lane"] == "document"),
+            "{ranked}"
+        );
+        let saved = aft_documents::list_storage::load(&aft.cache_dir().join("aft"), &root)
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .unwrap();
+        for name in ["receipt.eml", "saved.mbox"] {
+            let identity = &saved["entries"][name]["identity"]["Document"];
+            assert!(
+                identity["content"].is_array() && identity["trigrams"].is_string(),
+                "{saved}"
+            );
+        }
+        assert_eq!(
+            tool(&mut aft, "grep", json!({"pattern":"Delivered-To:"}))["total_matches"],
+            0
+        );
+    }
 }
 
 #[test]
@@ -114,6 +282,12 @@ fn document_search_keeps_pdf_silent_in_git_until_it_is_named() {
     assert_eq!(hit["lane"], "document", "{named}");
     assert_eq!(hit["place"], "page 2");
     assert!(named["text"].as_str().unwrap().contains("[page 2]"));
+    assert!(named.get("document_meaning").is_none());
+    assert!(!aft
+        .cache_dir()
+        .join("aft")
+        .join(aft_index::document_plane::DIRECTORY)
+        .exists());
 }
 
 #[test]

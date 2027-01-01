@@ -829,8 +829,12 @@ export function validateT6(
   routeCapabilities: readonly string[] = [],
 ): void {
   // Standalone hosts negotiate no capabilities; route-only surfaces do not exist there.
+  // Nor do lists of scanned pages: reading those takes a text recogniser, and the
+  // container has none. The list-envelope tests in Rust cover them.
   const available = surfaces.filter(
-    (surface) => surface.requires == null || routeCapabilities.includes(surface.requires),
+    (surface) =>
+      (surface.requires == null || routeCapabilities.includes(surface.requires)) &&
+      !surface.id.endsWith(".payload.document_scan_pages"),
   );
   const byOwner = new Map<string, ListSurface[]>();
   for (const surface of available)

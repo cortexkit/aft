@@ -505,7 +505,7 @@ fn config_settings_visible_stack_settings_have_levels() {
     let schema = validated();
     let mut counts = [0; 3];
     walk(schema.normalized(), "", &mut counts);
-    assert_eq!(counts, [17, 78, 33]);
+    assert_eq!(counts, [17, 79, 33]);
 
     for (path, expected) in [
         ("documents/properties/scans", "simple"),

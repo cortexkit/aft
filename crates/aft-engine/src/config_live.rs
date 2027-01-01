@@ -1367,6 +1367,15 @@ pub(crate) fn publish_process_settings(config: &Config) {
 /// Call the setters that copy a changed live key into a component that keeps
 /// its own copy.
 fn push_live_setters(ctx: &AppContext, before: &Config, after: &Config) {
+    if before.semantic.documents != after.semantic.documents
+        || before.semantic.api_key != after.semantic.api_key
+        || before.search != after.search
+        || before.sandbox.read_deny != after.sandbox.read_deny
+    {
+        if let Some(checkout) = ctx.data_checkout() {
+            checkout.refresh_document_policy(ctx);
+        }
+    }
     if before.semantic.api_key != after.semantic.api_key {
         if let Some(checkout) = ctx.data_checkout() {
             checkout.configure_meaning(ctx.data_meaning_config().as_ref());
@@ -1633,6 +1642,7 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     // still defers `lsp.disabled`, so do not report the same key as applied.
     next.lsp_install_disabled = candidate.lsp_install_disabled.clone();
     // Semantic search.
+    live!("semantic.documents", semantic.documents);
     live!("semantic.query_timeout_ms", semantic.query_timeout_ms);
     live!("semantic.query_instruction", semantic.query_instruction);
     if published.semantic.base_url == candidate.semantic.base_url
@@ -1798,6 +1808,7 @@ fn classification_is_exhaustive(config: &Config) {
     } = sandbox;
     let crate::config::SemanticBackendConfig {
         backend: _,
+        documents: _,
         synapse_builtin_fallback: _,
         model: _,
         base_url: _,

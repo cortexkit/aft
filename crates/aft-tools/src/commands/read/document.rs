@@ -69,6 +69,7 @@ pub(super) fn read_with_capture(
         })
         .flatten()
     {
+        let damaged = matches!(outcome, Outcome::Error(DocumentError::Damaged { .. }));
         capture::media(SniffedMedia::Pdf, size);
         let mut response = if size > super::MAX_FILE_READ_BYTES {
             super::media_file_too_large_response(&req.id, size)
@@ -90,6 +91,12 @@ pub(super) fn read_with_capture(
         } else {
             "message"
         };
+        if damaged {
+            if response.data.get("attachments").is_none() {
+                return Response::error(&req.id, "document_unreadable", notice);
+            }
+            response.data["document_damaged"] = true.into();
+        }
         let previous = response.data[key].as_str().unwrap_or_default();
         response.data[key] = format!("{previous}\n{notice}").into();
         response.data["document_notice"] = notice.into();

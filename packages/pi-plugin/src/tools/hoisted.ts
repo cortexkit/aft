@@ -22,11 +22,11 @@ import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import {
+  DOCUMENT_EDIT_DESCRIPTION,
   decodeFileUrl,
   formatEditSummary,
   formatReadFooter as formatSharedReadFooter,
   GREP_DOCUMENTS_DESCRIPTION,
-  DOCUMENT_EDIT_DESCRIPTION,
   hashlineTagSourceSentence,
   isFindReplaceOnlyEdit,
   needsTools,

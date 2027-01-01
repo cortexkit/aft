@@ -14,15 +14,15 @@ use serde_json::{Map, Value};
 
 use crate::config::{
     expand_index_root_path, normalize_git_co_author, ApiKeyReference, BackupConfig, Config,
-    GhShimConfig, GitConfig, GithubConfig, IdleConfig, IndexConfig, IndexKind, IndexRootConfig,
-    IndexesConfig, InspectCategories, InspectConfig, OutsideProject, ProjectFilters,
-    RemoteExecConfig, RerankBackendKind, RerankConfig, SandboxConfig, SandboxProgramPolicy,
-    SearchConfig, SemanticBackend, SemanticBackendConfig, UserServerDef, VaultApiKey,
-    DEFAULT_BASH_WATCH_SYNC_MAX_MS, DEFAULT_BASH_WORKER_WAIT_MAX_MS, DEFAULT_IDLE_ROOT_TTL_MINUTES,
-    DEFAULT_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MAX_BASH_WATCH_SYNC_MAX_MS, MAX_IDLE_ROOT_TTL_MINUTES,
-    MAX_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MAX_SEMANTIC_QUERY_TIMEOUT_MS, MIN_BASH_WATCH_SYNC_MAX_MS,
-    MIN_BASH_WORKER_WAIT_MAX_MS, MIN_IDLE_ROOT_TTL_MINUTES, MIN_INSPECT_DIAGNOSTICS_TIMEOUT_MS,
-    MIN_SEMANTIC_QUERY_TIMEOUT_MS,
+    DocumentMeaning, GhShimConfig, GitConfig, GithubConfig, IdleConfig, IndexConfig, IndexKind,
+    IndexRootConfig, IndexesConfig, InspectCategories, InspectConfig, OutsideProject,
+    ProjectFilters, RemoteExecConfig, RerankBackendKind, RerankConfig, SandboxConfig,
+    SandboxProgramPolicy, SearchConfig, SemanticBackend, SemanticBackendConfig, UserServerDef,
+    VaultApiKey, DEFAULT_BASH_WATCH_SYNC_MAX_MS, DEFAULT_BASH_WORKER_WAIT_MAX_MS,
+    DEFAULT_IDLE_ROOT_TTL_MINUTES, DEFAULT_INSPECT_DIAGNOSTICS_TIMEOUT_MS,
+    MAX_BASH_WATCH_SYNC_MAX_MS, MAX_IDLE_ROOT_TTL_MINUTES, MAX_INSPECT_DIAGNOSTICS_TIMEOUT_MS,
+    MAX_SEMANTIC_QUERY_TIMEOUT_MS, MIN_BASH_WATCH_SYNC_MAX_MS, MIN_BASH_WORKER_WAIT_MAX_MS,
+    MIN_IDLE_ROOT_TTL_MINUTES, MIN_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MIN_SEMANTIC_QUERY_TIMEOUT_MS,
 };
 use crate::feature_config;
 use crate::harness::Harness;
@@ -447,6 +447,10 @@ pub struct RawSemantic {
         description = "Choose the embedding provider for meaning search; the default is Local AI Engine."
     )]
     pub backend: Option<SemanticBackend>,
+    #[schemars(
+        description = "Choose where to search documents by meaning. Notes already sent to your provider continue to use it until a document model is on this device."
+    )]
+    pub documents: Option<DocumentMeaning>,
     #[serde(default, deserialize_with = "deserialize_opt_trimmed_non_empty_string")]
     #[schemars(
         description = "Choose the embedding model; Local AI Engine uses its default model when none is set."
@@ -496,6 +500,7 @@ pub struct RawSemantic {
 impl RawSemantic {
     fn is_empty(&self) -> bool {
         self.backend.is_none()
+            && self.documents.is_none()
             && self.model.is_none()
             && self.base_url.is_none()
             && self.api_key.is_none()
@@ -3025,6 +3030,7 @@ fn merge_semantic_config(
 ) -> Option<RawSemantic> {
     let mut semantic = base.unwrap_or(RawSemantic {
         backend: None,
+        documents: None,
         model: None,
         base_url: None,
         api_key: None,
@@ -3037,6 +3043,9 @@ fn merge_semantic_config(
     });
 
     if let Some(project) = override_semantic {
+        if let Some(documents) = project.documents {
+            semantic.documents = Some(documents.min(semantic.documents.unwrap_or_default()));
+        }
         if project.model.is_some() {
             semantic.model = project.model;
         }
@@ -4098,6 +4107,7 @@ fn resolve_semantic_config(
         return semantic;
     };
 
+    semantic.documents = raw.documents.unwrap_or_default();
     if let Some(value) = &raw.model {
         semantic.model = value.clone();
     }
@@ -7215,6 +7225,27 @@ mod tests {
             }"#,
         )]);
         assert_eq!(with_model.config.semantic.model, "configured-model");
+    }
+
+    #[test]
+    fn document_meaning_project_can_only_choose_a_stricter_setting() {
+        for (person, project, expected) in [
+            ("on_device", "provider", DocumentMeaning::OnDevice),
+            ("off", "on_device", DocumentMeaning::Off),
+            ("off", "provider", DocumentMeaning::Off),
+            ("provider", "on_device", DocumentMeaning::OnDevice),
+            ("provider", "off", DocumentMeaning::Off),
+        ] {
+            let document =
+                |choice| serde_json::json!({"semantic":{"documents":choice}}).to_string();
+            let config = resolve_config(&[
+                tier("user", &document(person)),
+                tier("project", &document(project)),
+            ]);
+            assert_eq!(config.config.semantic.documents, expected);
+        }
+        let config = resolve_config(&[tier("project", r#"{"semantic":{"documents":"provider"}}"#)]);
+        assert_eq!(config.config.semantic.documents, DocumentMeaning::OnDevice);
     }
 
     #[test]

@@ -58,6 +58,7 @@ mod member_files;
 mod merge_memory;
 mod stored;
 
+use super::document_notes;
 use aft_base::read_deny::{self, ReadDeny};
 use left_out::LeftOut;
 pub(super) use member_files::memory as member_lists_memory;
@@ -709,11 +710,13 @@ impl Members {
         parse_gaps: Digest128,
         vectors_from: Generation,
         denied: Option<&ReadDeny>,
+        hold_notes: bool,
     ) -> bool {
         self.view == view
             && self.parse_gaps == parse_gaps
             && self.vectors_from == vectors_from
             && self.left_out.is_for(denied)
+            && self.left_out.holds_notes() == hold_notes
     }
 
     /// The members of the files `included` names, by file, prepared for
@@ -764,12 +767,13 @@ impl Members {
         max_files: usize,
         earlier: Option<&Self>,
         denied: Option<&ReadDeny>,
+        hold_notes: bool,
     ) -> Result<Self, DataError> {
         let earlier = earlier.filter(|earlier| earlier.vectors_from == loaded.vectors_from);
         #[cfg(any(test, feature = "test-support"))]
         STATUS_MEMBER_BUILDS.with(|count| count.set(count.get() + 1));
         let index = loaded.shared.as_deref().map(SharedVectorIndex::index);
-        let mut left_out = LeftOut::new(denied, view.root());
+        let mut left_out = LeftOut::new(denied, view.root()).holding_notes(hold_notes);
         let surveyed = survey(
             view,
             loaded,
@@ -1446,6 +1450,7 @@ pub struct VectorPlane {
     max_files: usize,
     /// The paths whose files are neither embedded nor searched.
     read_deny: Arc<read_deny::Live>,
+    hold_notes: Arc<std::sync::atomic::AtomicBool>,
     loaded: Mutex<Arc<Loaded>>,
     members: Mutex<Option<Arc<Members>>>,
     coverage_rebuild: AtomicU8,
@@ -1525,6 +1530,7 @@ impl VectorPlane {
             producer,
             max_files,
             read_deny: Arc::default(),
+            hold_notes: Arc::default(),
             loaded: Mutex::new(Arc::new(Loaded::empty())),
             members: Mutex::new(None),
             coverage_rebuild: AtomicU8::new(REBUILD_IDLE),
@@ -1540,6 +1546,15 @@ impl VectorPlane {
     pub(crate) fn leaving_out(mut self, read_deny: Arc<read_deny::Live>) -> Self {
         self.read_deny = read_deny;
         self
+    }
+
+    pub(crate) fn holding_notes(mut self, hold_notes: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.hold_notes = hold_notes;
+        self
+    }
+
+    fn notes_held(&self) -> bool {
+        self.hold_notes.load(Ordering::Acquire)
     }
 
     /// Makes this plane's merges take vector segments written at least
@@ -1632,8 +1647,15 @@ impl VectorPlane {
     /// pair can populate the shared cache.
     fn members(&self, view: &CheckoutView, loaded: &Loaded) -> Result<Arc<Members>, DataError> {
         let denied = self.read_deny.now();
-        self.members_with(view, loaded, denied.as_ref(), |earlier| {
-            Members::build(view, loaded, self.max_files, earlier, denied.as_ref())
+        self.members_with(view, loaded, denied.as_ref(), |earlier, hold_notes| {
+            Members::build(
+                view,
+                loaded,
+                self.max_files,
+                earlier,
+                denied.as_ref(),
+                hold_notes,
+            )
         })
     }
 
@@ -1642,24 +1664,26 @@ impl VectorPlane {
         view: &CheckoutView,
         loaded: &Loaded,
         denied: Option<&ReadDeny>,
-        build: impl FnOnce(Option<&Members>) -> Result<Members, DataError>,
+        build: impl FnOnce(Option<&Members>, bool) -> Result<Members, DataError>,
     ) -> Result<Arc<Members>, DataError> {
         let key = view.text_generation();
         let parse_gaps = view.parse_gaps_identity();
-        let matches =
-            |members: &Arc<Members>| members.matches(&key, parse_gaps, loaded.vectors_from, denied);
+        let hold_notes = self.notes_held();
+        let matches = |members: &Arc<Members>| {
+            members.matches(&key, parse_gaps, loaded.vectors_from, denied, hold_notes)
+        };
         let cached = self.members.lock().expect("no panics while holding it");
         if let Some(members) = cached.as_ref().filter(|members| matches(members)) {
             return Ok(Arc::clone(members));
         }
         let earlier = cached.as_ref().map(Arc::clone);
         drop(cached);
-        let members = Arc::new(build(earlier.as_deref())?);
+        let members = Arc::new(build(earlier.as_deref(), hold_notes)?);
         let Some((selected, retired)) = self.checkout.with_current_meaning_view(view, || {
             // Keep both identities stable through installation. Searches
             // that pinned older inputs still get their own coherent survey.
             let current = self.loaded.lock().expect("no panics while holding it");
-            if current.vectors_from != loaded.vectors_from {
+            if current.vectors_from != loaded.vectors_from || self.notes_held() != hold_notes {
                 return (Arc::clone(&members), None);
             }
             let mut cached = self.members.lock().expect("no panics while holding it");
@@ -1719,7 +1743,13 @@ impl VectorPlane {
             let loaded = self.loaded.try_lock().ok()?;
             let cached = self.members.try_lock().ok()?;
             let members = cached.as_ref().filter(|members| {
-                members.matches(&key, parse_gaps, loaded.vectors_from, denied.as_ref())
+                members.matches(
+                    &key,
+                    parse_gaps,
+                    loaded.vectors_from,
+                    denied.as_ref(),
+                    self.notes_held(),
+                )
             })?;
             (Arc::clone(&loaded), Arc::clone(members))
         };
@@ -1861,11 +1891,18 @@ fn vector_membership(loaded: &Loaded) -> Vec<SegmentId> {
 }
 
 impl FillQueue {
-    fn matches(&self, view: &CheckoutView, loaded: &Loaded, denied: Option<&ReadDeny>) -> bool {
+    fn matches(
+        &self,
+        view: &CheckoutView,
+        loaded: &Loaded,
+        denied: Option<&ReadDeny>,
+        hold_notes: bool,
+    ) -> bool {
         self.text == view.text_generation()
             && self.parse_gaps == view.parse_gaps_identity()
             && self.segments == vector_membership(loaded)
             && self.left_out.is_for(denied)
+            && self.left_out.holds_notes() == hold_notes
     }
 
     fn survey(
@@ -1873,6 +1910,7 @@ impl FillQueue {
         loaded: &Loaded,
         max_files: usize,
         denied: Option<&ReadDeny>,
+        hold_notes: bool,
     ) -> Result<Self, DataError> {
         #[cfg(test)]
         FILL_SURVEYS.with(|surveys| surveys.set(surveys.get() + 1));
@@ -1881,7 +1919,7 @@ impl FillQueue {
             text: view.text_generation(),
             parse_gaps: view.parse_gaps_identity(),
             segments: vector_membership(loaded),
-            left_out: LeftOut::new(denied, view.root()),
+            left_out: LeftOut::new(denied, view.root()).holding_notes(hold_notes),
             files: 0,
             admitted: 0,
             embedded: 0,
@@ -2014,12 +2052,18 @@ impl VectorPlane {
             let cached = self.fill_queue.lock().expect("no panics while holding it");
             if let Some(queue) = cached
                 .as_ref()
-                .filter(|queue| queue.matches(&view, &loaded, denied.as_ref()))
+                .filter(|queue| queue.matches(&view, &loaded, denied.as_ref(), self.notes_held()))
             {
                 return Ok(!queue.pending.is_empty());
             }
         }
-        let queue = FillQueue::survey(&view, &loaded, self.max_files, denied.as_ref())?;
+        let queue = FillQueue::survey(
+            &view,
+            &loaded,
+            self.max_files,
+            denied.as_ref(),
+            self.notes_held(),
+        )?;
         let waiting = !queue.pending.is_empty();
         self.remember_fill_queue(queue);
         Ok(waiting)
@@ -2107,8 +2151,16 @@ impl VectorPlane {
             .expect("no panics while holding it")
             .take();
         let mut queue = match previous {
-            Some(queue) if queue.matches(&view, &loaded, denied.as_ref()) => queue,
-            _ => FillQueue::survey(&view, &loaded, self.max_files, denied.as_ref())?,
+            Some(queue) if queue.matches(&view, &loaded, denied.as_ref(), self.notes_held()) => {
+                queue
+            }
+            _ => FillQueue::survey(
+                &view,
+                &loaded,
+                self.max_files,
+                denied.as_ref(),
+                self.notes_held(),
+            )?,
         };
         report.files = queue.files;
         report.files_admitted = queue.admitted;
@@ -2156,7 +2208,8 @@ impl VectorPlane {
             // Links can have moved and the setting can have changed since the
             // files were listed.
             denied = self.read_deny.now();
-            let mut left_out = LeftOut::new(denied.as_ref(), parts.root);
+            let mut left_out =
+                LeftOut::new(denied.as_ref(), parts.root).holding_notes(self.notes_held());
 
             // Cut the round's files, and collect the texts no segment holds:
             // those the old meaning index has vectors for, and the rest,
@@ -2314,15 +2367,19 @@ impl VectorPlane {
             report.chunks_imported += imported.len();
             let mut vectors: HashMap<TextDigest, Vec<f32>> = imported;
             let mut refused: HashMap<TextDigest, String> = HashMap::new();
+            let mut includes_notes = round.iter().any(|file| document_notes::is_note(&file.path));
             let started = Instant::now();
             while !wanted.is_empty() {
                 check_cancelled()?;
                 // The texts can have waited for another fill or for earlier
                 // batches. Forget those that only files denied by now hold.
-                if !self.read_deny.is_still(denied.as_ref()) {
+                let remove_notes = includes_notes && self.notes_held();
+                if remove_notes || !self.read_deny.is_still(denied.as_ref()) {
                     denied = self.read_deny.now();
-                    let mut left_out = LeftOut::new(denied.as_ref(), parts.root);
+                    let mut left_out =
+                        LeftOut::new(denied.as_ref(), parts.root).holding_notes(remove_notes);
                     round.retain(|file| !left_out.holds(&file.path));
+                    includes_notes = round.iter().any(|file| document_notes::is_note(&file.path));
                     let needed: HashSet<TextDigest> = round
                         .iter()
                         .filter_map(|file| file.chunks.as_ref().ok())
@@ -2339,8 +2396,13 @@ impl VectorPlane {
                 let embedded = {
                     let live = Arc::clone(&self.read_deny);
                     let checked = denied.clone();
-                    let _only_while =
-                        read_deny::send_only_while(move || live.is_still(checked.as_ref()));
+                    let notes = includes_notes.then(|| Arc::clone(&self.hold_notes));
+                    let _only_while = read_deny::send_only_while(move || {
+                        live.is_still(checked.as_ref())
+                            && !notes.as_ref().is_some_and(|notes| {
+                                notes.load(std::sync::atomic::Ordering::Acquire)
+                            })
+                    });
                     execute_build_embedding_batch(texts, &mut embed_rows)
                 };
                 let rows = match embedded {
@@ -2725,13 +2787,28 @@ pub(super) fn vector_only(segment: &Segment) -> bool {
         .all(|(_, section)| is_vector_section(&section))
 }
 
+/// When the grace period of a vector segment is over (see [`VectorReach`]),
+/// in milliseconds since the Unix epoch.
+pub(super) fn old_at(segment: &Segment) -> u64 {
+    let grace = u64::try_from(MERGE_GRACE.as_millis()).unwrap_or(u64::MAX);
+    segment.created_unix_ms().saturating_add(grace)
+}
+
+/// Whether `segment` holds vectors, with or without other units.
+pub(super) fn has_vectors(segment: &Segment) -> bool {
+    segment
+        .sections()
+        .any(|(_, section)| is_vector_section(&section))
+}
+
 fn is_vector_section(section: &aft_store::segment::SectionInfo) -> bool {
     aft_store::vector::KNOWN
         .iter()
         .any(|known| known.kind == section.id.kind)
 }
 
-fn merge_now_ms() -> u64 {
+/// The time that vector segments' ages are measured at.
+pub(super) fn merge_now_ms() -> u64 {
     #[cfg(test)]
     if let Some(now) = MERGE_NOW_MS.with(std::cell::Cell::get) {
         return now;
@@ -2865,7 +2942,7 @@ fn choose_merge(candidates: &mut [MergeCandidate], budget: usize, pressure: bool
 /// other within `limits.budget` of reached vector bytes. When more than
 /// `limits.merge_at` small ones are eligible but none can be grouped, it
 /// tries the cheapest pair. The new segment keeps the maps and vectors readers
-/// reach, by the rule in [`needed_vector_segments`]: each chunk map of a
+/// reach, by the rule in [`VectorReach`]: each chunk map of a
 /// checkout's path from the newest segment holding it, and each vector its
 /// chunks name from the newest segment holding that. The readers are every
 /// checkout state the generation names, and `bound`: the current states of
@@ -2974,15 +3051,6 @@ fn merge_vector_segments(
         }
     }
     // What the readers reach, by holder.
-    let mut states = Vec::new();
-    for state_ref in snapshot.manifest().checkouts() {
-        match snapshot.checkout_state(state_ref.checkout) {
-            Ok(Some(state)) => states.push(state),
-            Ok(None) => {}
-            Err(error) if error.is_unusable_file() => return Ok(None),
-            Err(error) => return Err(store_error(error)),
-        }
-    }
     let mut reached_maps = HashMap::<usize, Vec<(ContentKey, Vec<u8>)>>::new();
     let mut reached_texts = HashMap::<usize, HashSet<TextDigest>>::new();
     let mut reach_text = |text| {
@@ -3000,7 +3068,7 @@ fn merge_vector_segments(
         )?;
     }
     let mut asked = HashSet::new();
-    for state in states.iter().chain(bound) {
+    let mut reach = |state: &CheckoutState| {
         for record in state.paths() {
             if !record.kind.has_content() {
                 continue;
@@ -3024,6 +3092,20 @@ fn merge_vector_segments(
                 reach_text(chunk.text);
             }
         }
+        Ok::<_, DataError>(())
+    };
+    // One state at a time: a repository can have hundreds of checkouts, and
+    // the states of a large one take gigabytes together.
+    for state_ref in snapshot.manifest().checkouts() {
+        match snapshot.checkout_state(state_ref.checkout) {
+            Ok(Some(state)) => reach(&state)?,
+            Ok(None) => {}
+            Err(error) if error.is_unusable_file() => return Ok(None),
+            Err(error) => return Err(store_error(error)),
+        }
+    }
+    for state in bound {
+        reach(state)?;
     }
 
     let per_vector = VectorSectionsBuilder::bytes_per_vector(model.dimensions as usize);
@@ -3126,6 +3208,12 @@ fn merge_vector_segments(
     Ok(Some(report))
 }
 
+/// Sets the time [`merge_now_ms`] tells on this thread.
+#[cfg(test)]
+pub(crate) fn set_clock_for_test(now: Option<u64>) {
+    MERGE_NOW_MS.with(|clock| clock.set(now));
+}
+
 #[cfg(test)]
 thread_local! {
     static MERGE_WRITER_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -3152,64 +3240,102 @@ fn visit_young_map_texts(
     Ok(())
 }
 
-/// Which of `segments` (one generation's, in manifest order) hold vector
-/// units a reader of `states` needs, by the rule readers follow: for each
-/// member of each state, under each model, the newest segment holding the
-/// member's chunk map, and for each chunk of that map the newest segment
-/// holding its text's vector. A segment whose vectors and maps no member
-/// reaches can be retired once it is past the grace period. Younger vector
-/// segments may belong to unpublished changes in another process. Segments
-/// without vector sections are left to the other planes' rules.
+/// The vector units of one generation's segments and where readers find each:
+/// for a member of a checkout's state, under each model, the newest segment
+/// holding the member's chunk map, and for each chunk of that map the newest
+/// segment holding its text's vector.
 ///
-/// # Errors
-///
-/// When a segment cannot be read.
-pub(crate) fn needed_vector_segments(
-    segments: &[&Segment],
-    states: &[&CheckoutState],
-    now: u64,
-) -> Result<Vec<bool>, DataError> {
-    let mut needed = vec![false; segments.len()];
-    let opened = segments
-        .iter()
-        .map(|segment| VectorSegment::open(segment).map_err(store_error))
-        .collect::<Result<Vec<_>, _>>()?;
-    // Newest holders, by model: later segments replace earlier ones.
-    let mut maps: HashMap<(ModelId, ChunkMapKey), usize> = HashMap::new();
-    let mut texts: HashMap<(ModelId, TextDigest), usize> = HashMap::new();
-    let mut models = Vec::new();
-    let grace = u64::try_from(MERGE_GRACE.as_millis()).unwrap_or(u64::MAX);
-    for (position, opened) in opened.iter().enumerate() {
-        let Some(vectors) = opened else {
-            continue;
-        };
-        needed[position] = now.saturating_sub(segments[position].created_unix_ms()) < grace;
-        let model = vectors.model().id();
-        if !models.contains(&model) {
-            models.push(model);
-        }
-        for key in vectors.chunk_map_keys().map_err(store_error)? {
-            maps.insert((model, key), position);
-        }
-        for text in vectors.texts().map_err(store_error)? {
-            texts.insert((model, text), position);
-        }
-    }
-    if maps.is_empty() {
-        return Ok(needed);
-    }
-    for (position, vectors) in opened.iter().enumerate() {
-        if let Some(vectors) = vectors {
+/// A segment whose vectors and maps no member reaches can be retired once it
+/// is past the grace period. Segments without vector sections are left to the
+/// other planes' rules.
+pub(super) struct VectorReach<'s> {
+    opened: Vec<Option<VectorSegment<'s>>>,
+    /// Newest holders, by model.
+    maps: HashMap<(ModelId, ChunkMapKey), usize>,
+    texts: HashMap<(ModelId, TextDigest), usize>,
+    models: Vec<ModelId>,
+    /// Segments within the grace period, and those a chunk map in one of
+    /// them reads vectors from: they may belong to unpublished changes in
+    /// another process.
+    young: Vec<bool>,
+}
+
+impl<'s> VectorReach<'s> {
+    /// `segments` are one generation's, in manifest order.
+    ///
+    /// # Errors
+    ///
+    /// When a segment cannot be read.
+    pub(super) fn open(
+        segments: impl IntoIterator<Item = &'s Segment>,
+        now: u64,
+    ) -> Result<Self, DataError> {
+        let segments = segments.into_iter().collect::<Vec<_>>();
+        let opened = segments
+            .iter()
+            .map(|segment| VectorSegment::open(segment).map_err(store_error))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut maps = HashMap::new();
+        let mut texts = HashMap::new();
+        let mut models = Vec::new();
+        let mut young = vec![false; segments.len()];
+        let grace = u64::try_from(MERGE_GRACE.as_millis()).unwrap_or(u64::MAX);
+        for (position, opened) in opened.iter().enumerate() {
+            let Some(vectors) = opened else {
+                continue;
+            };
+            young[position] = now.saturating_sub(segments[position].created_unix_ms()) < grace;
             let model = vectors.model().id();
-            visit_young_map_texts(segments[position], vectors, now, grace, |text| {
-                if let Some(&holder) = texts.get(&(model, text)) {
-                    needed[holder] = true;
-                }
-            })?;
+            if !models.contains(&model) {
+                models.push(model);
+            }
+            for key in vectors.chunk_map_keys().map_err(store_error)? {
+                maps.insert((model, key), position);
+            }
+            for text in vectors.texts().map_err(store_error)? {
+                texts.insert((model, text), position);
+            }
         }
+        for (position, vectors) in opened.iter().enumerate() {
+            if let Some(vectors) = vectors {
+                let model = vectors.model().id();
+                visit_young_map_texts(segments[position], vectors, now, grace, |text| {
+                    if let Some(&holder) = texts.get(&(model, text)) {
+                        young[holder] = true;
+                    }
+                })?;
+            }
+        }
+        Ok(Self {
+            opened,
+            maps,
+            texts,
+            models,
+            young,
+        })
     }
-    let mut asked = HashSet::new();
-    for state in states {
+
+    /// Whether the grace period keeps the segment at `position`, whoever
+    /// reads it.
+    pub(super) fn is_young(&self, position: usize) -> bool {
+        self.young[position]
+    }
+
+    /// Marks in `needed` the segments the members of `state` reach. A chunk
+    /// map already in `asked` is passed over.
+    ///
+    /// # Errors
+    ///
+    /// When a segment cannot be read.
+    pub(super) fn mark(
+        &self,
+        state: &CheckoutState,
+        asked: &mut HashSet<ChunkMapKey>,
+        needed: &mut [bool],
+    ) -> Result<(), DataError> {
+        if self.maps.is_empty() {
+            return Ok(());
+        }
         for record in state.paths() {
             if !record.kind.has_content() {
                 continue;
@@ -3218,24 +3344,41 @@ pub(crate) fn needed_vector_segments(
             if !asked.insert(key) {
                 continue;
             }
-            for model in &models {
-                let Some(&holder) = maps.get(&(*model, key)) else {
+            for model in &self.models {
+                let Some(&holder) = self.maps.get(&(*model, key)) else {
                     continue;
                 };
                 needed[holder] = true;
-                let chunks = opened[holder]
+                let chunks = self.opened[holder]
                     .as_ref()
                     .expect("a map holder has vector sections")
                     .chunk_map(map_content(record.content, &record.path), &record.path)
                     .map_err(store_error)?
                     .unwrap_or_default();
                 for chunk in chunks {
-                    if let Some(&text_holder) = texts.get(&(*model, chunk.text)) {
+                    if let Some(&text_holder) = self.texts.get(&(*model, chunk.text)) {
                         needed[text_holder] = true;
                     }
                 }
             }
         }
+        Ok(())
+    }
+}
+
+/// Which of `segments` (one generation's, in manifest order) the rule of
+/// [`VectorReach`] keeps for the members of `states`.
+#[cfg(test)]
+pub(crate) fn needed_vector_segments(
+    segments: &[&Segment],
+    states: &[&CheckoutState],
+    now: u64,
+) -> Result<Vec<bool>, DataError> {
+    let reach = VectorReach::open(segments.iter().copied(), now)?;
+    let mut needed = reach.young.clone();
+    let mut asked = HashSet::new();
+    for state in states {
+        reach.mark(state, &mut asked, &mut needed)?;
     }
     Ok(needed)
 }
@@ -3299,6 +3442,7 @@ impl VectorPlane {
             producer: Producer { model, .. },
             max_files: _,
             read_deny: _,
+            hold_notes: _,
             loaded,
             members,
             coverage_rebuild: _,
@@ -3616,7 +3760,7 @@ mod tests {
         let old = plane.load().unwrap();
         let mut latest = None;
         let survey = plane
-            .members_with(&view, &old, None, |_| {
+            .members_with(&view, &old, None, |_, hold_notes| {
                 assert!(
                     plane.members.try_lock().is_ok(),
                     "members locked during build"
@@ -3625,7 +3769,7 @@ mod tests {
                     plane.loaded.try_lock().is_ok(),
                     "loaded locked during build"
                 );
-                let survey = Members::build(&view, &old, 100, None, None)?;
+                let survey = Members::build(&view, &old, 100, None, None, hold_notes)?;
                 let mut vectors = VectorSectionsBuilder::new(producer().model).unwrap();
                 vectors
                     .add_vector(TextDigest::of(b"new"), &vector_of("new"))
@@ -3763,8 +3907,8 @@ mod tests {
         let loaded = plane.load().unwrap();
         let mut latest = None;
         plane
-            .members_with(&view, &loaded, None, |_| {
-                let survey = Members::build(&view, &loaded, 100, None, None)?;
+            .members_with(&view, &loaded, None, |_, hold_notes| {
+                let survey = Members::build(&view, &loaded, 100, None, None, hold_notes)?;
                 write(dir.path(), "src/lib.rs", "pub fn edited() {}\n");
                 checkout.record_paths(&[b"src/lib.rs".to_vec()])?;
                 latest = Some(plane.snapshot(&checkout.view().unwrap())?);
@@ -4985,7 +5129,7 @@ mod tests {
         let view = checkout.view().unwrap();
         let loaded = capped.load().unwrap();
         SURVEY_MAP_LOADS.with(|loads| loads.set(0));
-        let queue = FillQueue::survey(&view, &loaded, 1, None).unwrap();
+        let queue = FillQueue::survey(&view, &loaded, 1, None, false).unwrap();
         assert_eq!((queue.files, queue.admitted, queue.embedded), (2, 1, 1));
         assert!(queue.pending.is_empty());
         assert_eq!(SURVEY_MAP_LOADS.with(std::cell::Cell::get), 1);

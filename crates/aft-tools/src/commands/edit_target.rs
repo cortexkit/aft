@@ -179,7 +179,7 @@ pub(super) fn check_new_target(path: &Path) -> Result<(), AftError> {
         .unwrap_or_default();
     if matches!(
         extension.to_ascii_lowercase().as_str(),
-        "docx" | "xlsx" | "pptx" | "pdf" | "odt" | "ods" | "epub"
+        "docx" | "xlsx" | "pptx" | "pdf" | "odt" | "ott" | "odp" | "otp" | "ods" | "epub"
     ) {
         return Err(refused("AFT can't create this kind of document from plain text. Create the document in its own app first."));
     }

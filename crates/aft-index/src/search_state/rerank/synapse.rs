@@ -21,6 +21,7 @@ pub struct SynapseReranker {
     requested_model: String,
     fingerprint: RerankFingerprint,
     max_queue_ms: u64,
+    document_candidates: bool,
     transport: Mutex<SynapseRerankTransport>,
     pin_refused: AtomicBool,
 }
@@ -69,6 +70,30 @@ impl SynapseReranker {
         under_subc: bool,
         deadline: Instant,
     ) -> Result<Self, DiscoveryError> {
+        Self::discover_for(
+            config,
+            model,
+            required_fingerprint,
+            max_queue_ms,
+            under_subc,
+            deadline,
+            false,
+        )
+    }
+
+    pub(crate) fn for_documents(config: &SemanticBackendConfig, deadline: Instant) -> Option<Self> {
+        Self::discover_for(config, String::new(), None, 100, true, deadline, true).ok()
+    }
+
+    fn discover_for(
+        config: &SemanticBackendConfig,
+        model: String,
+        required_fingerprint: Option<String>,
+        max_queue_ms: u64,
+        under_subc: bool,
+        deadline: Instant,
+        documents: bool,
+    ) -> Result<Self, DiscoveryError> {
         if !under_subc {
             return Err(RerankError::Unavailable(
                 "Synapse reranking is daemon-only; run AFT under subc with Synapse registered"
@@ -102,13 +127,46 @@ impl SynapseReranker {
                         other => transport_error(other).into(),
                     },
                 )?;
-                discover_pin(&response, &model)?
+                if documents {
+                    let rows = model_rows(&response)?;
+                    let select = |catalog: &[Value]| {
+                        crate::document_models::select(rows, "rerank", false, |row| {
+                            crate::synapse_embed::model_is_servable(row)
+                                && crate::document_models::reranks_without_language_hint(
+                                    row, catalog,
+                                )
+                        })
+                        .ok_or_else(|| DiscoveryError::Absent(MODEL_REQUIRED.into()))
+                    };
+                    let mut row = select(&[])?;
+                    if row.get("languages").is_none() {
+                        // Synapse can declare languages in its catalogue even
+                        // when the active model row omits them.
+                        if let Ok(catalog) = transport.call(
+                            "models.catalog",
+                            json!({"task":"rerank", "runnable_here":true}),
+                            deadline,
+                        ) {
+                            if let Ok(catalog_rows) = model_rows(&catalog) {
+                                row = select(catalog_rows)?;
+                            }
+                        }
+                    }
+                    row_fingerprint(row)?
+                } else {
+                    discover_pin(&response, &model)?
+                }
             }
         };
         Ok(Self {
-            requested_model: model,
+            requested_model: if documents {
+                fingerprint.model.clone()
+            } else {
+                model
+            },
             fingerprint,
             max_queue_ms,
+            document_candidates: documents,
             transport: Mutex::new(transport),
             pin_refused: AtomicBool::new(false),
         })
@@ -126,12 +184,17 @@ fn reranker_id(entry: &Value) -> Option<&str> {
 /// on a computer without any model.
 pub const MODEL_REQUIRED: &str = "synapse rerank model is required";
 
-fn discover_pin(response: &Value, model: &str) -> Result<RerankFingerprint, DiscoveryError> {
+fn model_rows(response: &Value) -> Result<&[Value], DiscoveryError> {
     let envelope = response.get("result").unwrap_or(response);
-    let entries = envelope
+    envelope
         .get("models")
         .and_then(Value::as_array)
-        .ok_or_else(|| RerankError::Failed("Synapse models.list omitted models".into()))?;
+        .map(Vec::as_slice)
+        .ok_or_else(|| RerankError::Failed("Synapse models.list omitted models".into()).into())
+}
+
+fn discover_pin(response: &Value, model: &str) -> Result<RerankFingerprint, DiscoveryError> {
+    let entries = model_rows(response)?;
     let entry = if model.is_empty() {
         let mut defaults = entries.iter().filter(|entry| {
             entry.get("default_for_task").and_then(Value::as_str) == Some("rerank")
@@ -160,6 +223,10 @@ fn discover_pin(response: &Value, model: &str) -> Result<RerankFingerprint, Disc
                 DiscoveryError::Absent(format!("Synapse does not serve reranker {model}"))
             })?
     };
+    row_fingerprint(entry)
+}
+
+fn row_fingerprint(entry: &Value) -> Result<RerankFingerprint, DiscoveryError> {
     let model = reranker_id(entry)
         .ok_or_else(|| RerankError::Failed("Synapse reranker has no model id".into()))?;
     let revision = entry
@@ -212,13 +279,14 @@ impl RerankBackend for SynapseReranker {
             .try_lock_until(deadline)
             .ok_or(RerankError::Timeout)?;
         let pin = &self.fingerprint.revision;
-        score_via(
+        score_via_with(
             &self.requested_model,
             pin,
             self.max_queue_ms,
             query,
             docs,
             deadline,
+            self.document_candidates,
             |params| {
                 if !aft_base::read_deny::may_send() {
                     return Err(RerankError::Unavailable(
@@ -320,6 +388,7 @@ fn fit_candidates<'a>(query: &str, docs: &[RerankDoc<'a>]) -> Result<Vec<&'a str
         .collect())
 }
 
+#[cfg(test)]
 fn score_via(
     model: &str,
     pin: &str,
@@ -327,6 +396,20 @@ fn score_via(
     query: &str,
     docs: &[RerankDoc<'_>],
     deadline: Instant,
+    call: impl FnOnce(Value) -> Result<Value, RerankError>,
+) -> Result<Vec<f32>, RerankError> {
+    score_via_with(model, pin, max_queue_ms, query, docs, deadline, false, call)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_via_with(
+    model: &str,
+    pin: &str,
+    max_queue_ms: u64,
+    query: &str,
+    docs: &[RerankDoc<'_>],
+    deadline: Instant,
+    document_candidates: bool,
     call: impl FnOnce(Value) -> Result<Value, RerankError>,
 ) -> Result<Vec<f32>, RerankError> {
     if docs.len() > 20 {
@@ -344,7 +427,13 @@ fn score_via(
     if deadline_ms == 0 {
         return Err(RerankError::Timeout);
     }
-    let candidates = fit_candidates(query, docs)?;
+    let candidates = if document_candidates {
+        // The document planner has already chosen a window and request size.
+        // Don't shorten the passages again before sending them to the model.
+        docs.iter().map(|doc| doc.text).collect()
+    } else {
+        fit_candidates(query, docs)?
+    };
     let mut params = json!({"query":query, "candidates":candidates, "required_fingerprint":pin, "allow_equivalent":false, "accept_declared":false, "max_queue_ms":max_queue_ms.min(deadline_ms), "deadline_ms":deadline_ms});
     if !model.is_empty() {
         params["model"] = json!(model);

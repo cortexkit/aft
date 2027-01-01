@@ -446,7 +446,7 @@ def save_database(database: Path, copy: Path):
 
 
 def restore_database(database: Path, copy: Path):
-    for suffix in ("-wal", "-shm"):
+    for suffix in ("-wal", "-shm", "-journal"):
         database.with_name(database.name + suffix).unlink(missing_ok=True)
     copy.replace(database)
 

@@ -926,6 +926,16 @@
             "synapse"
           ]
         },
+        "documents": {
+          "description": "Choose where to search documents by meaning. Notes already sent to your provider continue to use it until a document model is on this device.",
+          "type": "string",
+          "enum": [
+            "off",
+            "on_device",
+            "provider"
+          ],
+          "default": "on_device"
+        },
         "model": {
           "description": "Choose the embedding model; Local AI Engine uses its default model when none is set.",
           "type": "string"
@@ -1928,6 +1938,16 @@
                   "ollama",
                   "synapse"
                 ]
+              },
+              "documents": {
+                "description": "Choose where to search documents by meaning. Notes already sent to your provider continue to use it until a document model is on this device.",
+                "type": "string",
+                "enum": [
+                  "off",
+                  "on_device",
+                  "provider"
+                ],
+                "default": "on_device"
               },
               "model": {
                 "description": "Choose the embedding model; Local AI Engine uses its default model when none is set.",

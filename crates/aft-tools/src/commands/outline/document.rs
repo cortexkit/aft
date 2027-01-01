@@ -11,7 +11,23 @@ use crate::commands::document::{self, Input, Mode, Opened, Outcome, Summary};
 use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
 
-pub(super) fn document_outline(
+pub(super) fn outline_named(
+    req: &RawRequest,
+    ctx: &AppContext,
+    path: &Path,
+    file: &str,
+) -> Option<Response> {
+    let input = document::probe_named(path, false)?;
+    if matches!(input.format, Format::Unsupported(_)) {
+        return input.conversion_response(&crate::root_cache::cache_root(&ctx.config()), &req.id);
+    }
+    super::capture::single_file();
+    let response = document_outline(req, ctx, input, path, file);
+    super::capture::single_done(response.data["complete"] == true);
+    Some(response)
+}
+
+fn document_outline(
     req: &RawRequest,
     ctx: &AppContext,
     input: Input,
@@ -98,6 +114,16 @@ impl DocumentSummary {
     }
 }
 
+/// A list's folder is spelled as Windows resolves it (`\\?\C:\...`), while an
+/// outline walks the folder as the caller wrote it.
+fn below(root: &Path, path: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let root = &crate::path_identity::normalize_path(root);
+    #[cfg(windows)]
+    let path = &crate::path_identity::normalize_path(path);
+    path.strip_prefix(root).ok().map(Path::to_path_buf)
+}
+
 impl DocumentSummaries {
     pub(super) fn new(ctx: &AppContext) -> Arc<Self> {
         Arc::new(Self {
@@ -170,12 +196,12 @@ impl DocumentSummaries {
             .root
             .as_ref()
             .and_then(|root| {
-                let relative = path.strip_prefix(root).ok()?;
+                let relative = below(root, path)?;
                 let list = self
                     .list
                     .get_or_init(|| DocumentList::load(&self.cache, root));
                 let stamp = NativeStat::read_open_file(file, path).ok()?;
-                match source::known(&self.cache, list.known(relative, &stamp)?, self.scans) {
+                match source::known(&self.cache, list.known(&relative, &stamp)?, self.scans) {
                     Some(source::Outcome::Text(text)) if text.format == format => {
                         Some(Outcome::Text(text))
                     }

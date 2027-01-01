@@ -210,6 +210,7 @@ fn media_file_too_large_response(id: &str, byte_size: u64) -> Response {
 enum PreparedPathRead {
     Response(Response),
     Document(super::document::Input),
+    Unsupported(super::document::Input),
     Media {
         raw_bytes: Vec<u8>,
         media: SniffedMedia,
@@ -242,6 +243,12 @@ impl PreparedPathRead {
                     config.documents_scans,
                     capture_source,
                 );
+            }
+            Self::Unsupported(input) => {
+                let size = input.size;
+                return input
+                    .conversion_response(&crate::root_cache::cache_root(&ctx.config()), id)
+                    .unwrap_or_else(|| ranged_line::binary(req, size));
             }
             Self::Floor { fallback, .. } => {
                 return Response::error(id, "denied_floor", fallback);
@@ -2417,6 +2424,11 @@ fn handle_read_path(
                 format!("read: failed to read file: {error}"),
             ))
         }
+    }
+    if let Ok(Some(input)) =
+        super::document::Input::prepare_unsupported(path, &magic, &mut opened, Some(metadata.len()))
+    {
+        return PreparedPathRead::Unsupported(input);
     }
     if let Some(media) = sniff_media(&magic) {
         return prepare_media_read(

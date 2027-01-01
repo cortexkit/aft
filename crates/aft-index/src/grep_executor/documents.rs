@@ -49,8 +49,8 @@ struct Accumulator {
     rows: BTreeMap<(PathBuf, u32), GrepMatch>,
 }
 
-pub use scope::{is_plain, omitted};
-pub use visit::{scan, DocumentReport};
+pub use scope::{is_plain, Omitted};
+pub use visit::{scan, scan_with_notes, DocumentReport};
 
 /// A grep matcher that shares the original-file access check and text read
 /// with passage ranking.
@@ -82,12 +82,32 @@ impl<'a> PatternMatches<'a> {
     pub fn visit(&self, path: &Path, text: &DocumentText) {
         let count = match_document(
             path,
-            text,
+            &text.text,
+            &text.parts,
+            Some(text.format),
             &self.pattern,
             self.cap,
             self.deadline,
             &self.matches,
         );
+        self.note_counts(count);
+    }
+
+    pub fn visit_note(&self, path: &Path, text: &str) {
+        let count = match_document(
+            path,
+            text,
+            &[],
+            None,
+            &self.pattern,
+            self.cap,
+            self.deadline,
+            &self.matches,
+        );
+        self.note_counts(count);
+    }
+
+    fn note_counts(&self, count: usize) {
         let mut matches = self.matches.lock();
         matches.total += count;
         matches.files_searched += 1;
@@ -108,7 +128,7 @@ impl<'a> PatternMatches<'a> {
 /// in parallel; cache misses are extracted one at a time, newest first.
 pub fn search(
     ctx: &impl IndexHost,
-    scope: &GrepScope,
+    scope: &mut GrepScope,
     project: &Path,
     filters: &PathFilters,
     params: &GrepParams,
@@ -117,7 +137,7 @@ pub fn search(
     pattern: &CompiledPattern,
     deadline: Instant,
     open: impl Fn(&Path, Instant) -> std::io::Result<Option<aft_base::native_stat::NativeStat>> + Sync,
-    read: impl Fn(&Path, &Path, Instant, bool) -> std::io::Result<source::Outcome>,
+    read: impl Fn(&Path, &Path, Instant, bool) -> std::io::Result<source::ReadOutcome>,
 ) -> Option<DocumentGrep> {
     let matches = PatternMatches::new(pattern, deadline, params.max_results);
     let report = scan(
@@ -129,6 +149,7 @@ pub fn search(
         named_files,
         named_formats,
         deadline,
+        true,
         open,
         read,
         |_, identity| matches.may_match(identity),
@@ -142,13 +163,14 @@ pub fn search(
 
 fn match_document(
     file: &Path,
-    document: &DocumentText,
+    text: &str,
+    parts: &[Part],
+    format: Option<Format>,
     pattern: &CompiledPattern,
     cap: usize,
     deadline: Instant,
     matches: &Mutex<Accumulator>,
 ) -> usize {
-    let text = &document.text;
     let mut lines = WholeLines::fallback(text.as_bytes());
     let mut count = 0;
     let mut next = 0;
@@ -158,10 +180,8 @@ fn match_document(
         }
         let (line, column, line_text, next_line) = lines.line_details(start);
         next = next_line.max(start + 1);
-        let after = document
-            .parts
-            .partition_point(|part| part.first_line <= line);
-        let previous = &document.parts[..after];
+        let after = parts.partition_point(|part| part.first_line <= line);
+        let previous = &parts[..after];
         if !authored_marker
             && previous
                 .iter()
@@ -191,13 +211,8 @@ fn match_document(
             .get(line_start..next_line)
             .unwrap_or_default()
             .trim_end_matches('\n');
-        let place = place(
-            document.format,
-            previous,
-            original_line,
-            start - line_start,
-            &lines,
-        );
+        let place =
+            format.map(|format| place(format, previous, original_line, start - line_start, &lines));
         let (match_text, match_full_bytes) = lines.kept_match(start, end, MatchTextKept::Printed);
         matches.rows.insert(
             (file.to_path_buf(), line),
@@ -208,7 +223,7 @@ fn match_document(
                 line_text,
                 match_text,
                 match_full_bytes,
-                place: Some(place),
+                place,
             },
         );
         true
@@ -218,15 +233,14 @@ fn match_document(
         visit(start, end, false)
     });
     if matches!(
-        document.format,
-        Format::Excel | Format::OldExcel | Format::OpenSheet | Format::Epub
+        format,
+        Some(Format::Excel | Format::OldExcel | Format::OpenSheet | Format::Epub)
     ) {
         // Match authored names on their own so generated words, punctuation
         // and spacing cannot supply any part of the match.
         let mut lines = text.lines();
         let mut previous = 0;
-        for part in document
-            .parts
+        for part in parts
             .iter()
             .filter(|part| matches!(part.kind, PartKind::Sheet | PartKind::Chapter))
         {
@@ -282,12 +296,13 @@ fn place(
         }
     }
     let kind = match format {
-        Format::Word => PartKind::Heading,
+        Format::Word | Format::OpenText => PartKind::Heading,
         Format::Excel | Format::OldExcel | Format::OpenSheet => PartKind::Sheet,
-        Format::PowerPoint => PartKind::Slide,
+        Format::PowerPoint | Format::OpenPresentation => PartKind::Slide,
         Format::Pdf => PartKind::Page,
         Format::Epub => PartKind::Chapter,
         Format::Email | Format::Mailbox => PartKind::Message,
+        Format::Unsupported(_) => return "document".into(),
     };
     let Some(part) = parts.iter().rev().find(|part| part.kind == kind) else {
         return "document".into();
@@ -363,7 +378,9 @@ mod tests {
         let matches = Mutex::new(Accumulator::default());
         match_document(
             Path::new("Budget.xlsx"),
-            text,
+            &text.text,
+            &text.parts,
+            Some(text.format),
             &scope::nfc_pattern(&pattern),
             100,
             Instant::now() + std::time::Duration::from_secs(5),

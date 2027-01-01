@@ -17,6 +17,7 @@ pub(crate) use render::{Line, Origin, Piece, RunKind};
 pub(crate) use xml::{Content, Node, Ns, Positions, Span, Tree};
 
 pub(crate) type Result<T> = std::result::Result<T, DocumentError>;
+pub(crate) const MAX_PACKAGE_ENTRIES: usize = u16::MAX as usize;
 
 pub(crate) fn damaged(what: &'static str) -> DocumentError {
     DocumentError::Damaged { what: what.into() }
@@ -63,12 +64,28 @@ pub(crate) struct Package<'a> {
 
 impl<'a> Package<'a> {
     pub(crate) fn open(bytes: &'a [u8], limits: &Limits) -> Result<Self> {
+        Self::open_archive(bytes, limits, false)
+    }
+
+    pub(crate) fn open_odf(bytes: &'a [u8], limits: &Limits) -> Result<Self> {
+        Self::open_archive(bytes, limits, true)
+    }
+
+    fn open_archive(bytes: &'a [u8], limits: &Limits, odf: bool) -> Result<Self> {
         if bytes.len() as u64 > limits.file_bytes {
             return Err(DocumentError::FileTooLarge {
                 limit: limits.file_bytes,
             });
         }
         let zip = ZipArchive::new(Cursor::new(bytes)).map_err(zip_error)?;
+        if odf && zip.has_duplicate_names() {
+            return Err(damaged("duplicate OpenDocument package entry"));
+        }
+        if odf && zip.len() > MAX_PACKAGE_ENTRIES {
+            return Err(DocumentError::ReaderEnded {
+                what: "OpenDocument package entry limit reached".into(),
+            });
+        }
         let mut declared = 0u64;
         for index in 0..zip.len() {
             // Read the directory metadata, not each local header. A corrupt
@@ -95,6 +112,14 @@ impl<'a> Package<'a> {
 
     pub(crate) fn has(&self, name: &str) -> bool {
         self.zip.index_for_name(name).is_some()
+    }
+
+    pub(crate) fn entry_size(&self, name: &str) -> Result<u64> {
+        let index = self
+            .zip
+            .index_for_name(name)
+            .ok_or_else(|| damaged("missing ZIP entry"))?;
+        Ok(self.zip.by_index_data(index).map_err(zip_error)?.size())
     }
 
     pub(crate) fn xml_part_names(&self) -> Result<Vec<String>> {
