@@ -16,7 +16,8 @@ fn personal_pi_external_access_ask_false_skips_the_outside_question() {
                 mut stream, root1, ..
             } = open_fake_daemon_session(input).await;
             bind_personal(&mut stream, &root1, CH, 410, "pi").await;
-            let outside = root1.parent().unwrap().join("outside-pi.txt");
+            let folder = tempfile::tempdir_in(root1.parent().unwrap()).unwrap();
+            let outside = folder.path().join("outside-pi.txt");
             std::fs::write(&outside, "Pi can read this\n").unwrap();
             send(&mut stream, 411, "read", json!({"path":outside}), None).await;
             let (read, request) = question(&mut stream).await;
@@ -25,9 +26,9 @@ fn personal_pi_external_access_ask_false_skips_the_outside_question() {
                 "only the ordinary read rules should apply"
             );
             allow(&mut stream, read).await;
-            assert!(
-                tool_result_text(&terminal(&mut stream, 411).await).contains("Pi can read this")
-            );
+            let reply = terminal(&mut stream, 411).await;
+            let text = tool_result_text(&reply);
+            assert!(text.contains("Pi can read this"), "{text}");
             send_connection_goodbye(&mut stream).await;
         },
         |_, _, _| {},
@@ -47,7 +48,8 @@ fn personal_pi_external_access_ask_false_does_not_override_outside_refuse() {
                 mut stream, root1, ..
             } = open_fake_daemon_session(input).await;
             bind_personal(&mut stream, &root1, CH, 410, "pi").await;
-            let outside = root1.parent().unwrap().join("outside-pi.txt");
+            let folder = tempfile::tempdir_in(root1.parent().unwrap()).unwrap();
+            let outside = folder.path().join("outside-pi.txt");
             std::fs::write(&outside, "closed outside content\n").unwrap();
             send(&mut stream, 411, "read", json!({"path":outside}), None).await;
             let reply = terminal(&mut stream, 411).await;
