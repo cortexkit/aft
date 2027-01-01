@@ -40,3 +40,5 @@ Keep the trials and candidate files out of the repository. They contain excerpts
 Use `--cross-limit 33` for all 8,360 same-language questions and a cross-language sample of up to 792 questions: 33 per dataset in each of the 12 directions. The script reports AFT's word lane alone on the same passages, then the combined results, then the reranked results when scores are available.
 
 For fill and latency measurements, add `--latency-passages 40000` or `--latency-passages 100000` and choose `--wait` to suit the processor. This uses synthetic notes rather than downloading a corpus. It measures AFT's fill and both the time before ranking and the full tool call.
+
+When a Linux job's time limit is too short for a sequential fill, `--fill-shards 8 --workers 8` fills eight folders in parallel. It moves the prepared files into one folder and measures queries there. The reported parallel preparation time is not the time to prepare one folder on a single processor.

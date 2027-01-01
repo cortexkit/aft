@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import json
 import math
@@ -50,7 +51,7 @@ def corpus(project, paragraphs):
     return known
 
 
-def coverage(call, total, wait):
+def coverage(call, total, wait, label=None):
     start = time.monotonic()
     announced = start
     while True:
@@ -60,7 +61,8 @@ def coverage(call, total, wait):
             return time.monotonic() - start
         now = time.monotonic()
         if now >= announced:
-            print(f"fill {progress.get('ready', 0)}/{total}: {progress.get('cause') or 'in progress'}", flush=True)
+            prefix = f"{label}: " if label else ""
+            print(f"{prefix}fill {progress.get('ready', 0)}/{total}: {progress.get('cause') or 'in progress'}", flush=True)
             announced = now + 30
         if now > start + wait:
             raise RuntimeError(f"document fill did not finish: {progress}")
@@ -198,14 +200,39 @@ def latency(args, root, connection):
     project.mkdir()
     count = args.latency_passages
     per_file = 100
+    file_count = (count + per_file - 1) // per_file
+    storage = root / "latency-store"
+    env = {**os.environ, "AFT_MEASURE_DOCUMENT_SEARCH": "1"}
+    folders = [project]
+    if args.fill_shards > 1:
+        folders = [root / f"shard-{i}" for i in range(min(args.fill_shards, file_count))]
+        for folder in folders:
+            folder.mkdir()
+    totals = Counter()
     sentence = "The tenant may move out before the lease ends after submitting written notice. "
     for offset in range(0, count, per_file):
+        file_number = offset // per_file
+        folder = folders[file_number % len(folders)]
         paragraphs = [f"Clause {i + 1}. " + sentence * 14 for i in range(offset, min(offset + per_file, count))]
-        (project / f"lease-{offset // per_file:04d}.txt").write_text("\n\n".join(paragraphs), encoding="utf-8")
-    env = {**os.environ, "AFT_MEASURE_DOCUMENT_SEARCH": "1"}
-    with aft(args.binary, project, root / "latency-store", settings(connection), env) as call:
-        filled = coverage(call, (count + per_file - 1) // per_file, args.wait)
-        print(f"Prepared {count:,} passages in {filled:.1f} seconds", flush=True)
+        (folder / f"lease-{file_number:04d}.txt").write_text("\n\n".join(paragraphs), encoding="utf-8")
+        totals[folder] += 1
+    if len(folders) > 1:
+        def fill(folder):
+            with aft(args.binary, folder, storage, settings(connection), env) as call:
+                return coverage(call, totals[folder], args.wait, label=folder.name)
+
+        started = time.monotonic()
+        with ThreadPoolExecutor(max_workers=len(folders)) as pool:
+            list(pool.map(fill, folders))
+        elapsed = time.monotonic() - started
+        print(f"Prepared {count:,} passages across {len(folders)} folders in {elapsed:.1f} seconds", flush=True)
+        for folder in folders:
+            for path in folder.iterdir():
+                path.rename(project / path.name)
+    with aft(args.binary, project, storage, settings(connection), env) as call:
+        filled = coverage(call, file_count, args.wait)
+        operation = "Joined the prepared vectors for" if len(folders) > 1 else "Prepared"
+        print(f"{operation} {count:,} passages in one folder in {filled:.1f} seconds", flush=True)
         times = []
         for question in ("What if I terminate my tenancy early?",
                          "Was passiert, wenn ich den Vertrag vorzeitig kündige?",
@@ -217,7 +244,9 @@ def latency(args, root, connection):
             if measured is None:
                 raise RuntimeError("no document question measurement was returned")
             times.append(measured)
-            print(f"Search: {measured:.1f} ms before ranking; {wall:.1f} ms end to end", flush=True)
+            incomplete = reply.get("complete") is False or any(
+                reply.get(key) for key in ("documents_pending", "documents_unreadable", "document_walk_incomplete"))
+            print(f"Search: {measured:.1f} ms before ranking; {wall:.1f} ms end to end; complete: {not incomplete}", flush=True)
         print(f"Median before ranking: {statistics.median(times):.1f} ms")
 
 
@@ -238,6 +267,7 @@ def main():
     parser.add_argument("--cross-limit", type=int, help="limit only cross-language pairs, per dataset and direction")
     parser.add_argument("--holdout", type=float, default=0, help="fraction of answer passages to omit for calibration")
     parser.add_argument("--latency-passages", type=int, help="measure fill and search on a synthetic folder of this size")
+    parser.add_argument("--fill-shards", type=int, default=1, help="prepare independent folders before joining for the latency run")
     parser.add_argument("--wait", type=float, default=3600, help="maximum seconds to wait for each folder to be prepared")
     parser.add_argument("--run-id", help="unique namespace for all comparisons in this run")
     parser.add_argument("--pairs", type=Path, default=Path("document-rank-pairs.jsonl"))
@@ -266,6 +296,8 @@ def main():
     args.binary = args.binary.resolve(strict=True)
     if args.latency_passages is not None and not 0 < args.latency_passages <= 300000:
         parser.error("passage count must be in [1, 300000]")
+    if not 1 <= args.fill_shards <= 16 or (args.fill_shards > 1 and not args.latency_passages):
+        parser.error("--fill-shards requires a latency run and must be in [1, 16]")
     with tempfile.TemporaryDirectory(prefix="aft-document-meaning-", dir=workdir) as temporary:
         root = Path(temporary)
         scratch = (args.engine_scratch or root / "host").resolve()
