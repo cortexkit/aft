@@ -69,7 +69,7 @@ impl WindowsShell {
     }
 
     /// Run wrapper text inline in tests; production passes a private wrapper file.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn args<'a>(&'a self, command: &'a str) -> Vec<&'a str> {
         match self {
             WindowsShell::Pwsh | WindowsShell::Powershell => vec![
