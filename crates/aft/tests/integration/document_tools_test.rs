@@ -283,8 +283,13 @@ fn document_grep_finds_places_in_spreadsheets_and_mail() {
     assert_eq!(mail["total_matches"], 1, "{mail}");
     assert!(mail["matches"][0]["place"].is_string(), "{mail}");
     let sheet = grep(&mut aft, "Budget", json!({"include":"*.ods"}));
-    // “Budget” names the sheet; its generated marker isn't searchable.
-    assert_eq!(sheet["total_matches"], 0, "{sheet}");
+    assert_eq!(sheet["total_matches"], 1, "{sheet}");
+    assert_eq!(sheet["matches"][0]["line"], 1, "{sheet}");
+    assert_eq!(sheet["matches"][0]["place"], "Budget", "{sheet}");
+    for synthetic in ["sheet Budget", "Budget:"] {
+        let reply = grep(&mut aft, synthetic, json!({"include":"*.ods"}));
+        assert_eq!(reply["total_matches"], 0, "{reply}");
+    }
     let cell = grep(&mut aft, r"1\.234,56 €", json!({"include":"*.ods"}));
     assert_eq!(cell["matches"][0]["place"], "Budget!B2", "{cell}");
 }
