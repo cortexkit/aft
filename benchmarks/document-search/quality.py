@@ -40,7 +40,8 @@ def rows(dataset, language):
     else:
         for line in download(BELEBELE.format(LANGUAGES[language])).splitlines():
             entry = json.loads(line)
-            yield entry["question_number"], entry["flores_passage"], entry["question"]
+            ident = json.dumps((entry["link"], entry["question_number"]), separators=(",", ":"))
+            yield ident, entry["flores_passage"], entry["question"]
 
 
 def docx(path, paragraphs):
@@ -103,9 +104,9 @@ class BM25:
 
 
 @contextmanager
-def aft(binary, project, storage):
+def aft(binary, project, storage, settings=None, env=None, on_start=None):
     proc = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            text=True, encoding="utf-8", bufsize=1)
+                             text=True, encoding="utf-8", bufsize=1, env=env)
     serial = 0
 
     def call(command, **params):
@@ -118,14 +119,16 @@ def aft(binary, project, storage):
             reply = json.loads(line)
             if reply.get("id") == ident:
                 if not reply.get("success"):
-                    raise RuntimeError(f"AFT failed {command}: {reply}")
+                    raise RuntimeError(f"AFT failed {command}: {reply.get('code', 'unknown cause')}")
                 return reply
         raise RuntimeError(f"AFT stopped during {command}")
 
     try:
         call("configure", harness="opencode", project_root=str(project), storage_dir=str(storage),
              config=[{"tier": "user", "source": "<document-search-bench>", "doc": json.dumps(
-                 {"indexes": {"trigram": True, "semantic": False, "callgraph": False}})}])
+                 settings or {"indexes": {"trigram": True, "semantic": False, "callgraph": False}})}])
+        if on_start is not None:
+            on_start(proc.pid)
         yield call
     finally:
         if proc.poll() is None:

@@ -41,6 +41,41 @@ pub fn scan(
     may_match: impl Fn(&Path, &DocumentIdentity) -> bool + Sync,
     visit: impl Fn(&Path, &DocumentText) + Sync,
 ) -> Option<DocumentReport> {
+    scan_with_notes(
+        ctx,
+        scope,
+        project,
+        filters,
+        params,
+        named_files,
+        named_formats,
+        deadline,
+        reuse_walk,
+        open,
+        read,
+        may_match,
+        visit,
+        None::<fn(&Path, &str)>,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn scan_with_notes(
+    ctx: &impl IndexHost,
+    scope: &mut GrepScope,
+    project: &Path,
+    filters: &PathFilters,
+    params: &GrepParams,
+    named_files: &[PathBuf],
+    named_formats: &[Format],
+    deadline: Instant,
+    reuse_walk: bool,
+    open: impl Fn(&Path, Instant) -> std::io::Result<Option<NativeStat>> + Sync,
+    read: impl Fn(&Path, &Path, Instant, bool) -> std::io::Result<source::ReadOutcome>,
+    may_match: impl Fn(&Path, &DocumentIdentity) -> bool + Sync,
+    visit: impl Fn(&Path, &DocumentText) + Sync,
+    note: Option<impl Fn(&Path, &str) + Sync>,
+) -> Option<DocumentReport> {
     let candidates = scope::candidates(
         ctx,
         scope,
@@ -49,6 +84,7 @@ pub fn scan(
         params,
         named_files,
         named_formats,
+        note.is_some(),
         deadline,
         reuse_walk,
     )?;
@@ -75,18 +111,36 @@ pub fn scan(
                 return Lookup::Outcome(source::Outcome::Pending);
             }
             let path = &candidate.path;
+            let note = note
+                .as_ref()
+                .filter(|_| crate::document_plane::is_note(path));
             let (list, _) = &lists[&candidate.list_root];
-            let Some(relative) = path
+            let relative = path
                 .strip_prefix(&candidate.list_root)
                 .ok()
-                .filter(|relative| list.has_path(relative))
-            else {
+                .filter(|relative| list.has_path(relative));
+            if relative.is_none() && note.is_none() {
                 // There is no saved stamp to validate. The checked read will
                 // get its metadata and bytes from the same handle.
                 return Lookup::Cold;
-            };
+            }
             let _io = crate::bounded_io::enter(io.clone());
             crate::data_layer::read_fence::inherit(fence.clone(), || {
+                if let Some(note) = note {
+                    if let Err(error) = open(path, deadline) {
+                        return Lookup::Error(error);
+                    }
+                    return match source::read_note(path, deadline) {
+                        Ok(text) => {
+                            note(path, &text);
+                            Lookup::Searched(false)
+                        }
+                        Err(error) => Lookup::Error(error),
+                    };
+                }
+                let Some(relative) = relative else {
+                    return Lookup::Cold;
+                };
                 let stamp = match open(path, deadline) {
                     Ok(stamp) => stamp,
                     Err(error) => return Lookup::Error(error),

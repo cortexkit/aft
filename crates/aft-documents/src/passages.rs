@@ -5,6 +5,7 @@ use crate::{DocumentText, Part, PartKind};
 const TARGET: usize = 1_400;
 const MAX: usize = 2_000;
 const MIN_SENTENCE: usize = 1_000;
+const UNITS_PER_CHARACTER: usize = 3;
 
 #[derive(Debug)]
 pub struct Passage<'a> {
@@ -54,8 +55,24 @@ pub fn totals(document: &DocumentText) -> Totals {
 /// passage by returning false. Headings and authored labels are fields unless
 /// there is no body to carry them. Standalone headings and table rows stay
 /// whole, even if a line exceeds the character ceiling.
-pub fn for_each<'a>(document: &'a DocumentText, mut visit: impl FnMut(Passage<'a>) -> bool) {
-    let mut parts = document.parts.iter().peekable();
+pub fn for_each<'a>(document: &'a DocumentText, visit: impl FnMut(Passage<'a>) -> bool) {
+    split(&document.text, &document.parts, visit);
+}
+
+/// Use the same boundaries and source line numbers for a note that did not
+/// need extraction. The supplied text must have LF line endings.
+pub fn for_each_note<'a>(text: &'a str, visit: impl FnMut(Passage<'a>) -> bool) {
+    split(text, &[], visit);
+}
+
+/// A preflight budget, not the serving tokenizer. Dense scripts take more
+/// tokens per character; the model still enforces its exact limit.
+pub fn estimated_tokens(text: &str) -> usize {
+    character_count(text).div_ceil(4 * UNITS_PER_CHARACTER)
+}
+
+fn split<'a>(text: &'a str, parts: &'a [Part], mut visit: impl FnMut(Passage<'a>) -> bool) {
+    let mut parts = parts.iter().peekable();
     let mut physical = None;
     let mut heading_part = None;
     let mut headings = Vec::<(usize, &str)>::new();
@@ -63,7 +80,7 @@ pub fn for_each<'a>(document: &'a DocumentText, mut visit: impl FnMut(Passage<'a
     let mut alone = None;
     let mut empty_part = None;
     let mut offset = 0;
-    for (index, line) in document.text.split_inclusive('\n').enumerate() {
+    for (index, line) in text.split_inclusive('\n').enumerate() {
         let start = offset;
         offset += line.len();
         let line = line.strip_suffix('\n').unwrap_or(line);
@@ -74,13 +91,13 @@ pub fn for_each<'a>(document: &'a DocumentText, mut visit: impl FnMut(Passage<'a
         let boundary = md_heading.is_some() || parts.peek().is_some_and(|p| p.first_line == number);
         if boundary {
             if !flush(
-                document,
+                text,
                 &mut pending,
                 physical.or(heading_part),
                 &headings,
                 &mut visit,
             ) || !flush(
-                document,
+                text,
                 &mut alone,
                 physical.or(heading_part),
                 // Only the heading on this line gets its own hit; an outer
@@ -97,7 +114,7 @@ pub fn for_each<'a>(document: &'a DocumentText, mut visit: impl FnMut(Passage<'a
                 heading_part = Some(part);
                 named_heading = true;
             } else {
-                if !flush(document, &mut empty_part, physical, &[], &mut visit) {
+                if !flush(text, &mut empty_part, physical, &[], &mut visit) {
                     return;
                 }
                 // PDF bookmarks span physical pages; headings written within a
@@ -138,8 +155,8 @@ pub fn for_each<'a>(document: &'a DocumentText, mut visit: impl FnMut(Passage<'a
         if line.trim().is_empty() {
             if pending
                 .as_ref()
-                .is_some_and(|span: &Span| span.chars >= MIN_SENTENCE)
-                && !flush(document, &mut pending, part, &headings, &mut visit)
+                .is_some_and(|span: &Span| span.chars >= MIN_SENTENCE * UNITS_PER_CHARACTER)
+                && !flush(text, &mut pending, part, &headings, &mut visit)
             {
                 return;
             }
@@ -148,13 +165,14 @@ pub fn for_each<'a>(document: &'a DocumentText, mut visit: impl FnMut(Passage<'a
         alone = None;
         let chars = character_count(line);
         if pending.as_ref().is_some_and(|span| {
-            let joined = span.chars + (start - span.end) + chars;
-            joined > MAX || (span.chars >= TARGET && chars > 0)
-        }) && !flush(document, &mut pending, part, &headings, &mut visit)
+            let joined = span.chars + (start - span.end) * UNITS_PER_CHARACTER + chars;
+            joined > MAX * UNITS_PER_CHARACTER
+                || (span.chars >= TARGET * UNITS_PER_CHARACTER && chars > 0)
+        }) && !flush(text, &mut pending, part, &headings, &mut visit)
         {
             return;
         }
-        if chars > MAX && !line.trim_start().starts_with('|') {
+        if chars > MAX * UNITS_PER_CHARACTER && !line.trim_start().starts_with('|') {
             let mut rest = line;
             while !rest.is_empty() {
                 let end = prose_cut(rest);
@@ -164,7 +182,7 @@ pub fn for_each<'a>(document: &'a DocumentText, mut visit: impl FnMut(Passage<'a
                 rest = rest[end..].trim_start();
             }
         } else if let Some(span) = &mut pending {
-            span.chars += start - span.end + chars;
+            span.chars += (start - span.end) * UNITS_PER_CHARACTER + chars;
             span.end = start + line.len();
             span.last = number;
         } else {
@@ -172,10 +190,10 @@ pub fn for_each<'a>(document: &'a DocumentText, mut visit: impl FnMut(Passage<'a
         }
     }
     let part = physical.or(heading_part);
-    if flush(document, &mut pending, part, &headings, &mut visit)
-        && flush(document, &mut alone, part, &[], &mut visit)
+    if flush(text, &mut pending, part, &headings, &mut visit)
+        && flush(text, &mut alone, part, &[], &mut visit)
     {
-        flush(document, &mut empty_part, physical, &[], &mut visit);
+        flush(text, &mut empty_part, physical, &[], &mut visit);
     }
 }
 
@@ -200,7 +218,7 @@ impl Span {
 }
 
 fn flush<'a>(
-    document: &'a DocumentText,
+    text: &'a str,
     pending: &mut Option<Span>,
     part: Option<&'a Part>,
     headings: &[(usize, &'a str)],
@@ -208,7 +226,7 @@ fn flush<'a>(
 ) -> bool {
     pending.take().is_none_or(|span| {
         visit(make_passage(
-            &document.text[span.start..span.end],
+            &text[span.start..span.end],
             span.first,
             span.last,
             part,
@@ -234,27 +252,42 @@ fn make_passage<'a>(
 }
 
 fn character_count(text: &str) -> usize {
-    text.bytes()
-        .filter(|byte| byte & 0b1100_0000 != 0b1000_0000)
-        .count()
+    if text.is_ascii() {
+        return text.len() * UNITS_PER_CHARACTER;
+    }
+    text.chars().map(character_weight).sum()
+}
+
+fn character_weight(ch: char) -> usize {
+    // At about 1.5 characters per token, Han and kana take eight units;
+    // twelve units are a token and ordinary characters take three.
+    if !ch.is_ascii() && crate::fold::east_asian(ch) {
+        8
+    } else {
+        UNITS_PER_CHARACTER
+    }
 }
 
 fn prose_cut(line: &str) -> usize {
     let mut space = None;
     let mut sentence = None;
     let mut previous = ' ';
-    for (count, (offset, ch)) in line.char_indices().enumerate() {
+    let mut count = 0;
+    for (offset, ch) in line.char_indices() {
+        let next = count + character_weight(ch);
+        if next > MAX * UNITS_PER_CHARACTER {
+            return sentence.or(space).unwrap_or(offset);
+        }
         if ch.is_whitespace() && offset > 0 {
             space = Some(offset);
-            if count >= MIN_SENTENCE && matches!(previous, '.' | '!' | '?' | '。' | '！' | '？')
+            if count >= MIN_SENTENCE * UNITS_PER_CHARACTER
+                && matches!(previous, '.' | '!' | '?' | '。' | '！' | '？')
             {
                 sentence = Some(offset);
             }
         }
-        if count == MAX {
-            return sentence.or(space).unwrap_or(offset);
-        }
         previous = ch;
+        count = next;
     }
     line.len()
 }
@@ -278,6 +311,18 @@ fn markdown_heading(line: &str) -> Option<(usize, &str)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn document_passages_split_dense_text_without_losing_source_lines() {
+        let text = "租".repeat(1600);
+        let mut found = String::new();
+        super::for_each_note(&text, |passage| {
+            assert!(super::estimated_tokens(passage.text) < 512);
+            assert_eq!(passage.first_line, 1);
+            found.push_str(passage.text);
+            true
+        });
+        assert_eq!(found, text);
+    }
     use super::*;
     use crate::{Format, Locator, TextBuilder};
 

@@ -351,6 +351,8 @@ fn slices() -> Vec<Slice> {
             id: "search-layer-boundaries",
             fence: vec![
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/document_lane.rs"),
+                FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/document_question.rs"),
+                FenceRule::Prefix("crates/aft-tools/src/commands/semantic_search/document_question/"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/folder_scope.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/path_lookup.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/pattern_request.rs"),
@@ -369,6 +371,14 @@ fn slices() -> Vec<Slice> {
                 FenceRule::Prefix("crates/aft-index/src/document_list/"),
                 FenceRule::Exact("crates/aft-index/src/data_layer/runtime/documents.rs"),
                 FenceRule::Prefix("crates/aft-index/src/data_layer/runtime/documents/"),
+                FenceRule::Exact("crates/aft-index/src/data_layer/runtime/document_vectors.rs"),
+                FenceRule::Exact("crates/aft-index/src/data_layer/runtime/document_vectors/tests.rs"),
+                FenceRule::Exact("crates/aft-index/src/data_layer/document_notes.rs"),
+                FenceRule::Exact("crates/aft-index/src/document_plane.rs"),
+                FenceRule::Prefix("crates/aft-index/src/document_plane/"),
+                FenceRule::Exact("crates/aft-index/src/document_inference.rs"),
+                FenceRule::Exact("crates/aft-index/src/document_inference_tests.rs"),
+                FenceRule::Exact("crates/aft-index/src/document_models.rs"),
                 FenceRule::Exact("crates/aft-index/src/grep_executor/git_exclude.rs"),
                 FenceRule::Exact("crates/aft-index/src/grep_executor/walk_coverage.rs"),
                 FenceRule::Exact("crates/aft-index/src/search_index/file_scan.rs"),
@@ -384,6 +394,9 @@ fn slices() -> Vec<Slice> {
             ],
             landed_paths: vec![
                 "crates/aft-tools/src/commands/semantic_search/document_lane.rs",
+                "crates/aft-tools/src/commands/semantic_search/document_question.rs",
+                "crates/aft-tools/src/commands/semantic_search/document_question/ranking.rs",
+                "crates/aft-tools/src/commands/semantic_search/document_question/reply.rs",
                 "crates/aft-tools/src/commands/semantic_search/folder_scope.rs",
                 "crates/aft-tools/src/commands/semantic_search/path_lookup.rs",
                 "crates/aft-tools/src/commands/semantic_search/pattern_request.rs",
@@ -407,6 +420,16 @@ fn slices() -> Vec<Slice> {
                 "crates/aft-index/src/document_list/source.rs",
                 "crates/aft-index/src/data_layer/runtime/documents.rs",
                 "crates/aft-index/src/data_layer/runtime/documents/scans.rs",
+                "crates/aft-index/src/data_layer/runtime/document_vectors.rs",
+                "crates/aft-index/src/data_layer/runtime/document_vectors/tests.rs",
+                "crates/aft-index/src/data_layer/document_notes.rs",
+                "crates/aft-index/src/document_plane.rs",
+                "crates/aft-index/src/document_plane/disk.rs",
+                "crates/aft-index/src/document_plane/upkeep.rs",
+                "crates/aft-index/src/document_plane/tests.rs",
+                "crates/aft-index/src/document_inference.rs",
+                "crates/aft-index/src/document_inference_tests.rs",
+                "crates/aft-index/src/document_models.rs",
                 "crates/aft-index/src/grep_executor/git_exclude.rs",
                 "crates/aft-index/src/grep_executor/walk_coverage.rs",
                 "crates/aft-index/src/search_index/file_scan.rs",
@@ -475,6 +498,13 @@ fn constraint_paths(root: &Path) -> BTreeSet<String> {
         "crates/aft-index/src/document_list/source.rs".to_string(),
         "crates/aft-index/src/data_layer/runtime/documents.rs".to_string(),
         "crates/aft-index/src/data_layer/runtime/documents/scans.rs".to_string(),
+        "crates/aft-index/src/data_layer/runtime/document_vectors.rs".to_string(),
+        "crates/aft-index/src/data_layer/runtime/document_vectors/tests.rs".to_string(),
+        "crates/aft-index/src/data_layer/document_notes.rs".to_string(),
+        "crates/aft-index/src/document_plane.rs".to_string(),
+        "crates/aft-index/src/document_inference.rs".to_string(),
+        "crates/aft-index/src/document_inference_tests.rs".to_string(),
+        "crates/aft-index/src/document_models.rs".to_string(),
         "crates/aft-index/src/grep_executor/git_exclude.rs".to_string(),
         "crates/aft-index/src/grep_executor/walk_coverage.rs".to_string(),
         "crates/aft-parse/src/parser/file_language.rs".to_string(),
@@ -508,6 +538,7 @@ fn constraint_paths(root: &Path) -> BTreeSet<String> {
         &mut paths,
     );
     collect_files(root, "crates/aft-index/src/search_state", &mut paths);
+    collect_files(root, "crates/aft-index/src/document_plane", &mut paths);
     collect_files(root, ORT_INSTALL_PREFIX, &mut paths);
     collect_files(root, "benchmarks/aft-search/engine-fixtures", &mut paths);
 
@@ -653,7 +684,7 @@ fn semantic_stage_modules_have_one_owner_and_the_first_slice_owns_the_seam() {
         .collect::<BTreeSet<_>>();
     assert_eq!(
         modules.len(),
-        66,
+        69,
         "every semantic lane/stage module is inventoried"
     );
     for module in modules {

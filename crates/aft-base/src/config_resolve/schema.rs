@@ -69,6 +69,7 @@ pub fn editor_schema() -> Value {
     let semantic = &mut fields.get_mut("semantic").expect("semantic schema")["properties"];
     let defaults = crate::config::SemanticBackendConfig::default();
     for (key, default) in [
+        ("documents", json!(defaults.documents)),
         ("timeout_ms", json!(defaults.timeout_ms)),
         ("query_timeout_ms", json!(defaults.query_timeout_ms)),
         ("max_batch_size", json!(defaults.max_batch_size)),

@@ -158,13 +158,18 @@ pub fn extract_short_nl_lexical_tokens(query: &str) -> Vec<String> {
     extract_content_tokens(query)
 }
 
+/// Whether an already-folded word is on AFT's content-query stopword list.
+pub fn is_content_stop_word(folded_word: &str) -> bool {
+    CONTENT_STOP_WORDS.contains(&folded_word)
+}
+
 /// Unique lowercase natural-language tokens with stopwords and words shorter
 /// than the three-character trigram minimum removed.
 pub fn extract_content_tokens(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     for mat in IDENTIFIER_TOKEN_RE.find_iter(text) {
         let token = mat.as_str().to_ascii_lowercase();
-        if token.chars().count() < 3 || CONTENT_STOP_WORDS.contains(&token.as_str()) {
+        if token.chars().count() < 3 || is_content_stop_word(&token) {
             continue;
         }
         push_unique(&mut tokens, &token);

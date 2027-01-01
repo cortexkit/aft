@@ -12,6 +12,7 @@ pub(super) struct LeftOut {
     denied: Option<ReadDeny>,
     /// `None` when nothing in the checkout is denied.
     below: Option<Arc<DeniedBelow>>,
+    hold_notes: bool,
     /// The configured paths, by number, that files were left out for.
     met: Vec<usize>,
 }
@@ -31,7 +32,17 @@ impl LeftOut {
                 .map(|denied| denied.below(root))
                 .filter(|below| !below.is_empty()),
             met: Vec::new(),
+            hold_notes: false,
         }
+    }
+
+    pub(super) fn holding_notes(mut self, hold: bool) -> Self {
+        self.hold_notes = hold;
+        self
+    }
+
+    pub(super) fn holds_notes(&self) -> bool {
+        self.hold_notes
     }
 
     /// Whether to leave out the file at `path` in the checkout.
@@ -41,7 +52,7 @@ impl LeftOut {
             .as_ref()
             .and_then(|below| below.entry_of_member(path))
         else {
-            return false;
+            return self.hold_notes && crate::data_layer::document_notes::is_note(path);
         };
         if !self.met.contains(&entry) {
             self.met.push(entry);

@@ -58,6 +58,7 @@ mod member_files;
 mod merge_memory;
 mod stored;
 
+use super::document_notes;
 use aft_base::read_deny::{self, ReadDeny};
 use left_out::LeftOut;
 pub(super) use member_files::memory as member_lists_memory;
@@ -709,11 +710,13 @@ impl Members {
         parse_gaps: Digest128,
         vectors_from: Generation,
         denied: Option<&ReadDeny>,
+        hold_notes: bool,
     ) -> bool {
         self.view == view
             && self.parse_gaps == parse_gaps
             && self.vectors_from == vectors_from
             && self.left_out.is_for(denied)
+            && self.left_out.holds_notes() == hold_notes
     }
 
     /// The members of the files `included` names, by file, prepared for
@@ -764,12 +767,13 @@ impl Members {
         max_files: usize,
         earlier: Option<&Self>,
         denied: Option<&ReadDeny>,
+        hold_notes: bool,
     ) -> Result<Self, DataError> {
         let earlier = earlier.filter(|earlier| earlier.vectors_from == loaded.vectors_from);
         #[cfg(any(test, feature = "test-support"))]
         STATUS_MEMBER_BUILDS.with(|count| count.set(count.get() + 1));
         let index = loaded.shared.as_deref().map(SharedVectorIndex::index);
-        let mut left_out = LeftOut::new(denied, view.root());
+        let mut left_out = LeftOut::new(denied, view.root()).holding_notes(hold_notes);
         let surveyed = survey(
             view,
             loaded,
@@ -1446,6 +1450,7 @@ pub struct VectorPlane {
     max_files: usize,
     /// The paths whose files are neither embedded nor searched.
     read_deny: Arc<read_deny::Live>,
+    hold_notes: Arc<std::sync::atomic::AtomicBool>,
     loaded: Mutex<Arc<Loaded>>,
     members: Mutex<Option<Arc<Members>>>,
     coverage_rebuild: AtomicU8,
@@ -1525,6 +1530,7 @@ impl VectorPlane {
             producer,
             max_files,
             read_deny: Arc::default(),
+            hold_notes: Arc::default(),
             loaded: Mutex::new(Arc::new(Loaded::empty())),
             members: Mutex::new(None),
             coverage_rebuild: AtomicU8::new(REBUILD_IDLE),
@@ -1540,6 +1546,15 @@ impl VectorPlane {
     pub(crate) fn leaving_out(mut self, read_deny: Arc<read_deny::Live>) -> Self {
         self.read_deny = read_deny;
         self
+    }
+
+    pub(crate) fn holding_notes(mut self, hold_notes: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.hold_notes = hold_notes;
+        self
+    }
+
+    fn notes_held(&self) -> bool {
+        self.hold_notes.load(Ordering::Acquire)
     }
 
     /// Makes this plane's merges take vector segments written at least
@@ -1632,8 +1647,15 @@ impl VectorPlane {
     /// pair can populate the shared cache.
     fn members(&self, view: &CheckoutView, loaded: &Loaded) -> Result<Arc<Members>, DataError> {
         let denied = self.read_deny.now();
-        self.members_with(view, loaded, denied.as_ref(), |earlier| {
-            Members::build(view, loaded, self.max_files, earlier, denied.as_ref())
+        self.members_with(view, loaded, denied.as_ref(), |earlier, hold_notes| {
+            Members::build(
+                view,
+                loaded,
+                self.max_files,
+                earlier,
+                denied.as_ref(),
+                hold_notes,
+            )
         })
     }
 
@@ -1642,24 +1664,26 @@ impl VectorPlane {
         view: &CheckoutView,
         loaded: &Loaded,
         denied: Option<&ReadDeny>,
-        build: impl FnOnce(Option<&Members>) -> Result<Members, DataError>,
+        build: impl FnOnce(Option<&Members>, bool) -> Result<Members, DataError>,
     ) -> Result<Arc<Members>, DataError> {
         let key = view.text_generation();
         let parse_gaps = view.parse_gaps_identity();
-        let matches =
-            |members: &Arc<Members>| members.matches(&key, parse_gaps, loaded.vectors_from, denied);
+        let hold_notes = self.notes_held();
+        let matches = |members: &Arc<Members>| {
+            members.matches(&key, parse_gaps, loaded.vectors_from, denied, hold_notes)
+        };
         let cached = self.members.lock().expect("no panics while holding it");
         if let Some(members) = cached.as_ref().filter(|members| matches(members)) {
             return Ok(Arc::clone(members));
         }
         let earlier = cached.as_ref().map(Arc::clone);
         drop(cached);
-        let members = Arc::new(build(earlier.as_deref())?);
+        let members = Arc::new(build(earlier.as_deref(), hold_notes)?);
         let Some((selected, retired)) = self.checkout.with_current_meaning_view(view, || {
             // Keep both identities stable through installation. Searches
             // that pinned older inputs still get their own coherent survey.
             let current = self.loaded.lock().expect("no panics while holding it");
-            if current.vectors_from != loaded.vectors_from {
+            if current.vectors_from != loaded.vectors_from || self.notes_held() != hold_notes {
                 return (Arc::clone(&members), None);
             }
             let mut cached = self.members.lock().expect("no panics while holding it");
@@ -1719,7 +1743,13 @@ impl VectorPlane {
             let loaded = self.loaded.try_lock().ok()?;
             let cached = self.members.try_lock().ok()?;
             let members = cached.as_ref().filter(|members| {
-                members.matches(&key, parse_gaps, loaded.vectors_from, denied.as_ref())
+                members.matches(
+                    &key,
+                    parse_gaps,
+                    loaded.vectors_from,
+                    denied.as_ref(),
+                    self.notes_held(),
+                )
             })?;
             (Arc::clone(&loaded), Arc::clone(members))
         };
@@ -1861,11 +1891,18 @@ fn vector_membership(loaded: &Loaded) -> Vec<SegmentId> {
 }
 
 impl FillQueue {
-    fn matches(&self, view: &CheckoutView, loaded: &Loaded, denied: Option<&ReadDeny>) -> bool {
+    fn matches(
+        &self,
+        view: &CheckoutView,
+        loaded: &Loaded,
+        denied: Option<&ReadDeny>,
+        hold_notes: bool,
+    ) -> bool {
         self.text == view.text_generation()
             && self.parse_gaps == view.parse_gaps_identity()
             && self.segments == vector_membership(loaded)
             && self.left_out.is_for(denied)
+            && self.left_out.holds_notes() == hold_notes
     }
 
     fn survey(
@@ -1873,6 +1910,7 @@ impl FillQueue {
         loaded: &Loaded,
         max_files: usize,
         denied: Option<&ReadDeny>,
+        hold_notes: bool,
     ) -> Result<Self, DataError> {
         #[cfg(test)]
         FILL_SURVEYS.with(|surveys| surveys.set(surveys.get() + 1));
@@ -1881,7 +1919,7 @@ impl FillQueue {
             text: view.text_generation(),
             parse_gaps: view.parse_gaps_identity(),
             segments: vector_membership(loaded),
-            left_out: LeftOut::new(denied, view.root()),
+            left_out: LeftOut::new(denied, view.root()).holding_notes(hold_notes),
             files: 0,
             admitted: 0,
             embedded: 0,
@@ -2014,12 +2052,18 @@ impl VectorPlane {
             let cached = self.fill_queue.lock().expect("no panics while holding it");
             if let Some(queue) = cached
                 .as_ref()
-                .filter(|queue| queue.matches(&view, &loaded, denied.as_ref()))
+                .filter(|queue| queue.matches(&view, &loaded, denied.as_ref(), self.notes_held()))
             {
                 return Ok(!queue.pending.is_empty());
             }
         }
-        let queue = FillQueue::survey(&view, &loaded, self.max_files, denied.as_ref())?;
+        let queue = FillQueue::survey(
+            &view,
+            &loaded,
+            self.max_files,
+            denied.as_ref(),
+            self.notes_held(),
+        )?;
         let waiting = !queue.pending.is_empty();
         self.remember_fill_queue(queue);
         Ok(waiting)
@@ -2107,8 +2151,16 @@ impl VectorPlane {
             .expect("no panics while holding it")
             .take();
         let mut queue = match previous {
-            Some(queue) if queue.matches(&view, &loaded, denied.as_ref()) => queue,
-            _ => FillQueue::survey(&view, &loaded, self.max_files, denied.as_ref())?,
+            Some(queue) if queue.matches(&view, &loaded, denied.as_ref(), self.notes_held()) => {
+                queue
+            }
+            _ => FillQueue::survey(
+                &view,
+                &loaded,
+                self.max_files,
+                denied.as_ref(),
+                self.notes_held(),
+            )?,
         };
         report.files = queue.files;
         report.files_admitted = queue.admitted;
@@ -2156,7 +2208,8 @@ impl VectorPlane {
             // Links can have moved and the setting can have changed since the
             // files were listed.
             denied = self.read_deny.now();
-            let mut left_out = LeftOut::new(denied.as_ref(), parts.root);
+            let mut left_out =
+                LeftOut::new(denied.as_ref(), parts.root).holding_notes(self.notes_held());
 
             // Cut the round's files, and collect the texts no segment holds:
             // those the old meaning index has vectors for, and the rest,
@@ -2314,15 +2367,19 @@ impl VectorPlane {
             report.chunks_imported += imported.len();
             let mut vectors: HashMap<TextDigest, Vec<f32>> = imported;
             let mut refused: HashMap<TextDigest, String> = HashMap::new();
+            let mut includes_notes = round.iter().any(|file| document_notes::is_note(&file.path));
             let started = Instant::now();
             while !wanted.is_empty() {
                 check_cancelled()?;
                 // The texts can have waited for another fill or for earlier
                 // batches. Forget those that only files denied by now hold.
-                if !self.read_deny.is_still(denied.as_ref()) {
+                let remove_notes = includes_notes && self.notes_held();
+                if remove_notes || !self.read_deny.is_still(denied.as_ref()) {
                     denied = self.read_deny.now();
-                    let mut left_out = LeftOut::new(denied.as_ref(), parts.root);
+                    let mut left_out =
+                        LeftOut::new(denied.as_ref(), parts.root).holding_notes(remove_notes);
                     round.retain(|file| !left_out.holds(&file.path));
+                    includes_notes = round.iter().any(|file| document_notes::is_note(&file.path));
                     let needed: HashSet<TextDigest> = round
                         .iter()
                         .filter_map(|file| file.chunks.as_ref().ok())
@@ -2339,8 +2396,13 @@ impl VectorPlane {
                 let embedded = {
                     let live = Arc::clone(&self.read_deny);
                     let checked = denied.clone();
-                    let _only_while =
-                        read_deny::send_only_while(move || live.is_still(checked.as_ref()));
+                    let notes = includes_notes.then(|| Arc::clone(&self.hold_notes));
+                    let _only_while = read_deny::send_only_while(move || {
+                        live.is_still(checked.as_ref())
+                            && !notes.as_ref().is_some_and(|notes| {
+                                notes.load(std::sync::atomic::Ordering::Acquire)
+                            })
+                    });
                     execute_build_embedding_batch(texts, &mut embed_rows)
                 };
                 let rows = match embedded {
@@ -3380,6 +3442,7 @@ impl VectorPlane {
             producer: Producer { model, .. },
             max_files: _,
             read_deny: _,
+            hold_notes: _,
             loaded,
             members,
             coverage_rebuild: _,
@@ -3697,7 +3760,7 @@ mod tests {
         let old = plane.load().unwrap();
         let mut latest = None;
         let survey = plane
-            .members_with(&view, &old, None, |_| {
+            .members_with(&view, &old, None, |_, hold_notes| {
                 assert!(
                     plane.members.try_lock().is_ok(),
                     "members locked during build"
@@ -3706,7 +3769,7 @@ mod tests {
                     plane.loaded.try_lock().is_ok(),
                     "loaded locked during build"
                 );
-                let survey = Members::build(&view, &old, 100, None, None)?;
+                let survey = Members::build(&view, &old, 100, None, None, hold_notes)?;
                 let mut vectors = VectorSectionsBuilder::new(producer().model).unwrap();
                 vectors
                     .add_vector(TextDigest::of(b"new"), &vector_of("new"))
@@ -3844,8 +3907,8 @@ mod tests {
         let loaded = plane.load().unwrap();
         let mut latest = None;
         plane
-            .members_with(&view, &loaded, None, |_| {
-                let survey = Members::build(&view, &loaded, 100, None, None)?;
+            .members_with(&view, &loaded, None, |_, hold_notes| {
+                let survey = Members::build(&view, &loaded, 100, None, None, hold_notes)?;
                 write(dir.path(), "src/lib.rs", "pub fn edited() {}\n");
                 checkout.record_paths(&[b"src/lib.rs".to_vec()])?;
                 latest = Some(plane.snapshot(&checkout.view().unwrap())?);
@@ -5066,7 +5129,7 @@ mod tests {
         let view = checkout.view().unwrap();
         let loaded = capped.load().unwrap();
         SURVEY_MAP_LOADS.with(|loads| loads.set(0));
-        let queue = FillQueue::survey(&view, &loaded, 1, None).unwrap();
+        let queue = FillQueue::survey(&view, &loaded, 1, None, false).unwrap();
         assert_eq!((queue.files, queue.admitted, queue.embedded), (2, 1, 1));
         assert!(queue.pending.is_empty());
         assert_eq!(SURVEY_MAP_LOADS.with(std::cell::Cell::get), 1);

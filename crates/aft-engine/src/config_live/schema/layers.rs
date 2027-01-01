@@ -85,6 +85,7 @@ pub(super) fn set(node: &mut Map<String, Value>, path: &str) {
         | "lsp.worker_rust_analyzers"
         | "lsp.idle_minutes"
         | "bash.memory_limit_mib" => ("lower_only", None),
+        "semantic.documents" => ("lower_only", Some(json!(["off", "on_device", "provider"]))),
         "lsp.idle_shutdown"
         | "bash.disclaim_privacy"
         | "pi.external_access_ask"

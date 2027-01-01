@@ -53,10 +53,12 @@ pub(super) fn candidates(
     params: &GrepParams,
     named_files: &[PathBuf],
     named_formats: &[Format],
+    notes: bool,
     deadline: Instant,
     reuse_walk: bool,
 ) -> Option<Candidates> {
     let mut files = HashMap::new();
+    let mut note_folders = HashMap::new();
     let mut omitted = Omitted::default();
     let mut incomplete = false;
     let current = view(ctx);
@@ -65,7 +67,10 @@ pub(super) fn candidates(
         .unwrap_or_else(|| project.to_path_buf());
     for root in &mut scope.roots {
         let named_file = named_files.contains(&root.search_root);
-        if named_file && Format::from_name(&root.search_root).is_none() {
+        if named_file
+            && Format::from_name(&root.search_root).is_none()
+            && !(notes && crate::document_plane::is_note(&root.search_root))
+        {
             continue;
         }
         let plain = named_file || is_plain(&root.search_root);
@@ -81,9 +86,10 @@ pub(super) fn candidates(
             });
         let mut consider =
             |path: &Path, time: Option<SystemTime>, single_name, can_note_omission| {
-                let Some(format) = Format::from_name(path) else {
+                let format = Format::from_name(path);
+                if format.is_none() && !(notes && plain && crate::document_plane::is_note(path)) {
                     return;
-                };
+                }
                 if params
                     .path_exclusion
                     .is_some_and(|exclude| exclude(path, project))
@@ -95,10 +101,14 @@ pub(super) fn candidates(
                 {
                     return;
                 }
-                if !plain && !format.is_mail() && !named_formats.contains(&format) {
-                    if can_note_omission {
-                        omitted.add(path, format);
+                if let Some(format) = format {
+                    if !plain && !format.is_mail() && !named_formats.contains(&format) {
+                        if can_note_omission {
+                            omitted.add(path, format);
+                        }
+                        return;
                     }
+                } else if !crate::document_plane::plain_parent(path, &mut note_folders) {
                     return;
                 }
                 files
@@ -139,7 +149,21 @@ pub(super) fn candidates(
                 .as_ref()
                 .map(|source| &source.0)
                 .or(current.as_ref().filter(|_| root.use_index));
+            // The view keeps a list of its documents. Notes are ordinary files of
+            // it, and only a plain folder is asked for them.
             if let Some(listing) = source
+                .filter(|_| notes && plain)
+                .and_then(|source| ViewScope::for_source(source, &root.search_root))
+            {
+                if listing.is_whole_checkout() || listing.has_files() {
+                    for (path, modified) in listing.listing_rows() {
+                        if filters.matches(&root.filter_root, &path) {
+                            consider(&path, Some(modified), false, true);
+                        }
+                    }
+                    continue;
+                }
+            } else if let Some(listing) = source
                 .and_then(|source| ViewScope::for_documents(source.view.clone(), &root.search_root))
             {
                 if listing.covers_directory() {

@@ -36,10 +36,10 @@ struct State {
 }
 
 #[derive(PartialEq, Eq)]
-struct Settings {
-    cache: PathBuf,
-    read_deny: Vec<PathBuf>,
-    scans: bool,
+pub(super) struct Settings {
+    pub(super) cache: PathBuf,
+    pub(super) read_deny: Vec<PathBuf>,
+    pub(super) scans: bool,
 }
 
 struct Round {
@@ -56,30 +56,46 @@ struct Round {
 
 impl DataCheckout {
     pub(super) fn configure_documents(&self, ctx: &dyn IndexHost) {
-        if !self.checkout().planes().text {
+        let text = self.checkout().planes().text;
+        let plain = text && aft_base::git_probe::repository_absence_confirmed(self.root());
+        self.configure_document_vectors(ctx, plain);
+        if !text {
             let mut state = self.work.documents.state.lock();
             *state = State::default();
             return;
         }
-        let settings = Settings {
+        if !self.configure_document_text(Settings {
             cache: ctx.cache_dir(),
             read_deny: ctx.config().sandbox.read_deny.clone(),
             scans: aft_documents::SCANS_SUPPORTED && ctx.config().documents_scans,
-        };
+        }) {
+            self.work.start_document_vectors(false);
+        }
+    }
+
+    pub(super) fn configure_document_text(&self, settings: Settings) -> bool {
         let mut state = self.work.documents.state.lock();
-        if state.settings.as_deref() != Some(&settings) {
+        let changed = state.settings.as_deref() != Some(&settings);
+        if changed {
             state.settings = Some(Arc::new(settings));
             state.round = None;
             state.scans = None;
+            state.dirty = true;
         }
+        let pending = state.dirty || state.round.is_some();
         drop(state);
-        let work = Arc::downgrade(&self.work);
-        self.checkout().set_document_fill(Arc::new(move || {
-            if let Some(work) = work.upgrade() {
-                work.documents_changed();
-            }
-        }));
-        self.work.documents_changed();
+        if changed {
+            let work = Arc::downgrade(&self.work);
+            self.checkout().set_document_fill(Arc::new(move || {
+                if let Some(work) = work.upgrade() {
+                    work.documents_changed();
+                }
+            }));
+        }
+        if pending {
+            self.work.start_documents();
+        }
+        pending || self.work.documents.running.load(Ordering::Acquire)
     }
 }
 
@@ -127,11 +143,15 @@ impl Work {
             };
             if more {
                 work.start_documents();
+            } else {
+                // Only a finished round changed what the vectors are made of. A
+                // recognition that waits for its turn comes by every two seconds.
+                work.start_document_vectors(ran);
             }
         });
     }
 
-    fn documents_stopped(&self) -> bool {
+    pub(super) fn documents_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire) || crate::executor::current_job_cancelled()
     }
 
