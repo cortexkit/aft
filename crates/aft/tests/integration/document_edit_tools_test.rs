@@ -174,6 +174,155 @@ fn document_edit_mixed_patch_and_undo_preserve_original_bytes() {
 }
 
 #[test]
+fn document_edit_conflict_grouped_undo_refuses_open_word() {
+    assert_grouped_restore_refuses_open_word("undo", "~$tes.docx", "Word");
+}
+
+#[test]
+fn document_edit_conflict_checkpoint_restore_refuses_open_word() {
+    assert_grouped_restore_refuses_open_word(
+        "restore_checkpoint",
+        ".~lock.notes.docx#",
+        "LibreOffice",
+    );
+}
+
+fn assert_grouped_restore_refuses_open_word(command: &str, lock_name: &str, app: &str) {
+    let root = tempfile::tempdir().unwrap();
+    let document = root.path().join(NAME);
+    let side = root.path().join("side.txt");
+    let original = word();
+    fs::write(&document, &original).unwrap();
+    fs::write(&side, "before\n").unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, root.path(), false, &[]);
+    ok(
+        &mut aft,
+        json!({"id":"checkpoint-document", "command":"checkpoint", "name":"document", "files":[side, document]}),
+    );
+
+    let patch = "*** Begin Patch\n*** Update File: side.txt\n@@\n-before\n+after\n*** Update File: notes.docx\n@@\n-A violet compass.\n+A gold compass.\n*** End Patch";
+    let applied = ok(
+        &mut aft,
+        json!({"id":"patch-document", "command":"apply_patch", "patch_text":patch}),
+    );
+    assert_eq!(applied["complete"], true, "{applied}");
+    let saved = fs::read(&document).unwrap();
+    assert_ne!(saved, original);
+
+    let lock = root.path().join(lock_name);
+    fs::write(&lock, "").unwrap();
+    let request = json!({"id":"restore-document", "command":command, "name":"document"});
+    let refused = send(&mut aft, request.clone());
+    assert_eq!(refused["success"], false, "{refused}");
+    assert!(refused.to_string().contains(&format!(
+            "{NAME} is open in {app}. Close it there first; otherwise {app} would overwrite the restored version."
+        )), "{refused}");
+    assert_eq!(fs::read(&document).unwrap(), saved);
+    assert_eq!(fs::read_to_string(&side).unwrap(), "after\n");
+
+    fs::remove_file(lock).unwrap();
+    ok(&mut aft, request);
+    assert_eq!(fs::read(&document).unwrap(), original);
+    assert_eq!(fs::read_to_string(&side).unwrap(), "before\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn document_edit_conflict_patch_keeps_external_word_save() {
+    let original = super::word_with_body("January and February");
+    let installed = "April and February";
+    let partner = office(
+        "wordprocessingml.document",
+        &format!("<w:document xmlns:w='{W}'><w:body><w:p><w:r><w:t>{installed}</w:t></w:r></w:p><w:p><w:r><w:t>New terms</w:t></w:r></w:p></w:body></w:document>"),
+        &[],
+    );
+    assert_repeated_patch_keeps_save(NAME, &original, installed, &partner);
+}
+
+#[cfg(unix)]
+#[test]
+fn document_edit_conflict_patch_keeps_external_text_save() {
+    assert_repeated_patch_keeps_save(
+        "notes.txt",
+        b"January and February\n",
+        "April and February",
+        b"April and February\nNew terms\n",
+    );
+}
+
+#[cfg(unix)]
+fn assert_repeated_patch_keeps_save(name: &str, original: &[u8], installed: &str, partner: &[u8]) {
+    use std::time::{Duration, Instant};
+
+    let root = crate::helpers::thread_scratch_dir();
+    let path = root.join(name);
+    let side = root.join("side.ts");
+    let started = root.join("checker-started");
+    let release = root.join("checker-release");
+    let stub = root.join("node_modules/.bin/tsc");
+    fs::create_dir_all(stub.parent().unwrap()).unwrap();
+    fs::write(root.join("tsconfig.json"), "{}\n").unwrap();
+    // The middle hunk's checker holds the patch after its first write and
+    // before it reopens the same path. No timing assumption about DOCX edits.
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'Version 5.0.0'; exit 0; fi\n: > '{started}'\ni=0\nwhile [ ! -f '{release}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done\n",
+        started = started.display(),
+        release = release.display(),
+    );
+    crate::helpers::link_cached_executable(&stub, script.as_bytes()).unwrap();
+    crate::helpers::warm_executable(&stub, &["--version"]);
+    fs::write(&path, original).unwrap();
+    fs::write(&side, "const n = 1;\n").unwrap();
+    let mut aft = AftProcess::spawn();
+    ok(
+        &mut aft,
+        json!({"id":"configure-patch", "command":"configure", "harness":"opencode", "project_root":root,
+            "config":crate::test_helpers::user_config(json!({"validate_on_edit":"full", "checker":{"typescript":"tsc"}}))}),
+    );
+    let patch = format!(
+        "*** Begin Patch\n*** Update File: {name}\n@@\n-January and February\n+{installed}\n*** Update File: side.ts\n@@\n-const n = 1;\n+const n = 2;\n*** Update File: {name}\n@@\n-{installed}\n+April and May\n*** End Patch"
+    );
+    aft.send_silent(
+        &json!({"id":"repeat-patch", "command":"apply_patch", "patch_text":patch}).to_string(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !started.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "middle hunk's checker did not start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_ne!(fs::read(&path).unwrap(), original);
+    let pending = root.join("partner-save");
+    fs::write(&pending, partner).unwrap();
+    fs::rename(pending, &path).unwrap();
+    fs::write(release, "").unwrap();
+
+    let applied = aft.read_next();
+    assert_eq!(applied["id"], "repeat-patch", "{applied}");
+    assert_eq!(applied["partial"], true, "{applied}");
+    assert!(applied.to_string().contains(&format!(
+        "{name} was changed by another program after this patch's earlier change to it, so this part wasn't applied. Read the file again."
+    )), "{applied}");
+    assert_eq!(fs::read(&path).unwrap(), partner);
+    assert_eq!(fs::read_to_string(&side).unwrap(), "const n = 2;\n");
+
+    let undone = ok(&mut aft, json!({"id":"undo-patch", "command":"undo"}));
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(fs::read_to_string(&side).unwrap(), "const n = 1;\n");
+    let checkpoint = undone["external_change_checkpoint"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{undone}"));
+    ok(
+        &mut aft,
+        json!({"id":"restore-save", "command":"restore_checkpoint", "name":checkpoint}),
+    );
+    assert_eq!(fs::read(&path).unwrap(), partner);
+}
+
+#[test]
 fn document_edit_refuses_open_word_and_generated_heading_marks() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join(NAME);
