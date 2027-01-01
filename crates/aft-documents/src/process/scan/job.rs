@@ -63,6 +63,7 @@ struct Work {
     base: Arc<DocumentText>,
     bytes: Vec<u8>,
     idle_epoch: Option<u64>,
+    geometry: bool,
     reader: (Pending, mpsc::Sender<Job>),
     answer: Arc<Flight>,
     #[cfg(any(target_os = "linux", windows))]
@@ -132,6 +133,16 @@ impl DocumentReader {
     /// Bounds the caller's wait, not the recogniser's page. Cold recognition
     /// can finish and publish after the caller has received a reply.
     pub fn read_scan(&self, input: ScanInput<'_>) -> Option<Arc<DocumentText>> {
+        self.read_scan_with(input, false)
+    }
+
+    /// Refresh a legacy scan on a foreground open that needs line rectangles.
+    pub fn read_scan_geometry(&self, input: ScanInput<'_>) -> Option<Arc<DocumentText>> {
+        let geometry = !input.idle;
+        self.read_scan_with(input, geometry)
+    }
+
+    fn read_scan_with(&self, input: ScanInput<'_>, geometry: bool) -> Option<Arc<DocumentText>> {
         #[cfg(any(target_os = "linux", windows))]
         let prepare = input.prepare;
         let ScanInput {
@@ -158,10 +169,12 @@ impl DocumentReader {
             foreground();
         }
         let key = Key::new(root, Format::Pdf, content);
-        if let Some(layer) = key
-            .scans(version())
-            .filter(|layer| layer.0.contains_key(&page))
-        {
+        if let Some(layer) = key.scans(version()).filter(|layer| {
+            layer
+                .0
+                .get(&page)
+                .is_some_and(|page| !geometry || !page.needs_geometry())
+        }) {
             return layer.apply(&base).map(Arc::new);
         }
         let key = (key, page);
@@ -184,6 +197,7 @@ impl DocumentReader {
                         base,
                         bytes: bytes.to_vec(),
                         idle_epoch: idle.then(|| FOREGROUND.load(Ordering::Relaxed)),
+                        geometry,
                         reader: self.worker().ok()?,
                         answer: Arc::clone(&answer),
                         #[cfg(any(target_os = "linux", windows))]
@@ -244,11 +258,16 @@ impl Work {
             base,
             bytes,
             idle_epoch,
+            geometry,
             reader,
             ..
         } = self;
         let mut current = key.scans(version()).unwrap_or_default();
-        if current.0.contains_key(&page) {
+        if current
+            .0
+            .get(&page)
+            .is_some_and(|page| !geometry || !page.needs_geometry())
+        {
             return current.apply(&base).map(Arc::new);
         }
         let keep_running = idle_check(idle_epoch);
@@ -256,42 +275,7 @@ impl Work {
             return None;
         }
         let deadline = Instant::now() + super::super::DOCUMENT_TIMEOUT;
-        let request = wire::Request {
-            format: Format::Pdf,
-            limits: Limits::default(),
-            scan: Some(wire::ScanRequest {
-                page,
-                idle: idle_epoch.is_some(),
-            }),
-        };
-        let (answer, pixels) = mpsc::channel();
-        let (pending, send) = reader;
-        {
-            let mut queue = pending.wait_for_room(
-                bytes.len(),
-                super::super::MAX_QUEUED_BYTES,
-                deadline,
-                |_| false,
-            );
-            if !queue.has_room(bytes.len(), super::super::MAX_QUEUED_BYTES)
-                || (idle_epoch.is_some() && queue.bytes != 0)
-            {
-                return None;
-            }
-            let size = bytes.len();
-            send.send(Job::Scan(RasterJob {
-                request,
-                bytes,
-                deadline,
-                idle_epoch,
-                answer,
-            }))
-            .ok()?;
-            queue.bytes += size;
-        }
-        let picture = pixels
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .ok()??;
+        let picture = request_raster(reader, bytes, page, deadline, idle_epoch)?;
         let page_result = match picture {
             Picture::Blank => ScanPage::Blank,
             Picture::Unreadable => ScanPage::Unreadable,
@@ -344,6 +328,51 @@ impl Work {
             .apply(&base)
             .map(Arc::new)
     }
+}
+
+pub(super) fn request_raster(
+    reader: (Pending, mpsc::Sender<Job>),
+    bytes: Vec<u8>,
+    page: u32,
+    deadline: Instant,
+    idle_epoch: Option<u64>,
+) -> Option<Picture> {
+    let request = wire::Request {
+        format: Format::Pdf,
+        limits: Limits::default(),
+        scan: Some(wire::ScanRequest {
+            page,
+            idle: idle_epoch.is_some(),
+        }),
+    };
+    let (answer, pixels) = mpsc::channel();
+    let (pending, send) = reader;
+    {
+        let mut queue = pending.wait_for_room(
+            bytes.len(),
+            super::super::MAX_QUEUED_BYTES,
+            deadline,
+            |_| false,
+        );
+        if !queue.has_room(bytes.len(), super::super::MAX_QUEUED_BYTES)
+            || (idle_epoch.is_some() && queue.bytes != 0)
+        {
+            return None;
+        }
+        let size = bytes.len();
+        send.send(Job::Scan(RasterJob {
+            request,
+            bytes,
+            deadline,
+            idle_epoch,
+            answer,
+        }))
+        .ok()?;
+        queue.bytes += size;
+    }
+    pixels
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()?
 }
 
 fn idle_check(epoch: Option<u64>) -> impl Fn() -> bool {

@@ -31,6 +31,7 @@ pub use format::{Format, HEAD_BYTES};
 pub use normalize::nfc;
 pub use process::DocumentReader;
 pub use process::SCANS_SUPPORTED;
+pub mod page_model;
 pub use scans::{ScanCandidate, ScanSummary, SCAN_TEXT_WARNING};
 pub use text::{DocumentText, Gap, GapKind, Locator, Part, PartKind, PartSource, TextBuilder};
 pub use unsupported::{Conversion, UnsupportedProbe};
