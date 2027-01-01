@@ -399,7 +399,6 @@ mod tests {
         static POOL: OnceLock<Option<Arc<Pool>>> = OnceLock::new();
         let pool = pool(&POOL, "aft-test-watch").unwrap();
         let due = Instant::now() + Duration::from_secs(2);
-        let next_due = due + EXTRA_WORKER_IDLE + Duration::from_secs(2);
         let timer = |at| {
             let (report, ran) = mpsc::channel();
             let job = pool.submit(
@@ -416,7 +415,6 @@ mod tests {
             (job, ran)
         };
         let (deadline, ran) = timer(due);
-        let (later, ran_later) = timer(next_due);
         let mut held = Vec::new();
         for _ in 0..WORKERS {
             let (entered, running) = mpsc::channel();
@@ -439,6 +437,10 @@ mod tests {
         ran.recv_timeout(Duration::from_secs(5)).unwrap();
         deadline.wait();
         assert!(pool.worker_count() > WORKERS);
+        // Install the later deadline while the spare is idle. No alarm is
+        // needed until that spare leaves the two blocked workers on their own.
+        let next_due = Instant::now() + EXTRA_WORKER_IDLE + Duration::from_secs(2);
+        let (later, ran_later) = timer(next_due);
         while pool.worker_count() > WORKERS {
             assert!(
                 Instant::now() < next_due,
