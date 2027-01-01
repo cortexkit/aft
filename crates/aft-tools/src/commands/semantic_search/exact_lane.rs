@@ -12,6 +12,8 @@ use crate::commands::semantic_search::comparator::{score_free_r3_cmp, CandidateR
 use crate::commands::semantic_search::generation_token::GenerationToken;
 use crate::commands::semantic_search::plan_table::{SearchLaneKind, SearchShape};
 use crate::commands::semantic_search::{LaneExecution, LaneInput, SearchLane};
+#[cfg(test)]
+pub(crate) use crate::search_index::exact_lane::verify_cached_exact_matches_in_text_with_member;
 pub use crate::search_index::exact_lane::{
     exact_phrase, exact_verification_tokens, is_definition_source, normalize_exact_phrase,
     push_normalized_exact_phrase, qualified_member_name, scan_symbols_in_text,
@@ -19,7 +21,7 @@ pub use crate::search_index::exact_lane::{
 };
 pub(crate) use crate::search_index::exact_lane::{
     identifier_boundaries, is_identifier_char, is_qualified_name, prepare_exact_text,
-    verify_cached_exact_matches_in_text_with_member, DeclarationQuery,
+    DeclarationQuery,
 };
 use crate::search_index::{
     read_request_corpus_file, read_search_corpus_file, RequestCorpusFile, SearchCorpusEligibility,
@@ -28,6 +30,7 @@ use crate::search_index::{
 use crate::search_state::waits::{self, SearchWait};
 use crate::symbols::SymbolKind;
 
+mod batch;
 mod fallback_files;
 
 pub(super) fn lexical_candidate_exactness(
@@ -435,19 +438,15 @@ impl ExactLane {
             bound_reason = Some("enumeration limit or filesystem boundary".into());
             stability_void = true;
         }
-        let bound_disclosure = bound_reason.as_ref().map(|reason| {
-            let coverage = if walk.walk_truncated {
-                format!("{files_visited} files; total unknown because enumeration stopped")
-            } else {
-                format!("{files_visited} of {discovered_files} discovered files")
-            };
-            let stability = if stability_void { " - page stability void" } else { "" };
-            format!(
-                "exact pass: bounded ({files_visited} files, {reason}){stability}; checked {coverage} (trigram index unavailable); source code and other files under {} not fully searched{hint}",
-                project_root.display(),
-                hint = aft_base::tool_gate::reply_hint("grep", "; use grep for an exhaustive check"),
-            )
-        });
+        let bound_disclosure = fallback_disclosure(
+            project_root,
+            bound_reason.as_deref(),
+            files_visited,
+            discovered_files,
+            walk.walk_truncated,
+            stability_void,
+            None,
+        );
 
         results.sort_by(score_free_r3_cmp);
 
@@ -561,26 +560,14 @@ impl ExactLane {
         fallback_options: Option<&FallbackExactOptions>,
         scope: &ExactEvidenceScope,
     ) -> Result<ServeOutcome, MemoError> {
-        let is_ready = index.is_some();
-        // Index loading can finish without changing snapshot_generation. Give
-        // fallback results a separate memo key so they cannot be reused once
-        // the full index is ready.
-        let memo_generation = if is_ready {
-            snapshot_generation
-        } else {
-            GenerationToken::new_with_str(&format!("fallback:{}", snapshot_generation.as_str()))
-        };
-        let mut key = MemoKey::new(
+        let key = exact_memo_key(
+            index.is_some(),
             project_root,
-            super::folder_scope::memo_generation(memo_generation),
+            snapshot_generation,
             query,
             include_tests,
-        )
-        .with_evidence_scope(scope.clone());
-        if scope == &ExactEvidenceScope::Declaration {
-            // Case and whitespace distinguish declaration queries and their literals.
-            key.normalized_query = query.trim().to_owned();
-        }
+            scope,
+        );
 
         let default_opts = FallbackExactOptions::default();
         let fallback_opts = fallback_options.unwrap_or(&default_opts);
@@ -606,6 +593,68 @@ impl ExactLane {
             }
         })
     }
+}
+
+fn fallback_disclosure(
+    root: &Path,
+    reason: Option<&str>,
+    files_visited: usize,
+    discovered_files: usize,
+    walk_truncated: bool,
+    stability_void: bool,
+    entries_examined: Option<usize>,
+) -> Option<String> {
+    let reason = reason?;
+    let coverage = if walk_truncated {
+        format!("{files_visited} files; total unknown because enumeration stopped")
+    } else {
+        format!("{files_visited} of {discovered_files} discovered files")
+    };
+    let stability = if stability_void {
+        " - page stability void"
+    } else {
+        ""
+    };
+    let mut disclosure = format!(
+        "exact pass: bounded ({files_visited} files, {reason}){stability}; checked {coverage} (trigram index unavailable); source code and other files under {} not fully searched{hint}",
+        root.display(),
+        hint = aft_base::tool_gate::reply_hint("grep", "; use grep for an exhaustive check"),
+    );
+    if let Some(entries) = entries_examined {
+        disclosure.push_str(&format!(
+            "; examined {entries} directory entries; narrow: path or query"
+        ));
+    }
+    Some(disclosure)
+}
+
+fn exact_memo_key(
+    index_ready: bool,
+    project_root: &Path,
+    snapshot_generation: GenerationToken,
+    query: &str,
+    include_tests: bool,
+    scope: &ExactEvidenceScope,
+) -> MemoKey {
+    // Loading can finish without changing the generation. Never serve a
+    // fallback set as if it were verified against the ready index.
+    let memo_generation = if index_ready {
+        snapshot_generation
+    } else {
+        GenerationToken::new_with_str(&format!("fallback:{}", snapshot_generation.as_str()))
+    };
+    let mut key = MemoKey::new(
+        project_root,
+        super::folder_scope::memo_generation(memo_generation),
+        query,
+        include_tests,
+    )
+    .with_evidence_scope(scope.clone());
+    if scope == &ExactEvidenceScope::Declaration {
+        // Case and whitespace distinguish declaration queries and their literals.
+        key.normalized_query = query.trim().to_owned();
+    }
+    key
 }
 
 impl SearchLane for ExactLane {

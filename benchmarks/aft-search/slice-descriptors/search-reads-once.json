@@ -1,0 +1,12 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft-tools/src/commands/semantic_search/code_references.rs",
+    "crates/aft-tools/src/commands/semantic_search/exact_lane/batch.rs",
+    "crates/aft-tools/src/commands/semantic_search/parse_preview.rs"
+  ],
+  "slices": ["search-reads-once"],
+  "note": "Require strict ranked-row and presentation parity on the reference. Cover the file size and preview budget separately in regression tests."
+}

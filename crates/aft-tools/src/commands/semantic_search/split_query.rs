@@ -326,6 +326,7 @@ impl PatternFile {
         ctx: &crate::context::AppContext,
         definition_lines: Option<&HashMap<PathBuf, u32>>,
         result: &mut super::HybridResult,
+        parses: &mut super::parse_preview::PreviewParses,
     ) -> bool {
         let definition_line = definition_lines
             .and_then(|lines| lines.get(self.path()))
@@ -354,24 +355,15 @@ impl PatternFile {
             Some((start as u32, end as u32))
         });
         // A preview must not populate the shared symbol index: its readiness
-        // determines which ranking methods a later search can use. So the
-        // index is only read here, and a parse on a miss is not kept. Nothing
-        // fills that index for another checkout, but the checkout's own
-        // records can hold the file's symbols.
+        // determines which ranking methods a later search can use. Cold
+        // parses use a separate cache for presentation only.
         let cached = super::waits::timed(super::waits::SearchWait::FileRead, || {
             crate::parser::fresh_cached_symbols(&ctx.symbol_cache(), self.path()).or_else(|| {
                 let view = ctx.data_checkout()?.view()?;
                 crate::data_layer::outline::stored_symbols(&view, self.path())
             })
         });
-        let symbols = cached.or_else(|| {
-            super::waits::timed(super::waits::SearchWait::Parse, || {
-                crate::parser::FileParser::new()
-                    .with_dynamic_languages(cfg!(feature = "wasm-grammars"))
-                    .extract_symbols_shared(self.path())
-                    .ok()
-            })
-        });
+        let symbols = cached.or_else(|| parses.symbols(self.path()));
         let Some(symbol) = symbols
             .as_deref()
             .and_then(|symbols| symbol_at(symbols, line, columns))

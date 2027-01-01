@@ -4,6 +4,21 @@ use crate::bounded_io;
 use crate::large_read_counts::{allow_whole, record_whole, Site};
 
 impl super::FileParser {
+    /// Extract symbols for a preview from bytes the caller already checked.
+    /// Unlike `extract_symbols`, this never publishes to a symbol index.
+    #[doc(hidden)]
+    pub fn symbols_from_preview_source(
+        path: &Path,
+        source: &str,
+        lang: super::LangId,
+    ) -> Result<Vec<crate::symbols::Symbol>, crate::error::AftError> {
+        let (tree, lang) = super::parse_resolved_source(path, source, lang)?;
+        #[cfg(any(test, feature = "test-support"))]
+        super::work_counters::TREE_PARSES.with(|count| count.set(count.get() + 1));
+        super::parse_deadline::check_work_deadline()?;
+        super::navigation_symbols::extract(source, &tree, lang)
+    }
+
     /// Parse the same checked source and metadata used for a file-table row.
     /// The cache stamp describes the opened handle, not a later path lookup.
     #[doc(hidden)]

@@ -1,0 +1,1 @@
+- **Search** answers multi-word questions faster and keeps matching files visible when finding their enclosing symbols would take too long.
