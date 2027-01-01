@@ -240,7 +240,8 @@ class ServiceProgram(CheckedProgram):
             name, arguments = "move", {"path": fields["file"], "destination": fields["destination"]}
         elif command == "bash":
             arguments = dict(fields["params"])
-            # The service's bash tool selects PowerShell itself on Windows.
+            # A chat's bash tool runs Git Bash on Windows when Git is installed,
+            # and PowerShell otherwise; the caller can't choose.
             name = "bash"
             arguments.pop("shell", None)
             del arguments["permissions_granted"]  # The runner has its own sandbox policy.
@@ -622,7 +623,8 @@ def rehearse(old: Path, new: Path, root: Path, checks: Checks):
         # Inspect the interrupted process as soon as its project is bound.
         check_tasks(aft, projects[0], user, main_session, tasks)
         check_read_deny(aft, projects[0], main_session)
-        greeting = "Write-Output $env:FIXTURE_GREETING" if os.name == "nt" else 'printf "%s\\n" "$FIXTURE_GREETING"'
+        # Git Bash and PowerShell both understand this line.
+        greeting = f"{Path(sys.executable).as_posix()} -c \"import os; print(os.environ['FIXTURE_GREETING'])\""
         task = launch(aft, main_session, "new command with old settings", greeting, 15000)
         done = wait_reply(aft, "bash_status", main_session, "new command completed",
                           lambda r: r.get("status") == "completed", params={"task_id": task})
