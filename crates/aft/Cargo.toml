@@ -47,6 +47,11 @@ name = "engine"
 path = "tests/engine/main.rs"
 
 [[test]]
+name = "scan_ocr"
+path = "tests/scan_ocr.rs"
+required-features = ["test-hooks", "aft-documents/test-support"]
+
+[[test]]
 name = "list_envelope"
 path = "tests/list_envelope/main.rs"
 

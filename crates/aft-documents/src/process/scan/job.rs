@@ -8,7 +8,9 @@ use std::time::Duration;
 use super::super::{ready_child, transport, wire, DocumentReader, Job, Pending};
 use super::pixels::Picture;
 use super::recogniser::{Ended, Supervisor};
-use super::{scans_can_fill, version, ScanInput};
+#[cfg(any(target_os = "linux", windows))]
+use super::PortablePaths;
+use super::{scans_can_fill, version, ScanInput, ScanUnavailable};
 use crate::cache::{Key, Writes};
 use crate::scans::ScanPage;
 use crate::{DocumentText, Format, Limits};
@@ -63,9 +65,40 @@ struct Work {
     idle_epoch: Option<u64>,
     reader: (Pending, mpsc::Sender<Job>),
     answer: Arc<Flight>,
+    #[cfg(any(target_os = "linux", windows))]
+    prepare: fn(&std::path::Path) -> Result<Option<PortablePaths>, ScanUnavailable>,
+    #[cfg(any(target_os = "linux", windows))]
+    model_storage: PathBuf,
 }
 
 impl DocumentReader {
+    #[cfg(any(target_os = "linux", windows))]
+    pub fn scan_unavailable(
+        &self,
+        cache: &std::path::Path,
+        content: aft_store::ContentKey,
+        page: u32,
+    ) -> Option<ScanUnavailable> {
+        let key = Key::new(cache, Format::Pdf, content);
+        let last = LAST_ENDED.lock().unwrap();
+        match last.as_ref() {
+            Some(((old, number), Ended::Unavailable(reason))) if old == &key && *number == page => {
+                Some(*reason)
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn scan_unavailable(
+        &self,
+        _: &std::path::Path,
+        _: aft_store::ContentKey,
+        _: u32,
+    ) -> Option<ScanUnavailable> {
+        None
+    }
+
     /// Counts, confidence and fixed error labels for tests of the recogniser.
     #[doc(hidden)]
     pub fn scan_measurement(
@@ -96,9 +129,11 @@ impl DocumentReader {
         (error, metrics.lines, metrics.lowest, metrics.covered)
     }
 
-    /// Bounds the caller's wait, not the recogniser's page. A cold Vision
-    /// process may finish and publish after the caller has received a reply.
+    /// Bounds the caller's wait, not the recogniser's page. Cold recognition
+    /// can finish and publish after the caller has received a reply.
     pub fn read_scan(&self, input: ScanInput<'_>) -> Option<Arc<DocumentText>> {
+        #[cfg(any(target_os = "linux", windows))]
+        let prepare = input.prepare;
         let ScanInput {
             root,
             content,
@@ -107,6 +142,7 @@ impl DocumentReader {
             page,
             idle,
             deadline,
+            ..
         } = input;
         if Instant::now() >= deadline
             || base.format != Format::Pdf
@@ -150,6 +186,10 @@ impl DocumentReader {
                         idle_epoch: idle.then(|| FOREGROUND.load(Ordering::Relaxed)),
                         reader: self.worker().ok()?,
                         answer: Arc::clone(&answer),
+                        #[cfg(any(target_os = "linux", windows))]
+                        prepare,
+                        #[cfg(any(target_os = "linux", windows))]
+                        model_storage: input.model_storage.into(),
                     })
                     .ok()?;
                 flights.insert(key, Arc::clone(&answer));
@@ -196,6 +236,8 @@ impl Dispatch {
 
 impl Work {
     fn run(self, recogniser: &mut Supervisor, writes: &mut Writes) -> Option<Arc<DocumentText>> {
+        #[cfg(any(target_os = "linux", windows))]
+        let prepare = self.prepare;
         let Self {
             key: (key, page),
             root,
@@ -257,9 +299,30 @@ impl Work {
                 if !keep_running() {
                     return None;
                 }
-                match recogniser.read(&root, idle_epoch.is_some(), pixels, &keep_running) {
+                #[cfg(any(target_os = "linux", windows))]
+                let result = recogniser.read(
+                    &root,
+                    idle_epoch.is_some(),
+                    || prepare(&self.model_storage),
+                    pixels,
+                    &keep_running,
+                );
+                #[cfg(target_os = "macos")]
+                let result = recogniser.read(&root, idle_epoch.is_some(), pixels, &keep_running);
+                match result {
                     Ok(Some(result)) => result,
-                    Ok(None) => return None,
+                    Ok(None) => {
+                        #[cfg(any(target_os = "linux", windows))]
+                        {
+                            // A pending retry must not show an earlier provisioning error.
+                            let mut last = LAST_ENDED.lock().unwrap();
+                            if matches!(last.as_ref(), Some(((old, number), Ended::Unavailable(_))) if old == &key && *number == page)
+                            {
+                                *last = None;
+                            }
+                        }
+                        return None;
+                    }
                     Err(reason) => {
                         *LAST_ENDED.lock().unwrap() = Some(((key, page), reason));
                         if !recogniser.disabled() {

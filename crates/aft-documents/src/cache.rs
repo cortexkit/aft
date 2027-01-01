@@ -16,7 +16,7 @@ use serde::Serialize;
 
 use crate::scans::ScanLayer;
 use crate::{process::MAX_ANSWER_BYTES, DocumentError, DocumentText, Format, ScanSummary};
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 use crate::{scans::ScanPage, Limits};
 
 pub(crate) type Cached = Result<Arc<DocumentText>, DocumentError>;
@@ -158,7 +158,7 @@ impl Key {
         Some(summary)
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     pub(crate) fn keep_scan(
         &self,
         recogniser: &str,

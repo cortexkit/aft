@@ -177,6 +177,7 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation",
  "objc2-vision",
+ "ort",
  "pdf_oxide",
  "quick-xml 0.39.4",
  "quick-xml 0.42.0",
@@ -185,6 +186,7 @@ dependencies = [
  "tracing",
  "unicode-segmentation",
  "windows-sys 0.61.2",
+ "yaml_serde",
  "zip",
 ]
 

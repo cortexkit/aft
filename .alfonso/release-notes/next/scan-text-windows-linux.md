@@ -1,0 +1,1 @@
+- Read scanned PDF pages on Windows and Linux. The first scan downloads about 38 MB of models and, if AFT's own ONNX Runtime isn't installed, usually another 5–8 MB.

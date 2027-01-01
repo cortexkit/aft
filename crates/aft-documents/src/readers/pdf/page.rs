@@ -258,7 +258,7 @@ fn paints_text(op: &Operator) -> bool {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(super) fn has_text_operators(bytes: &[u8]) -> Result<bool, Error> {
     let operators = parse_content_stream(bytes).map_err(|_| Error::Unreadable)?;
     Ok(operators.iter().any(paints_text))
