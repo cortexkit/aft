@@ -1,1 +1,1 @@
-In a repository with many worktrees, saving an edit to the search index no longer reads the index of every other worktree, a new worktree starts without comparing itself to all of them, and the hourly cleanup of index files finishes instead of starting over each time.
+- In a repository with many worktrees, saving an edit to the search index no longer reads the index of every other worktree, a new worktree starts without comparing itself to all of them, and the hourly cleanup of index files finishes instead of starting over each time.

@@ -18,6 +18,7 @@ ignore = "0.4"
 log = { version = "0.4", features = ["std"] }
 regex-syntax = "0.8"
 thiserror = "2"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

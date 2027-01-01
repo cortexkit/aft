@@ -1596,11 +1596,11 @@ fn unverified_leased_manifest(family: &Family, generation: Generation) -> Reclai
         .unwrap()
         .insert(family.dir().to_path_buf())
     {
-        log::warn!(
-            "index reclaim deferred: family={} dir={} generation={} reason=unverified_leased_manifest",
-            family.id(),
-            family.dir().display(),
-            generation
+        tracing::warn!(
+            family = %family.id(),
+            path = %family.dir().display(),
+            generation = %generation,
+            "index files stay: a generation in use could not be verified"
         );
     }
     ReclaimOutcome::UnverifiedLeasedManifest(generation)
