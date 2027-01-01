@@ -1,0 +1,1 @@
+- **A scanned page says "parts unreadable" only when something on it really couldn't be read.** Since 0.88.0, almost every page said so, also when each word was there.

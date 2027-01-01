@@ -132,8 +132,12 @@ fn attempt(picture: &Raster) -> Result<quality::Observation, AttemptError> {
             }
         }
     }
-    let covered = quality::coverage(&lines, &shapes, picture.width, picture.height);
-    let result = quality::Observation { lines, covered };
+    let (covered, unread) = quality::coverage(&lines, &shapes, picture.width, picture.height);
+    let result = quality::Observation {
+        lines,
+        covered,
+        unread,
+    };
     if !result.valid() {
         return Err(AttemptError::Unreadable);
     }

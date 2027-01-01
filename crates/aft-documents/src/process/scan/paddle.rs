@@ -170,8 +170,12 @@ impl Paddle {
         let boxes = self.detect(raster, width, height)?;
         let lines = recognize::lines(&mut self.recognizer, &self.dictionary, raster, &boxes)?;
         let shapes: Vec<_> = boxes.iter().map(|quad| quad.bounds()).collect();
-        let covered = quality::coverage(&lines, &shapes, raster.width, raster.height);
-        let observation = Observation { lines, covered };
+        let (covered, unread) = quality::coverage(&lines, &shapes, raster.width, raster.height);
+        let observation = Observation {
+            lines,
+            covered,
+            unread,
+        };
         if !observation.valid() {
             return Err(Failure::Recognition);
         }

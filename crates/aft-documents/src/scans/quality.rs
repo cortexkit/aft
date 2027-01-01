@@ -12,6 +12,8 @@ pub(crate) struct Observation {
     pub lines: Vec<order::Line>,
     /// Area of independently detected writing covered by the retained lines.
     pub covered: Option<f64>,
+    /// Pieces of that writing that are mostly outside the retained lines.
+    pub unread: usize,
 }
 
 fn in_range(value: f64) -> bool {
@@ -21,6 +23,7 @@ fn in_range(value: f64) -> bool {
 impl Observation {
     pub fn valid(&self) -> bool {
         self.covered.is_none_or(in_range)
+            && self.unread <= MAX_LINES
             && self.lines.len() <= MAX_LINES
             && self
                 .lines
@@ -98,13 +101,15 @@ impl Observation {
         if !self.accepted() {
             return ScanPage::Rejected(metrics);
         }
+        let unread = self.unread;
         let lines: Vec<_> = self
             .lines
             .into_iter()
             .filter(|line| line.confidence >= KEEP)
             .collect();
-        let partial =
-            lines.len() < metrics.lines || metrics.covered.is_some_and(|share| share < 1.0);
+        // The share isn't asked here: the two sets of rectangles never match
+        // to the pixel, so it stays below 1 on a page that was read completely.
+        let partial = lines.len() < metrics.lines || unread != 0;
         let lines = order::ordered_lines(lines);
         let boxes = lines
             .iter()
@@ -213,15 +218,17 @@ impl Rotations {
 
 /// Approximate the union of retained rectangles on the picture's pixel grid,
 /// capped to keep worst-case work linear in pixels plus rectangles. Each
-/// shape contributes its area, not one vote regardless of size.
+/// shape contributes its area, not one vote regardless of size. Also count the
+/// shapes that are less than half covered: nobody read those. Writing that was
+/// read is covered by more than four fifths, and missed writing not at all.
 pub(crate) fn coverage(
     lines: &[order::Line],
     shapes: &[[f64; 4]],
     width: u32,
     height: u32,
-) -> Option<f64> {
+) -> (Option<f64>, usize) {
     if shapes.is_empty() {
-        return None;
+        return (None, 0);
     }
     let (width, height) = (width.min(1024) as usize, height.min(1024) as usize);
     let stride = width + 1;
@@ -267,14 +274,17 @@ pub(crate) fn coverage(
             image[(y - 1) * stride + x - 1]
         }
     };
-    let (mut covered, mut total) = (0u64, 0u64);
+    let (mut covered, mut total, mut unread) = (0u64, 0u64, 0);
     for &shape in shapes {
         let (x0, x1, y0, y1) = quantize(shape);
-        total += ((x1 - x0) * (y1 - y0)) as u64;
-        covered +=
+        let area = ((x1 - x0) * (y1 - y0)) as u64;
+        let inside =
             (integral(x1, y1) + integral(x0, y0) - integral(x0, y1) - integral(x1, y0)) as u64;
+        total += area;
+        covered += inside;
+        unread += usize::from(inside * 2 < area);
     }
-    (total != 0).then(|| covered as f64 / total as f64)
+    ((total != 0).then(|| covered as f64 / total as f64), unread)
 }
 
 #[cfg(test)]
@@ -298,8 +308,36 @@ mod tests {
         ];
         assert_eq!(
             coverage(&lines, &[[0.0, 0.0, 1.0, 1.0]], 100, 100),
-            Some(0.75)
+            (Some(0.75), 0)
         );
-        assert_eq!(coverage(&lines, &[], 100, 100), None);
+        assert_eq!(coverage(&lines, &[], 100, 100), (None, 0));
+    }
+
+    #[test]
+    fn scan_page_is_partial_only_when_a_piece_of_writing_was_not_read() {
+        let page = |shapes: &[[f64; 4]]| {
+            let lines = vec![order::Line {
+                left: 0.1,
+                right: 0.9,
+                bottom: 0.8,
+                top: 0.9,
+                confidence: 1.0,
+                text: "sample".into(),
+            }];
+            let (covered, unread) = coverage(&lines, shapes, 1000, 1000);
+            let observation = Observation {
+                lines,
+                covered,
+                unread,
+            };
+            match observation.page(0) {
+                ScanPage::Text { partial, .. } => partial,
+                _ => panic!("the page wasn't read"),
+            }
+        };
+        // Slightly larger than the line that was read, as on every real page.
+        let read = [0.09, 0.79, 0.91, 0.91];
+        assert!(!page(&[read]));
+        assert!(page(&[read, [0.1, 0.5, 0.2, 0.52]]));
     }
 }

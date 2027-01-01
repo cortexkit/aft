@@ -133,7 +133,7 @@ pub(super) fn version() -> &'static str {
     }
     #[cfg(any(target_os = "linux", windows))]
     {
-        "pp-ocrv6-small-28fe5895-b8f84f0b-7330ab7-2"
+        "pp-ocrv6-small-28fe5895-b8f84f0b-7330ab7-3"
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {

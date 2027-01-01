@@ -118,7 +118,7 @@ pub(super) fn version() -> &'static str {
         } else {
             "unknown"
         };
-        format!("macos-{build}-5")
+        format!("macos-{build}-6")
     })
 }
 
