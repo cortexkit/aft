@@ -131,6 +131,7 @@ pub mod lsp_install_state;
 pub mod managed_lsp;
 pub mod memory;
 pub mod memory_profile;
+pub mod office_lock;
 pub mod registration;
 
 pub mod cortexkit_data;

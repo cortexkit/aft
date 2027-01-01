@@ -151,8 +151,11 @@ pub fn atomic_write_source(path: &Path, bytes: &[u8]) -> std::io::Result<SourceW
 pub(crate) fn atomic_write_renamed(
     path: &Path,
     bytes: &[u8],
+    original: &[u8],
 ) -> std::io::Result<SourceWriteOutcome> {
     let entry = aft_base::held_entry::HeldEntry::of(path)?;
+    // The rename changes the file's metadata, not the bytes the update used.
+    let seen = mutation::Version::existing(path, original.into());
     atomic_write_source_to(
         path,
         bytes,
@@ -160,7 +163,10 @@ pub(crate) fn atomic_write_renamed(
         SourceWriteTarget::RestoreIf {
             entry: &entry,
             create_only: false,
-            check: &|| Ok(()),
+            check: &|| {
+                guarded::last_look(path, || seen.check_exact_bytes(path))
+                    .map_err(std::io::Error::other)
+            },
         },
         |file, bytes| {
             use std::io::Write;

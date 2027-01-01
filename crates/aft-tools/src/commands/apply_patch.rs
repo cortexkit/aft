@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use aft_base::held_entry::HeldEntry;
+use aft_store::ContentKey;
 use lsp_types::FileChangeType;
 use serde_json::{json, Value};
 
@@ -37,6 +38,8 @@ struct ResolvedPath {
 #[derive(Default)]
 struct PatchAdmission {
     locks: std::cell::RefCell<HashMap<PathBuf, edit::mutation::FileLock>>,
+    installed: std::cell::RefCell<HashMap<PathBuf, Option<ContentKey>>>,
+    case_aliases: std::cell::RefCell<HashMap<PathBuf, PathBuf>>,
     last: HashMap<PathBuf, usize>,
     last_removal: HashMap<PathBuf, usize>,
     index: std::cell::Cell<usize>,
@@ -79,6 +82,8 @@ impl PatchAdmission {
         }
         Ok(Self {
             locks: std::cell::RefCell::new(paths.into_iter().zip(locks).collect()),
+            installed: Default::default(),
+            case_aliases: Default::default(),
             last,
             last_removal,
             index: std::cell::Cell::new(0),
@@ -95,6 +100,74 @@ impl PatchAdmission {
         if self.last.get(path) == Some(&self.index.get()) {
             self.locks.borrow_mut().remove(path);
         }
+    }
+
+    fn installed(&self, path: &Path, bytes: Option<&[u8]>) {
+        // A post-write disk read may already see another program's save.
+        let aliases = self.case_aliases.borrow();
+        let key = aliases.get(path).map_or(path, PathBuf::as_path);
+        self.installed
+            .borrow_mut()
+            .insert(key.to_path_buf(), bytes.map(ContentKey::of));
+    }
+
+    fn expected(&self, path: &Path) -> Option<Option<ContentKey>> {
+        let aliases = self.case_aliases.borrow();
+        let key = aliases.get(path).map_or(path, PathBuf::as_path);
+        self.installed.borrow().get(key).cloned()
+    }
+
+    fn remember_case_alias(&self, source: &Path, dest: &Path) {
+        let mut aliases = self.case_aliases.borrow_mut();
+        let key = aliases
+            .get(source)
+            .map_or(source, PathBuf::as_path)
+            .to_path_buf();
+        if dest != key {
+            aliases.insert(dest.to_path_buf(), key);
+        }
+    }
+
+    fn conflict(file: &ResolvedPath) -> String {
+        format!(
+            "{} was changed by another program after this patch's earlier change to it, so this part wasn't applied. Read the file again.",
+            file.rel,
+        )
+    }
+
+    fn check_bytes(&self, file: &ResolvedPath, bytes: &[u8]) -> Result<(), String> {
+        if self
+            .expected(&file.abs)
+            .is_some_and(|expected| expected != Some(ContentKey::of(bytes)))
+        {
+            return Err(Self::conflict(file));
+        }
+        Ok(())
+    }
+
+    fn check_presence(&self, file: &ResolvedPath) -> Result<(), String> {
+        if let Some(expected) = self.expected(&file.abs) {
+            let missing = fs::symlink_metadata(&file.abs)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            if expected.is_none() != missing {
+                return Err(Self::conflict(file));
+            }
+        }
+        Ok(())
+    }
+
+    /// Add and move destinations normally must be absent and are not opened for editing.
+    fn check_destination(&self, file: &ResolvedPath) -> Result<(), String> {
+        self.check_presence(file)?;
+        if self
+            .expected(&file.abs)
+            .is_some_and(|expected| expected.is_some())
+        {
+            let bytes =
+                edit::mutation::read_regular(&file.abs).map_err(|_| Self::conflict(file))?;
+            self.check_bytes(file, &bytes)?;
+        }
+        Ok(())
     }
 
     fn finish_hunk(&self) {
@@ -647,6 +720,7 @@ fn write_patched_file(
         return Err("produced invalid syntax (rolled back)".to_string());
     }
 
+    admission.installed(path, Some(write_result.text_left(content).as_bytes()));
     let on_disk = edit::mutation::read_regular_text(path).ok();
     let deleted = on_disk.is_none() && write_result.deleted_before_format();
     let final_content =
@@ -1046,6 +1120,7 @@ fn apply_add(
     write_warnings: &mut Vec<String>,
     admission: &PatchAdmission,
 ) -> Result<AppliedHunkResult, UpdateFailure> {
+    admission.check_destination(&resolved.source)?;
     if resolved.source.abs.exists() {
         let file = &resolved.source.abs;
         super::edit_target::check_plain_path(file)
@@ -1106,6 +1181,7 @@ fn apply_delete(
     backed_paths: &mut HashSet<PathBuf>,
     admission: &PatchAdmission,
 ) -> Result<AppliedHunkResult, String> {
+    admission.check_presence(&resolved.source)?;
     if !resolved.source.abs.exists() {
         return Err("file not found".to_string());
     }
@@ -1116,9 +1192,11 @@ fn apply_delete(
     let mut seen = edit::mutation::Version::without_content(&resolved.source.abs);
     let before = edit::mutation::read_regular_text(&resolved.source.abs)
         .map_err(|error| format!("failed to read before delete: {error}"))?;
+    admission.check_bytes(&resolved.source, before.as_bytes())?;
     seen.set_bytes(before.as_bytes().into());
     let deletions = line_count(&before);
     delete_file_with_backup(req, ctx, &resolved.source.abs, op_id, backed_paths, &seen)?;
+    admission.installed(&resolved.source.abs, None);
     admission.written(&resolved.source.abs);
     Ok(AppliedHunkResult {
         index: 0,
@@ -1155,11 +1233,17 @@ fn apply_update(
     use super::edit_target;
 
     let path = &resolved.source.abs;
+    admission.check_presence(&resolved.source)?;
     let edit_target::Source {
         text: original,
         observation,
         document,
-    } = edit_target::read(ctx, path).map_err(|error| match error {
+    } = edit_target::read_checked(ctx, path, |bytes| {
+        admission
+            .check_bytes(&resolved.source, bytes)
+            .map_err(edit_target::refused)
+    })
+    .map_err(|error| match error {
         edit_target::ReadError::Io(error) => format!("failed to read file: {error}").into(),
         edit_target::ReadError::Refused(error) => UpdateFailure::not_text(&error),
     })?;
@@ -1205,19 +1289,20 @@ fn apply_update(
                         &observation,
                     )?;
                     snapshot_taken = true;
+                } else {
+                    ctx.backup().lock().expect_content_in_step(
+                        req.session(),
+                        op_id,
+                        path,
+                        &edited.bytes,
+                    );
                 }
                 Ok(())
             });
             match written {
                 Ok(warnings) => {
-                    if !backed_paths.insert(path.clone()) {
-                        ctx.backup().lock().expect_content_in_step(
-                            req.session(),
-                            op_id,
-                            path,
-                            &edited.bytes,
-                        );
-                    }
+                    backed_paths.insert(path.clone());
+                    admission.installed(path, Some(&edited.bytes));
                     write_warnings.extend(warnings);
                 }
                 Err(error) => {
@@ -1314,6 +1399,7 @@ fn apply_move_update(
 ) -> Result<AppliedHunkResult, UpdateFailure> {
     let source = &resolved.source.abs;
     let case_only = edit::case_rename::is_case_only_alias(source, &dest.abs);
+    admission.check_destination(dest)?;
     if !case_only
         && !fs::symlink_metadata(&dest.abs)
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
@@ -1345,6 +1431,9 @@ fn apply_move_update(
     } else {
         false
     };
+    if case_only {
+        admission.remember_case_alias(source, &dest.abs);
+    }
     let case_dest_marked = case_only && backed_paths.insert(dest.abs.clone());
 
     let mut write = |target: PatchTarget<'_>| {
@@ -1421,6 +1510,7 @@ fn apply_move_update(
                 written.created,
                 dest_snapshot_taken,
                 backed_paths,
+                admission,
             );
             return Err(match rollback {
                 Ok(()) => error.to_string(),
@@ -1459,6 +1549,7 @@ fn apply_move_update(
             written.created,
             dest_snapshot_taken,
             backed_paths,
+            admission,
         );
         return Err(match (error, rollback) {
             (ReplaceError::Changed(error), Ok(())) => format!("move: {error}"),
@@ -1490,6 +1581,9 @@ fn apply_move_update(
                 .preserve_before_undo(req.session(), op_id, &dest.abs);
         }
     }
+    if !case_only {
+        admission.installed(source, None);
+    }
     admission.written(&resolved.source.abs);
     ctx.lsp_notify_watched_config_file(&resolved.source.abs, FileChangeType::DELETED);
 
@@ -1517,10 +1611,12 @@ fn rollback_move_destination(
     created: ReplacedFiles<'_>,
     dest_snapshot_taken: bool,
     backed_paths: &mut HashSet<PathBuf>,
+    admission: &PatchAdmission,
 ) -> Result<(), String> {
     if let Some((_, error)) = created.restore(|_, _| {}).pop() {
         return Err(error);
     }
+    admission.installed(dest, None);
     // Recovery data is only expendable after the destination is restored.
     if dest_snapshot_taken {
         discard_latest_backup(ctx, req, op_id, dest);

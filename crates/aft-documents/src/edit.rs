@@ -4,7 +4,6 @@ pub(crate) mod diff;
 pub(crate) mod xml;
 pub(crate) mod zip;
 
-use std::ffi::{OsStr, OsString};
 use std::fmt;
 
 use aft_base::line_changes::LineChange;
@@ -309,32 +308,6 @@ impl From<DocumentError> for EditRefusal {
             DocumentError::NotSupported => Self::ReadOnlyFormat,
         }
     }
-}
-
-/// Given a file's basename, return the names of its possible Office and LibreOffice locks.
-/// The caller checks for them beside the original file.
-pub fn lock_file_beside(name: impl AsRef<OsStr>) -> [OsString; 3] {
-    fn affix(prefix: &str, name: &OsStr, suffix: &str) -> OsString {
-        let mut result = OsString::from(prefix);
-        result.push(name);
-        result.push(suffix);
-        result
-    }
-    let name = name.as_ref();
-    // Word also replaces the first two characters of longer basenames with ~$.
-    let shortened = name
-        .to_str()
-        .and_then(|name| {
-            name.char_indices()
-                .nth(2)
-                .map(|(offset, _)| &name[offset..])
-        })
-        .map_or(name, OsStr::new);
-    [
-        affix("~$", name, ""),
-        affix("~$", shortened, ""),
-        affix(".~lock.", name, "#"),
-    ]
 }
 
 pub(crate) fn check_request(
