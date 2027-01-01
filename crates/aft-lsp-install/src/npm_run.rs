@@ -13,9 +13,10 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::time;
 
+use crate::cache_paths::INSTALLED_FILE;
 use crate::digest::DigestCache;
 use crate::http::{self, check_cancel};
-use crate::lock::InstallLock;
+use crate::lock::{remove_if_present, InstallLock};
 use crate::npm_select::{self, NpmCandidate, SelectedNpm};
 use crate::registry::{Registry, DEFAULT_REGISTRY};
 use crate::tables::{Host, InstallSource, NpmSpec, ServerSpec};
@@ -228,6 +229,7 @@ impl NpmInstaller {
         let unconfirmed_for_test = false;
         let run = run_install(
             command,
+            install_dir.clone(),
             lock.pin_for_blocking_task(),
             cancelled.clone(),
             unconfirmed_for_test,
@@ -404,7 +406,6 @@ fn command(npm: &SelectedNpm) -> Command {
     if let Some(path) = npm_select::prepend_path(&npm.bin_dir) {
         command.env("PATH", path);
     }
-    terminate::configure(&mut command);
     command
 }
 
@@ -510,17 +511,16 @@ async fn probe_cutoff(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> io::Result<bool> {
     check_cancel(cancelled)?;
-    let mut child = command(npm)
-        .arg("--version")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let tree = Tree(child.id().expect("new npm process has a PID"));
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
+    let tree = Tree::spawn(
+        command(npm)
+            .arg("--version")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
+    let (mut stdout, mut stderr) = tree.take_output();
     let probe = async {
         let (status, version, _) = tokio::try_join!(
-            child.wait(),
+            tree.wait_leader(),
             bounded_output(&mut stdout, true),
             bounded_output(&mut stderr, false)
         )?;
@@ -538,8 +538,8 @@ async fn probe_cutoff(
         () = terminate::cancelled(cancelled) => Err(cancel_error()),
         result = time::timeout(PROBE_TIMEOUT, probe) => result.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "npm --version exceeded 5 s"))),
     };
-    if result.is_err() || tree.needs_cleanup() {
-        let _ = tree.terminate(&mut child, false).await;
+    if !tree.try_finish().is_ok_and(|status| status.is_some()) {
+        let _ = tree.terminate(false).await;
     }
     result
 }
@@ -584,8 +584,8 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// If the runtime is dropped after spawn, a child may still be writing even
-/// after kill-on-drop signals its leader. Retain the guard unless exit was verified.
+/// If the runtime is dropped after spawn, a child may still be writing.
+/// Retain the guard unless the whole tree's exit was verified.
 struct ProcessLock(Option<InstallLock>);
 
 impl ProcessLock {
@@ -604,6 +604,7 @@ impl Drop for ProcessLock {
 
 async fn run_install(
     mut command: Command,
+    install_dir: PathBuf,
     lock: InstallLock,
     cancelled: impl Fn() -> bool + Send + Sync + 'static,
     unconfirmed_for_test: bool,
@@ -613,24 +614,29 @@ async fn run_install(
     let cancelled = move || flag.load(Ordering::Relaxed) || cancelled();
     tokio::spawn(async move {
         check_cancel(&cancelled)?;
-        let mut child = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        let tree = Tree::spawn_prepared(command.stdout(Stdio::null()).stderr(Stdio::null()), || {
+            // npm updates in place. The old entrypoint can keep its digest
+            // even while npm rewrites its dependencies. Withdraw the old
+            // certificate before any writes, but keep it if npm never runs.
+            let previous = NpmMetadata::read(&install_dir);
+            remove_if_present(&install_dir.join(INSTALLED_FILE))?;
+            Ok(|| previous.map_or(Ok(()), |meta| meta.write(&install_dir)))
+        })?;
         let guard = ProcessLock(Some(lock));
-        let tree = Tree(child.id().expect("new npm process has a PID"));
         let deadline = time::Instant::now() + INSTALL_TIMEOUT;
         let (mut result, mut interrupted) = tokio::select! {
             biased;
             () = terminate::cancelled(&cancelled) => (Run::Cancelled, true),
-            status = child.wait() => match status {
+            status = tree.wait_leader() => match status {
                 Ok(status) if status.success() => (Run::Finished, false),
                 Ok(status) => (Run::Failed(format!("npm install exited with {status}")), false),
                 Err(error) => (Run::Failed(format!("could not wait for npm install: {error}")), true),
             },
             () = time::sleep_until(deadline) => (Run::Failed(INSTALL_TIMEOUT_REASON.into()), true),
         };
-        let mut confirmed = matches!(child.try_wait(), Ok(Some(status)) if !cfg!(windows) || !interrupted || status.success())
-            && !tree.needs_cleanup();
+        let mut confirmed = tree.try_finish().is_ok_and(|status| status.is_some());
         if !confirmed && matches!(result, Run::Finished) {
-            // Reaping npm doesn't guarantee its process group has disappeared yet.
+            // npm can exit successfully before its descendants finish writing.
             let drain_deadline = (time::Instant::now() + GROUP_DRAIN_GRACE).min(deadline);
             tokio::select! {
                 biased;
@@ -642,7 +648,7 @@ async fn run_install(
                     result = Run::Failed(INSTALL_TIMEOUT_REASON.into());
                     interrupted = true;
                 }
-                drained = tree.wait_for_exit(&mut child, drain_deadline) => {
+                drained = tree.wait_for_exit(drain_deadline) => {
                     confirmed = drained;
                     if !drained {
                         result = Run::Failed("npm install exited before its process group".into());
@@ -650,7 +656,7 @@ async fn run_install(
                 }
             }
         }
-        let confirmed = confirmed || tree.terminate(&mut child, true).await;
+        let confirmed = confirmed || tree.terminate(true).await;
         // The fixture still terminates the real child; only confirmation is faulted.
         Ok(finish_install(guard, result, confirmed && !(interrupted && unconfirmed_for_test)))
     }).await.map_err(io::Error::other)?
@@ -698,6 +704,32 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn npm_spawn_failure_preserves_the_previous_certificate() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = CachePaths::new(root.path());
+        let lock = InstallLock::try_acquire(&paths, "fixture", now())
+            .unwrap()
+            .unwrap();
+        let install_dir = paths.package("fixture");
+        let previous = NpmMetadata {
+            version: "1.0.0".into(),
+            installed_at: now().to_rfc3339(),
+            sha256: Some("9".repeat(64)),
+        };
+        previous.write(&install_dir).unwrap();
+        let certificate = install_dir.join(INSTALLED_FILE);
+        let before = fs::read(&certificate).unwrap();
+        let command = Command::new(root.path().join("does-not-exist"));
+
+        let error = run_install(command, install_dir, lock, || false, false)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(fs::read(certificate).unwrap(), before);
     }
 
     fn script(path: &Path, body: &str) {

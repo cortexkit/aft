@@ -522,7 +522,8 @@ printf '%s\n' "$$" > leader-pid
             )
             .await
     });
-    // Keep a group member alive until the installer has reaped the npm leader.
+    // Keep a group member alive after npm exits. Its unreaped leader must
+    // still pin the group number while the installer can signal the group.
     await_file(&dir.join("leader-exiting")).await;
     let pid = fs::read_to_string(dir.join("leader-pid"))
         .unwrap()
@@ -530,13 +531,19 @@ printf '%s\n' "$$" > leader-pid
         .parse::<libc::pid_t>()
         .unwrap();
     tokio::time::timeout(Duration::from_secs(15), async {
-        while unsafe { libc::kill(pid, 0) } == 0 {
+        while !aft_base::process::process_group_identities(pid)
+            .is_ok_and(|members| !members.iter().any(|member| member.pid == pid as u32))
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
     })
     .await
-    .expect("installer did not reap npm");
+    .expect("npm leader did not exit");
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "leader reaped before group drained"
+    );
     let lock_still_held = InstallLock::try_acquire(&paths, PKG, now())
         .unwrap()
         .is_none();
@@ -559,8 +566,7 @@ printf '%s\n' "$$" > leader-pid
         assert!(dir.join("group-member-terminated").is_file());
     }
     assert!(lock_still_held);
-    assert_eq!(unsafe { libc::kill(-pid, 0) }, -1);
-    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    assert!(aft_base::process::process_group_is_clean(pid));
     assert!(!paths.install_lock(PKG).exists());
 }
 

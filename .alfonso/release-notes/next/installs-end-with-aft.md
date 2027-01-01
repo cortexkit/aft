@@ -1,0 +1,1 @@
+- **When AFT ends, an installation of a language server ends with it,** and the next start installs it again. Until now, `npm` could go on writing for a moment after an update or a restart.
