@@ -178,7 +178,7 @@ fn draw(image: &CGImage, width: u32, height: u32, orientation: Orientation) -> O
     let mut oriented = DynamicImage::ImageLuma8(GrayImage::from_raw(width, height, gray)?);
     oriented.apply_orientation(orientation);
     let gray = oriented.into_luma8();
-    Ok(Raster {
+    Some(Raster {
         width: gray.width(),
         height: gray.height(),
         gray: gray.into_raw(),
