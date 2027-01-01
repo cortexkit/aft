@@ -395,7 +395,8 @@ impl InUse {
     }
 
     fn holds(&self, root: Option<&Path>) -> bool {
-        root.is_some_and(|root| self.folders.iter().any(|folder| root.starts_with(folder)))
+        root.map(normalize_path)
+            .is_some_and(|root| self.folders.iter().any(|folder| root.starts_with(folder)))
     }
 }
 

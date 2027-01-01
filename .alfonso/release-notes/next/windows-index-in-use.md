@@ -1,0 +1,1 @@
+- On Windows, the clean-up of old index files never takes those of a repository that lies in an open folder of repositories.
