@@ -1,6 +1,6 @@
 # Release notes format
 
-Every release's notes (`.alfonso/release-notes/vX.Y.Z.md`, published as the GitHub release body) follow this format. The v0.58.0 notes are the reference example.
+Every release's notes (`.alfonso/release-notes/vX.Y.Z.md`, published as the GitHub release body) follow this format. The v0.88.0 notes are the reference example.
 
 ```
 # vX.Y.Z

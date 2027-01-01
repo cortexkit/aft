@@ -1533,10 +1533,7 @@ function mergeSemanticConfig(
   const projectSemantic: Record<string, unknown> = {};
   if (overrideSemantic) {
     const documents = overrideSemantic.documents;
-    if (
-      documents === "off" ||
-      (documents === "on_device" && baseSemantic?.documents !== "off")
-    )
+    if (documents === "off" || (documents === "on_device" && baseSemantic?.documents !== "off"))
       projectSemantic.documents = documents;
     if (overrideSemantic.model !== undefined) projectSemantic.model = overrideSemantic.model;
     if (overrideSemantic.timeout_ms !== undefined)
