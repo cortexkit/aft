@@ -12,6 +12,7 @@ fn decoder_fixture() {
     let Some(parent) = std::env::var_os("AFT_HEIC_TEST_PARENT") else {
         return;
     };
+    println!("aft document fixture");
     let code = run_entry(&[parent, "open".into()]);
     std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 3 });
 }
@@ -36,8 +37,8 @@ fn heic_decoder_proves_the_box_before_reading_any_picture() {
     command.env_clear();
     let result = launch(command, CARD.into(), Mode::Header);
     assert!(
-        result.is_err(),
-        "an unconfined decoder should not send its ready token"
+        matches!(&result, Err(error) if error.kind() != io::ErrorKind::TimedOut),
+        "an unconfined decoder should refuse before the handshake deadline"
     );
 }
 
