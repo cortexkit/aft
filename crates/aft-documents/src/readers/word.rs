@@ -1,6 +1,8 @@
 mod edit;
 mod inline;
+pub(super) use inline::{safe_url, url as write_url};
 mod numbering;
+pub(super) use numbering::formatted as format_number;
 mod paragraphs;
 mod styles;
 

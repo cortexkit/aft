@@ -1,4 +1,4 @@
-//! The text of documents: Word, Excel, PowerPoint, EPUB, email and PDF files.
+//! The text of Word, Excel, PowerPoint, OpenDocument, EPUB, email and PDF files.
 //!
 //! A reader turns the bytes of one file into a [`DocumentText`]: plain text whose
 //! lines every tool shows and takes, and parts that say where each stretch of it
@@ -79,6 +79,7 @@ pub fn read(format: Format, bytes: &[u8], limits: &Limits) -> Result<DocumentTex
     match format {
         Format::Word => readers::word::read(bytes, limits),
         Format::PowerPoint => readers::slides::read(bytes, limits),
+        Format::OpenText | Format::OpenPresentation => readers::odf::read(format, bytes, limits),
         Format::Epub => readers::epub::read(bytes, limits),
         Format::Excel | Format::OldExcel | Format::OpenSheet => {
             readers::sheets::read(format, bytes, limits)

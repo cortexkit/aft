@@ -251,11 +251,29 @@ fn format_name(format: Format) -> &'static str {
         Format::Word => "Word",
         Format::Excel | Format::OldExcel => "Excel",
         Format::OpenSheet => "ODS",
+        Format::OpenText => "ODT",
+        Format::OpenPresentation => "ODP",
         Format::PowerPoint => "PowerPoint",
         Format::Epub => "EPUB",
         Format::Email | Format::Mailbox => "email",
         Format::Pdf => "PDF",
         Format::Unsupported(_) => "unsupported document",
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn odf_hint_names_templates_with_their_document_family() {
+    for (extension, label) in [
+        ("odt", "ODT"),
+        ("ott", "ODT"),
+        ("odp", "ODP"),
+        ("otp", "ODP"),
+    ] {
+        assert_eq!(
+            format_name(Format::from_extension(extension).unwrap()),
+            label
+        );
     }
 }
 

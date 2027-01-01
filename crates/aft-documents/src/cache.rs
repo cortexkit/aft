@@ -68,6 +68,8 @@ impl Key {
             Format::Excel => "excel",
             Format::OldExcel => "xls",
             Format::OpenSheet => "ods",
+            Format::OpenText => "odt",
+            Format::OpenPresentation => "odp",
             Format::PowerPoint => "powerpoint",
             Format::Epub => "epub",
             Format::Email => "email",

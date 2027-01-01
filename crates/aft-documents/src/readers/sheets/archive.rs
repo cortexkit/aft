@@ -22,7 +22,7 @@ pub(super) fn inspect(
     if zip.has_duplicate_names() {
         return Err(damaged());
     }
-    if zip.len() > u16::MAX as usize {
+    if zip.len() > crate::package::MAX_PACKAGE_ENTRIES {
         return Err(budget(limit));
     }
     let mut remaining = limit;
