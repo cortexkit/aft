@@ -143,6 +143,7 @@ impl DocumentReader {
                 text: text.into(),
                 partial: false,
                 metrics: ScanMetrics::default(),
+                geometry: None,
             }
         };
         Key::new(root, base.format, content)

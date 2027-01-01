@@ -98,7 +98,18 @@ pub(crate) enum ScanPage {
         text: String,
         partial: bool,
         metrics: ScanMetrics,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        geometry: Option<ScanGeometry>,
     },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct ScanGeometry {
+    /// Clockwise quarter turns applied to the raster before recognising it.
+    pub turns: u8,
+    /// One normalized [left, top, right, bottom] rectangle per rendered line,
+    /// with the origin at the top left of the turned raster.
+    pub boxes: Vec<[f32; 4]>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -108,6 +119,8 @@ pub(crate) struct ScanMetrics {
     pub covered: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alphanumeric: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turns: Option<u8>,
 }
 
 // Backend errors can include input. Keep only a fixed domain and numeric code,
@@ -136,10 +149,11 @@ impl std::fmt::Display for ScanDiagnostic {
 }
 
 impl ScanPage {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn without_character_count(mut self) -> Self {
         match &mut self {
             Self::Text { metrics, .. } | Self::Rejected(metrics) => metrics.alphanumeric = None,
-            Self::Blank | Self::Unreadable => {}
+            Self::Blank | Self::Unreadable | Self::Failed(_) => {}
         }
         self
     }
@@ -158,6 +172,15 @@ impl ScanPage {
             Self::Blank
         } else {
             self
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+    pub(crate) fn needs_geometry(&self) -> bool {
+        match self {
+            Self::Text { geometry, .. } => geometry.is_none(),
+            Self::Rejected(metrics) => metrics.turns.is_none(),
+            _ => false,
         }
     }
 
@@ -274,6 +297,7 @@ mod tests {
                 text: text.into(),
                 partial: false,
                 metrics: ScanMetrics::default(),
+                geometry: None,
             }
             .for_picture()
         };
@@ -322,6 +346,7 @@ mod tests {
                     text: "Alder lanterns\n7352 coins".into(),
                     partial: true,
                     metrics: ScanMetrics::default(),
+                    geometry: None,
                 },
             ),
             (
@@ -330,6 +355,7 @@ mod tests {
                     text: "Should never replace native letters".into(),
                     partial: false,
                     metrics: ScanMetrics::default(),
+                    geometry: None,
                 },
             ),
             (3, ScanPage::Blank),

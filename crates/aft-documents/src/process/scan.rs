@@ -99,6 +99,10 @@ impl super::DocumentReader {
     pub fn read_scan(&self, _: ScanInput<'_>) -> Option<Arc<DocumentText>> {
         None
     }
+
+    pub fn read_scan_geometry(&self, _: ScanInput<'_>) -> Option<Arc<DocumentText>> {
+        None
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]

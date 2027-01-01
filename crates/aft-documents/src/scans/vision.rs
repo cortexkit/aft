@@ -19,7 +19,9 @@ use super::{order, quality, ScanDiagnostic};
 // Request revision 3 introduced automatic language detection. Keep this in
 // step with the sidecar version when changing the OCR request or its output.
 const VISION_REVISION: usize = 3;
-pub(crate) fn recognize(picture: &Raster) -> Result<Option<quality::Selected>, ScanDiagnostic> {
+pub(crate) fn recognize(
+    picture: &Raster,
+) -> Result<Option<(u8, quality::Selected)>, ScanDiagnostic> {
     let mut attempts = quality::Rotations::default();
     for rotation in [0, 1, 3, 2] {
         let recognized = autoreleasepool(|_| {
