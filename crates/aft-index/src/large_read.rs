@@ -39,6 +39,7 @@ pub fn visit_lines(
     mut visit: impl FnMut(usize, usize, &[u8]),
 ) -> io::Result<()> {
     use std::io::{BufRead, Read};
+    aft_base::cloud_files::require_local_for_search(path)?;
     let file = aft_base::call_places::open(path)?;
     let size = file.metadata()?.len();
     let mut reader = io::BufReader::with_capacity(64 * 1024, file.take(size));
@@ -673,6 +674,15 @@ impl<'a> WholeLines<'a> {
             fallback: true,
             ..Self::indexed(content)
         }
+    }
+
+    pub(crate) fn line_at(&self, line: u32) -> Option<&'a [u8]> {
+        // The match already asked for its line, so the line table is built.
+        let starts = self.line_starts.as_ref()?;
+        let index = line.checked_sub(1)? as usize;
+        let start = *starts.get(index)?;
+        let end = starts.get(index + 1).copied().unwrap_or(self.content.len());
+        Some(&self.content[start..end])
     }
 }
 

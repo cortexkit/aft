@@ -335,11 +335,11 @@ fn stale_write_after_backup_discards_undo() {
 }
 
 #[test]
-fn stale_write_binary_original_is_also_observed() {
+fn stale_write_keeps_a_binary_saved_after_reading_text() {
     let dir = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap();
     let path = root.join("original.bin");
-    std::fs::write(&path, [0xff, 0xfe]).unwrap();
+    std::fs::write(&path, b"ok").unwrap();
     let ctx = context(&root);
     let changed_path = path.clone();
     set_before_check(

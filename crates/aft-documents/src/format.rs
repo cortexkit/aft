@@ -1,0 +1,146 @@
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+/// How many bytes of a file [`Format::detect`] needs.
+pub const HEAD_BYTES: usize = 1024;
+pub(crate) const COMPOUND_MAGIC: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Format {
+    Word,
+    Excel,
+    /// `.xls`, the binary format before 2007.
+    OldExcel,
+    OpenSheet,
+    PowerPoint,
+    Epub,
+    Email,
+    Mailbox,
+    Pdf,
+}
+
+impl Format {
+    /// An ending can nominate a document for discovery but does not prove its format.
+    pub fn from_extension(ending: &str) -> Option<Self> {
+        match ending.to_ascii_lowercase().as_str() {
+            "docx" | "docm" | "dotx" => Some(Self::Word),
+            "xlsx" | "xlsm" | "xltx" => Some(Self::Excel),
+            "xls" => Some(Self::OldExcel),
+            "ods" => Some(Self::OpenSheet),
+            "pptx" | "pptm" | "ppsx" => Some(Self::PowerPoint),
+            "epub" => Some(Self::Epub),
+            "eml" => Some(Self::Email),
+            "mbox" => Some(Self::Mailbox),
+            "pdf" => Some(Self::Pdf),
+            _ => None,
+        }
+    }
+
+    pub fn from_name(name: &Path) -> Option<Self> {
+        Self::from_extension(name.extension()?.to_str()?)
+    }
+
+    /// The format of a file by its name and its first bytes. Both must agree, except
+    /// for a PDF, which its first bytes prove.
+    pub fn detect(name: &Path, head: &[u8]) -> Option<Self> {
+        if head.starts_with(b"%PDF-") {
+            return Some(Self::Pdf);
+        }
+        let format = Self::from_name(name)?;
+        let zip = head.starts_with(b"PK\x03\x04");
+        // Encrypted Office Open XML uses a compound file, not ZIP. Its directory
+        // can be past the header read here, so `read` checks the stream itself.
+        let compound = head.starts_with(COMPOUND_MAGIC);
+        let signature_matches = match format {
+            Self::Word | Self::Excel | Self::PowerPoint => zip || compound,
+            Self::OpenSheet | Self::Epub => zip,
+            Self::OldExcel => compound || bare_biff(head),
+            Self::Email => is_header(email_headers(head)),
+            Self::Mailbox => head.starts_with(b"From "),
+            Self::Pdf => false,
+        };
+        signature_matches.then_some(format)
+    }
+
+    /// The version of what a reader puts out. A higher one makes AFT read a file
+    /// again whose text it has kept.
+    pub fn version(self) -> u32 {
+        match self {
+            Self::Pdf => 3,
+            _ => 2,
+        }
+    }
+
+    /// "an Excel file", for a sentence.
+    pub fn with_article(self) -> &'static str {
+        match self {
+            Self::Word => "a Word file",
+            Self::Excel | Self::OldExcel => "an Excel file",
+            Self::OpenSheet => "an OpenDocument spreadsheet",
+            Self::PowerPoint => "a PowerPoint file",
+            Self::Epub => "an EPUB book",
+            Self::Email => "an email",
+            Self::Mailbox => "a mailbox file",
+            Self::Pdf => "a PDF",
+        }
+    }
+}
+
+/// Some exports keep the envelope line before an otherwise standalone message.
+pub(crate) fn email_headers(bytes: &[u8]) -> &[u8] {
+    if bytes.starts_with(b"From ") {
+        bytes
+            .splitn(2, |&byte| byte == b'\n')
+            .nth(1)
+            .unwrap_or_default()
+    } else {
+        bytes
+    }
+}
+
+/// Excel 2–4 files can be raw binary streams rather than compound documents.
+pub(crate) fn bare_biff(bytes: &[u8]) -> bool {
+    matches!(
+        bytes,
+        [0x09, 0x00, 0x04, 0x00, 0x00, 0x00, _, 0x00, ..]
+            | [0x09, 0x02 | 0x04, 0x06, 0x00, 0x00, 0x00, _, 0x00, ..]
+    )
+}
+
+/// An email begins with a header field: a name without spaces, then a colon.
+pub(crate) fn is_header(head: &[u8]) -> bool {
+    let line = head
+        .split(|&byte| matches!(byte, b'\r' | b'\n'))
+        .next()
+        .unwrap_or(head);
+    line.iter()
+        .position(|byte| *byte == b':')
+        .is_some_and(|colon| colon > 0 && line[..colon].iter().all(u8::is_ascii_graphic))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_format_needs_the_name_and_the_first_bytes() {
+        let detect = |name: &str, head: &[u8]| Format::detect(Path::new(name), head);
+        let zip = b"PK\x03\x04rest".as_slice();
+        assert_eq!(detect("Budget.XLSX", zip), Some(Format::Excel));
+        assert_eq!(detect("letter.docx", zip), Some(Format::Word));
+        assert_eq!(detect("letter.docx", b"plain text"), None);
+        assert_eq!(detect("archive.zip", zip), None);
+        assert_eq!(detect("without ending", b"%PDF-1.7\n"), Some(Format::Pdf));
+        assert_eq!(
+            detect("note.eml", b"Received: from host\r\nTo: x\r\n"),
+            Some(Format::Email)
+        );
+        assert_eq!(detect("note.eml", b"no header here: at all"), None);
+        assert_eq!(
+            detect("all.mbox", b"From a@example.com Mon"),
+            Some(Format::Mailbox)
+        );
+    }
+}

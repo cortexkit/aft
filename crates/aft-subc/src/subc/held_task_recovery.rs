@@ -273,18 +273,33 @@ pub(super) fn start_with_notices(
     push_senders: PushSenders,
     storage: PathBuf,
     connection: PathBuf,
+    metrics: Arc<DispatchPathMetrics>,
 ) -> tokio::task::JoinHandle<()> {
     let runtime = tokio::runtime::Handle::current();
     let notice_executor = executor.clone();
     start(app, executor, push_senders, storage, move |replayed| {
-        // The actor holding a task accepts the offer; other actors ignore it.
-        if !replayed.is_empty() {
-            for actor in notice_executor.actor_contexts() {
-                runner_notices::offer_replayed(actor.bash_background().clone(), replayed);
-            }
-        }
+        send_notices(&metrics, &notice_executor, replayed);
         runtime.spawn(async move { super::awaited_work::start(&connection, notice_executor) });
     })
+}
+
+/// Send the notices of the recovered commands: now for one that has ended, and
+/// when it ends for one that still runs. No chat may have opened its project
+/// since the restart, and only a route makes a project's registry known.
+fn send_notices(
+    metrics: &DispatchPathMetrics,
+    executor: &Executor,
+    replayed: &[(String, Vec<String>)],
+) {
+    if replayed.is_empty() {
+        return;
+    }
+    for (root, actor) in executor.actor_entries() {
+        let registry = actor.bash_background();
+        metrics.completion_delivery.keep_registry(root, registry);
+        // The actor holding a task accepts the offer; other actors ignore it.
+        runner_notices::offer_replayed(registry.clone(), replayed);
+    }
 }
 
 fn recover(
@@ -863,6 +878,84 @@ pub(crate) mod tests {
         .await
         .unwrap();
         received.await.unwrap();
+        for actor in executor.actor_contexts() {
+            actor.bash_background().detach();
+        }
+    }
+
+    /// The command outlives the restart and ends while no chat has a route.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runner_gets_the_notice_of_a_command_that_ends_after_a_restart_without_a_bind() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let storage = dir.path().join("storage");
+        std::fs::create_dir_all(&root).unwrap();
+        let old = context(&root, &storage);
+        let (task_id, layout, _key) = saved_local(&old, &root);
+        let mut metadata = read_task_at(&layout).unwrap();
+        // A personal chat of an app counts as its runner's by the principal.
+        metadata.launching_identity = Some(crate::bash_background::TaskIdentity {
+            principal: Some("reserved:thalamus-harness".into()),
+            harness: "opencode".into(),
+            session: "held-worker".into(),
+        });
+        metadata.launching_raw_harness = Some("opencode".into());
+        metadata.call_key = None;
+        write_task_at(&layout, &metadata).unwrap();
+        crate::db::bash_tasks::upsert_bash_task(
+            &old.db().unwrap().lock().unwrap(),
+            &metadata.to_bash_task_row("runner", &layout.paths).unwrap(),
+        )
+        .unwrap();
+        drop(old);
+
+        let restarted = context(&root, &storage);
+        let executor = Arc::new(Executor::new());
+        let metrics = Arc::new(DispatchPathMetrics::new());
+        let (reliable_tx, mut ended) = push::ReliableIngress::channel(Arc::default());
+        let senders = PushSenders {
+            reliable_tx,
+            ..senders()
+        };
+        let (known, observing) = (metrics.clone(), executor.clone());
+        start(
+            restarted.app(),
+            executor.clone(),
+            senders,
+            storage,
+            move |replayed| send_notices(&known, &observing, replayed),
+        )
+        .await
+        .unwrap();
+        let capture = runner_notices::test_endpoint::capture(&task_id, false);
+        std::fs::write(root.join("release"), "").unwrap();
+        let (root, frame) = tokio::time::timeout(Duration::from_secs(30), ended.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        push::process_reliable_push_frame(
+            &mpsc::channel(4).0,
+            &metrics,
+            &HashMap::new(),
+            &HashMap::new(),
+            &SessionIdentities::default(),
+            &mut RetryBuffer::new(),
+            &mut PushBuffer::default(),
+            &mut push::CompletedTaskIds::default(),
+            root,
+            frame,
+            None,
+        );
+        let notice = capture
+            .receiver
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(notice.session, "held-worker");
+        assert_eq!(
+            notice.request["params"]["send_id"],
+            format!("aft:bash:{task_id}")
+        );
         for actor in executor.actor_contexts() {
             actor.bash_background().detach();
         }

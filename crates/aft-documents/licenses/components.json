@@ -1,0 +1,16 @@
+[
+  {
+    "name": "Adobe CMap, CID to Unicode and glyph-name data in PDFOxide",
+    "version": "pdf_oxide 0.3.82",
+    "license": "BSD-3-Clause",
+    "source": "https://github.com/yfedoseev/pdf_oxide/blob/7c562c35e108efa33f80b91904c47da83fb12dd0/NOTICE",
+    "text_file": "adobe-mapping-data.txt"
+  },
+  {
+    "name": "Adobe Core 14 font metrics in PDFOxide",
+    "version": "pdf_oxide 0.3.82",
+    "license": "APAFML",
+    "source": "https://github.com/yfedoseev/pdf_oxide/blob/7c562c35e108efa33f80b91904c47da83fb12dd0/NOTICE",
+    "text_file": "adobe-core14-metrics.txt"
+  }
+]

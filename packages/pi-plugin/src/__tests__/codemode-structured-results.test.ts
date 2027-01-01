@@ -337,6 +337,17 @@ describe("read structured results", () => {
     ).rejects.toThrow("Hashline tag unavailable");
   });
 
+  test("a document read keeps plain numbers even when line tags are requested", async () => {
+    const text = "1: ── slide 1: Milestones ──\n(PowerPoint, 1 slide, 1 lines of text)";
+    const { tools } = hoisted(
+      () => ({ success: true, kind: "document", format: "power_point", text }),
+      { read: true },
+    );
+    const result = await run(tools.get("read")!, { path: "slides.pptx", with_hashline_tag: true });
+    expect(result.content).toEqual([{ type: "text", text }]);
+    expect(result.structuredContent).toBe(text);
+  });
+
   test("an image resolves to Pi's image object with the model's note", async () => {
     const { tools } = hoisted(
       () => ({
@@ -404,6 +415,23 @@ describe("grep and aft_search structured results", () => {
       lines_truncated: 0,
     });
     expect(result.content).toEqual([{ type: "text", text: grepReply.text }]);
+  });
+
+  test("a nested document grep preserves its place separately from the line", async () => {
+    const match = {
+      file: "Budget.xlsx",
+      line: 14,
+      column: 8,
+      line_text: "| 12 | Rent |",
+      match_text: "Rent",
+      place: "Budget!B12",
+    };
+    const text = "Budget.xlsx:14: | 12 | Rent | [Budget!B12]";
+    const { tools } = hoisted(() => ({ ...grepReply, matches: [match], text }), { grep: true });
+    markNested();
+    const result = await run(tools.get("grep")!, { pattern: "Rent" }, NESTED);
+    expect(result.structuredContent?.matches).toEqual([match]);
+    expect(result.content).toEqual([{ type: "text", text }]);
   });
 
   test("a byte-capped grep page and its continuation visit each matching line once", async () => {

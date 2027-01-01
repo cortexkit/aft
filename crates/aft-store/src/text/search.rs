@@ -136,7 +136,8 @@ impl TextMembership {
                     PathKind::Binary
                     | PathKind::Oversize
                     | PathKind::Unreadable
-                    | PathKind::Large => {
+                    | PathKind::Large
+                    | PathKind::CloudOnly => {
                         return Place::Unchecked;
                     }
                 }

@@ -152,6 +152,9 @@ pub fn handle_extract_function(req: &RawRequest, ctx: &AppContext) -> Response {
     let (source, observation) = match edit::read_edit_source(&path) {
         Ok(s) => s,
         Err(e) => {
+            if let Some(error) = edit::text_target::refusal(&e) {
+                return Response::from_error(&req.id, error);
+            }
             return Response::error(
                 &req.id,
                 "file_not_found",

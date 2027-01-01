@@ -23,7 +23,7 @@ describe("local-secret bash tool text", () => {
   test("off catalog bytes match the committed main artifacts", () => {
     // Local secret delivery must not change the default artifacts.
     expect(digest(legacyArtifact(buildSubcToolSchemasJson()))).toBe(
-      "5a96bd620b6b98edd37022d5b8a1962e62581ff6e231581b65c462dc61e72d9e",
+      "550ac1664c0eba24104dbe3828f4f314a39c9825dd30ed7780fd8b6797c60a7c",
     );
     expect(digest(legacyArtifact(buildSubcToolPresetsJson()))).toBe(
       "9ba2aae44993c1921e20dc7718e2a1cc6451ed7a1ed0993ad1f04fae5cf7df74",

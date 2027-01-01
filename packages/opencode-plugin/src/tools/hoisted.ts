@@ -507,7 +507,8 @@ Behavior:
 - Lines longer than 2000 characters are truncated
 - Output capped at 50KB
 - Binary files are auto-detected and return a size-only message
-- Supported images (PNG, JPEG, GIF, WebP) and PDFs are returned as tool attachments; range arguments are ignored for media
+- Supported images (PNG, JPEG, GIF, WebP) are returned as tool attachments; range arguments are ignored for them
+- PDF, Word, Excel, PowerPoint, EPUB and email files are returned as text with line numbers; lines like \`── page 4 ──\` name the place
 - Directories return sorted entries with trailing / for subdirectories; offset is 1-based, limit defaults to and is capped at 1000 entries. Enumeration stops at 10,000 entries; partial listings carry a shown/total trailer.
 
 Examples:
@@ -691,6 +692,10 @@ export function createReadTool(ctx: PluginContext): ToolDefinition {
 
         const dp = relativeToWorktree(filePath, projectRoot) || file;
         const output = response.text;
+
+        if (response.kind === "document") {
+          return { output, title: dp, metadata: { title: dp, documentFormat: response.format } };
+        }
 
         const attachments = readAttachments(response);
         if (attachments.length > 0) {

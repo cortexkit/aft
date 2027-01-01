@@ -18,6 +18,7 @@ fn notice_route(session: &str) -> CodeSearchNotice {
         call_key: "notice-call".into(),
         preset: "worker".into(),
         remaining: Arc::new(std::sync::Mutex::new(CODE_SEARCH_NOTICE_TIMEOUT)),
+        output_scope: None,
     }
 }
 
@@ -30,6 +31,7 @@ fn handed_down_code_search_notice_preserves_equality_and_debug() {
         call_key: "notice-call".into(),
         preset: "worker".into(),
         remaining: Arc::new(std::sync::Mutex::new(Duration::from_secs(seconds))),
+        output_scope: None,
     };
     let render = |notice| {
         let runner_notice: Arc<dyn crate::subc_format::CodeSearchNotice> = Arc::new(notice);
@@ -73,7 +75,7 @@ fn handed_down_code_search_notice_preserves_equality_and_debug() {
     }
     let route_debug = concat!(
         "CodeSearchNotice { address: None, call_key: \"notice-call\", preset: \"worker\", ",
-        "remaining: Mutex { data: 2s, poisoned: false, .. } }",
+        "remaining: Mutex { data: 2s, poisoned: false, .. }, output_scope: None }",
     );
     assert_eq!(
         format!("{baseline:?}"),
@@ -638,6 +640,7 @@ fn code_search_nudge_runner_send_is_once_and_leaves_result_bytes_unchanged() {
         call_key: "call-17".into(),
         preset: "worker".into(),
         remaining: Arc::new(std::sync::Mutex::new(CODE_SEARCH_NOTICE_TIMEOUT)),
+        output_scope: None,
     };
     let context = crate::subc_format::BashCodeSearchHint::new(
         "echo marker; rg foo".into(),
@@ -763,6 +766,7 @@ fn code_search_nudge_runner_deadline_preserves_result_bytes_and_drops_once() {
                         call_key: "call-deadline".into(),
                         preset: "worker".into(),
                         remaining: Arc::new(std::sync::Mutex::new(CODE_SEARCH_NOTICE_TIMEOUT)),
+                        output_scope: None,
                     })),
                 )),
                 ..format_context
@@ -871,6 +875,7 @@ fn code_search_nudge_runner_drops_refused_undelivered_unordered_and_missing_addr
                 call_key: format!("call-{case}"),
                 preset: "worker".into(),
                 remaining: Arc::new(std::sync::Mutex::new(CODE_SEARCH_NOTICE_TIMEOUT)),
+                output_scope: None,
             })),
         );
         let mut response = crate::protocol::Response::success(

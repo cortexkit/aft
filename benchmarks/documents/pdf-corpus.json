@@ -1,0 +1,2504 @@
+{
+  "schema": 1,
+  "documents": [
+    {
+      "id": "arxiv-2310.06825v1",
+      "language": "en",
+      "kind": "paper",
+      "url": "https://arxiv.org/pdf/2310.06825v1",
+      "license": "CC BY 4.0",
+      "license_url": "http://creativecommons.org/licenses/by/4.0/",
+      "license_record": "https://arxiv.org/abs/2310.06825",
+      "reference_url": "https://arxiv.org/html/2310.06825v1",
+      "reference_format": "arxiv",
+      "sha256": "dfbac4e7035344b305c947481f2e7e8a02f7a24a563917eb6e47f6591d14c5ae",
+      "bytes": 3749788,
+      "reference_sha256": "1302c8b8f55cbd06beaa40101cdc2c4d902c11d428296d80492648ec322b6086",
+      "reference_text_sha256": "d520e5ab583721e8a1144b772a7ddf7cfabdde4a1fa988808eca163961313192"
+    },
+    {
+      "id": "arxiv-2312.11805v5",
+      "language": "en",
+      "kind": "paper",
+      "url": "https://arxiv.org/pdf/2312.11805v5",
+      "license": "CC BY 4.0",
+      "license_url": "http://creativecommons.org/licenses/by/4.0/",
+      "license_record": "https://arxiv.org/abs/2312.11805",
+      "reference_url": "https://arxiv.org/html/2312.11805v5",
+      "reference_format": "arxiv",
+      "sha256": "8ca95b27851b09c335fa2abe9b84cec5848195a5914eec7fb0b635ba2d8fe4fe",
+      "bytes": 27484659,
+      "reference_sha256": "b4cc729450fe36032e3cbb48985ba1ee6b3871892f5c1bf2c4dd370b4261e4a3",
+      "reference_text_sha256": "c814a741a5fc307ee1ff5a1e50b643ec94585ce9ee91499936eb5d1f73701a51"
+    },
+    {
+      "id": "arxiv-2312.15166v3",
+      "language": "en",
+      "kind": "paper",
+      "url": "https://arxiv.org/pdf/2312.15166v3",
+      "license": "CC BY 4.0",
+      "license_url": "http://creativecommons.org/licenses/by/4.0/",
+      "license_record": "https://arxiv.org/abs/2312.15166",
+      "reference_url": "https://arxiv.org/html/2312.15166v3",
+      "reference_format": "arxiv",
+      "sha256": "a0a4b4e747313e685306b2b953cc0519da0ad6a4eaa6bab775a82d9beb1114f6",
+      "bytes": 418872,
+      "reference_sha256": "9ac1d63e88b573afa4556ade498ff77b3d255985d5980eb3c1eaa732f036c95b",
+      "reference_text_sha256": "ea6165632e8cd14f997713de7274bb56c1e30cdec89177ceb4cc418a41dd1f3e"
+    },
+    {
+      "id": "arxiv-2401.04088v1",
+      "language": "en",
+      "kind": "paper",
+      "url": "https://arxiv.org/pdf/2401.04088v1",
+      "license": "CC BY 4.0",
+      "license_url": "http://creativecommons.org/licenses/by/4.0/",
+      "license_record": "https://arxiv.org/abs/2401.04088",
+      "reference_url": "https://arxiv.org/html/2401.04088v1",
+      "reference_format": "arxiv",
+      "sha256": "f8bbf0e9d979b7a8ce7be65119266545a229a85b57e077d8bd048e458bb642da",
+      "bytes": 2475990,
+      "reference_sha256": "b539790c2fa984eb2e49fcb5f1cd40fc6de084b5307182489492c7f161f0e33f",
+      "reference_text_sha256": "b6653873214646a281d19861f86146e225f0a4cb672f716cc4652431221f6e76"
+    },
+    {
+      "id": "arxiv-2403.05530v5",
+      "language": "en",
+      "kind": "paper",
+      "url": "https://arxiv.org/pdf/2403.05530v5",
+      "license": "CC BY 4.0",
+      "license_url": "http://creativecommons.org/licenses/by/4.0/",
+      "license_record": "https://arxiv.org/abs/2403.05530",
+      "reference_url": "https://arxiv.org/html/2403.05530v5",
+      "reference_format": "arxiv",
+      "sha256": "abcd3b8e4b54721ff2d2323204f7b2ad9212b0ff6c8ed77725657526a5418b13",
+      "bytes": 7184542,
+      "reference_sha256": "8ba86867c1b8f943c3a8367840647111361f254c85a187e8eb3c7e7ff9fcf665",
+      "reference_text_sha256": "3fc2018275c808d6b2fda65afb41c53b78d292c87dd09b801913060c2fcc97cf"
+    },
+    {
+      "id": "arxiv-2403.08295v4",
+      "language": "en",
+      "kind": "paper",
+      "url": "https://arxiv.org/pdf/2403.08295v4",
+      "license": "CC BY 4.0",
+      "license_url": "http://creativecommons.org/licenses/by/4.0/",
+      "license_record": "https://arxiv.org/abs/2403.08295",
+      "reference_url": "https://arxiv.org/html/2403.08295v4",
+      "reference_format": "arxiv",
+      "sha256": "d8f89e0a7e62c57e035d391b3174d8307a73f72ee84f6494ba58aa8fe7e38383",
+      "bytes": 578815,
+      "reference_sha256": "c5d6cab4a175c38c16e2cfe6372f37165efe07c94e46b214de41ae2df6fbb88b",
+      "reference_text_sha256": "004566d069694941fd33e94bb2db09814dc59f50b082f71e935e59e243e78627"
+    },
+    {
+      "id": "arxiv-2404.14219v4",
+      "language": "en",
+      "kind": "paper",
+      "url": "https://arxiv.org/pdf/2404.14219v4",
+      "license": "CC BY 4.0",
+      "license_url": "http://creativecommons.org/licenses/by/4.0/",
+      "license_record": "https://arxiv.org/abs/2404.14219",
+      "reference_url": "https://arxiv.org/html/2404.14219v4",
+      "reference_format": "arxiv",
+      "sha256": "16c0bec322ce5c3bf0876d21ab406881dd3e3f07b21d98a1e827fe6336c72cba",
+      "bytes": 3908493,
+      "reference_sha256": "671f42cca5b2af09fdf2284f241f1a4a1060c70e79d0185a7ee38f8987164d13",
+      "reference_text_sha256": "b9f8d66c01cd50f88f046166392f4bb146a34f4daaa25980c6e47079ce1a2793"
+    },
+    {
+      "id": "arxiv-2405.00801v2",
+      "language": "en",
+      "kind": "paper",
+      "url": "https://arxiv.org/pdf/2405.00801v2",
+      "license": "CC BY 4.0",
+      "license_url": "http://creativecommons.org/licenses/by/4.0/",
+      "license_record": "https://arxiv.org/abs/2405.00801",
+      "reference_url": "https://arxiv.org/html/2405.00801v2",
+      "reference_format": "arxiv",
+      "sha256": "278d50a84b6827107d07147f0be70d2abfb92aa95e07e96c049ce381e38aacac",
+      "bytes": 153518,
+      "reference_sha256": "6a45c139b59151e5e1dc2e7e0b58d8e0363778f8a4f7658f83c5fa43863cfb18",
+      "reference_text_sha256": "16c7ace4a45f58fa742a8391b943f41d05d23014f6fed9bdbec79fa694113aa5"
+    },
+    {
+      "id": "arxiv-2405.14717v1",
+      "language": "en",
+      "kind": "paper",
+      "url": "https://arxiv.org/pdf/2405.14717v1",
+      "license": "CC BY 4.0",
+      "license_url": "http://creativecommons.org/licenses/by/4.0/",
+      "license_record": "https://arxiv.org/abs/2405.14717",
+      "reference_url": "https://arxiv.org/html/2405.14717v1",
+      "reference_format": "arxiv",
+      "sha256": "66dd36f40f5140a7b6e03014b619ba878759ba64e0fa002ca188aeb7496467d8",
+      "bytes": 3813315,
+      "reference_sha256": "a2439c8e893fd021be92a7f28c6c1f4888fb9103c6443deaedbe9931f011992b",
+      "reference_text_sha256": "ed268173443bda398f489f2fa9f2b91bbdcc50ea19a6083292f58086bb1357f4"
+    },
+    {
+      "id": "arxiv-2406.11931v1",
+      "language": "en",
+      "kind": "paper",
+      "url": "https://arxiv.org/pdf/2406.11931v1",
+      "license": "CC BY 4.0",
+      "license_url": "http://creativecommons.org/licenses/by/4.0/",
+      "license_record": "https://arxiv.org/abs/2406.11931",
+      "reference_url": "https://arxiv.org/html/2406.11931v1",
+      "reference_format": "arxiv",
+      "sha256": "de4e77c86e6320ff0974aac3825133540fa7ddc31da79e0d8a353dc6264549a3",
+      "bytes": 396316,
+      "reference_sha256": "69d29edc1ac0ea6e7444179ae0147c4c8d4bb65b8ad1c0d63ab61d86ee4eaa32",
+      "reference_text_sha256": "cafd7ec965067201f01b9ad1aba49b7e3a7f0b86794f57fbd808162499eb9f47"
+    },
+    {
+      "id": "arxiv-2406.12793v2",
+      "language": "en",
+      "kind": "paper",
+      "url": "https://arxiv.org/pdf/2406.12793v2",
+      "license": "CC BY 4.0",
+      "license_url": "http://creativecommons.org/licenses/by/4.0/",
+      "license_record": "https://arxiv.org/abs/2406.12793",
+      "reference_url": "https://arxiv.org/html/2406.12793v2",
+      "reference_format": "arxiv",
+      "sha256": "cdaafe84e614c44e639cba702a686b0a1caf0bd3e49d9155ad5e8f13256a422d",
+      "bytes": 1209002,
+      "reference_sha256": "38b6d8491f048cbb8fe865ed2417a661992cd9861251adb93f579ecd5717a867",
+      "reference_text_sha256": "a577bc943220a93132a36d20cf6befed306c2dc46e45b3f794ceee75c480e728"
+    },
+    {
+      "id": "arxiv-2406.15867v1",
+      "language": "en",
+      "kind": "paper",
+      "url": "https://arxiv.org/pdf/2406.15867v1",
+      "license": "CC BY 4.0",
+      "license_url": "http://creativecommons.org/licenses/by/4.0/",
+      "license_record": "https://arxiv.org/abs/2406.15867",
+      "reference_url": "https://arxiv.org/html/2406.15867v1",
+      "reference_format": "arxiv",
+      "sha256": "559464b6e45743966aea97daafb4e6b68e1124ef02258ced6155f2f052652c36",
+      "bytes": 750146,
+      "reference_sha256": "127818174b387c12b33bca69708f50a092ffeb570f287ac16e69753c8f5638ba",
+      "reference_text_sha256": "ce6b791007fad645e7d7386e41bd0b314b88eb76e1c2f07f22544604432381bf"
+    },
+    {
+      "id": "arxiv-2407.01419v1",
+      "language": "en",
+      "kind": "paper",
+      "url": "https://arxiv.org/pdf/2407.01419v1",
+      "license": "CC BY 4.0",
+      "license_url": "http://creativecommons.org/licenses/by/4.0/",
+      "license_record": "https://arxiv.org/abs/2407.01419",
+      "reference_url": "https://arxiv.org/html/2407.01419v1",
+      "reference_format": "arxiv",
+      "sha256": "0431522075ebff8aa3d41dab8ae7ec6c636c44206ec93a79e7a4db61a95455e7",
+      "bytes": 29742477,
+      "reference_sha256": "a0557ee44b6805dd1d015f4812ce0462e983ae693649b855b2da6eff4f22aff9",
+      "reference_text_sha256": "cce96347ac3650897c79c01af93a2eba4c481a73c360eeadb95a8289570c4330"
+    },
+    {
+      "id": "arxiv-2410.05534v1",
+      "language": "en",
+      "kind": "paper",
+      "url": "https://arxiv.org/pdf/2410.05534v1",
+      "license": "CC BY 4.0",
+      "license_url": "http://creativecommons.org/licenses/by/4.0/",
+      "license_record": "https://arxiv.org/abs/2410.05534",
+      "reference_url": "https://arxiv.org/html/2410.05534v1",
+      "reference_format": "arxiv",
+      "sha256": "a8a2368026f7b303bb70a18e0063670e73ddbfdb1e381cfba315c9ce202549a0",
+      "bytes": 2802316,
+      "reference_sha256": "268e590904fc857d6a49215526e3c912985229978f30cd4423427358fd50e07e",
+      "reference_text_sha256": "8d39e7548aee500e83ef036e24e1c8916b1dec7b91bb0a83bd11911020779076"
+    },
+    {
+      "id": "arxiv-2410.21276v1",
+      "language": "en",
+      "kind": "paper",
+      "url": "https://arxiv.org/pdf/2410.21276v1",
+      "license": "CC BY 4.0",
+      "license_url": "http://creativecommons.org/licenses/by/4.0/",
+      "license_record": "https://arxiv.org/abs/2410.21276",
+      "reference_url": "https://arxiv.org/html/2410.21276v1",
+      "reference_format": "arxiv",
+      "sha256": "1d7dbfdec9e1f04402165657ae40012da73dbda4e7581f7489738a4df22deb68",
+      "bytes": 1440160,
+      "reference_sha256": "f2adf94022785c70d526c4e809a68240f38920ab0080d0d7f0d48c3d817e19bc",
+      "reference_text_sha256": "46cee041037033d6b444f4fcd49a7baa73f34aa503ce84650f0acd96ccbf40cc"
+    },
+    {
+      "id": "arxiv-2412.12344v1",
+      "language": "en",
+      "kind": "paper",
+      "url": "https://arxiv.org/pdf/2412.12344v1",
+      "license": "CC BY 4.0",
+      "license_url": "http://creativecommons.org/licenses/by/4.0/",
+      "license_record": "https://arxiv.org/abs/2412.12344",
+      "reference_url": "https://arxiv.org/html/2412.12344v1",
+      "reference_format": "arxiv",
+      "sha256": "cd2cf66bb61afd44dc2d9090323df48729e4c7cf0aae779053eea89177a82384",
+      "bytes": 5713783,
+      "reference_sha256": "b7c84159f507e65556cb27fe36bfd8e8147966388f1037c9ecd1fb07906ff1d7",
+      "reference_text_sha256": "93c2f2b6580c0a8077bb7a77e63e6a1c4ab9818bc521624726c34a3a274b757c"
+    },
+    {
+      "id": "commons-asbs-slides",
+      "language": "en",
+      "kind": "slides",
+      "url": "https://upload.wikimedia.org/wikipedia/commons/e/ee/ASBS_Conference_2025_In_Person_Workshop_slide_deck.pdf",
+      "license": "CC BY 4.0",
+      "license_url": "https://commons.wikimedia.org/wiki/File:ASBS_Conference_2025_In_Person_Workshop_slide_deck.pdf",
+      "sha256": "3fb6886c8dd7860e23a41ccce25638e715039807472d2eb14087ba513085dd71",
+      "bytes": 14313533
+    },
+    {
+      "id": "commons-french-invoice",
+      "language": "fr",
+      "kind": "invoice",
+      "url": "https://upload.wikimedia.org/wikipedia/commons/d/dc/Mod%C3%A8le_d%27une_facture_Fran%C3%A7aise.pdf",
+      "license": "CC BY-SA 3.0",
+      "license_url": "https://commons.wikimedia.org/wiki/File:Mod%C3%A8le_d%27une_facture_Fran%C3%A7aise.pdf",
+      "sha256": "f1c018dbe14ed3f807d1a822dfc83537ac224d2d7a70f1df619e6628cdca8a29",
+      "bytes": 130591
+    },
+    {
+      "id": "commons-open-access-invoice",
+      "language": "en",
+      "kind": "invoice",
+      "url": "https://upload.wikimedia.org/wikipedia/commons/e/e9/Invoice_for_an_open_access_publishing_fee.pdf",
+      "license": "Public domain",
+      "license_url": "https://commons.wikimedia.org/wiki/File:Invoice_for_an_open_access_publishing_fee.pdf",
+      "sha256": "7aa2e84b1da3bc1ae29430164db2a500832267c00dd1e6f1ffdc182a6896e099",
+      "bytes": 121470
+    },
+    {
+      "id": "eu-32019R0881-de",
+      "language": "de",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32019R0881",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "deu"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32019R0881",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "deu"
+      },
+      "sha256": "657bea33a12a4ce5d528cf78174363a28edf836c0f794fc4640e7b96d544770d",
+      "bytes": 907243,
+      "reference_sha256": "8a5b996f8f96f6f7a9ac8ac0ad572c81eb0fa411008f376ffd03ffc7087daf82",
+      "reference_text_sha256": "a158d1fc1867cd366ba9d55d275e10303901276d53d9290002f4ce0263e44934"
+    },
+    {
+      "id": "eu-32019R0881-el",
+      "language": "el",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32019R0881",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "ell"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32019R0881",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "ell"
+      },
+      "sha256": "2a4fcba55b2b50adedf0799028db0b8b66332dc5332ea08ed5eab73a07849e76",
+      "bytes": 1361492,
+      "reference_sha256": "3e8a78a934be1f404276e78ef245596fcda09f4502b0592b7fa16f170f59466e",
+      "reference_text_sha256": "8d281ba0f2f8ccee45acab51c53c84c873e1fdcd6cb6a93afaee4ceb4ec5759d"
+    },
+    {
+      "id": "eu-32019R0881-en",
+      "language": "en",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32019R0881",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "eng"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32019R0881",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "eng"
+      },
+      "sha256": "a78a34d01193d56266f6a317823e81464c2381fc876fc5e15457978ebcbf32e6",
+      "bytes": 885350,
+      "reference_sha256": "a5ce4aa2cb592c96e1bf12185606364308bfb499b95c2e8b72c3bd731d2ca9e2",
+      "reference_text_sha256": "25f4bccd6ae2af6b0c5cd0307c0900b0400360c004ff2f49dc6aa06dd3edd5f4"
+    },
+    {
+      "id": "eu-32019R0881-es",
+      "language": "es",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32019R0881",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "spa"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32019R0881",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "spa"
+      },
+      "sha256": "fd9573bed7991a4cb08f7b8cd7e7106077963752e1b9f434a496212854ec0d79",
+      "bytes": 908443,
+      "reference_sha256": "c2aa1ad380bd8c0bfa543757b80e5bc7d84fe0e1a25404b94cfb2a852d09270b",
+      "reference_text_sha256": "f30e7f2ffe3acbc02024bc19ad8ecee8e528c69e0144c409b6d15cfb09bb828a"
+    },
+    {
+      "id": "eu-32019R0881-fr",
+      "language": "fr",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32019R0881",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "fra"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32019R0881",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "fra"
+      },
+      "sha256": "00f9ff809fc44d05052926aa1a6298eb650a4ee07ae3a4625acdea11b76c9614",
+      "bytes": 916648,
+      "reference_sha256": "ee8c5f78fad5cc0feefa8931221a3aa97d935ddec97da3207b0a1f7cfe14fed5",
+      "reference_text_sha256": "312d275188b885bf7523410a627f41b40cbd9473be2a2b5562450123f5b49bfd"
+    },
+    {
+      "id": "eu-32019R1020-de",
+      "language": "de",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32019R1020",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "deu"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32019R1020",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "deu"
+      },
+      "sha256": "a635ed86d46c4aafac7e174e64dadba7c395a4ee58143f05f10404b2ef5db60a",
+      "bytes": 689900,
+      "reference_sha256": "e86848db7b3b2e389853876d544bbcd7a8755a0d4c5ba2cb7cf53157e5e28f6a",
+      "reference_text_sha256": "0efe2104a2f159d37eb1c3fca497dfa8bc7d9a89e5638afa0cccdf05096843c9"
+    },
+    {
+      "id": "eu-32019R1020-el",
+      "language": "el",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32019R1020",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "ell"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32019R1020",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "ell"
+      },
+      "sha256": "f1bc75dae813cb7d66d9c3e48faf5ae09a11f0e093041ee90cfad8ac00d4308a",
+      "bytes": 660798,
+      "reference_sha256": "acbb4797c3f28a26e584197788ab49d9d00ec79ac6cbce8d36d0bbadc4722112",
+      "reference_text_sha256": "975548f4afc04b905ae131b90c6d2db0a8db8f9fdd89fa5b79b5c24ef29472c0"
+    },
+    {
+      "id": "eu-32019R1020-en",
+      "language": "en",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32019R1020",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "eng"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32019R1020",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "eng"
+      },
+      "sha256": "1f4f85cbea550c052b5412c2660d0c235cedc258afdad851b2e6bdf4db03e1f5",
+      "bytes": 651363,
+      "reference_sha256": "68073c53fd07d6f2b8a503327fab6b9851684a09893510bcfbc2cbff44b46920",
+      "reference_text_sha256": "f1383c8fdc2e7b455ff542b52970a938ac6deb3f63fc6f92dac0b69f8730f10b"
+    },
+    {
+      "id": "eu-32019R1020-es",
+      "language": "es",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32019R1020",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "spa"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32019R1020",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "spa"
+      },
+      "sha256": "c02ed95bd96e251f4905c90dd7ff28cc2b432c8390e9823f0f22c22c14f3124d",
+      "bytes": 679579,
+      "reference_sha256": "fa548a95d1d2dc2bfc3c9401e7310a92eb8c5c63191040bcfe60d3b1a3e1461c",
+      "reference_text_sha256": "ffb72b19b471d6f4856b61e28ef25361f5f878dec53178fefb1bc09b948bb345"
+    },
+    {
+      "id": "eu-32019R1020-fr",
+      "language": "fr",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32019R1020",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "fra"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32019R1020",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "fra"
+      },
+      "sha256": "6bc01b9f73a1b64b092254924ca925693915e8cf15f8a565e7bada1caab3e48a",
+      "bytes": 680869,
+      "reference_sha256": "8a08b5b43bdb411c01b01464bebdd4f02538edff897416aa0c0b17496ecaf0e7",
+      "reference_text_sha256": "99c8467db1b81dd638e1586704f2e1e1acd91145e19a4e782cabae443e6f2ce0"
+    },
+    {
+      "id": "eu-32020R0852-de",
+      "language": "de",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32020R0852",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "deu"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32020R0852",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "deu"
+      },
+      "sha256": "d5f98ed918271ba3e720d6d42da95f07f901b0582193b3bbb099bbc6b08c674f",
+      "bytes": 800205,
+      "reference_sha256": "d37bfd2e2b81d2ac5e93e789c0d5dae8436c6e307485c3e8bf82576bb37b0c22",
+      "reference_text_sha256": "3dc93e416fb752e4a6f75d4dafab12b52e11684f9694686a90861cf4ea23aef8"
+    },
+    {
+      "id": "eu-32020R0852-el",
+      "language": "el",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32020R0852",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "ell"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32020R0852",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "ell"
+      },
+      "sha256": "9e852b13aff6038962ee603a5c2fe2661b341c1bf747ddbe5258c4fcad18a367",
+      "bytes": 779360,
+      "reference_sha256": "34f3ed9a9929427c60db9ebe096e727861e4390efb29341250a157f42ee6465e",
+      "reference_text_sha256": "aef76c4e4cf3257b13246eef41bb650dbd6d85b32f35d9a7c9e3afbd274d07c2"
+    },
+    {
+      "id": "eu-32020R0852-en",
+      "language": "en",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32020R0852",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "eng"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32020R0852",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "eng"
+      },
+      "sha256": "06afd11332ef1f019d83d56aa446c66b4ccff760c7ac58107d295ddf5e384d95",
+      "bytes": 767831,
+      "reference_sha256": "9cf32a280dfde87851a89fc1e9c358b9166ca1349fa9ffd578d3ae2638f8e5a6",
+      "reference_text_sha256": "d2f82d68d6ac9afa7631e9587d5ea7b00537b3e1677d4200cd4f6512074a9922"
+    },
+    {
+      "id": "eu-32020R0852-es",
+      "language": "es",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32020R0852",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "spa"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32020R0852",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "spa"
+      },
+      "sha256": "d8b2824f180f1265665c8f59da4a6ce5a2cb01369c5d3561ec7ea5662e834f27",
+      "bytes": 797993,
+      "reference_sha256": "94bbf720cbb88b652b74f2537af5df46222bee390e25fb7e3b9f87db7ea5aa51",
+      "reference_text_sha256": "670ce3dfddd899c3c60932af5850c9841ce64f70282ff640ac72f337cac5e793"
+    },
+    {
+      "id": "eu-32020R0852-fr",
+      "language": "fr",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32020R0852",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "fra"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32020R0852",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "fra"
+      },
+      "sha256": "0685e55470d82eb8b0114f1fc6bb285ffaa33f009e6f5b9b65bfcfa96cc7b927",
+      "bytes": 796665,
+      "reference_sha256": "b37da218f97b1fd3ebcd8fbda966d3cc97433d4cae83b7449fd4c7c59492c822",
+      "reference_text_sha256": "790c8fa00f41f4509ad2d382837f6228a56739da7c011599ae3e3df35b912975"
+    },
+    {
+      "id": "eu-32021R0241-de",
+      "language": "de",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32021R0241",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "deu"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32021R0241",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "deu"
+      },
+      "sha256": "d9c7f1995562579eaa1edc5149843609e39f306e018ec5a4e1de2314850e4b85",
+      "bytes": 1098173,
+      "reference_sha256": "fc28ab17d96b79af073f796d600a51ab5e0569127ba3d9edfa6254519eafedd3",
+      "reference_text_sha256": "8b7deef89240f7ecb48b5e5a8cf5a13def4834d7b40aeb931046b18ca1a3431e"
+    },
+    {
+      "id": "eu-32021R0241-el",
+      "language": "el",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32021R0241",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "ell"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32021R0241",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "ell"
+      },
+      "sha256": "60f39c1eab4698f568810bb27e0e176d780648fcae94b3697197116f457bebb2",
+      "bytes": 1112371,
+      "reference_sha256": "2517cfaef9bf7097c599a2e5db8757940fd92295b61e832e87a03cc6f927940c",
+      "reference_text_sha256": "8c78eafde53f90de03480322cf05b5006cce8c34aeb4907f7b1de7af60b8dff7"
+    },
+    {
+      "id": "eu-32021R0241-en",
+      "language": "en",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32021R0241",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "eng"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32021R0241",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "eng"
+      },
+      "sha256": "27a46675776a65b833a871ffe8357131187ef68d932321ef476e71e190f9d229",
+      "bytes": 1220706,
+      "reference_sha256": "b2cfcbb4808711eb010785661da01704861578b15d55f911926862df7bacfd1c",
+      "reference_text_sha256": "dcf42beebf91ee006da13f0495c2f621a0483ef3e1ddc1b19473ecf529cdd22d"
+    },
+    {
+      "id": "eu-32021R0241-es",
+      "language": "es",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32021R0241",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "spa"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32021R0241",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "spa"
+      },
+      "sha256": "9a2e690800be92237a17d34c86235c9dc3f1567db352ace235231d4d647e269c",
+      "bytes": 1134778,
+      "reference_sha256": "fe1401e863150f5e4d4f8ca6016c11c5ac62e5da35734eb91d5630b55d2b0e3c",
+      "reference_text_sha256": "718d0ec04ee3758d9fe1b7adbef76cbedfc8f3934fa38b931380854c1c589a44"
+    },
+    {
+      "id": "eu-32021R0241-fr",
+      "language": "fr",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32021R0241",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "fra"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32021R0241",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "fra"
+      },
+      "sha256": "c7939cc37ee152289922eb7205e5f86ba94dc7f28b47d5fbb29207d73f4f39b7",
+      "bytes": 1087488,
+      "reference_sha256": "f9f37e2f5aee9d1dfa60677ddf95d2be23ab4c2886ff7252e71e85011c16a08e",
+      "reference_text_sha256": "f339127de682a1df93a5f6890e1fc710a0605d11d334da670febe7872e84c41b"
+    },
+    {
+      "id": "eu-32021R1119-de",
+      "language": "de",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32021R1119",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "deu"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32021R1119",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "deu"
+      },
+      "sha256": "8e82e8e7231e085945d03e18ba47eaceb9a3bb753e332a4502b2122de349639a",
+      "bytes": 587798,
+      "reference_sha256": "94b13d3b953f49f1fe13589a7c286c595d0d593ab6378a27aa88005d136d5784",
+      "reference_text_sha256": "a93c77f40b8c6fe9212ff29f2fe581b83f56d3f15e3694b4424ea75c7e620413"
+    },
+    {
+      "id": "eu-32021R1119-el",
+      "language": "el",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32021R1119",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "ell"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32021R1119",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "ell"
+      },
+      "sha256": "0633c10c25d05643679b404d6380e1315a6cefe499d745fc92e920721a10261a",
+      "bytes": 576142,
+      "reference_sha256": "3ee724b21c74a2c641e6914bf018427f59844b0ac174c9ac180683b0aadfa716",
+      "reference_text_sha256": "9a8cfa370ea74fb43b22e027307b9b90925e90797839e9db52fd25e6615080c3"
+    },
+    {
+      "id": "eu-32021R1119-en",
+      "language": "en",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32021R1119",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "eng"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32021R1119",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "eng"
+      },
+      "sha256": "855ebc344e9faf2db68d75317c08034af54a1cce216d8d00c640c3073e639840",
+      "bytes": 568475,
+      "reference_sha256": "8bbe15af032af1a3950cf1e42bead62e0c816afbf56dced883ececb604da6075",
+      "reference_text_sha256": "a8ddc040e9029a7396750b7fb046ec6053fb644bc1bf0f22476d280f7020d436"
+    },
+    {
+      "id": "eu-32021R1119-es",
+      "language": "es",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32021R1119",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "spa"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32021R1119",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "spa"
+      },
+      "sha256": "b5c54694e56d5d160cbd0be0bd896802012cc5c2a2866a5dcf3cbfe78c3b3b0d",
+      "bytes": 585789,
+      "reference_sha256": "710f27e791ce5392bbbc8daec00d22ec6194e740c8bf766adb135a1d9ceef4b5",
+      "reference_text_sha256": "e5174a131e3faca620810fb662e1b058ea6de3d320c6941cc3c299a39e5cf5f8"
+    },
+    {
+      "id": "eu-32021R1119-fr",
+      "language": "fr",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32021R1119",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "fra"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32021R1119",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "fra"
+      },
+      "sha256": "d9cbf9f4737b913e21f58090412246c0759dbebe180f41e87eba10a2069cd025",
+      "bytes": 585311,
+      "reference_sha256": "ee1ffa9bb4a52584279e00cbd2d68d3844e22341af13fd7b6390f2a22e5ff762",
+      "reference_text_sha256": "4e81357b3f90d53505228f1c178a0a9c6fdefdd0090bf896185888df02e53b60"
+    },
+    {
+      "id": "eu-32022R0868-de",
+      "language": "de",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32022R0868",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "deu"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32022R0868",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "deu"
+      },
+      "sha256": "ab5c256ece13b46889d09e14f6b12203ade972fbba115a5e3b44783ac21f6245",
+      "bytes": 1066599,
+      "reference_sha256": "4f711520f1edb619418b0c265081cefd994dec52112e4244b173c549bad04e7e",
+      "reference_text_sha256": "4cd7a56c2e8e0f79a75120568dccf28d356b7fa22eb86a63c6e7e99a85ed07b2"
+    },
+    {
+      "id": "eu-32022R0868-el",
+      "language": "el",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32022R0868",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "ell"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32022R0868",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "ell"
+      },
+      "sha256": "ad736264576aa6eeff0d0b9306904e219c8a0e4912b58d1d7614e07d47b8b338",
+      "bytes": 1027832,
+      "reference_sha256": "c27169b0a522b35e7ea5f5cb99dc41f463840e76a61af90ee84efb93cf5cb455",
+      "reference_text_sha256": "6c4fe6ffb824b9416d88ede1a633732e1c1a68917dbbe1d0be8b5ae68c34daff"
+    },
+    {
+      "id": "eu-32022R0868-en",
+      "language": "en",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32022R0868",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "eng"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32022R0868",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "eng"
+      },
+      "sha256": "ea75eddf66fc2f68bf0d88c1aa6db9692ecd0b003af76d6f87fd80761a790d8b",
+      "bytes": 1015871,
+      "reference_sha256": "f67dabbce62b7f1b1dfbc03fb1ea29dad88e2370d47599a3b1802a3cd7f268d8",
+      "reference_text_sha256": "a89bc10807d2f0e8388d7b0f7a75af0256222193e3ce9fd39198514105f29fa9"
+    },
+    {
+      "id": "eu-32022R0868-es",
+      "language": "es",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32022R0868",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "spa"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32022R0868",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "spa"
+      },
+      "sha256": "763d9ffffe9ec699386b0f63a02c57d70d24120825b7bbc628b4d691a0a7e310",
+      "bytes": 1062727,
+      "reference_sha256": "e8cabe26abe1fe820c306511895336c257fa5da544e5a0a773a57a094e5c0be6",
+      "reference_text_sha256": "4609d25618ffccb5edeee98b767df0496bb2ba4d8cb81c045a9b06a64c2b6684"
+    },
+    {
+      "id": "eu-32022R0868-fr",
+      "language": "fr",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32022R0868",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "fra"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32022R0868",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "fra"
+      },
+      "sha256": "a9240f68c9e568a7bfcc135947771160945c00577533742a93ece700f7213adf",
+      "bytes": 1061617,
+      "reference_sha256": "7db60040191813aac3fd9daff3acbdcb798086c3044c2bae5217f3c0c6bf8259",
+      "reference_text_sha256": "ea2e7b88d3a4be0924e1bb09e7fb578b4fe14acba7cd57317b243de84cbce1b9"
+    },
+    {
+      "id": "eu-32022R1925-de",
+      "language": "de",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32022R1925",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "deu"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32022R1925",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "deu"
+      },
+      "sha256": "a017a1b2c9461d7a9561c57f92a1f1d78455ea88a1be3cafe87b466b3a0fc6d7",
+      "bytes": 1173346,
+      "reference_sha256": "1abc8aebdf65f598acf294d4decdf83a241f3968b9a9920fe5d5cdf0098c732c",
+      "reference_text_sha256": "e98410ae0518bf2fbf8df052b6195f4c6cd562fc46f0c3ebaa0aeabbfda40a0b"
+    },
+    {
+      "id": "eu-32022R1925-el",
+      "language": "el",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32022R1925",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "ell"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32022R1925",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "ell"
+      },
+      "sha256": "565d9b45efb162075770bce0d20db45577a05f3aedd746456b69b28d2a81aa39",
+      "bytes": 1129796,
+      "reference_sha256": "cc05659af38a2a728800f4e6ceb445d224ba94eb7fbe68f6bac86b151398d978",
+      "reference_text_sha256": "2765eda350b098b1d3179bf3ddd1b466c1599adbe11e6b91ec762afaf19a9ef0"
+    },
+    {
+      "id": "eu-32022R1925-en",
+      "language": "en",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32022R1925",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "eng"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32022R1925",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "eng"
+      },
+      "sha256": "dc88bdaa5e146e2dedb360c4c820bb23f024fc495d5379abcd0c40360a7303ec",
+      "bytes": 1114608,
+      "reference_sha256": "d6af21a4f11c2b001b0486391fbd0813deba32305fb0d3865fbceccd45b827eb",
+      "reference_text_sha256": "3a6af64253f49e192671c0c0b119642283231d9e7b046c45988e79fb1e0d7bf2"
+    },
+    {
+      "id": "eu-32022R1925-es",
+      "language": "es",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32022R1925",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "spa"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32022R1925",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "spa"
+      },
+      "sha256": "245ca86b9b2d5b773a95ecb6febe8d2483f89d86277aa047d793a23eb7970be5",
+      "bytes": 1165058,
+      "reference_sha256": "83af6e75c43e6650fdceaf7a3b6532e162c1df6c2e4073a063bf178c9d0e46df",
+      "reference_text_sha256": "f744754a3824c2b490902ed08c8c5b2867d5741f23ad36fbac2efb7db1a3f749"
+    },
+    {
+      "id": "eu-32022R1925-fr",
+      "language": "fr",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32022R1925",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "fra"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32022R1925",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "fra"
+      },
+      "sha256": "fec35c1cfa4c022197ab78ee1685c8e2c5a0eb11caa3274da8fe8e11fea104bd",
+      "bytes": 1165028,
+      "reference_sha256": "09a13a47d435808529c84c8c22b0032d120da3e2778fe953bf437852ffa39a5d",
+      "reference_text_sha256": "9d76b31aab7ce2731ac2e3065c9f0540ed0309a1102b1daafc632687d9a4b24b"
+    },
+    {
+      "id": "eu-32022R2065-de",
+      "language": "de",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32022R2065",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "deu"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32022R2065",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "deu"
+      },
+      "sha256": "82ab4e0049181e6e6f297e8e9a75e743383229a32e0483d55db76e7d3f7db700",
+      "bytes": 1756702,
+      "reference_sha256": "6df8ce92d6f6ce95ad7f8fa6705644d02c53336866dea61501369cb53f156bc4",
+      "reference_text_sha256": "1765a45358113eddb1659d964fdc562d3fc370d8e22fd5a0590bfd4adfa4cf07"
+    },
+    {
+      "id": "eu-32022R2065-el",
+      "language": "el",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32022R2065",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "ell"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32022R2065",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "ell"
+      },
+      "sha256": "f2cd8d62d8b9cdf5cc951933ff108f05ab01c5d5e8a9eda7b508e57a8c5b9e98",
+      "bytes": 1688001,
+      "reference_sha256": "81b07f85231222431e266c5f305d3bf92496362f8b1017c2d1b866ae94a75c51",
+      "reference_text_sha256": "0a796e05e18da890554536d3a8692539072094ed065f93922c20f82fff814a07"
+    },
+    {
+      "id": "eu-32022R2065-en",
+      "language": "en",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32022R2065",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "eng"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32022R2065",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "eng"
+      },
+      "sha256": "04b688f2ea13fc0f0e0f615b6835608405ee848b17892d26a1b69dcf1bae71a0",
+      "bytes": 1677234,
+      "reference_sha256": "11b119a7d45f3a10cd41714061f9d907839ef5d1634e41774490f00b95856bbf",
+      "reference_text_sha256": "b588b8f01aec16912063bebffc2d51896651cb2eb541bc30eff85c475e48caf5"
+    },
+    {
+      "id": "eu-32022R2065-es",
+      "language": "es",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32022R2065",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "spa"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32022R2065",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "spa"
+      },
+      "sha256": "73baf5a1983c07f891e06ff2c146ee4bbe88fe572dfe9c6358e2585d74d38134",
+      "bytes": 1743243,
+      "reference_sha256": "348b288f9e5d18c2b3de0379299587868180c2032c26d85795305ea16653f271",
+      "reference_text_sha256": "bfca7d999a330a04c834ad575001d3efd0495bb85669821035a171e8bc13ebe8"
+    },
+    {
+      "id": "eu-32022R2065-fr",
+      "language": "fr",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32022R2065",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "fra"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32022R2065",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "fra"
+      },
+      "sha256": "f1fb3a2329f9cc44d3364d5050b4ff8f619c9dfa77080852df0c0420fe3fc84f",
+      "bytes": 1748788,
+      "reference_sha256": "aa15213e301e9a864129b3af8017eea462395710c93852c4e9609155403d446f",
+      "reference_text_sha256": "af529bc829383c3053fe2dc03cd80c646bb9f1ab7961d7518679a1c2439c22d0"
+    },
+    {
+      "id": "eu-32023R1114-de",
+      "language": "de",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32023R1114",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "deu"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32023R1114",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "deu"
+      },
+      "sha256": "a909251a62924b1feb9925109312ac1ba85e050decaefadae2b52e1ad7017ce5",
+      "bytes": 1690520,
+      "reference_sha256": "22e6171b03b67f2796bfbdac6d1648ddbcb106c136f61ec1c030ab1d7580b254",
+      "reference_text_sha256": "380ff150796ffdfc405a9207ee74bf6f86499dd262670157f843da451db2eb50"
+    },
+    {
+      "id": "eu-32023R1114-el",
+      "language": "el",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32023R1114",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "ell"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32023R1114",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "ell"
+      },
+      "sha256": "4333a777c47480e192c445fbece4c299395fe8e7b99cbe77da8325e31956b3b1",
+      "bytes": 2940599,
+      "reference_sha256": "f854c224bd81c77870bd4fbf031a022d621de3bf17258305a3b31041f6494c54",
+      "reference_text_sha256": "e8f4fb97b01935c72d7e106768b0ee06f656b238f7c6b575f925f7bfb6cbca79"
+    },
+    {
+      "id": "eu-32023R1114-en",
+      "language": "en",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32023R1114",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "eng"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32023R1114",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "eng"
+      },
+      "sha256": "491a2f0014d56ffb33289f91229d21fae3bc783457eedeff0c48f06dbb06d731",
+      "bytes": 1628600,
+      "reference_sha256": "c694819af2efbd715735cacf4bb65eade4685f88b30787197658122ff04c26fb",
+      "reference_text_sha256": "03ff16810658cbb00a6635229738383113123a20acce52cbb5bce3d7e3f4bb4f"
+    },
+    {
+      "id": "eu-32023R1114-es",
+      "language": "es",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32023R1114",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "spa"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32023R1114",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "spa"
+      },
+      "sha256": "0901b8a2a7481bb8f4b08b229f71d293d18e4e6abaf1e9fb4352b8509e21b711",
+      "bytes": 1703675,
+      "reference_sha256": "ec574f0e973d09db214f04cbe05759ab09942281e6733fe84a0efca61545b8ae",
+      "reference_text_sha256": "88feb8dd91e66559627712da5e9d198f498dabf74f99ae87d56b88bcfe1b187d"
+    },
+    {
+      "id": "eu-32023R1114-fr",
+      "language": "fr",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32023R1114",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "fra"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32023R1114",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "fra"
+      },
+      "sha256": "32272cc6f0aa01f9ae1fd6c8fecaf087e1590cfe651723ac5d4eef8cdf12f5ff",
+      "bytes": 1739994,
+      "reference_sha256": "74d02d6db11e8d6a532c696edd0f317a268476f64df72af33c12661d87af9ec0",
+      "reference_text_sha256": "1d6e04974100d20db2004d50e1bc66b99922721b77965d610b635e5c058865d8"
+    },
+    {
+      "id": "eu-32023R1542-de",
+      "language": "de",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32023R1542",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "deu"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32023R1542",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "deu"
+      },
+      "sha256": "34662c8c69a0082ad04a87d13c6fde851e8a0cb5e126e531d3ac314dfdd34844",
+      "bytes": 1382470,
+      "reference_sha256": "f7afdfc4c982228320a1fc68954c3338259b40c1c171bf79d571773af93ee41f",
+      "reference_text_sha256": "7b0c2769b33adedbfccc1a87bed806395444423c4ccd3aeefe100c83f6daad8b"
+    },
+    {
+      "id": "eu-32023R1542-el",
+      "language": "el",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32023R1542",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "ell"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32023R1542",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "ell"
+      },
+      "sha256": "181c77e5571698633049890cfec06079f0f9e81bbecc2591fcbd11da9982c0d5",
+      "bytes": 2240988,
+      "reference_sha256": "b0a2d49d11fe3b0d045e0bd067e22deeaeef4a82595b4010df13e8ab362e0c7a",
+      "reference_text_sha256": "c9a2a944d1cc919837830b3c538cacafaabefda6bde56e9d949b0853aa62db06"
+    },
+    {
+      "id": "eu-32023R1542-en",
+      "language": "en",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32023R1542",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "eng"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32023R1542",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "eng"
+      },
+      "sha256": "e9745513fabe68c8c15cc9f487c4d13da81d40394712f3e0b4c2588b3238d09a",
+      "bytes": 1341523,
+      "reference_sha256": "68abfefee867300d6d0646b9c6dbf6bc4ece70d96e1d2b976856e8613a031f31",
+      "reference_text_sha256": "0b3c307e0376f44a4bbc41112c1f776accad964797d7f806fa755c71a2fef590"
+    },
+    {
+      "id": "eu-32023R1542-es",
+      "language": "es",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32023R1542",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "spa"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32023R1542",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "spa"
+      },
+      "sha256": "5f0470acd1f79520960dc4e9ac8b17d5df47a2576166ee15190af7f7846e6da1",
+      "bytes": 1400671,
+      "reference_sha256": "a67deabf2894851ec56461d24190c00d82d406f744e0773d9498753e457d9ac4",
+      "reference_text_sha256": "edaf1eddfd3b9408352200943160ae9563db0968a5ab88102e5b0a9e15f9d9eb"
+    },
+    {
+      "id": "eu-32023R1542-fr",
+      "language": "fr",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32023R1542",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "fra"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32023R1542",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "fra"
+      },
+      "sha256": "fc7d0ff2ab6509dbedf16adcfd4bd5e114a79c845de221d88469795bce782c78",
+      "bytes": 1410931,
+      "reference_sha256": "4429944202cb7dc2a024b973c67a9b9851cb73a70d077239c189537a65a30dd9",
+      "reference_text_sha256": "b5d7dd667a0b2d1daa474b0dc65c0fe3b112ea1d3128bf37a4fef624123e27af"
+    },
+    {
+      "id": "eu-32023R2854-de",
+      "language": "de",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32023R2854",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "deu"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32023R2854",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "deu"
+      },
+      "sha256": "a6897fd54051c9da212aadb61b920c24a36d1d98ca24d98f31c9edf91308be40",
+      "bytes": 1490610,
+      "reference_sha256": "2997e96e3843b0ff1d4cbec6e33ad9d4a18ccbf54d803ca3d1a727ddb0f727d1",
+      "reference_text_sha256": "8956689c8dfc9a9fbfd6340b00714b79d1f27d8266bce3198b681210282e06fd"
+    },
+    {
+      "id": "eu-32023R2854-el",
+      "language": "el",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32023R2854",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "ell"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32023R2854",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "ell"
+      },
+      "sha256": "11814802945992e3b8393d6a8b29ee93d4cf6c8b27583a4a40bc1e52dea65f56",
+      "bytes": 1320704,
+      "reference_sha256": "1cd011ca063798ea8f9d104cd7b8c7df83d775428164a02588c50e40a7d65410",
+      "reference_text_sha256": "9021f98b091882ff2c253266a9482640c30784159bae75ca5a0ea02c0217f7ed"
+    },
+    {
+      "id": "eu-32023R2854-en",
+      "language": "en",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32023R2854",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "eng"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32023R2854",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "eng"
+      },
+      "sha256": "0d100d513136adfaa5655d77784d3af00f477b8588471cbb51dea7aff8687838",
+      "bytes": 1407157,
+      "reference_sha256": "1085b7fa3011970b65b1e4d56205202dceb37f72cd22336aa0c78af35ceaea66",
+      "reference_text_sha256": "715c02c2f0c89a7a54a28b7b5d633ff708ff85748ddc92db81b77188067f4f7c"
+    },
+    {
+      "id": "eu-32023R2854-es",
+      "language": "es",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32023R2854",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "spa"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32023R2854",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "spa"
+      },
+      "sha256": "08b01d21ae0f13c0dc1a03259cf2a59e10dc45b417d689c5b98f64c3b6e63ffd",
+      "bytes": 1463578,
+      "reference_sha256": "5ac833f18aaa0fd891e9632ba96aacef06e5264f06e4708684367b06da04d32a",
+      "reference_text_sha256": "453c3260a6f89ef0392bc6f1d63553e5241ed5df8a38ceac0df11b9965afb6d8"
+    },
+    {
+      "id": "eu-32023R2854-fr",
+      "language": "fr",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32023R2854",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "fra"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32023R2854",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "fra"
+      },
+      "sha256": "ee4884e00991edae6d9cf1bd91ff29218e61191442d8bc6499857433ad3d7459",
+      "bytes": 1365248,
+      "reference_sha256": "bd4a6bacda5fe838c483ae4d8e6c540bef9535337d9d20abda56fe56b9ee7b2c",
+      "reference_text_sha256": "c41491227a4aa182dc37aa70fe81abd521ce864fac4ccf8393d6cdec24f89e4e"
+    },
+    {
+      "id": "eu-32024R1183-de",
+      "language": "de",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32024R1183",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "deu"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32024R1183",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "deu"
+      },
+      "sha256": "90717f5a67ac4c7009a997e7d4ef5f35ec0b894a38f0ba743d9e9dcb120eb842",
+      "bytes": 1533633,
+      "reference_sha256": "951427acdf5d05e716c18f337878b15bff628c99af727a145de5e7e71514725a",
+      "reference_text_sha256": "0076c92083c22cff1e115eab8010c99e015174de331b3a45eee0f8b890dbdfdc"
+    },
+    {
+      "id": "eu-32024R1183-el",
+      "language": "el",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32024R1183",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "ell"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32024R1183",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "ell"
+      },
+      "sha256": "3a89da13f5edc820ea5e1de6a69fdb1ca08a54e2254224f4c8cb5a59b5572e0e",
+      "bytes": 1499300,
+      "reference_sha256": "9a9f14e721281e7a4a030cc86d0a4b8c75bfebb88ba99304a800cdc5ea9f06a1",
+      "reference_text_sha256": "d5de3b9f7ff4935a893adf406447802b273311afb18c1264740c7415bd6bb2e2"
+    },
+    {
+      "id": "eu-32024R1183-en",
+      "language": "en",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32024R1183",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "eng"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32024R1183",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "eng"
+      },
+      "sha256": "8e76593e79b7152c620b3089dce9c560d34b34192c2070adf001021c717402b5",
+      "bytes": 1486476,
+      "reference_sha256": "1e0f838b7fdb1a07ddbc359c836796cb8fe5ba44f812ae4c4884cc4319add8cf",
+      "reference_text_sha256": "6f5ef3542b020f040f3b72bffc8c5234c848a96bc72f8e0ec8ce44b7bfa56946"
+    },
+    {
+      "id": "eu-32024R1183-es",
+      "language": "es",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32024R1183",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "spa"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32024R1183",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "spa"
+      },
+      "sha256": "212a8014f505566e60063472a3fb33a533622e5b23180f63ee93b81d93f96c25",
+      "bytes": 1520144,
+      "reference_sha256": "fb321c40c1ad680fab9084cbeba683b08b1e1346f6c11fc1ce68428a854742c5",
+      "reference_text_sha256": "19a0d2c8c2ebcb01f86535e715c6516cd03075f1f172ac8384f3efa7baadf763"
+    },
+    {
+      "id": "eu-32024R1183-fr",
+      "language": "fr",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32024R1183",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "fra"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32024R1183",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "fra"
+      },
+      "sha256": "4a02ec627965b6483042de19237f2142b3dda9757e6f03161958d71f30a10f14",
+      "bytes": 1522003,
+      "reference_sha256": "63294b7885de912fbf2e26f37136a4ed8a6bc3bdcef4a2b7428b5c148c2bde5b",
+      "reference_text_sha256": "1fc792e61f21c05350fe112164f1d44f878919748eba74044991ae801441f190"
+    },
+    {
+      "id": "eu-32024R1689-de",
+      "language": "de",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32024R1689",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "deu"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32024R1689",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "deu"
+      },
+      "sha256": "f631a60af3315700112400d55bcecbf264094863cd32660ae0a208dd7130de9c",
+      "bytes": 2698552,
+      "reference_sha256": "126daa7d62d9b0e9f4700d9ba5504b4a59ca9205b8764a1a27e40817d3144b3b",
+      "reference_text_sha256": "dfc8ba0fd8e599b5dbfb2ea830f3ee510836211907750e5d4fc024cba4cd585c"
+    },
+    {
+      "id": "eu-32024R1689-el",
+      "language": "el",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32024R1689",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "ell"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32024R1689",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "ell"
+      },
+      "sha256": "d6460cb702b3ab2d6fef559fd78adeb69874734d6e64673dddc1cb23926af2ca",
+      "bytes": 2618409,
+      "reference_sha256": "794a4d448179cb493f0bb344a651824ea42067bc21e59739c46afcbdb10f429c",
+      "reference_text_sha256": "1f7a673043efeb51fd828269b305a6031da1a5429c14af918dfd7de428bef617"
+    },
+    {
+      "id": "eu-32024R1689-en",
+      "language": "en",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32024R1689",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "eng"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32024R1689",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "eng"
+      },
+      "sha256": "bba630444b3278e881066774002a1d7824308934f49ccfa203e65be43692f55e",
+      "bytes": 2583319,
+      "reference_sha256": "8f0b656302f9864cc87e040c371f209a9d65ae1a6cecc25ca5eb737e872d721a",
+      "reference_text_sha256": "9b4cf05a33548011b43c044394b2d0c0a2632715ed53e112f0c83e8df3b31345"
+    },
+    {
+      "id": "eu-32024R1689-es",
+      "language": "es",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32024R1689",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "spa"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32024R1689",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "spa"
+      },
+      "sha256": "29e6d41f41cc0efea6b5f8a1418a7ef31e9422f9eba0c297ddc7e7ed7f357b1c",
+      "bytes": 2679733,
+      "reference_sha256": "0ef11d381226cde823d0bbf03ed195ec98645b9a0b7e06b1668c7f46751aad8c",
+      "reference_text_sha256": "9dc3d51e03da3ef414321a5baca354b594492d58960e70b20c0d650979ad4d6a"
+    },
+    {
+      "id": "eu-32024R1689-fr",
+      "language": "fr",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32024R1689",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "fra"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32024R1689",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "fra"
+      },
+      "sha256": "c51f87b9ca120c1a9fbd706991f00eb8ef891d2960c3bc2bd46c046c312350eb",
+      "bytes": 2669245,
+      "reference_sha256": "d8b1a7775f597dc8d49a2bdc91af0dca3bc12ac558b97504685f9534660bb44e",
+      "reference_text_sha256": "8e3b1e5513c076f3b7be479ca52b34e2d6f01315e32b41e80de6cbbdc3577a1f"
+    },
+    {
+      "id": "eu-32024R1781-de",
+      "language": "de",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32024R1781",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "deu"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32024R1781",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "deu"
+      },
+      "sha256": "7024fcb511c968d232e17578f450ccc45f6ef3cb77e8753f0b9dc061027b1cad",
+      "bytes": 2132096,
+      "reference_sha256": "a395b350b0d49b559f6ba1443684955d6f91887a003d4e2779018b4852814b95",
+      "reference_text_sha256": "27c7fdc8369c4c594646bccc51f23eeb5377fc78ba9579b5c112a81fc82ea461"
+    },
+    {
+      "id": "eu-32024R1781-el",
+      "language": "el",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32024R1781",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "ell"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32024R1781",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "ell"
+      },
+      "sha256": "ee2e7470b4ef05e728c423fe4aed22f542e481bda99fc9c495af64f51d73aaee",
+      "bytes": 1970663,
+      "reference_sha256": "ac8c3c9e1750856ac818b3b63d2d56640099f2f68b178c709cffddbff6ba3562",
+      "reference_text_sha256": "1d890cf38f09d09a889f6c9e4777ebd64c8c6b056d3698974c3bcd6c230497a3"
+    },
+    {
+      "id": "eu-32024R1781-en",
+      "language": "en",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32024R1781",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "eng"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32024R1781",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "eng"
+      },
+      "sha256": "173b9823d4cb382e764afa05323b2dc80e79951e25182fbfd119976abff9615a",
+      "bytes": 1945151,
+      "reference_sha256": "6437b8c619c6fb7731f5feb15be11243f2ed6fe69795e5bfe3a7ea94058733bf",
+      "reference_text_sha256": "81789023a088e2c392bdabe81533c80d13740cc60d9ee3df26ac4011b4667410"
+    },
+    {
+      "id": "eu-32024R1781-es",
+      "language": "es",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32024R1781",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "spa"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32024R1781",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "spa"
+      },
+      "sha256": "565112f5e4725a1968237008557b2aff81512bfaa73608a871a9cf5cada62a83",
+      "bytes": 1997072,
+      "reference_sha256": "173cf6e042fb43fafd0a16241f7decd57150385f8463a61d2889e83f6b3d0a79",
+      "reference_text_sha256": "17b4e9832972e830527f93b6e1682f4a9404876687b0bc08c628c45ddf1a0916"
+    },
+    {
+      "id": "eu-32024R1781-fr",
+      "language": "fr",
+      "kind": "official",
+      "url": "https://publications.europa.eu/resource/celex/32024R1781",
+      "license": "EUR-Lex reuse notice; attribute source",
+      "license_url": "https://eur-lex.europa.eu/content/legal-notice/legal-notice.html",
+      "headers": {
+        "Accept": "application/pdf",
+        "Accept-Language": "fra"
+      },
+      "reference_url": "https://publications.europa.eu/resource/celex/32024R1781",
+      "reference_format": "cellar",
+      "reference_headers": {
+        "Accept": "application/xhtml+xml",
+        "Accept-Language": "fra"
+      },
+      "sha256": "45888a0b62cedcb96fd7f8e74797b8c108b0875297db57a7bfdef710febc734b",
+      "bytes": 2001480,
+      "reference_sha256": "41bd99794b9fb876ac503b6ec3cf519570110e15d92a46046288efd9f5a777fc",
+      "reference_text_sha256": "a147383a95124c3ae42ad8c94410af1f0fc9cc351a6d74941bd0fee7a13ee25b"
+    },
+    {
+      "id": "irs-2024-f1040",
+      "language": "en",
+      "kind": "form",
+      "url": "https://www.irs.gov/pub/irs-prior/f1040--2024.pdf",
+      "license": "U.S. federal government work",
+      "license_url": "https://www.irs.gov/about-irs/irs-web-content-policies",
+      "sha256": "0a7a54354283044cb41373c6faabfa50955d44bdf91b4b76fa1ca2bf13f6d718",
+      "bytes": 163287
+    },
+    {
+      "id": "irs-2024-f1040s1",
+      "language": "en",
+      "kind": "form",
+      "url": "https://www.irs.gov/pub/irs-prior/f1040s1--2024.pdf",
+      "license": "U.S. federal government work",
+      "license_url": "https://www.irs.gov/about-irs/irs-web-content-policies",
+      "sha256": "2fe9bc204a82a037a50b21c6eda9949e266eafa423e604f312bc177fc721b552",
+      "bytes": 90905
+    },
+    {
+      "id": "irs-2024-f1040s2",
+      "language": "en",
+      "kind": "form",
+      "url": "https://www.irs.gov/pub/irs-prior/f1040s2--2024.pdf",
+      "license": "U.S. federal government work",
+      "license_url": "https://www.irs.gov/about-irs/irs-web-content-policies",
+      "sha256": "2efb90815ed0b92c0a30d23517258382c4087334c76fa07ac033ca70e883420e",
+      "bytes": 234638
+    },
+    {
+      "id": "irs-2024-f1040s3",
+      "language": "en",
+      "kind": "form",
+      "url": "https://www.irs.gov/pub/irs-prior/f1040s3--2024.pdf",
+      "license": "U.S. federal government work",
+      "license_url": "https://www.irs.gov/about-irs/irs-web-content-policies",
+      "sha256": "d9941e4ec1d581ac2e42cabebf8e0416dbc3c703e2142f62de17c838308ddcc8",
+      "bytes": 69979
+    },
+    {
+      "id": "irs-2024-f1040s8",
+      "language": "en",
+      "kind": "form",
+      "url": "https://www.irs.gov/pub/irs-prior/f1040s8--2024.pdf",
+      "license": "U.S. federal government work",
+      "license_url": "https://www.irs.gov/about-irs/irs-web-content-policies",
+      "sha256": "8b5143ca127b754b2e65904f6be14712b5be612056989bdf06e096ecc500f977",
+      "bytes": 101825
+    },
+    {
+      "id": "irs-2024-f1040sa",
+      "language": "en",
+      "kind": "form",
+      "url": "https://www.irs.gov/pub/irs-prior/f1040sa--2024.pdf",
+      "license": "U.S. federal government work",
+      "license_url": "https://www.irs.gov/about-irs/irs-web-content-policies",
+      "sha256": "4bfff9a524c6db9421527f77dc375978a3204c583e60e60fbd8f9d37bd58492a",
+      "bytes": 78925
+    },
+    {
+      "id": "irs-2024-f1040sb",
+      "language": "en",
+      "kind": "form",
+      "url": "https://www.irs.gov/pub/irs-prior/f1040sb--2024.pdf",
+      "license": "U.S. federal government work",
+      "license_url": "https://www.irs.gov/about-irs/irs-web-content-policies",
+      "sha256": "03b72c78d75082ddd51901ca8a39e0ca2e982fdec2567b2dfb2fe4180f6aa93a",
+      "bytes": 76237
+    },
+    {
+      "id": "irs-2024-f1040sc",
+      "language": "en",
+      "kind": "form",
+      "url": "https://www.irs.gov/pub/irs-prior/f1040sc--2024.pdf",
+      "license": "U.S. federal government work",
+      "license_url": "https://www.irs.gov/about-irs/irs-web-content-policies",
+      "sha256": "f56bfd48f3604fc015b7ea22a70c6c36535a723ba84a2b9a961bc9838d070ce6",
+      "bytes": 122304
+    },
+    {
+      "id": "irs-2024-f1040sd",
+      "language": "en",
+      "kind": "form",
+      "url": "https://www.irs.gov/pub/irs-prior/f1040sd--2024.pdf",
+      "license": "U.S. federal government work",
+      "license_url": "https://www.irs.gov/about-irs/irs-web-content-policies",
+      "sha256": "5a006b1a9a17c19af294a3da0971528276598e6a54ac4ca1670656d71476b6f5",
+      "bytes": 97168
+    },
+    {
+      "id": "irs-2024-f1040se",
+      "language": "en",
+      "kind": "form",
+      "url": "https://www.irs.gov/pub/irs-prior/f1040se--2024.pdf",
+      "license": "U.S. federal government work",
+      "license_url": "https://www.irs.gov/about-irs/irs-web-content-policies",
+      "sha256": "92b044d286bae28a20de52734049464a089e323edaf00485495ecbaafe971fdd",
+      "bytes": 148158
+    },
+    {
+      "id": "irs-2024-f1040sse",
+      "language": "en",
+      "kind": "form",
+      "url": "https://www.irs.gov/pub/irs-prior/f1040sse--2024.pdf",
+      "license": "U.S. federal government work",
+      "license_url": "https://www.irs.gov/about-irs/irs-web-content-policies",
+      "sha256": "ac8ba97e554b67275d0e888d709e0ecadc9b45634c52cd934fa9bdcfd15179b0",
+      "bytes": 80296
+    },
+    {
+      "id": "irs-2024-f8863",
+      "language": "en",
+      "kind": "form",
+      "url": "https://www.irs.gov/pub/irs-prior/f8863--2024.pdf",
+      "license": "U.S. federal government work",
+      "license_url": "https://www.irs.gov/about-irs/irs-web-content-policies",
+      "sha256": "71644cc3a12e89dec7f52d6fe89093cb1b4f77cb83c5c692241d3183ed3a4998",
+      "bytes": 118839
+    },
+    {
+      "id": "irs-2024-f8889",
+      "language": "en",
+      "kind": "form",
+      "url": "https://www.irs.gov/pub/irs-prior/f8889--2024.pdf",
+      "license": "U.S. federal government work",
+      "license_url": "https://www.irs.gov/about-irs/irs-web-content-policies",
+      "sha256": "a93c1f651b267df7d2935adab13341b1d7e1eade9bcb14acee0b32dd93464e14",
+      "bytes": 74152
+    },
+    {
+      "id": "irs-2024-f8959",
+      "language": "en",
+      "kind": "form",
+      "url": "https://www.irs.gov/pub/irs-prior/f8959--2024.pdf",
+      "license": "U.S. federal government work",
+      "license_url": "https://www.irs.gov/about-irs/irs-web-content-policies",
+      "sha256": "b8375fc44add4ea928d7d5b14e840ef66420cda1f6a41e37d58cc13284c8f00d",
+      "bytes": 71675
+    },
+    {
+      "id": "irs-2024-f8962",
+      "language": "en",
+      "kind": "form",
+      "url": "https://www.irs.gov/pub/irs-prior/f8962--2024.pdf",
+      "license": "U.S. federal government work",
+      "license_url": "https://www.irs.gov/about-irs/irs-web-content-policies",
+      "sha256": "9a422c51981856da15154e1dea3666179ff2e1d3ab2400884a545a841392b356",
+      "bytes": 117814
+    },
+    {
+      "id": "irs-2024-i1040tt",
+      "language": "en",
+      "kind": "table",
+      "url": "https://www.irs.gov/pub/irs-prior/i1040tt--2024.pdf",
+      "license": "U.S. federal government work",
+      "license_url": "https://www.irs.gov/about-irs/irs-web-content-policies",
+      "sha256": "fb82d748af260815c65e50591ec69cfb566e9c71ea7589abee06ac7de9a7be09",
+      "bytes": 2967636
+    },
+    {
+      "id": "pdfium-about_blank",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/testing/resources/about_blank.pdf",
+      "license": "BSD-3-Clause repository",
+      "license_url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "1bc7df117548f2557345722a5df24dfc0143cac5200662aed805bf2621b66d63",
+      "bytes": 735
+    },
+    {
+      "id": "pdfium-bad_dict_keys",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/testing/resources/bad_dict_keys.pdf",
+      "license": "BSD-3-Clause repository",
+      "license_url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "07f17d7ef9d53545c8ede782f701a297abc74d2b5912b8e9c922f7e44395ceea",
+      "bytes": 367
+    },
+    {
+      "id": "pdfium-bad_page_type",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/testing/resources/bad_page_type.pdf",
+      "license": "BSD-3-Clause repository",
+      "license_url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "f19583f988d4eb941e8f8178305cd40a3ad918d1d232a0e62fe4505204116466",
+      "bytes": 740
+    },
+    {
+      "id": "pdfium-bigtable_mini",
+      "language": "und",
+      "kind": "table",
+      "url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/testing/resources/bigtable_mini.pdf",
+      "license": "BSD-3-Clause repository",
+      "license_url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "1b99b3a7f841e08e8177a97ca379a6b556355cd2616679534fbe8ff6e9f6ddf6",
+      "bytes": 2233
+    },
+    {
+      "id": "pdfium-black",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/testing/resources/black.pdf",
+      "license": "BSD-3-Clause repository",
+      "license_url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "41974886a825bb43056bc121a96780577b4f537c7776e705e485c55a1230bf4d",
+      "bytes": 923
+    },
+    {
+      "id": "pdfium-bookmarks",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/testing/resources/bookmarks.pdf",
+      "license": "BSD-3-Clause repository",
+      "license_url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "209e12a35d2282091216f76993543b22f851343188d6570c1488b34f1ba4aa5e",
+      "bytes": 2239
+    },
+    {
+      "id": "pdfium-bug_xrefv4_loop",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/testing/resources/bug_xrefv4_loop.pdf",
+      "license": "BSD-3-Clause repository",
+      "license_url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "fd7c7174ed00dd18dec996dfffeacbb3524632c02f406c05d8fc560cb87c2c28",
+      "bytes": 445
+    },
+    {
+      "id": "pdfium-empty_xref",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/testing/resources/empty_xref.pdf",
+      "license": "BSD-3-Clause repository",
+      "license_url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "e2b954b03b4c971bfee4e5d79712b2f32d13b54536799d0d0256d5fd13b79b9a",
+      "bytes": 852
+    },
+    {
+      "id": "pdfium-encrypted",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/testing/resources/encrypted.pdf",
+      "license": "BSD-3-Clause repository",
+      "license_url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "cbbead7185d9cd46daecaf60165a9aa7b9f2daceb3623218c328cb015ae862d5",
+      "bytes": 10564
+    },
+    {
+      "id": "pdfium-encrypted_hello_world_r2",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/testing/resources/encrypted_hello_world_r2.pdf",
+      "license": "BSD-3-Clause repository",
+      "license_url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "267945749086981b8727c4931cfc8a24973c3aa5819ea8a392fa8bd0d637ee84",
+      "bytes": 1021
+    },
+    {
+      "id": "pdfium-encrypted_hello_world_r2_bad_okey",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/testing/resources/encrypted_hello_world_r2_bad_okey.pdf",
+      "license": "BSD-3-Clause repository",
+      "license_url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "7c6c1bb4dd62bc30e2396640cab1d988876f7c9ceb54794475c370af168fe01e",
+      "bytes": 1020
+    },
+    {
+      "id": "pdfium-encrypted_hello_world_r3",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/testing/resources/encrypted_hello_world_r3.pdf",
+      "license": "BSD-3-Clause repository",
+      "license_url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "cdbfd4f6728786dc70c7514bd5c669a38b03bba38be3e91ec46ccb02168b9ad3",
+      "bytes": 1033
+    },
+    {
+      "id": "pdfium-encrypted_hello_world_r3_bad_okey",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/testing/resources/encrypted_hello_world_r3_bad_okey.pdf",
+      "license": "BSD-3-Clause repository",
+      "license_url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "bfe206c8f79ec27886dc64ac6894834c7f2830bed5ae5ef5223ed83e2e8c7634",
+      "bytes": 1032
+    },
+    {
+      "id": "pdfium-encrypted_hello_world_r5",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/testing/resources/encrypted_hello_world_r5.pdf",
+      "license": "BSD-3-Clause repository",
+      "license_url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "9f2bdfbbd675fcaa40e89240f4f66be81621afa33114d24e8f568fb727ad37d9",
+      "bytes": 1496
+    },
+    {
+      "id": "pdfium-encrypted_hello_world_r6",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/testing/resources/encrypted_hello_world_r6.pdf",
+      "license": "BSD-3-Clause repository",
+      "license_url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "a5bcee67d2731547d8e6956cbb0d41eddeef4ca80c378c9dba8bc97961ece064",
+      "bytes": 1496
+    },
+    {
+      "id": "pdfium-font_matrix",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/testing/resources/font_matrix.pdf",
+      "license": "BSD-3-Clause repository",
+      "license_url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "b714ae5cd5d81d18b0d850d3ae7ffc6f0a98dac4ad6fb3f4b6df183184d75fd9",
+      "bytes": 790
+    },
+    {
+      "id": "pdfium-font_weight",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/testing/resources/font_weight.pdf",
+      "license": "BSD-3-Clause repository",
+      "license_url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "cf269b2912fd5902b2510314f9215571d607339a4777d87bc0ae20a44d914a0e",
+      "bytes": 1418
+    },
+    {
+      "id": "pdfium-page_labels",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/testing/resources/page_labels.pdf",
+      "license": "BSD-3-Clause repository",
+      "license_url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "162a1d7f1a545d0d2f29edaf2a7f011c4495ac5e478bab64e9b9b84719045bdb",
+      "bytes": 10080
+    },
+    {
+      "id": "pdfium-parser_rebuildxref_correct",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/testing/resources/parser_rebuildxref_correct.pdf",
+      "license": "BSD-3-Clause repository",
+      "license_url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "fcd2ff9dc8bf0b154b1b23af80281da40fd395197e0e47e9a8a7503acaaa2648",
+      "bytes": 615
+    },
+    {
+      "id": "pdfium-parser_rebuildxref_error_notrailer",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/testing/resources/parser_rebuildxref_error_notrailer.pdf",
+      "license": "BSD-3-Clause repository",
+      "license_url": "https://raw.githubusercontent.com/chromium/pdfium/a84323421e94f484faca52dd9d027934eba42ab8/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "d47175f63d3734205e652c3640a42214b956062c299ce761d4c0353e69bac1f8",
+      "bytes": 577
+    },
+    {
+      "id": "pdfjs-90ms_rksj_h_sample",
+      "language": "ja",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/mozilla/pdf.js/19bbe88726ceb5ba276be3c360eded7b9f5eb11d/test/pdfs/90ms_rksj_h_sample.pdf",
+      "license": "Apache-2.0 repository",
+      "license_url": "https://raw.githubusercontent.com/mozilla/pdf.js/19bbe88726ceb5ba276be3c360eded7b9f5eb11d/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "d50ad3b93685e9d6061f5cc9957c49ca232a0dd0771aad71e4a615f87f2674be",
+      "bytes": 1039
+    },
+    {
+      "id": "pdfjs-ArabicCIDTrueType",
+      "language": "ar",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/mozilla/pdf.js/19bbe88726ceb5ba276be3c360eded7b9f5eb11d/test/pdfs/ArabicCIDTrueType.pdf",
+      "license": "Apache-2.0 repository",
+      "license_url": "https://raw.githubusercontent.com/mozilla/pdf.js/19bbe88726ceb5ba276be3c360eded7b9f5eb11d/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "1cad1de912ba29f89a6d8b08bc5b0f84382874ffedab2c8f9e05ef608c265bb1",
+      "bytes": 39370
+    },
+    {
+      "id": "pdfjs-bad-PageLabels",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/mozilla/pdf.js/19bbe88726ceb5ba276be3c360eded7b9f5eb11d/test/pdfs/bad-PageLabels.pdf",
+      "license": "Apache-2.0 repository",
+      "license_url": "https://raw.githubusercontent.com/mozilla/pdf.js/19bbe88726ceb5ba276be3c360eded7b9f5eb11d/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "eff0ee7d1cf2e1a7ccfb25a8fc4c2bbea0ec23c838b61a199a57dbb732ddeaad",
+      "bytes": 798
+    },
+    {
+      "id": "pdfjs-basicapi",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/mozilla/pdf.js/19bbe88726ceb5ba276be3c360eded7b9f5eb11d/test/pdfs/basicapi.pdf",
+      "license": "Apache-2.0 repository",
+      "license_url": "https://raw.githubusercontent.com/mozilla/pdf.js/19bbe88726ceb5ba276be3c360eded7b9f5eb11d/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "925853d98d67d5dae7473c635f932958e1695ce1029d23b2ecd2531cb65f1f14",
+      "bytes": 105779
+    },
+    {
+      "id": "pdfjs-empty",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/mozilla/pdf.js/19bbe88726ceb5ba276be3c360eded7b9f5eb11d/test/pdfs/empty.pdf",
+      "license": "Apache-2.0 repository",
+      "license_url": "https://raw.githubusercontent.com/mozilla/pdf.js/19bbe88726ceb5ba276be3c360eded7b9f5eb11d/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "fcee6184c0d776126782cd2799797b106373278c8ea0a4354ee4e33cd8663d51",
+      "bytes": 4920
+    },
+    {
+      "id": "pdfjs-empty_protected",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/mozilla/pdf.js/19bbe88726ceb5ba276be3c360eded7b9f5eb11d/test/pdfs/empty_protected.pdf",
+      "license": "Apache-2.0 repository",
+      "license_url": "https://raw.githubusercontent.com/mozilla/pdf.js/19bbe88726ceb5ba276be3c360eded7b9f5eb11d/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "69556af04215faec7da3e93e823c64f1b74679e52fd10379176f0e0462dd4b6c",
+      "bytes": 5605
+    },
+    {
+      "id": "pdfjs-encrypted-attachment",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/mozilla/pdf.js/19bbe88726ceb5ba276be3c360eded7b9f5eb11d/test/pdfs/encrypted-attachment.pdf",
+      "license": "Apache-2.0 repository",
+      "license_url": "https://raw.githubusercontent.com/mozilla/pdf.js/19bbe88726ceb5ba276be3c360eded7b9f5eb11d/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "0f44da5152adf8cafcd7b0057d840310d78e17d033ee5414da0881b6dcd130ab",
+      "bytes": 2719
+    },
+    {
+      "id": "pdfjs-font_ascent_descent",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/mozilla/pdf.js/19bbe88726ceb5ba276be3c360eded7b9f5eb11d/test/pdfs/font_ascent_descent.pdf",
+      "license": "Apache-2.0 repository",
+      "license_url": "https://raw.githubusercontent.com/mozilla/pdf.js/19bbe88726ceb5ba276be3c360eded7b9f5eb11d/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "ac32f419e728d1fa96daa24172871f8d38cf7ad6a7f3076a2f86b76a6811517e",
+      "bytes": 15056
+    },
+    {
+      "id": "pdfjs-xref_command_missing",
+      "language": "und",
+      "kind": "odd-fixture",
+      "url": "https://raw.githubusercontent.com/mozilla/pdf.js/19bbe88726ceb5ba276be3c360eded7b9f5eb11d/test/pdfs/xref_command_missing.pdf",
+      "license": "Apache-2.0 repository",
+      "license_url": "https://raw.githubusercontent.com/mozilla/pdf.js/19bbe88726ceb5ba276be3c360eded7b9f5eb11d/LICENSE",
+      "license_note": "Repository-level license; individual PDF provenance not independently verified. Not redistributed.",
+      "sha256": "88d3905774607b3f529e369db122b2d14051417993c9a704472c91c6702ccff6",
+      "bytes": 631
+    },
+    {
+      "id": "postgresql-17-manual",
+      "language": "en",
+      "kind": "long-manual",
+      "url": "https://www.postgresql.org/files/documentation/pdf/17/postgresql-17-US.pdf",
+      "license": "PostgreSQL License",
+      "license_url": "https://www.postgresql.org/docs/17/legalnotice.html",
+      "sha256": "8b4a641f1da23f00bd805a490e7397931fa51fc42d5936cbfc7f6944f2d244cc",
+      "bytes": 15462937
+    },
+    {
+      "id": "tr-law-2709",
+      "language": "tr",
+      "kind": "official",
+      "url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.5.2709.pdf",
+      "license": "Turkish laws and regulations, free use under Law 5846 art. 31",
+      "license_url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.3.5846.pdf",
+      "sha256": "58de994c36ae00e6dc86c00b886c808d7bee1a2306b9ac35bf8aec9e8d297d1f",
+      "bytes": 685755
+    },
+    {
+      "id": "tr-law-2872",
+      "language": "tr",
+      "kind": "official",
+      "url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.5.2872.pdf",
+      "license": "Turkish laws and regulations, free use under Law 5846 art. 31",
+      "license_url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.3.5846.pdf",
+      "sha256": "58ec923b534340e0c5fee3348f556d494925f6beca67c1a394e05c7a7a48c0ac",
+      "bytes": 680175
+    },
+    {
+      "id": "tr-law-3071",
+      "language": "tr",
+      "kind": "official",
+      "url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.5.3071.pdf",
+      "license": "Turkish laws and regulations, free use under Law 5846 art. 31",
+      "license_url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.3.5846.pdf",
+      "sha256": "21442b7ba8bbf53b65535057fdf152887742b64814bf708b1b2635bcc0a99cff",
+      "bytes": 216706
+    },
+    {
+      "id": "tr-law-4721",
+      "language": "tr",
+      "kind": "official",
+      "url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.5.4721.pdf",
+      "license": "Turkish laws and regulations, free use under Law 5846 art. 31",
+      "license_url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.3.5846.pdf",
+      "sha256": "e7e5518e94df60460bdf8ebbf4272e4fb01f43ab7e82a69a58923f37036096a4",
+      "bytes": 1199280
+    },
+    {
+      "id": "tr-law-4734",
+      "language": "tr",
+      "kind": "official",
+      "url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.5.4734.pdf",
+      "license": "Turkish laws and regulations, free use under Law 5846 art. 31",
+      "license_url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.3.5846.pdf",
+      "sha256": "9a681bfafa755dbb4a17f916a6531cb7f35ee1a3fb0f1b39050a925ac121f126",
+      "bytes": 678810
+    },
+    {
+      "id": "tr-law-4857",
+      "language": "tr",
+      "kind": "official",
+      "url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.5.4857.pdf",
+      "license": "Turkish laws and regulations, free use under Law 5846 art. 31",
+      "license_url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.3.5846.pdf",
+      "sha256": "cd75c7fe92bd438443549c3e973e7ea6d03137e9a6bb2652aded52a8ca95e84e",
+      "bytes": 667539
+    },
+    {
+      "id": "tr-law-4982",
+      "language": "tr",
+      "kind": "official",
+      "url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.5.4982.pdf",
+      "license": "Turkish laws and regulations, free use under Law 5846 art. 31",
+      "license_url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.3.5846.pdf",
+      "sha256": "f3eff295a1f572e206161a6621c7d829dc2c4b589bfa5bc294801d61586ef45c",
+      "bytes": 200266
+    },
+    {
+      "id": "tr-law-5018",
+      "language": "tr",
+      "kind": "official",
+      "url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.5.5018.pdf",
+      "license": "Turkish laws and regulations, free use under Law 5846 art. 31",
+      "license_url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.3.5846.pdf",
+      "sha256": "5d684bcc1728abe8ba3f117fd7fdaf4d7b16c846a3417d86c9fe26c0b25dfdc5",
+      "bytes": 816503
+    },
+    {
+      "id": "tr-law-5216",
+      "language": "tr",
+      "kind": "official",
+      "url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.5.5216.pdf",
+      "license": "Turkish laws and regulations, free use under Law 5846 art. 31",
+      "license_url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.3.5846.pdf",
+      "sha256": "3d54e971d79705d8c3682bde180750fb8a7fac46210df3cbac61b7cc240efa81",
+      "bytes": 523207
+    },
+    {
+      "id": "tr-law-5237",
+      "language": "tr",
+      "kind": "official",
+      "url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.5.5237.pdf",
+      "license": "Turkish laws and regulations, free use under Law 5846 art. 31",
+      "license_url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.3.5846.pdf",
+      "sha256": "cf8ba250fadbc51c1815971434971182a61645740c453f8163283875b6c67326",
+      "bytes": 1070143
+    },
+    {
+      "id": "tr-law-5271",
+      "language": "tr",
+      "kind": "official",
+      "url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.5.5271.pdf",
+      "license": "Turkish laws and regulations, free use under Law 5846 art. 31",
+      "license_url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.3.5846.pdf",
+      "sha256": "fe59d3e23bbceba230a2bbecc7d40be7692ae0c5f57bf5f6e1a459e6d122c4f9",
+      "bytes": 1123300
+    },
+    {
+      "id": "tr-law-5393",
+      "language": "tr",
+      "kind": "official",
+      "url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.5.5393.pdf",
+      "license": "Turkish laws and regulations, free use under Law 5846 art. 31",
+      "license_url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.3.5846.pdf",
+      "sha256": "9c6d91afd60b434b40c56a08f9c44786e823e95d084ea2f501fad50405058ee7",
+      "bytes": 594153
+    },
+    {
+      "id": "tr-law-5510",
+      "language": "tr",
+      "kind": "official",
+      "url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.5.5510.pdf",
+      "license": "Turkish laws and regulations, free use under Law 5846 art. 31",
+      "license_url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.3.5846.pdf",
+      "sha256": "768e6ff498d51eed45760639388f46b0bf483886ad5f73de9e7847dce00cdd3c",
+      "bytes": 2763425
+    },
+    {
+      "id": "tr-law-6098",
+      "language": "tr",
+      "kind": "official",
+      "url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.5.6098.pdf",
+      "license": "Turkish laws and regulations, free use under Law 5846 art. 31",
+      "license_url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.3.5846.pdf",
+      "sha256": "052287d8111a07612974f31a71ed3c90e9743aa28d77a005846e4c392316b9d9",
+      "bytes": 848842
+    },
+    {
+      "id": "tr-law-6100",
+      "language": "tr",
+      "kind": "official",
+      "url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.5.6100.pdf",
+      "license": "Turkish laws and regulations, free use under Law 5846 art. 31",
+      "license_url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.3.5846.pdf",
+      "sha256": "0436f6eafc2abec21d8ad7702d9486a25becb5e2c8ded66474f5f81ebac9df5c",
+      "bytes": 1221527
+    },
+    {
+      "id": "tr-law-6102",
+      "language": "tr",
+      "kind": "official",
+      "url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.5.6102.pdf",
+      "license": "Turkish laws and regulations, free use under Law 5846 art. 31",
+      "license_url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.3.5846.pdf",
+      "sha256": "565143ede49b219187ad4fcdc16543ff73dc1fa32d162676cc6d8cd2b41d6ae0",
+      "bytes": 4078621
+    },
+    {
+      "id": "tr-law-6331",
+      "language": "tr",
+      "kind": "official",
+      "url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.5.6331.pdf",
+      "license": "Turkish laws and regulations, free use under Law 5846 art. 31",
+      "license_url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.3.5846.pdf",
+      "sha256": "2c4862501446271079d88776109717df747a9030dc355c941f21cf2afbec0404",
+      "bytes": 324505
+    },
+    {
+      "id": "tr-law-6502",
+      "language": "tr",
+      "kind": "official",
+      "url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.5.6502.pdf",
+      "license": "Turkish laws and regulations, free use under Law 5846 art. 31",
+      "license_url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.3.5846.pdf",
+      "sha256": "f47ae12f59f4bc4ca653656b60ffa731c7d12ed98b88476de6cbe087687615bf",
+      "bytes": 482147
+    },
+    {
+      "id": "tr-law-657",
+      "language": "tr",
+      "kind": "official",
+      "url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.5.657.pdf",
+      "license": "Turkish laws and regulations, free use under Law 5846 art. 31",
+      "license_url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.3.5846.pdf",
+      "sha256": "4433b5cb1a73a60c5dd960e481f0ceea74adccec92ed10dd501ed0c525ced15d",
+      "bytes": 1626180
+    },
+    {
+      "id": "tr-law-6698",
+      "language": "tr",
+      "kind": "official",
+      "url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.5.6698.pdf",
+      "license": "Turkish laws and regulations, free use under Law 5846 art. 31",
+      "license_url": "https://www.mevzuat.gov.tr/MevzuatMetin/1.3.5846.pdf",
+      "sha256": "1ad27253b0068d4c3d991b92b68c6bc1104439430160f4350a3f04fbb211f2b5",
+      "bytes": 465042
+    }
+  ]
+}

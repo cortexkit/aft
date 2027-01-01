@@ -92,8 +92,9 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
             edit::EditObservation::missing(path.as_path()),
         )
     };
-    // Binary originals participate in identity and recovery, but cannot supply
-    // an honest text-diff baseline.
+    if let Err(error) = edit::text_target::require_text(path.as_path(), &original_bytes) {
+        return Response::from_error(&req.id, &error);
+    }
     let original = std::str::from_utf8(&original_bytes).ok();
 
     if edit::wants_preview(&req.params) {
@@ -133,7 +134,7 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
         match backup {
             Ok(id) => id,
             Err(e) => {
-                return Response::error(&req.id, e.code(), e.to_string());
+                return Response::from_error(&req.id, &e);
             }
         }
     } else {
@@ -188,7 +189,7 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
             ctx.backup()
                 .lock()
                 .discard_operation_entries(req.session(), &op_id);
-            return Response::error(&req.id, e.code(), e.to_string());
+            return Response::from_error(&req.id, &e);
         }
     };
 
@@ -574,10 +575,10 @@ mod audit_regressions {
     }
 
     #[test]
-    fn binary_write_reuses_observed_backup_and_restores_exact_bytes() {
+    fn text_write_reuses_observed_backup_and_restores_exact_bytes() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("binary.txt");
-        let original = [0xff, 0xfe, b'\n'];
+        let path = dir.path().join("text.txt");
+        let original = "caf\u{e9}\r\n".as_bytes();
         std::fs::write(&path, original).unwrap();
         let ctx = crate::test_context(
             Box::new(crate::parser::TreeSitterProvider::new()),
@@ -587,7 +588,7 @@ mod audit_regressions {
             },
         );
         aft_engine::test_bridge::search_misc::backup::reset_capture_read_count(&path);
-        let request: RawRequest = serde_json::from_value(serde_json::json!({"id": "binary-undo", "command": "write", "file": path, "content": "after"})).unwrap();
+        let request: RawRequest = serde_json::from_value(serde_json::json!({"id": "text-undo", "command": "write", "file": path, "content": "after"})).unwrap();
         let response = handle_write(&request, &ctx);
         assert!(response.success, "{response:?}");
         assert_eq!(std::fs::read(&path).unwrap(), b"after");
@@ -609,7 +610,7 @@ mod audit_regressions {
     }
 
     #[test]
-    fn binary_write_of_empty_content_is_not_a_noop() {
+    fn text_target_tests_refuse_truncating_binary_to_empty_content() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("binary.txt");
         std::fs::write(&path, [0xff, 0xfe]).unwrap();
@@ -622,9 +623,9 @@ mod audit_regressions {
         );
         let request = serde_json::from_value(serde_json::json!({"id": "binary-write", "command": "write", "file": path, "content": ""})).unwrap();
         let response = handle_write(&request, &ctx);
-        assert!(response.success, "{:?}", response.data);
-        assert_eq!(std::fs::read(&path).unwrap(), b"");
-        assert_ne!(response.data["no_op"], true);
+        assert!(!response.success, "{:?}", response.data);
+        assert_eq!(response.data["code"], "not_a_text_file");
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0xfe]);
         assert!(response.data.get("diff").is_none());
     }
 }

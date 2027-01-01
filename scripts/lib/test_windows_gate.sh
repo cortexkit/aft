@@ -79,7 +79,7 @@ SH
   done
   [[ "$output" == *'--lib subc:: -- --test-threads 4'* ]] || fail "${FUNCNAME[0]} library features"
   [[ "$output" == *'-p aft-subc --test health_status --features test-hooks'* ]] || fail "${FUNCNAME[0]} health harness"
-  [[ "$output" == *'-p agent-file-tools -p aft-base -p aft-compress -p aft-db -p aft-edit -p aft-engine -p aft-github -p aft-index -p aft-inspect -p aft-net -p aft-shell -p aft-tools -p aft-subc --lib'* ]] || fail "${FUNCNAME[0]} library owners"
+  [[ "$output" == *'-p agent-file-tools -p aft-base -p aft-compress -p aft-db -p aft-documents -p aft-edit -p aft-engine -p aft-github -p aft-index -p aft-inspect -p aft-net -p aft-shell -p aft-tools -p aft-subc --lib'* ]] || fail "${FUNCNAME[0]} library owners"
   output=$(PATH="$temp:$PATH" bash "$script" --plan --test-target integration --features test-timing-hooks 2>&1)
   [[ "$output" == *'--test integration --features test-hooks --features test-timing-hooks'* ]] || fail "${FUNCNAME[0]} integration hooks"
   rm -rf "$temp"

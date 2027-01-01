@@ -89,6 +89,11 @@ pub(crate) fn producer_keys_for_file(
     project_root: &Path,
     approved_folders: &[PathBuf],
 ) -> Vec<ServerKey> {
+    if aft_base::cloud_files::require_local(file)
+        .is_err_and(|error| aft_base::cloud_files::is_cloud_only_error(&error))
+    {
+        return Vec::new();
+    }
     servers_for_file(file, config)
         .into_iter()
         .filter_map(|def| {

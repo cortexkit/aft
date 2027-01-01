@@ -9,6 +9,7 @@ pub struct PathFilters {
     filter_root: Option<PathBuf>,
     secondary_filter_root: Option<PathBuf>,
     named_paths: Option<Arc<[NamedPath]>>,
+    excluded_files: Option<Arc<HashSet<PathBuf>>>,
 }
 
 /// A path that a search request names: everything below `folder`, or only
@@ -120,6 +121,19 @@ impl PathFilters {
         self
     }
 
+    /// Leave these files to the document reader rather than searching their
+    /// container bytes as text.
+    #[doc(hidden)]
+    pub fn without_files(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.excluded_files = Some(Arc::new(
+            paths
+                .into_iter()
+                .map(|path| normalize_path(&path))
+                .collect(),
+        ));
+        self
+    }
+
     /// Keep ancestors of the selected folder so a project-root walk can
     /// reach it, but never admit files from those ancestors.
     #[doc(hidden)]
@@ -179,6 +193,13 @@ impl PathFilters {
     #[doc(hidden)]
     pub fn matches(&self, root: &Path, path: &Path) -> bool {
         if !self.admits_walk_entry(path, false) || !crate::task_entry::safe_task_entry(path) {
+            return false;
+        }
+        if self
+            .excluded_files
+            .as_ref()
+            .is_some_and(|files| files.contains(&normalize_path(path)))
+        {
             return false;
         }
         if let Some(named) = &self.named_paths {
@@ -368,6 +389,7 @@ fn glob_path(path: &Path) -> Cow<'_, str> {
 use crate::path_identity::normalize_path;
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

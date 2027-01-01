@@ -98,7 +98,7 @@ fn read_side_templates_use_only_listed_words() {
     let summary = |tool: &str| serde_json::to_value(summary(tool)).unwrap();
     assert_eq!(
         summary("read")[3],
-        json!({"when":{"field":"readKind","is":["text","picture","binary"]},
+        json!({"when":{"field":"readKind","is":["text","document","picture","binary"]},
             "verb":"Read","now":"Reading","one":"file","many":"files","same":"path",
             "kind":"read","what":{"field":"path","form":"file_name"}})
     );
@@ -137,7 +137,6 @@ fn read_side_picture_pages_keep_the_previous_view_and_only_replace_the_reply_for
         let current = view(pin).unwrap();
         assert_eq!(kept.template_revision, 2);
         assert_eq!(current.compare_with_kept(kept), ViewChange::NewerTemplate);
-        assert_eq!(kept.template["row"], current.template["row"]);
         assert!(current.record_schema.is_growth_of(&kept.record_schema));
 
         let mut sample = json!({
@@ -145,17 +144,27 @@ fn read_side_picture_pages_keep_the_previous_view_and_only_replace_the_reply_for
             "record": record["arguments"]["body"],
             "output": OUTPUT,
         });
-        let page = |manifest: &ViewManifest, sample: &Value| {
+        let draw = |manifest: &ViewManifest, slot: &str, sample: &Value, profile| {
             evaluate(
                 pin,
-                &manifest.template["page"],
+                &manifest.template[slot],
                 &manifest.record_schema,
                 &manifest.tool.as_ref().unwrap().input_schema,
                 sample,
-                Profile::ToolPage,
+                profile,
             )
         };
+        let page = |manifest: &ViewManifest, sample: &Value| {
+            draw(manifest, "page", sample, Profile::ToolPage)
+        };
+        let same_row = |sample: &Value| {
+            assert_eq!(
+                draw(current, "row", sample, Profile::ToolRow).blocks,
+                draw(kept, "row", sample, Profile::ToolRow).blocks
+            );
+        };
 
+        same_row(&sample);
         let without_media = page(current, &sample);
         assert_picture_page(&without_media, &[], OUTPUT);
         assert_eq!(without_media.blocks, page(kept, &sample).blocks);
@@ -166,6 +175,7 @@ fn read_side_picture_pages_keep_the_previous_view_and_only_replace_the_reply_for
 
         sample["record"]["readKind"] = json!("text");
         sample["output"] = json!("text file contents");
+        same_row(&sample);
         let text_page = page(current, &sample);
         assert_picture_page(&text_page, &[], "text file contents");
         assert_eq!(text_page.blocks, page(kept, &sample).blocks);

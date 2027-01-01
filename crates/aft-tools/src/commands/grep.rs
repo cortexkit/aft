@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 pub(crate) mod capture;
+mod documents;
 mod path_patterns;
 use std::path::{Path, PathBuf};
 
@@ -317,6 +318,36 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         path_exclusion: crate::project_content::closes_cortexkit_data()
             .then_some(closed_cortexkit_data_path),
     };
+    let document_enabled = documents::enabled();
+    let named_formats = document_enabled
+        .then(|| documents::include_formats(&params.include))
+        .unwrap_or_default();
+    let mut document_result = document_enabled
+        .then(|| {
+            grep_executor::documents::search(
+                ctx,
+                &scope,
+                &project_root,
+                &filters,
+                &params,
+                &file_roots,
+                &named_formats,
+                &compiled,
+                super::document::deadline(),
+                documents::stamp,
+                documents::read,
+            )
+        })
+        .flatten();
+    let document_filters = document_result
+        .as_ref()
+        .filter(|result| !result.handled_paths.is_empty())
+        .map(|result| {
+            filters
+                .clone()
+                .without_files(result.handled_paths.iter().cloned())
+        });
+    let search_filters = document_filters.as_ref().unwrap_or(&filters);
     let single_file_checkout_status = scope
         .explicit_single_file
         .then(|| checkout_status_for_named_file(ctx, &scope));
@@ -339,13 +370,18 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             ) {
         None
     } else {
-        crate::parent_search::grep_fan_out(ctx, &compiled, &scope, &params, &filters, order)
+        crate::parent_search::grep_fan_out(ctx, &compiled, &scope, &params, search_filters, order)
     };
-    let (result, phases, parent_gaps) = match parent_answer {
+    let (mut result, phases, parent_gaps) = match parent_answer {
         Some(answer) => answer,
         None => {
             let (result, phases) = grep_executor::execute_profiled_with_filters_in_order(
-                ctx, &compiled, &scope, &params, &filters, order,
+                ctx,
+                &compiled,
+                &scope,
+                &params,
+                search_filters,
+                order,
             );
             (result, phases, Vec::new())
         }
@@ -355,6 +391,12 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             &req.id,
             result.index_read_gaps.join("; "),
         );
+    }
+    let documents_in_scope = document_result
+        .as_ref()
+        .is_some_and(|documents| !documents.handled_paths.is_empty());
+    if let Some(documents) = document_result.as_mut() {
+        result = documents.merge(result, &project_root, max_results);
     }
     let search_ms = search_start.elapsed().as_secs_f64() * 1000.0;
     let ignored_scope = ignored_probe.and_then(grep_executor::IgnoredScopeProbe::finish);
@@ -372,8 +414,9 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     if walk_incomplete || scan_incomplete {
         crate::context::confinement::note_incomplete_floor_walk();
     }
-    let scope_presence = phases
-        .indexed_scope_has_files
+    let scope_presence = documents_in_scope
+        .then_some(true)
+        .or(phases.indexed_scope_has_files)
         .or_else(|| {
             phases.walk_counts.and_then(|counts| {
                 (counts.eligible > 0 || !walk_incomplete).then_some(counts.eligible > 0)
@@ -588,6 +631,25 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         body["text"] = serde_json::json!(format!(
             "{text}\n\nSkipped {count} {noun} not found: {names}"
         ));
+    }
+    if let Some(documents) = &document_result {
+        documents::disclose(&mut body, documents, &project_root);
+    }
+    if document_enabled
+        && result.total_matches == 0
+        && !documents_in_scope
+        && !scope.explicit_single_file
+    {
+        if let Some(note) = grep_executor::documents::omitted(
+            ctx,
+            &scope,
+            &filters,
+            &project_root,
+            &params,
+            &named_formats,
+        ) {
+            documents::append(&mut body, &note);
+        }
     }
 
     if let Some(mut envelope) = crate::list_surfaces::grep::build_grep_envelope(&body) {
@@ -810,10 +872,11 @@ pub(crate) fn format_grep_text(result: &GrepResult, project_root: &Path) -> Stri
         };
 
         for grep_match in matches.iter().take(display_count) {
-            section.push_str(&format!(
-                "\n{}: {}",
-                grep_match.line,
-                truncate_line_text(&grep_match.line_text)
+            section.push('\n');
+            section.push_str(&documents::row(
+                grep_match,
+                &truncate_line_text(&grep_match.line_text),
+                file,
             ));
         }
 
@@ -1154,7 +1217,12 @@ fn render_grep_page<'a>(
             .flat_map(|&index| files[index].matches.iter().copied())
             .collect();
         texts.prepare(&rows);
-        let bytes: usize = rows.iter().map(|row| texts.text(row).len()).sum();
+        let bytes: usize = rows
+            .iter()
+            .map(|row| {
+                texts.text(row).len() + row.place.as_ref().map_or(0, |place| place.len() + 3)
+            })
+            .sum();
         if bytes <= HANDFUL_BYTES {
             shown.append(&mut counted);
         }
@@ -1285,9 +1353,9 @@ fn render_grep_page<'a>(
     let mut lines = 0usize;
     let mut headed = HashSet::new();
     for (slot, row) in page_slots.iter().zip(&page) {
-        let mut cost = format!("{}: {}\n", row.line, texts.text(row)).len();
+        let mut cost = documents::row(row, texts.text(row), &files[slot.0].display).len() + 1;
         let mut cost_lines = 1;
-        if !headed.contains(&slot.0) {
+        if row.place.is_none() && !headed.contains(&slot.0) {
             cost += files[slot.0].display.len() + 2;
             cost_lines += 2;
         }
@@ -1455,12 +1523,17 @@ fn whole_result_bytes(
     texts.prepare(&rows);
     let row_bytes: usize = rows
         .iter()
-        .map(|row| format!("{}: {}\n", row.line, texts.text(row)).len())
+        .zip(order)
+        .map(|(row, &(file, _))| {
+            documents::row(row, texts.text(row), &files[file].display).len() + 1
+        })
         .sum();
     let mut headers = HashSet::new();
     let header_bytes: usize = order
         .iter()
-        .filter(|(file, _)| headers.insert(*file))
+        .filter(|(file, round)| {
+            files[*file].matches[*round].place.is_none() && headers.insert(*file)
+        })
         .map(|(file, _)| files[*file].display.len() + 2)
         .sum();
     row_bytes + header_bytes
@@ -1493,14 +1566,20 @@ fn page_rows_text(
             if let Some(page) = capture.as_deref_mut() {
                 page.shown_file(&files[file], &rounds, texts, root);
             }
-            let mut block = files[file].display.clone();
+            let mut block = if files[file].matches[rounds[0]].place.is_none() {
+                files[file].display.clone()
+            } else {
+                String::new()
+            };
             for round in rounds {
                 let row = files[file].matches[round];
                 if line_text_was_cut(&row.line_text) {
                     cut += 1;
                 }
-                block.push('\n');
-                block.push_str(&format!("{}: {}", row.line, texts.text(row)));
+                if !block.is_empty() {
+                    block.push('\n');
+                }
+                block.push_str(&documents::row(row, texts.text(row), &files[file].display));
             }
             block
         })
@@ -2004,7 +2083,7 @@ impl RowTexts {
             if self.texts.contains_key(&key) {
                 continue;
             }
-            if line_text_was_cut(&row.line_text) && row.column > 1 {
+            if row.place.is_none() && line_text_was_cut(&row.line_text) && row.column > 1 {
                 reread.entry(row.file.as_path()).or_default().push(row);
             } else {
                 self.texts
@@ -2056,7 +2135,7 @@ fn read_line_windows(
         );
     }
     let wanted = wanted.into_iter().peekable();
-    let mut reader = crate::project_content::reader_bounded(file, None, false)?;
+    let mut reader = crate::project_content::reader_bounded_local(file, None)?;
     #[cfg(test)]
     work_probe::record(file, |work| work.line_scans += 1);
     let size = reader.size_at_open();
@@ -2262,6 +2341,9 @@ pub(super) fn match_fields(grep_match: &GrepMatch) -> serde_json::Value {
         "line": grep_match.line,
         "column": grep_match.column,
     });
+    if let Some(place) = &grep_match.place {
+        row["place"] = serde_json::json!(place);
+    }
     crate::tool_output::bounded_record_field(
         &mut row,
         "line_text",
@@ -2318,6 +2400,49 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[test]
+    fn cloud_grep_walk_skips_the_file_but_named_grep_opens_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::policy_path::policy_path(dir.path());
+        let cloud = root.join("cloud.txt");
+        let local = root.join("local.txt");
+        std::fs::write(&cloud, "needle_cloud\n").unwrap();
+        std::fs::write(&local, "needle_local\n").unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                ..Default::default()
+            },
+        );
+        let _cloud = aft_base::cloud_files::test_support::mark_cloud_only(&cloud);
+        let opens = crate::project_content::Probe::new(&root);
+        let grep = |path: &Path| {
+            let req = serde_json::from_value(serde_json::json!({
+                "id": "cloud-grep", "command": "grep", "path": path, "pattern": "needle_"
+            }))
+            .unwrap();
+            let result = handle_grep(&req, &ctx);
+            assert!(result.success, "{result:?}");
+            result
+        };
+        let broad = grep(&root);
+        assert!(!opens.paths().contains(&cloud), "{broad:?}");
+        assert_eq!(broad.data["complete"], false);
+        assert_eq!(broad.data["cloud_only"]["count"], 1);
+        assert!(broad.data["text"]
+            .as_str()
+            .unwrap()
+            .contains("needle_local"));
+        let named = grep(&cloud);
+        assert!(opens.paths().contains(&cloud), "{named:?}");
+        assert!(named.data["text"]
+            .as_str()
+            .unwrap()
+            .contains("needle_cloud"));
+        assert!(named.data.get("cloud_only").is_none());
+    }
 
     fn grep_facts(slot: &crate::capture::Slot) -> capture::GrepFacts {
         let Some(crate::capture::Facts::Grep(facts)) = slot.take() else {

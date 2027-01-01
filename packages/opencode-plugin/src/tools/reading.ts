@@ -109,6 +109,7 @@ export function readingTools(ctx: PluginContext): Record<string, ToolDefinition>
   };
   const zoomDescription =
     'Inspect code symbols or documentation sections. Pass lookups in `batch: [{ target, symbols }]`; a single lookup is a one-entry batch. Mix files and URLs in one batch, for example `batch: [{ target: "src/app.ts", symbols: "run" }, { target: "https://example.com/docs", symbols: "Overview" }]`. Each target is auto-detected as a file path or an HTTP/HTTPS URL. `symbols` is a string or string array. Markdown and HTML lookups return the section under the heading. Top-level `contextLines` and `callgraph` apply to every entry; callgraph adds calls-out and called-by annotations. Each failed lookup reports its own error line.' +
+    " In a document, `symbols` takes a heading, a page (`page 4`), a sheet, a slide, or cells (`Budget!A1:D20`)." +
     (githubZoomDescription ? `\n\n${githubZoomDescription}` : "");
   const zoomArgs = {
     batch: z

@@ -564,6 +564,13 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
 
             let link = language_link(ctx, &change.file_path, &validated_path);
             let language_path = link.as_deref().unwrap_or(&validated_path);
+            if let Err(error) = change
+                .observation
+                .seen()
+                .require_text(validated_path.as_path())
+            {
+                return Response::from_error(&req.id, &error);
+            }
 
             // HDL files were checked before the locks were taken.
             let syntax_valid = if lang.is_hdl() {

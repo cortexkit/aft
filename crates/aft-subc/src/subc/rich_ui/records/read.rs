@@ -11,6 +11,7 @@ pub(super) fn schema() -> RecordSchema {
         [
             ("path", ProjectPath),
             ("readKind", Code),
+            ("documentFormat", Code),
             ("revision", Label),
             ("askedStart", Integer),
             ("askedEnd", Integer),

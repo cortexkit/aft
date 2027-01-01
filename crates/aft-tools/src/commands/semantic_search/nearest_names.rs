@@ -276,6 +276,10 @@ pub fn nearest_names<'a>(
                 let Ok(metadata) = std::fs::metadata(path) else {
                     continue;
                 };
+                if !aft_base::cloud_files::content_is_local(path, &metadata) {
+                    aft_base::cloud_files::note_omission(path);
+                    continue;
+                }
                 if metadata.len() > NEAREST_NAME_MAX_FILE_BYTES {
                     continue;
                 }

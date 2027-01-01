@@ -25,6 +25,7 @@ import {
   decodeFileUrl,
   formatEditSummary,
   formatReadFooter as formatSharedReadFooter,
+  GREP_DOCUMENTS_DESCRIPTION,
   hashlineTagSourceSentence,
   isFindReplaceOnlyEdit,
   needsTools,
@@ -172,7 +173,7 @@ export function whenGhReadEnabled(enabled: boolean, description: string): string
 }
 
 const READ_DESCRIPTION =
-  "Read file contents with line numbers or sorted directory entries. Use startLine/endLine or 1-based offset/limit for either. Directory limit defaults to and is capped at 1000; enumeration stops at 10,000 entries and partial listings carry a shown/total trailer. Backed by AFT's indexed Rust reader — faster than the built-in `read` on large repos. Images are returned as attachments on vision-capable models; PDFs and non-vision models are not yet supported.";
+  "Read file contents with line numbers or sorted directory entries. Use startLine/endLine or 1-based offset/limit for either. Directory limit defaults to and is capped at 1000; enumeration stops at 10,000 entries and partial listings carry a shown/total trailer. Backed by AFT's indexed Rust reader — faster than the built-in `read` on large repos. Supported images (PNG, JPEG, GIF, WebP) are returned as tool attachments; range arguments are ignored for them. PDF, Word, Excel, PowerPoint, EPUB and email files are returned as text with line numbers; lines like `── page 4 ──` name the place.";
 
 function readDescription(ghReadEnabled: boolean): string {
   const githubDescription = whenGhReadEnabled(ghReadEnabled, ISSUE_AND_PR_READ_DESCRIPTION);
@@ -737,6 +738,9 @@ export function registerHoistedTools(
             throw new Error(response.text || response.message || "read failed");
           }
           const agentText = response.text;
+          if (response.kind === "document" || response.document_pending === true) {
+            return withStructuredContent(textResult(agentText, response), agentText);
+          }
           if (wantsTag) {
             const tag = response.hashline_tag;
             if (
@@ -1037,7 +1041,8 @@ export function registerHoistedTools(
         name: grepName,
         label: grepName,
         description:
-          "Search for a regex pattern across files. Uses AFT's trigram index inside the project root for fast repeated queries, and falls back to ripgrep for paths outside the project root. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "Search for a regex pattern across files. Uses AFT's trigram index inside the project root for fast repeated queries, and falls back to ripgrep for paths outside the project root. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete." +
+          GREP_DOCUMENTS_DESCRIPTION,
         promptSnippet: "Fast regex search across files (trigram-indexed inside the project root)",
         promptGuidelines: [`Prefer ${grepName} over bash-invoked find/rg for in-project searches.`],
         parameters: GrepParams,

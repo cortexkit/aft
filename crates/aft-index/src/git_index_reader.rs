@@ -293,6 +293,7 @@ fn read_once(
     after_read: &mut impl FnMut(),
 ) -> Result<IndexSnapshot, StrictReason> {
     let io_reason = |error: io::Error| StrictReason::Unreadable(error.kind());
+    aft_base::cloud_files::require_local(path).map_err(io_reason)?;
     let mut file = File::open(path).map_err(io_reason)?;
     let before = file.metadata().map_err(io_reason)?;
     let before_identity = FileIdentity::of_file(&file);

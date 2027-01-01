@@ -118,6 +118,7 @@ use crate::harness::Harness;
 /// Prefer this over `std::fs::read_to_string` for any file a user or tool may
 /// rewrite while AFT runs: the user and project config files.
 pub fn open_config_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    crate::cloud_files::require_local(path)?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
@@ -286,6 +287,9 @@ pub struct SemanticBackendConfig {
     #[serde(skip)]
     pub local_cache_dir: Option<PathBuf>,
     pub backend: SemanticBackend,
+    /// Only Synapse selected as the default backend can fall back to Fastembed.
+    #[serde(skip)]
+    pub synapse_builtin_fallback: bool,
     pub model: String,
     pub base_url: Option<String>,
     /// Original template used in diagnostics instead of its expanded URL.
@@ -376,6 +380,7 @@ impl Default for SemanticBackendConfig {
         Self {
             local_cache_dir: None,
             backend: SemanticBackend::Fastembed,
+            synapse_builtin_fallback: false,
             model: DEFAULT_SEMANTIC_MODEL.to_string(),
             base_url: None,
             base_url_template: None,

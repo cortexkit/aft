@@ -39,6 +39,7 @@ impl ReplaceError {
 impl fmt::Display for ReplaceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Changed(error @ AftError::NotATextFile { .. }) => error.fmt(f),
             Self::Changed(_) => {
                 f.write_str("it changed on disk after this call read it, so it was left as it is")
             }
@@ -55,6 +56,23 @@ pub(crate) fn replace_seen(
     seen: &mutation::Version,
 ) -> Result<SourceWriteOutcome, ReplaceError> {
     write_if(path, content, None, None, || check_seen(path, seen))
+}
+
+/// Replace the same version whose bytes the text writer checked before writing.
+pub(crate) fn replace_text_seen(
+    path: &Path,
+    content: &[u8],
+    seen: &mutation::Version,
+) -> Result<SourceWriteOutcome, ReplaceError> {
+    write_if(path, content, None, None, || {
+        check_seen_with_content(path, seen)
+    })
+}
+
+/// If filesystem metadata cannot reliably show whether the file changed, compare the actual bytes.
+#[doc(hidden)]
+pub fn check_seen_with_content(path: &Path, seen: &mutation::Version) -> Result<(), AftError> {
+    last_look(path, || seen.check(path))
 }
 
 /// Compare at the point of mutation, without rereading the file's contents.
@@ -219,13 +237,16 @@ impl<'a> ReplacedFiles<'a> {
     ) -> Result<SourceWriteOutcome, ReplaceError> {
         let written = write_if(path, content, None, None, || {
             mutation::before_check(path);
-            seen.check(path).or_else(|error| {
-                if self.wrote_through_another_name(path) {
-                    Ok(())
-                } else {
-                    Err(error)
+            match seen.check(path) {
+                Ok(()) => seen.require_text(path),
+                Err(error) => {
+                    if self.wrote_through_another_name(path) {
+                        mutation::Version::read(path).require_text(path)
+                    } else {
+                        Err(error)
+                    }
                 }
-            })
+            }
         });
         if matches!(written, Err(ReplaceError::Changed(_))) {
             return written;

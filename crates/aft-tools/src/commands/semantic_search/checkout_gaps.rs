@@ -110,6 +110,11 @@ pub(super) fn data_meaning_search(
     include: &dyn Fn(&Path) -> bool,
 ) -> (Vec<SemanticResult>, Option<CheckoutSemanticGaps>) {
     super::folder_scope::note_denied(meaning);
+    for path in &meaning.coverage().cloud_only {
+        if include(path) {
+            aft_base::cloud_files::note_omission(path);
+        }
+    }
     match crate::commands::data_search::MeaningIndex::Data(meaning).search_filtered(
         query_vector,
         fetch_limit,

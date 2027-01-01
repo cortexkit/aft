@@ -590,7 +590,7 @@ fn root_backend_probes() -> &'static Mutex<HashMap<PathBuf, RootBackendProbe>> {
 
 mod backend_probe;
 use backend_probe::probe_remote_backend;
-mod model;
+pub(crate) mod model;
 use model::normalize_base_url;
 mod root_state;
 mod synapse_embedding;
@@ -2912,7 +2912,7 @@ impl SemanticEmbeddingModel {
         config: &SemanticBackendConfig,
     ) -> Result<SemanticIndexFingerprint, String> {
         let dimension = self.dimension()?;
-        let mut fingerprint = SemanticIndexFingerprint::from_config(config, dimension);
+        let mut fingerprint = self.fingerprint_config(config, dimension);
         if let SemanticEmbeddingEngine::Synapse(client) = &self.engine {
             let client = client
                 .lock()

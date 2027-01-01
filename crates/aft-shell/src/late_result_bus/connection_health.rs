@@ -106,7 +106,13 @@ pub(super) async fn monitor(
         let connected = health.sample(Instant::now(), |since| {
             read_client_state(clients.borrow_and_update().as_deref(), since)
         });
-        super::HEALTH.lock().connected = connected;
+        let changed = {
+            let mut health = super::HEALTH.lock();
+            std::mem::replace(&mut health.connected, connected) != connected
+        };
+        if changed {
+            super::NOTICE_AVAILABILITY.notify_waiters();
+        }
         tokio::select! {
             _ = interval.tick() => {},
             changed = clients.changed() => if changed.is_err() { return; },

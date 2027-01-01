@@ -1,6 +1,6 @@
 [package]
 name = "aft-base"
-version = "0.86.0"
+version = "0.87.0"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT"
@@ -12,14 +12,14 @@ autotests = false
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_fake_lsp_helper)'] }
 
 [features]
-test-support = ["dep:filetime", "dep:crc32fast", "dep:subc-transport", "tokio/test-util"]
+test-support = ["aft-store/test-support", "dep:filetime", "dep:crc32fast", "dep:subc-transport", "tokio/test-util"]
 callgraph-shape-census = []
 test-hooks = []
 test-timing-hooks = []
 secret-test-fake = []
 
 [dependencies]
-aft-store = { path = "../aft-store", version = "0.86.0" }
+aft-store = { path = "../aft-store", version = "0.87.0" }
 log = "0.4"
 env_logger = "0.11"
 cortexkit-log = "=0.3.11"
@@ -98,6 +98,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+aft-store = { path = "../aft-store", version = "0.87.0", features = ["test-support"] }
 crc32fast = "1"
 tempfile = "3"
 filetime = "0.2"

@@ -169,8 +169,14 @@ fn zero_gap_beyond_the_input_ceiling_stays_binary() {
     let req = request(json!({"limit":1}));
     for reply in [
         handle_text_or_binary_read(&req, &path, size, false, &mut None),
-        registered::read_with_capture(&req, fs::File::open(&path).unwrap(), Some(size), &mut None)
-            .unwrap(),
+        registered::read_with_capture(
+            &req,
+            fs::File::open(&path).unwrap(),
+            Some(size),
+            &mut None,
+            None,
+        )
+        .unwrap(),
     ] {
         assert_eq!(reply.data["binary"], true);
         assert_eq!(reply.data["byte_size"], size);

@@ -1,6 +1,6 @@
 use serde_json::{json, Map, Value};
 
-pub(super) const NEXT_SESSION: &str = "Applies to sessions that start after the change.";
+pub(super) const NEXT_SESSION: &str = "Applies to chats that start after the change.";
 
 pub(crate) fn user_only(path: &str) -> bool {
     const SECTIONS: &[&str] = &[

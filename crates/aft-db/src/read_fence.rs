@@ -1168,7 +1168,10 @@ impl ConfinedIgnoreRules {
             .gate
             .as_ref()
             .is_some_and(|gate| gate.decide(&file, None));
-        if !metadata.file_type().is_file() || !admitted {
+        if !metadata.file_type().is_file()
+            || !admitted
+            || !aft_base::cloud_files::content_is_local(&file, &metadata)
+        {
             return None;
         }
         let text = String::from_utf8(read_without_following(&file).ok()?).ok()?;

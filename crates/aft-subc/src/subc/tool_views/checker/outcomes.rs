@@ -659,7 +659,7 @@ fn assert_watch_link(page: &Tree) {
     );
 }
 
-fn string_prop<'a>(node: &'a TreeNode, component: &str, key: &str) -> Option<&'a str> {
+pub(super) fn string_prop<'a>(node: &'a TreeNode, component: &str, key: &str) -> Option<&'a str> {
     match prop(node, component, key)? {
         TreeValue::String(value) => Some(value.as_str()),
         _ => None,

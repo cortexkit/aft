@@ -100,7 +100,7 @@ fn outline_files_one_content_open_and_handle_stat_for_an_ordinary_leaf() {
             assert_eq!(file.metadata().unwrap().len(), 2);
         });
         let after = content_calls::count(|| {
-            let (stats, _) = files_read::inspect(&path, None, false).unwrap();
+            let (stats, _) = files_read::inspect(&path, None, false, None, false).unwrap();
             assert_eq!(stats.lines, Some(1));
         });
         Ok((before, after))

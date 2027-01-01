@@ -255,6 +255,18 @@ fn apply_workspace_edit(
     // Checked before anything is saved: a full undo history or checkpoint
     // list would otherwise lose an older entry to a rename that never ran.
     let captures = capture_affected_files(&file_changes).map_err(failed)?;
+    for path in file_changes.keys() {
+        let bytes = match captures.get(path) {
+            Some(capture) => Cow::Borrowed(capture.bytes()),
+            None => Cow::Owned(
+                mutation::read_regular(path)
+                    .map_err(LspError::Io)
+                    .map_err(failed)?,
+            ),
+        };
+        crate::edit::text_target::require_text(path, &bytes)
+            .map_err(|error| Response::from_error(req_id, &error))?;
+    }
     if let Some(changed) = find_stale_file(&file_changes, &captures, sent_texts) {
         return Err(stale_file_response(ctx, req_id, changed));
     }

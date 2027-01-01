@@ -30,8 +30,10 @@ pub mod paging;
 mod path_lookup;
 mod query_embedding;
 pub use crate::search_b2::plan_table;
-use query_embedding::embed_query_for_dimension;
 pub use query_embedding::with_precomputed_query_vector;
+use query_embedding::{
+    embed_query, embed_query_for_data, embed_query_for_dimension, QueryProducer,
+};
 pub mod planner;
 pub mod provenance;
 mod recall_audit;
@@ -41,6 +43,7 @@ mod reply_hints;
 pub(crate) mod rerank;
 pub mod scoring;
 pub(crate) mod snippet_bounds;
+use snippet_bounds::read_bounded_snippet_lines;
 pub mod split_query;
 pub mod telemetry;
 pub mod trailer;
@@ -3181,9 +3184,13 @@ fn presence_check_after_unstamped_stat(
             // is now read again by any later phase that wants it.
             let mut large = None;
             let fetched = request_files::read_through(files.as_deref(), path, |path| {
-                let stat = fs::metadata(path)
-                    .ok()
-                    .map(|metadata| request_files::FileStat::of(&metadata));
+                let stat = fs::metadata(path).ok();
+                if let Some(metadata) = &stat {
+                    aft_base::cloud_files::require_local_metadata(path, metadata).inspect_err(
+                        |error| aft_base::cloud_files::note_search_error(path, error),
+                    )?;
+                }
+                let stat = stat.map(|metadata| request_files::FileStat::of(&metadata));
                 if let Some(stat) = stat.filter(|stat| crate::large_read::is_large(stat.size)) {
                     large = Some(stat);
                     return Err(std::io::Error::other("read in steps"));
@@ -3245,6 +3252,9 @@ fn stream_presence_check(
     normalized: &str,
     deadline: Instant,
 ) -> PresenceCheck {
+    if aft_base::cloud_files::require_local_for_search(path).is_err() {
+        return PresenceCheck::Unknown;
+    }
     let Ok(mut reader) = crate::bounded_io::reader(path, None) else {
         return PresenceCheck::Unknown;
     };
@@ -6950,6 +6960,7 @@ fn read_degraded_grep_file(
     max_results: usize,
 ) -> Option<(Vec<GrepMatch>, usize)> {
     use crate::large_read::{LineMatcher, MatchVisit, ScanLines};
+    aft_base::cloud_files::require_local_for_search(file).ok()?;
     let mut reader = crate::bounded_io::reader(file, None).ok()?;
     let size = reader.size_at_open();
     let line_matcher = match compiled {
@@ -7723,43 +7734,8 @@ fn data_meaning_for(
     )
 }
 
-/// The query's embedding for a search of the data layer's meaning plane:
-/// as [`embed_query`], checked against the plane's vector length.
-fn embed_query_for_data(
-    query: &str,
-    ctx: &AppContext,
-    meaning: &crate::commands::data_search::DataMeaning,
-) -> Result<Vec<f32>, String> {
-    let _cost = telemetry::CostPhase::start("embedding");
-    let dimension = crate::commands::data_search::MeaningIndex::Data(meaning).dimension();
-    embed_query_for_dimension(query, ctx, dimension, meaning.synapse_default_pin())
-}
-
 fn search_index_ready(ctx: &AppContext) -> bool {
     crate::commands::data_search::DataText::ready(ctx).is_some()
-}
-
-fn embed_query(query: &str, ctx: &AppContext) -> Result<Vec<f32>, String> {
-    let _cost = telemetry::CostPhase::start("embedding");
-    #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
-    crate::semantic_index::observe_query_embedding_phase("embed_query_entry");
-    let (index_dimension, pin) = {
-        let semantic_index =
-            try_read_with_budget(ctx.semantic_index(), INTERACTIVE_ARTIFACT_READ_BUDGET)
-                .ok_or_else(|| {
-                    format!(
-                        "semantic index remained busy beyond {}ms",
-                        INTERACTIVE_ARTIFACT_READ_BUDGET.as_millis()
-                    )
-                })?;
-        semantic_index.as_ref().map_or((None, None), |index| {
-            (
-                crate::commands::data_search::MeaningIndex::Snapshot(index).dimension(),
-                index.fingerprint().and_then(|fp| fp.synapse_default_pin()),
-            )
-        })
-    };
-    embed_query_for_dimension(query, ctx, index_dimension, pin.as_ref())
 }
 
 /// Classified query-embedding failure: the user-facing `detail` line that names
@@ -8570,44 +8546,6 @@ fn snippet_read_plans(
     (plans, rank0_targets)
 }
 
-fn read_bounded_snippet_lines(path: &Path, plan: SnippetReadPlan) -> Option<SnippetLines> {
-    // A file an earlier phase of this request read is cut into lines from
-    // those bytes; otherwise only the lines the plan needs are read.
-    if let Some(file) = request_files::current().and_then(|files| files.kept(path)) {
-        return bounded_snippet_lines_from(&mut file.bytes(), plan);
-    }
-    let _read = waits::time(waits::SearchWait::FileRead);
-    let file = aft_base::call_places::open(path).ok()?;
-    #[cfg(test)]
-    crate::search_hot_path_measurements::record_file_read_path(path);
-    #[cfg(test)]
-    test_bridge::record_request_file_read(path);
-    let size = file.metadata().map_or(0, |metadata| metadata.len());
-    let mut reader = std::io::BufReader::new(CountedRead { file, read: 0 });
-    let lines = bounded_snippet_lines_from(&mut reader, plan);
-    crate::large_read::record(
-        crate::large_read::Site::SnippetLines,
-        size,
-        reader.get_ref().read,
-    );
-    lines
-}
-
-/// A file read that counts the bytes it returned, for the large-read
-/// counters.
-struct CountedRead {
-    file: fs::File,
-    read: u64,
-}
-
-impl std::io::Read for CountedRead {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let count = std::io::Read::read(&mut self.file, buffer)?;
-        self.read += count as u64;
-        Ok(count)
-    }
-}
-
 fn bounded_snippet_lines_from(
     reader: &mut impl std::io::BufRead,
     plan: SnippetReadPlan,
@@ -8786,8 +8724,9 @@ fn audit01_snippet_long_line_has_bounded_allocation_work() {
         ranges: vec![0..1],
         ..Default::default()
     };
-    let (lines, bytes) =
-        crate::test_allocations::count_bytes(|| read_bounded_snippet_lines(&file, plan).unwrap());
+    let (lines, bytes) = crate::test_allocations::count_bytes(|| {
+        read_bounded_snippet_lines(&file, plan).unwrap().unwrap()
+    });
     assert!(bytes <= 64 * 1024, "line buffering allocated {bytes} bytes");
     assert!(lines[0].ends_with(snippet_bounds::SNIPPET_LINE_TRUNCATED_MARKER));
 }
@@ -8861,9 +8800,18 @@ fn enrich_snippets_from_source_with_context(
             continue;
         }
 
-        let lines = file_lines
-            .get(&result.file)
-            .and_then(|lines| lines.as_ref());
+        let source = file_lines.get(&result.file);
+        // An eviction prevents adding more lines, but does not invalidate stored text.
+        if source.is_some_and(|source| {
+            source
+                .as_ref()
+                .is_err_and(aft_base::cloud_files::is_cloud_only_error)
+        }) {
+            continue;
+        }
+        let lines = source
+            .and_then(|source| source.as_ref().ok())
+            .and_then(Option::as_ref);
 
         if matches!(result.kind, SymbolKind::FileSummary) {
             if result.textual_evidence && !result.snippet.is_empty() {
@@ -9736,6 +9684,26 @@ mod tests {
 
     fn assert_status_line(text: &str, expected: &str) {
         assert!(text.lines().any(|line| line == expected), "{text}");
+    }
+
+    #[test]
+    fn cloud_search_fallback_skips_a_placeholder_and_reports_the_gap_once() {
+        let (_project, root, ctx) = search_status_fixture();
+        let path = root.join("a.rs");
+        let _cloud = aft_base::cloud_files::test_support::mark_cloud_only(&path);
+        let probe = crate::project_content::Probe::new(&root);
+        let response =
+            handle_semantic_search(&search_status_request(STATUS_PATTERN, 10, None), &ctx);
+        assert_eq!(response.data["result_count"], 1, "{response:?}");
+        assert_eq!(response.data["cloud_only"]["count"], 1);
+        assert!(!probe.paths().contains(&path));
+        let text = search_status_render(&response, false);
+        assert_eq!(
+            text.matches("1 file is only in the cloud, so AFT didn't read it.")
+                .count(),
+            1
+        );
+        assert!(text.contains("needle_two"));
     }
 
     #[test]
@@ -11343,7 +11311,8 @@ mod tests {
             ),
         );
 
-        let query = || embed_query_for_dimension("same query", &ctx, Some(2), None);
+        let query =
+            || embed_query_for_dimension("same query", &ctx, Some(2), QueryProducer::default());
         assert!(query().unwrap_err().contains("returned 3, index expects 2"));
         assert_eq!(query().unwrap(), vec![1.0; 2]);
         assert_eq!(query().unwrap(), vec![1.0; 2]);
@@ -15246,7 +15215,9 @@ mod tests {
             ..Default::default()
         };
 
-        let lines = read_bounded_snippet_lines(&path, plan).expect("bounded read");
+        let lines = read_bounded_snippet_lines(&path, plan)
+            .unwrap()
+            .expect("bounded read");
 
         assert_eq!(
             lines.iter().map(String::as_str).collect::<Vec<_>>(),

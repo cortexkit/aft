@@ -283,12 +283,12 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
             ReasonEntry {
                 reason: Reason::Walk,
                 kind: ReasonKind::Bounding,
-                predicate_name: "handle_grep, handle_grep_inner, grep_result, grep_result_bytes, walk_truncated, skipped_foreign_mounts",
+                predicate_name: "handle_grep, handle_grep_inner, grep_result, grep_result_bytes, walk_truncated, skipped_foreign_mounts, documents_pending, document_walk_incomplete",
             },
             ReasonEntry {
                 reason: Reason::Cap,
                 kind: ReasonKind::Selecting,
-                predicate_name: "DEFAULT_MAX_RESULTS, GREP_MAX_OUTPUT_BYTES, MAX_DISPLAY_MATCHES_PER_FILE, FIRST_PAGE_ROWS, FIRST_PAGE_BYTES, FIRST_PAGE_ROUNDS, WHOLE_RESULT_ROWS, WHOLE_RESULT_BYTES, SUMMARY_FILES_LISTED, SUMMARY_FOLDERS_LISTED, handle_grep, handle_grep_inner, format_grep_text, grep_page_output, render_grep_page, round_robin_order, files_first_summary, rendered_grep_match_count",
+                predicate_name: "DEFAULT_MAX_RESULTS, GREP_MAX_OUTPUT_BYTES, MAX_DISPLAY_MATCHES_PER_FILE, FIRST_PAGE_ROWS, FIRST_PAGE_BYTES, FIRST_PAGE_ROUNDS, WHOLE_RESULT_ROWS, WHOLE_RESULT_BYTES, SUMMARY_FILES_LISTED, SUMMARY_FOLDERS_LISTED, handle_grep, handle_grep_inner, format_grep_text, grep_page_output, render_grep_page, round_robin_order, files_first_summary, rendered_grep_match_count, MAX_DOCUMENTS, documents_over_limit",
             },
             // Lines in lockfiles, generated and minified files, logs and
             // JSON data files are counted per file instead of printed, unless
@@ -301,6 +301,15 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
                 predicate_name: "HANDFUL_ROWS, HANDFUL_BYTES, COUNTED_ENTRIES_LISTED, grep_page_output, counted_entries, include_targets",
             },
         ],
+    },
+    SurfaceEntry {
+        requires: None,
+        command: "grep",
+        mode: "",
+        list_id: "payload.document_errors",
+        unit: Unit::Files,
+        narrow: &["path", "include"],
+        reasons: &[ReasonEntry { reason: Reason::Cap, kind: ReasonKind::Selecting, predicate_name: "DOCUMENT_FAILURES_SHOWN, disclose" }],
     },
     SurfaceEntry {
         requires: Some(crate::protocol::RESULT_FORMAT),
@@ -322,7 +331,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
         list_id: "payload.skipped_files",
         unit: Unit::Files,
         narrow: &["path"],
-        reasons: &[ReasonEntry { reason: Reason::Cap, kind: ReasonKind::Selecting, predicate_name: "disclose_large_read_skips" }],
+        reasons: &[ReasonEntry { reason: Reason::Cap, kind: ReasonKind::Selecting, predicate_name: "disclose_skips" }],
     },
     SurfaceEntry {
         requires: None,
@@ -331,7 +340,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
         list_id: "payload.skipped_files",
         unit: Unit::Files,
         narrow: &["path"],
-        reasons: &[ReasonEntry { reason: Reason::Cap, kind: ReasonKind::Selecting, predicate_name: "disclose_large_read_skips" }],
+        reasons: &[ReasonEntry { reason: Reason::Cap, kind: ReasonKind::Selecting, predicate_name: "disclose_skips" }],
     },
     SurfaceEntry {
         requires: None,
@@ -1248,6 +1257,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         enclosing_item: "offer_follow",
         location_or_primitive: "QUEUE_CAPACITY",
         reason: "an internal delivery queue bound, not a limit on results returned to an agent",
+    },
+    ExclusionEntry {
+        file: "readers/pdf/metadata.rs",
+        enclosing_item: "headings",
+        location_or_primitive: "MAX_BOOKMARKS",
+        reason: "bounds optional parts derived from a PDF's bookmarks, not a paginated result list; it does not cut the page text",
     },
     ExclusionEntry {
         file: "subc/bash_notice_text.rs",

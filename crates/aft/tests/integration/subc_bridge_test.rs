@@ -44,8 +44,10 @@ mod disabled_tools;
 mod management_surface;
 mod readiness;
 mod repeat_breaker;
+mod status_pushes;
 mod worker_wait_limit;
 use readiness::{ack_catalog_update, empty_hello_ack, read_ready_catalog_update};
+use status_pushes::{expect_status_pushes_for_marker_seq, expect_status_pushes_for_tool};
 
 static BRIDGE_STATE: OnceLock<Mutex<Option<Arc<BridgeState>>>> = OnceLock::new();
 static BRIDGE_TEST_SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
@@ -5828,7 +5830,7 @@ async fn drive_core_routing_daemon(input: FakeDaemonInput) {
     )
     .await;
     let isolation_pushes =
-        expect_status_pushes_for_tool(&mut stream, 402, "root1-isolation", HashSet::from([1]))
+        expect_status_pushes_for_tool(&mut stream, 402, "root1-isolation", 2, HashSet::from([1]))
             .await;
     assert_eq!(isolation_pushes.len(), 1);
     assert_eq!(push_seq(&isolation_pushes[0]), Some(2));
@@ -6635,7 +6637,7 @@ async fn drive_l3_fanout_daemon(input: FakeDaemonInput) {
     )
     .await;
     let fanout_pushes =
-        expect_status_pushes_for_tool(&mut stream, 70, "root1-fanout", HashSet::from([1])).await;
+        expect_status_pushes_for_tool(&mut stream, 70, "root1-fanout", 1, HashSet::from([1])).await;
     assert_eq!(push_seq(&fanout_pushes[0]), Some(1));
 
     send_connection_goodbye(&mut stream).await;
@@ -6677,9 +6679,14 @@ async fn drive_routebind_nonblocking_daemon(input: FakeDaemonInput) {
         json!({ "marker": "routebind-nonblocking", "seq": 9 }),
     )
     .await;
-    let nonblocking_pushes =
-        expect_status_pushes_for_tool(&mut stream, 90, "routebind-nonblocking", HashSet::from([1]))
-            .await;
+    let nonblocking_pushes = expect_status_pushes_for_tool(
+        &mut stream,
+        90,
+        "routebind-nonblocking",
+        9,
+        HashSet::from([1]),
+    )
+    .await;
     assert_eq!(nonblocking_pushes.len(), 1);
     assert_eq!(push_seq(&nonblocking_pushes[0]), Some(9));
     state.release_slow_configures();
@@ -8099,6 +8106,7 @@ async fn drive_session_scoped_bg_daemon(input: FakeDaemonInput) {
         &mut stream,
         421,
         "root1-multichannel",
+        4,
         HashSet::from([1, 4]),
     )
     .await;
@@ -14039,101 +14047,6 @@ async fn expect_route_bind_ack_without_task_push(
             other => panic!("unexpected frame while waiting for RouteBindAck {corr}: {other:?}"),
         }
     }
-}
-
-async fn expect_status_pushes_for_tool(
-    stream: &mut tokio::net::TcpStream,
-    corr: u64,
-    marker: &str,
-    expected_channels: HashSet<u16>,
-) -> Vec<Value> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut response_seen = false;
-    let mut pushes = Vec::new();
-    let mut channels = HashSet::new();
-
-    while !response_seen || channels != expected_channels {
-        let now = Instant::now();
-        assert!(now < deadline, "timed out waiting for push marker {marker}");
-        let remaining = deadline.saturating_duration_since(now);
-        let frame = tokio::time::timeout(remaining, read_subc_frame(stream))
-            .await
-            .unwrap_or_else(|_| panic!("timed out waiting for push marker {marker}"))
-            .expect("read frame")
-            .unwrap_or_else(|| panic!("EOF waiting for push marker {marker}"));
-        match frame.header.ty {
-            FrameType::Push => {
-                assert_eq!(frame.header.corr, 0, "Push frames are server-initiated");
-                let body: Value = serde_json::from_slice(&frame.body).expect("push body");
-                if push_marker(&body) == Some(marker) {
-                    channels.insert(frame.header.channel);
-                    pushes.push(body);
-                }
-            }
-            FrameType::Response if frame.header.corr == corr => {
-                let response = tool_response_json(&frame);
-                assert!(
-                    response["success"].as_bool().unwrap_or(false),
-                    "emit tool response should succeed: {response:?}"
-                );
-                response_seen = true;
-            }
-            other => panic!("unexpected frame while waiting for push marker {marker}: {other:?}"),
-        }
-    }
-
-    assert_eq!(channels, expected_channels);
-    pushes
-}
-
-async fn expect_status_pushes_for_marker_seq(
-    stream: &mut tokio::net::TcpStream,
-    marker: &str,
-    seq: u64,
-    required_channels: HashSet<u16>,
-    allowed_channels: HashSet<u16>,
-) -> Vec<Value> {
-    // required vs allowed: see expect_route_bind_ack_status_and_bash_completed_pushes.
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let mut pushes = Vec::new();
-    let mut channels = HashSet::new();
-
-    while !channels.is_superset(&required_channels) {
-        let now = Instant::now();
-        assert!(
-            now < deadline,
-            "timed out waiting for push marker {marker} seq {seq}"
-        );
-        let remaining = deadline.saturating_duration_since(now);
-        let frame = tokio::time::timeout(remaining, read_subc_frame(stream))
-            .await
-            .unwrap_or_else(|_| panic!("timed out waiting for push marker {marker} seq {seq}"))
-            .expect("read frame")
-            .unwrap_or_else(|| panic!("EOF waiting for push marker {marker} seq {seq}"));
-        match frame.header.ty {
-            FrameType::Push => {
-                assert_eq!(frame.header.corr, 0, "Push frames are server-initiated");
-                let body: Value = serde_json::from_slice(&frame.body).expect("push body");
-                if push_marker(&body) == Some(marker) && push_seq(&body) == Some(seq) {
-                    assert!(
-                        allowed_channels.contains(&frame.header.channel),
-                        "status push {marker} seq {seq} leaked to unexpected channel {}",
-                        frame.header.channel
-                    );
-                    if required_channels.contains(&frame.header.channel) {
-                        channels.insert(frame.header.channel);
-                        pushes.push(body);
-                    }
-                }
-            }
-            other => panic!(
-                "unexpected frame while waiting for push marker {marker} seq {seq}: {other:?}"
-            ),
-        }
-    }
-
-    assert_eq!(channels, required_channels);
-    pushes
 }
 
 async fn expect_status_sentinel_without_marker_before(

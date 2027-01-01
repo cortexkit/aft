@@ -178,13 +178,24 @@ fn a_save_right_before_the_result_is_installed_is_kept() {
 
 #[test]
 fn a_save_right_before_a_syntax_rollback_is_kept() {
+    const BROKEN: &str = "const a = {;\n";
     let project = Project::new(&[]);
     let file = project.put("a.ts", "const a = 1;\n");
-    save_before_replacement(&file, "const saved = 2;\n");
+    // AFT replaces the file twice: with its own text, then with the old one.
+    // The save comes right before the second time.
+    let saved = file.clone();
+    crate::edit::mutation::set_before_last_look(
+        &file,
+        Some(std::sync::Arc::new(move || {
+            if fs::read_to_string(&saved).unwrap() == BROKEN {
+                fs::write(&saved, "const saved = 2;\n").unwrap()
+            }
+        })),
+    );
     let result = crate::edit::write_format_validate(
         &Unconfined,
         &file,
-        "const a = {;\n",
+        BROKEN,
         &Config {
             format_on_edit: false,
             ..Config::default()

@@ -499,6 +499,7 @@ pub struct Checkout {
     /// Wakes readers at publication, including the text-only publication
     /// that precedes the rest of a checkout's first build.
     readiness: (Mutex<u64>, std::sync::Condvar),
+    document_fill: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub(super) resolver_waiters: Arc<super::callgraph::resolver_pool::Waiters>,
     todo_counts: Mutex<TodoCountMemo>,
     used: storage_upkeep::UseMark,
@@ -1069,6 +1070,7 @@ impl Checkout {
             memory_epoch,
             refresh_counts: refresh::RefreshCounters::default(),
             readiness: (Mutex::new(0), std::sync::Condvar::new()),
+            document_fill: Mutex::new(None),
             resolver_waiters: Default::default(),
             todo_counts: Mutex::new(TodoCountMemo::default()),
             used: storage_upkeep::UseMark::default(),
@@ -2028,7 +2030,14 @@ impl Checkout {
         // Paths reported before anything was published, after the scan
         // started: the scan may have read them before they changed.
         self.record_paths(&late)?;
+        if let Some(fill) = self.document_fill.lock().unwrap().clone() {
+            fill();
+        }
         Ok(published)
+    }
+
+    pub(super) fn set_document_fill(&self, fill: Arc<dyn Fn() + Send + Sync>) {
+        *self.document_fill.lock().unwrap() = Some(fill);
     }
 
     /// [`DataLayer::bound_states`] of this checkout's family, this checkout
