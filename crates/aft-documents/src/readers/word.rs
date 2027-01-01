@@ -104,14 +104,31 @@ fn read_inner(
     )
     .blocks(body)?;
 
+    if !out.is_full() {
+        render_notes(
+            &mut package,
+            &rels,
+            &mut refs,
+            &mut counts,
+            &mut unread,
+            limits.text_bytes,
+            &mut out,
+            places.as_deref_mut(),
+            [
+                footnotes.as_ref().and_then(Tree::positions),
+                endnotes.as_ref().and_then(Tree::positions),
+            ],
+        )?;
+    }
+
     for section in body.descendants().filter(|node| node.is(W, "sectPr")) {
         if out.is_full() {
             break;
         }
         for reference in section.elements() {
-            let (kind, tag, label) = match reference.name.as_str() {
-                "headerReference" if reference.ns == W => ("header", "hdr", "Header:"),
-                "footerReference" if reference.ns == W => ("footer", "ftr", "Footer:"),
+            let (kind, tag, part) = match reference.name.as_str() {
+                "headerReference" if reference.ns == W => ("header", "hdr", PartKind::Header),
+                "footerReference" if reference.ns == W => ("footer", "ftr", PartKind::Footer),
                 _ => continue,
             };
             let entry = reference
@@ -143,8 +160,15 @@ fn read_inner(
                 indices: indices(&root),
                 positions: root.positions(),
             };
-            out.space();
-            out.line(label);
+            out.begin(
+                part,
+                kind,
+                None,
+                1,
+                Locator::WordPart {
+                    entry: entry.into(),
+                },
+            );
             let result = Render::new(
                 &options,
                 &source,
@@ -157,22 +181,6 @@ fn read_inner(
             .blocks(&root);
             unread.recover(kind, result)?;
         }
-    }
-    if !out.is_full() {
-        render_notes(
-            &mut package,
-            &rels,
-            &mut refs,
-            &mut counts,
-            &mut unread,
-            limits.text_bytes,
-            &mut out,
-            places,
-            [
-                footnotes.as_ref().and_then(Tree::positions),
-                endnotes.as_ref().and_then(Tree::positions),
-            ],
-        )?;
     }
     counts.emit(&mut out);
     unread.emit(&mut out);
@@ -376,6 +384,7 @@ enum Block {
 struct PlacedLine {
     entry: std::sync::Arc<str>,
     span: Option<Span>,
+    joined: Vec<Span>,
     block: Block,
     pieces: Vec<Piece>,
 }
@@ -419,6 +428,7 @@ impl Places {
                 PlacedLine {
                     entry,
                     span,
+                    joined: Vec::new(),
                     block,
                     pieces,
                 },
@@ -479,7 +489,19 @@ impl<'a, 'notes> Render<'a, 'notes> {
                     if line.text().trim().is_empty() && !line.is_cut() {
                         self.out.space();
                     } else {
-                        self.emit_at(line, group.single(), Block::Paragraph)?;
+                        let index = self.out.line_index();
+                        if self.emit_at(line, group.single(), Block::Paragraph)? {
+                            if let Some((line, positions)) = self
+                                .places
+                                .as_deref_mut()
+                                .and_then(|places| places.lines.get_mut(&index))
+                                .zip(self.source.positions)
+                                .filter(|(line, _)| line.span.is_none())
+                            {
+                                line.joined
+                                    .extend(group.nodes().filter_map(|node| positions.get(node)));
+                            }
+                        }
                     }
                     for paragraph in group.nodes() {
                         self.text_boxes(paragraph, None)?;
@@ -489,6 +511,14 @@ impl<'a, 'notes> Render<'a, 'notes> {
             };
             if deleted(child) {
                 self.inline.count_deleted();
+            } else if inline::math(child) {
+                let mut line = Line::positioned(self.options.limit, self.places.is_some());
+                self.inline.node(child, &mut line)?;
+                if !line.text().is_empty() || line.is_cut() {
+                    self.emit_at(line, Some(child), Block::Paragraph)?;
+                }
+            } else if inline::unrendered(child) {
+                self.inline.count_unrendered();
             } else if child.is(W, "tbl") {
                 self.table(child)?;
             } else if child.is(Ns::Mc, "AlternateContent") {
@@ -697,6 +727,13 @@ impl<'a, 'notes> Render<'a, 'notes> {
             };
             if deleted(child) {
                 self.inline.count_deleted();
+            } else if inline::math(child) || inline::unrendered(child) {
+                if inline::math(child) && !pending.line.text().is_empty() {
+                    pending
+                        .line
+                        .push_mark("<br>", EditRefusal::LastCellParagraph);
+                }
+                self.inline.node(child, &mut pending.line)?;
             } else if child.is(W, "tbl") {
                 pending.line.push(" [nested table: ");
                 self.flatten_table(child, pending)?;

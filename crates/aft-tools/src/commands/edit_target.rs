@@ -1,9 +1,11 @@
 //! The text a mutation works on, and how to save a proved document replacement.
 
 use std::io;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
+use aft_base::line_changes::{LineChange, LineChanges};
 use aft_documents::{
     DocumentReader, DocumentText, EditAuthor, EditRefusal, EditRequest, EditedDocument, Format,
 };
@@ -76,6 +78,9 @@ pub(super) fn read(ctx: &AppContext, path: &Path) -> Result<Source, ReadError> {
                 .map_err(ReadError::Refused)?;
         observation.check(path).map_err(ReadError::Refused)?;
         let reading = load(ctx, input).map_err(ReadError::Refused)?;
+        if let Some(reason) = EditRefusal::from_sheet_preview(&reading) {
+            return Err(ReadError::Refused(refused(reason)));
+        }
         return Ok(Source {
             text: reading.text.clone(),
             observation,
@@ -107,6 +112,47 @@ fn load(ctx: &AppContext, input: Input) -> Result<Arc<DocumentText>, AftError> {
         )),
         Outcome::Error(error) => Err(refused(EditRefusal::from(error))),
     }
+}
+
+/// A character edit keeps a paragraph only if its entire line, including the
+/// boundary with its neighbors, was copied to an entire line of the result.
+pub(super) fn changed_lines(
+    old: &str,
+    new: &str,
+    edits: impl IntoIterator<Item = (Range<usize>, usize)>,
+) -> Vec<LineChange> {
+    fn offsets(text: &str) -> Vec<usize> {
+        let mut bytes = 0;
+        std::iter::once(0)
+            .chain(text.split_inclusive('\n').map(|line| {
+                bytes += line.len();
+                bytes
+            }))
+            .collect()
+    }
+    let old = offsets(old);
+    let new = offsets(new);
+    let mut changes = LineChanges::default();
+    let (mut a, mut b) = (0, 0);
+    let end = *old.last().unwrap_or(&0);
+    for (range, written) in edits.into_iter().chain(std::iter::once((end..end, 0))) {
+        let first = old.partition_point(|&offset| offset < a);
+        for i in first..old.len() - 1 {
+            if old[i + 1] > range.start {
+                break;
+            }
+            let start = b + (old[i] - a);
+            let end = b + (old[i + 1] - a);
+            if let Ok(j) = new.binary_search(&start) {
+                if new.get(j + 1) == Some(&end) {
+                    changes.keep(i, j);
+                }
+            }
+        }
+        b += range.start - a + written;
+        a = range.end;
+    }
+    changes.finish(old.len() - 1, new.len() - 1)
 }
 
 pub(super) fn refused(reason: impl ToString) -> AftError {
@@ -199,7 +245,15 @@ impl Document {
         }
     }
 
-    pub(super) fn prepare(&self, path: &Path, new: &str) -> Result<EditedDocument, AftError> {
+    pub(super) fn prepare(
+        &self,
+        path: &Path,
+        new: &str,
+        changes: &[LineChange],
+    ) -> Result<EditedDocument, AftError> {
+        if let Some(reason) = EditRefusal::from_sheet_preview(&self.reading) {
+            return Err(refused(reason));
+        }
         check_office_lock(self.reading.format, path)?;
         // The reader ends the last paragraph or table row with a newline,
         // even when an append body did not include that display separator.
@@ -216,10 +270,12 @@ impl Document {
             .edit(
                 self.reading.format,
                 self.bytes.to_vec(),
-                EditRequest::new(&self.reading.text, new).with_author(EditAuthor {
-                    name: AUTHOR,
-                    date: &date,
-                }),
+                EditRequest::new(&self.reading.text, new)
+                    .with_line_changes(changes)
+                    .with_author(EditAuthor {
+                        name: AUTHOR,
+                        date: &date,
+                    }),
                 document::deadline(),
             )
             .map_err(refused)?
@@ -322,7 +378,7 @@ pub(super) fn finish(
     description: &str,
     document: &Document,
     observation: &EditObservation,
-    new: &str,
+    (new, changes): (&str, &[LineChange]),
     mut result: Value,
 ) -> Response {
     let old = &document.reading.text;
@@ -335,7 +391,7 @@ pub(super) fn finish(
         edit::attach_preview_diff(&mut result, &req.params, file, old, new);
         return Response::success(&req.id, result);
     }
-    let edited = match document.prepare(path, new) {
+    let edited = match document.prepare(path, new, changes) {
         Ok(edited) => edited,
         Err(error) => return Response::from_error(&req.id, &error),
     };

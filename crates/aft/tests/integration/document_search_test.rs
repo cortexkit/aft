@@ -1,4 +1,7 @@
-use super::{configure_grep, word_with_body, xlsx_with_omitted_tail, AftProcess};
+use super::{
+    configure_grep, grep, office, word_with_body, xlsx_with_omitted_tail, xlsx_with_rows,
+    AftProcess, R, RELS, W,
+};
 use serde_json::{json, Value};
 use std::fs;
 
@@ -9,6 +12,84 @@ fn search(aft: &mut AftProcess, params: Value) -> Value {
         .unwrap()
         .extend(params.as_object().unwrap().clone());
     aft.send(&request.to_string())
+}
+
+#[test]
+fn document_search_and_grep_find_text_across_a_sheet_cell_break() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("address.xlsx");
+    fs::write(
+        &file,
+        xlsx_with_rows(
+            "<row r='2'><c r='A2' t='inlineStr'><is><t>Flat 2\nOld Street</t></is></c></row>",
+        ),
+    )
+    .unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, dir.path(), false, &[]);
+    let pattern = "Flat 2<br>Old Street";
+    let result = grep(&mut aft, pattern, json!({"path": file}));
+    assert_eq!(result["matches"][0]["place"], "Budget!A2", "{result}");
+    let result = search(&mut aft, json!({"path": file, "pattern":pattern}));
+    assert_eq!(result["results"][0]["place"], "Budget", "{result}");
+    assert!(
+        result["text"].as_str().unwrap().contains(pattern),
+        "{result}"
+    );
+}
+
+#[test]
+fn document_search_and_grep_use_word_header_and_footer_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("letter.docx");
+    let bytes = office(
+        "wordprocessingml.document",
+        &format!(
+            r#"<w:document xmlns:w="{W}" xmlns:r="{R}"><w:body>
+        <w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Bibliography</w:t></w:r></w:p>
+        <w:p><w:r><w:t>Header:</w:t></w:r></w:p>
+        <w:p><w:r><w:t>Ordinary body text</w:t></w:r></w:p>
+        <w:sectPr><w:headerReference w:type="default" r:id="h"/><w:footerReference w:type="default" r:id="f"/></w:sectPr>
+        </w:body></w:document>"#
+        ),
+        &[
+            (
+                "content/_rels/main.xml.rels",
+                &format!(
+                    r#"<Relationships xmlns="{RELS}"><Relationship Id="h" Type="{R}/header" Target="header.xml"/><Relationship Id="f" Type="{R}/footer" Target="footer.xml"/></Relationships>"#
+                ),
+            ),
+            (
+                "content/header.xml",
+                &format!(
+                    r#"<w:hdr xmlns:w="{W}"><w:p><w:r><w:t>Corporate letterhead</w:t></w:r></w:p></w:hdr>"#
+                ),
+            ),
+            (
+                "content/footer.xml",
+                &format!(
+                    r#"<w:ftr xmlns:w="{W}"><w:p><w:r><w:t>Confidential notice</w:t></w:r></w:p></w:ftr>"#
+                ),
+            ),
+        ],
+    );
+    fs::write(&file, bytes).unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, dir.path(), false, &[]);
+    for (query, place) in [
+        ("Corporate", "header"),
+        ("Confidential", "footer"),
+        ("Ordinary", "Bibliography"),
+    ] {
+        let result = search(&mut aft, json!({"path": file, "query":query}));
+        assert_eq!(result["results"][0]["place"], place, "{result}");
+        let result = grep(&mut aft, query, json!({"path": file}));
+        assert_eq!(result["matches"][0]["place"], place, "{result}");
+    }
+    assert_eq!(
+        grep(&mut aft, "── header ──", json!({"path": file}))["total_matches"],
+        0
+    );
 }
 
 #[test]

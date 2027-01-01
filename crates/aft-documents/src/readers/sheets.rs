@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
@@ -10,8 +11,8 @@ mod xlsx;
 
 pub(crate) use xlsx::edit;
 
-const MAX_ROWS: usize = 20_000;
-const MAX_COLS: usize = 200;
+pub(crate) const MAX_ROWS: usize = 20_000;
+pub(crate) const MAX_COLS: usize = 200;
 const MAX_CELLS: usize = 2_000_000;
 type Point = (u32, u32);
 
@@ -44,8 +45,8 @@ struct Sheet {
     rows: Vec<Row>,
     position: Option<Point>,
     represented: bool,
-    omitted: bool,
     rows_left_out: u32,
+    columns_left_out: BTreeSet<u32>,
     buffered: usize,
     text_cut: bool,
 }
@@ -61,23 +62,26 @@ impl Sheet {
         if self.position.is_some_and(|prev| prev >= pos) {
             return Err(damaged());
         }
-        if self.position.is_none_or(|prev| prev.0 != row) {
+        let new_row = self.position.is_none_or(|prev| prev.0 != row);
+        if new_row {
             self.represented = false;
-            self.omitted = false;
         }
         self.position = Some(pos);
         let first = self.first.get_or_insert(pos);
         first.1 = first.1.min(column);
         self.last = (row, self.last.1.max(column));
-        if *cells == 0
-            || !self.represented && self.rows.len() == MAX_ROWS
-            || !self.columns.contains(&column) && self.columns.len() == MAX_COLS
-        {
-            if !self.omitted {
+        if !self.represented && self.rows.len() == MAX_ROWS {
+            if new_row {
                 self.rows_left_out += 1;
             }
-            self.omitted = true;
             return Ok(false);
+        }
+        if !self.columns.contains(&column) && self.columns.len() == MAX_COLS {
+            self.columns_left_out.insert(column);
+            return Ok(false);
+        }
+        if *cells == 0 {
+            self.text_cut = true;
         }
         if self.text_cut {
             return Ok(false);
@@ -95,7 +99,8 @@ impl Sheet {
         comment: Option<&str>,
         limit: usize,
     ) {
-        let added = [value, formula, link.unwrap_or(""), comment.unwrap_or("")]
+        let value = display_breaks(value);
+        let added = [&*value, formula, link.unwrap_or(""), comment.unwrap_or("")]
             .into_iter()
             .map(|s| s.len() + s.bytes().filter(|b| matches!(b, b'|' | b'\\')).count())
             .sum::<usize>();
@@ -104,7 +109,7 @@ impl Sheet {
             return;
         }
         self.buffered += added + 24;
-        let cell = cell_text(value, formula, link, comment);
+        let cell = cell_text(&value, formula, link, comment);
         self.columns.insert(pos.1);
         if !self.represented {
             self.rows.push(Row {
@@ -131,6 +136,13 @@ impl Sheet {
                 let _ = write!(detail, ", first {MAX_ROWS} rows");
             }
             text.gap(GapKind::RowsLeftOut, Some(name.into()), self.rows_left_out);
+        }
+        if !self.columns_left_out.is_empty() {
+            text.gap(
+                GapKind::ColumnsLeftOut,
+                Some(name.into()),
+                self.columns_left_out.len() as u32,
+            );
         }
         text.begin(
             PartKind::Sheet,
@@ -179,9 +191,37 @@ impl Sheet {
     }
 }
 
+const BREAK: &str = "<br>";
+
+fn display_breaks(value: &str) -> Cow<'_, str> {
+    if value.contains(['\r', '\n']) {
+        Cow::Owned(value.replace("\r\n", BREAK).replace(['\r', '\n'], BREAK))
+    } else {
+        Cow::Borrowed(value)
+    }
+}
+
+pub(crate) fn edit_preview_refusal(text: &DocumentText) -> Option<crate::EditRefusal> {
+    use crate::EditRefusal;
+    if text.format != Format::Excel {
+        return None;
+    }
+    for (kind, refusal) in [
+        (GapKind::RowsLeftOut, EditRefusal::SheetPreviewRows),
+        (GapKind::ColumnsLeftOut, EditRefusal::SheetPreviewColumns),
+        (GapKind::TextCut, EditRefusal::Limit),
+        (GapKind::UnreadPart, EditRefusal::Damaged),
+    ] {
+        if text.gaps.iter().any(|gap| gap.kind == kind) {
+            return Some(refusal);
+        }
+    }
+    None
+}
+
 fn cell_text(value: &str, formula: &str, link: Option<&str>, comment: Option<&str>) -> String {
     let mut cell = String::new();
-    escape_cell(value, &mut cell);
+    escape_cell(&display_breaks(value), &mut cell);
     if !formula.is_empty() {
         if !value.is_empty() {
             cell.push_str(" (");

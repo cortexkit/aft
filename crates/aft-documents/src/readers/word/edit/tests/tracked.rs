@@ -117,6 +117,40 @@ fn tracked_controls_are_removed_and_inserted_as_run_elements() {
 }
 
 #[test]
+fn tracked_addressed_append_only_changes_the_neighbor_paragraph_mark() {
+    use aft_base::line_changes::LineChange;
+
+    let plain = "<w:r w:rsidR='BEEF'><w:rPr><w:i/></w:rPr><w:t>Last</w:t></w:r>";
+    let body = format!("<w:p><w:pPr><w:rPr/></w:pPr><!--preserve-->{plain}</w:p>");
+    let bytes = document(&body, "", &[]);
+    let changes = [LineChange {
+        old: 1..1,
+        new: 1..2,
+    }];
+    let output = edit(
+        bytes,
+        EditRequest::new("Last\n", "Last\nAdded\n")
+            .with_line_changes(&changes)
+            .with_author(AUTHOR),
+        &Limits::default(),
+    )
+    .unwrap();
+    let xml = part(&output.bytes, MAIN);
+    assert!(
+        xml.contains(&format!("</w:rPr></w:pPr><!--preserve-->{plain}</w:p>")),
+        "{xml}"
+    );
+    assert_rejects_to(&output.bytes, "Last\n");
+}
+
+#[test]
+fn tracked_word_paragraph_removal_keeps_its_equation_until_accepted() {
+    let body = "<w:p><w:r><w:t>Cost </w:t></w:r><m:oMath xmlns:m='http://schemas.openxmlformats.org/officeDocument/2006/math'><m:r><m:t>x+y</m:t></m:r></m:oMath></w:p><w:p><w:r><w:t>Keep</w:t></w:r></w:p>";
+    let output = tracked(body, "Keep\n").unwrap();
+    assert!(part(&output.bytes, MAIN).contains("<m:t>x+y</m:t>"));
+}
+
+#[test]
 fn tracked_paragraph_changes_mark_runs_and_the_right_breaks() {
     let p = |value| format!("<w:p><w:r><w:t>{value}</w:t></w:r></w:p>");
     let body = p("First") + &p("Middle") + &p("Last");

@@ -535,6 +535,27 @@ fn document_mail_mbox_keeps_readable_messages_around_a_bad_message() {
 }
 
 #[test]
+fn document_ods_keeps_inline_breaks_and_paragraph_boundaries_inside_a_cell() {
+    let bytes = zip(&[
+        ("mimetype", "application/vnd.oasis.opendocument.spreadsheet"),
+        (
+            "META-INF/manifest.xml",
+            r#"<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"/>"#,
+        ),
+        (
+            "content.xml",
+            r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet><table:table table:name="Test"><table:table-row><table:table-cell office:value-type="string"><text:p>One<text:line-break/>Two</text:p><text:p>Three</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#,
+        ),
+    ]);
+    let text = read(Format::OpenSheet, &bytes, &Limits::default()).unwrap();
+    assert!(
+        text.text.contains("| 1 | One<br>Two<br>Three |"),
+        "{}",
+        text.text
+    );
+}
+
+#[test]
 fn document_ods_dense_repeat_preflight_ignores_blank_tail() {
     let content = |cell: &str| {
         format!(
@@ -611,6 +632,24 @@ fn document_mail_accepts_an_exported_unix_envelope_and_empty_header_section() {
     )
     .unwrap();
     assert!(headerless.text.contains("A message with no headers."));
+}
+
+#[test]
+fn document_xls_keeps_a_break_inside_a_cell() {
+    // Replace one byte of an existing BIFF string without changing the
+    // string length, record lengths or workbook stream offsets.
+    let mut bytes = include_bytes!("files/calc.xls").to_vec();
+    let at = bytes
+        .windows(b"One merged cell".len())
+        .position(|s| s == b"One merged cell")
+        .unwrap();
+    bytes[at + b"One".len()] = b'\n';
+    let document = read(Format::OldExcel, &bytes, &Limits::default()).unwrap();
+    assert!(
+        document.text.contains("One<br>merged cell"),
+        "{}",
+        document.text
+    );
 }
 
 #[test]

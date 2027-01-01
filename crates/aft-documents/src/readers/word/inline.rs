@@ -7,12 +7,43 @@ use crate::package::{
 };
 use crate::{DocumentError, EditRefusal, GapKind, TextBuilder};
 
+pub(super) fn control_refusal(node: &Node) -> Option<EditRefusal> {
+    let props = node.child(W, "sdtPr").filter(|_| node.is(W, "sdt"))?;
+    if ["date", "dropDownList", "comboBox"]
+        .iter()
+        .any(|name| props.child(W, name).is_some())
+        || props.child(Ns::Word2010, "checkbox").is_some()
+    {
+        Some(EditRefusal::FormField)
+    } else if ["dataBinding", "docPartObj", "docPartList"]
+        .iter()
+        .any(|name| props.child(W, name).is_some())
+    {
+        Some(EditRefusal::Computed)
+    } else {
+        None
+    }
+}
+
+pub(super) fn math(node: &Node) -> bool {
+    node.ns == Ns::Math && matches!(node.name.as_str(), "oMath" | "oMathPara")
+}
+
+pub(super) fn unrendered(node: &Node) -> bool {
+    node.ns == W
+        && matches!(
+            node.name.as_str(),
+            "altChunk" | "subDoc" | "contentPart" | "control"
+        )
+}
+
 #[derive(Default)]
 pub(super) struct Counts {
     deleted: u32,
     pictures: u32,
     objects: u32,
     charts: u32,
+    unrendered: u32,
 }
 
 impl Counts {
@@ -22,6 +53,7 @@ impl Counts {
             (GapKind::Picture, self.pictures),
             (GapKind::EmbeddedObject, self.objects),
             (GapKind::Chart, self.charts),
+            (GapKind::UnreadPart, self.unrendered),
         ] {
             if count != 0 {
                 out.gap(kind, None, count);
@@ -196,13 +228,19 @@ impl<'a, 'notes> Inline<'a, 'notes> {
         Ok(())
     }
 
-    fn node(&mut self, node: &Node, line: &mut Line) -> Result<()> {
+    pub(super) fn node(&mut self, node: &Node, line: &mut Line) -> Result<()> {
         if deleted(node) {
             self.count_deleted();
         } else if node.is(Ns::Mc, "AlternateContent") {
             if let Some(choice) = branch(node) {
                 self.protected(choice, line, EditRefusal::AlternateContent)?;
             }
+        } else if math(node) {
+            if self.visible() {
+                Self::equation(node, line);
+            }
+        } else if unrendered(node) {
+            self.count_unrendered();
         } else if node.ns != W {
             self.children(node, line)?;
         } else {
@@ -224,15 +262,10 @@ impl<'a, 'notes> Inline<'a, 'notes> {
                 "fldSimple" if self.positions.is_some() => {
                     self.protected(node, line, EditRefusal::Computed)?
                 }
-                "sdt"
-                    if self.positions.is_some()
-                        && node.child(W, "sdtPr").is_some_and(|props| {
-                            props.child(W, "dataBinding").is_some()
-                                || props.child(W, "docPartObj").is_some()
-                        }) =>
-                {
-                    self.protected(node, line, EditRefusal::Computed)?
-                }
+                "sdt" => match control_refusal(node).filter(|_| self.positions.is_some()) {
+                    Some(reason) => self.protected(node, line, reason)?,
+                    None => self.children(node, line)?,
+                },
                 "hyperlink" => self.link(node, line)?,
                 "footnoteReference" | "endnoteReference" if self.visible() => {
                     if !self.allow_refs {
@@ -285,6 +318,45 @@ impl<'a, 'notes> Inline<'a, 'notes> {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn count_unrendered(&mut self) {
+        self.counts.unrendered += 1;
+    }
+
+    fn equation(node: &Node, line: &mut Line) {
+        if node.is(Ns::Math, "oMathPara") {
+            let mut equations = node.children(Ns::Math, "oMath").peekable();
+            if equations.peek().is_none() {
+                line.push_mark("[equation]", EditRefusal::Equation);
+            }
+            for equation in equations {
+                Self::equation(equation, line);
+            }
+            return;
+        }
+        let mut runs = node
+            .descendants()
+            .filter(|n| n.is(Ns::Math, "t"))
+            .map(Node::text)
+            .filter(|text| !text.is_empty())
+            .peekable();
+        let kind = EditRefusal::Equation;
+        line.push_mark(
+            if runs.peek().is_some() {
+                "[equation: "
+            } else {
+                "[equation"
+            },
+            kind.clone(),
+        );
+        for text in runs {
+            if line.is_cut() {
+                break;
+            }
+            line.push_mark(&text, kind.clone());
+        }
+        line.push_mark("]", kind);
     }
 
     fn visible(&self) -> bool {
@@ -425,6 +497,14 @@ impl<'a, 'notes> Inline<'a, 'notes> {
             };
             if deleted(child) {
                 self.count_deleted();
+            } else if math(child) {
+                if *between {
+                    line.push("<br>");
+                }
+                self.node(child, line)?;
+                *between = true;
+            } else if unrendered(child) {
+                self.count_unrendered();
             } else if child.is(Ns::Mc, "AlternateContent") {
                 if let Some(choice) = branch(child) {
                     self.note_blocks(choice, line, between)?;
@@ -473,6 +553,21 @@ impl<'a, 'notes> Inline<'a, 'notes> {
             self.counts.charts += 1;
         } else if picture || alt.is_some() {
             self.counts.pictures += 1;
+        }
+        // Text boxes with Word paragraphs are read separately. Other drawings
+        // can contain visible text, including SmartArt, WordArt and SVG.
+        if node.descendants().any(|n| {
+            n.is(Ns::Drawing, "t")
+                || n.is(Ns::Vml, "textpath")
+                || n.is(Ns::Drawing, "graphicData")
+                    && n.attr(Ns::None, "uri").is_some_and(|uri| {
+                        !["/picture", "/wordprocessingShape", "/wordprocessingGroup"]
+                            .iter()
+                            .any(|suffix| uri.ends_with(suffix))
+                    })
+                || matches!(n.name.as_str(), "svgBlip" | "relIds" | "model3d")
+        }) {
+            self.count_unrendered();
         }
         if let Some(alt) = alt {
             let start = line.text().len();

@@ -53,9 +53,16 @@ pub(crate) fn run(
     if old_text
         .gaps
         .iter()
-        .any(|gap| gap.kind == GapKind::RowsLeftOut)
+        .any(|gap| matches!(gap.kind, GapKind::RowsLeftOut | GapKind::ColumnsLeftOut))
     {
         return Err(EditRefusal::OutsideSheetPreview);
+    }
+    if let Some(changes) = request.changes {
+        crate::edit::diff::kept_lines(
+            &request.old.split_terminator('\n').collect::<Vec<_>>(),
+            &request.new.split_terminator('\n').collect::<Vec<_>>(),
+            changes,
+        )?;
     }
     let changes = preview::grids(&old_text, request.old, request.new)?;
     let book = Book::read(&mut package)?;
@@ -85,6 +92,7 @@ pub(crate) fn run(
         .collect::<Result<Vec<_>>>()?;
     let validator = formula::Validator::new(&book, &tails);
     let mut changed = BTreeSet::new();
+    let mut grown_ranges = Vec::new();
     let mut formulas_changed = false;
     let mut new_formulas = 0;
     let mut notes = Vec::new();
@@ -186,6 +194,15 @@ pub(crate) fn run(
                 let grow =
                     tail.and_then(|(before, after)| (table.rect.1 .0 == before).then_some(after));
                 let labels = labels.remove(&index).unwrap_or_default();
+                if let Some(after) = grow {
+                    // Range growth can change a result even when the new row
+                    // has no value in the referenced column.
+                    for (start, end) in std::iter::once(table.rect).chain(table.filter) {
+                        if end.0 < after {
+                            grown_ranges.push((sheet_id, ((end.0 + 1, start.1), (after, end.1))));
+                        }
+                    }
+                }
                 if (grow.is_some() || !labels.is_empty())
                     && replacements
                         .insert(
@@ -205,7 +222,7 @@ pub(crate) fn run(
         return Err(EditRefusal::GeneratedText);
     }
 
-    let affected = references::affected(&book, &changed, &tails)?;
+    let affected = references::affected(&book, &changed, &grown_ranges, &tails)?;
     let recalc = affected.len() + new_formulas;
     let mut clear = vec![BTreeSet::new(); book.tabs.len()];
     affected_cells(&book, affected, &mut clear)?;
@@ -246,6 +263,7 @@ pub(crate) fn run(
     };
     let bytes = zip::replace_and_remove(&bytes, replacements, remove, limits.file_bytes)?;
     let text = readback(super::super::read(Format::Excel, &bytes, limits))?;
+    proof::prove_elements(&bytes, &book, &plans, &clear, limits)?;
     let reread = proof::read(&bytes, &book, false).map_err(|_| EditRefusal::ProofRead)?;
     for (expected, actual) in old.iter().zip(reread) {
         expected.compare(&actual)?;
@@ -308,6 +326,15 @@ fn prepare(
         .ok_or(DAMAGED)?;
     sheet.editable(pos, style.unlocked)?;
     let previous = snapshot.cells.get(&pos);
+    let old_text = previous
+        .and_then(|cell| match &cell.value {
+            Value::Text(value) => Some(value.as_str()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    if old_text.contains(super::super::BREAK) {
+        return Err(EditRefusal::LiteralCellBreak);
+    }
     let old_formula = previous.map_or("", |cell| cell.formula.as_str());
     let old_value = previous.map_or("", |cell| cell.shown_value.as_str());
     let note = snapshot.notes.get(&pos);
@@ -353,6 +380,9 @@ fn prepare(
             formula = validator.store(text, (sheet_id, pos))?;
             Value::Empty
         }
+        text if text.contains(super::super::BREAK) => {
+            Value::Text(write::cell_breaks(old_text, text)?)
+        }
         text => match number::input::parse(
             text,
             snapshot.format(style_id.unwrap_or_default()),
@@ -392,6 +422,23 @@ fn prepare(
             }
         }
     }
+    let style_id = if matches!(&value, Value::Text(text) if text.contains(['\n', '\r']))
+        && style_id.is_none()
+    {
+        // Reuse a wrapped style already present in the row, without replacing
+        // an existing explicit style or creating a new workbook style.
+        sheet
+            .cells
+            .range((from, 0)..=(from, MAX_COL))
+            .filter_map(|(_, cell)| cell.style)
+            .find(|&id| {
+                book.styles
+                    .get(id)
+                    .is_some_and(|style| style.wrap && (!sheet.protected || style.unlocked))
+            })
+    } else {
+        style_id
+    };
     Ok(WriteCell {
         style: style_id,
         value,

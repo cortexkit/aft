@@ -79,6 +79,15 @@ impl Revisions {
     pub(super) fn ids(&self) -> &HashSet<i32> {
         &self.authored
     }
+
+    pub(super) fn owns_paragraph_mark(&self, node: &Node) -> bool {
+        matches!(node.name.as_str(), "ins" | "del")
+            && node.ns == W
+            && id(node).is_some_and(|id| self.authored.contains(&id))
+            && node.attr(W, "date") == Some(self.date.as_str())
+            && quick_xml::escape::unescape(&self.author)
+                .is_ok_and(|name| node.attr(W, "author") == Some(name.as_ref()))
+    }
 }
 
 pub(super) fn read_rejected<'a>(
@@ -119,6 +128,24 @@ pub(super) fn prove_rejected(
 ) -> Result<()> {
     let text = read_rejected(bytes, changed.iter().map(String::as_str), ids, limits)?;
     crate::edit::prove_exact(original, &text.text)
+}
+
+/// Use the same rejection rules on a neighbor that shares a tracked paragraph
+/// boundary with the change. The caller checks the resulting element's bytes.
+pub(super) fn reject_neighbor(
+    xml: &str,
+    positions: &Positions,
+    node: &Node,
+    ids: &HashSet<i32>,
+) -> Result<Vec<u8>> {
+    let mut patches = Patches::default();
+    let part = Rejection {
+        xml,
+        positions,
+        ids,
+    };
+    part.walk(node, &mut patches)?;
+    patches.project(xml.as_bytes(), part.span(node)?.whole())
 }
 
 fn id(node: &Node) -> Option<i32> {

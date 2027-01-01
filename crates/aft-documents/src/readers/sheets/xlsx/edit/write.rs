@@ -4,11 +4,59 @@ use crate::edit::xml::{escape, Patches};
 use crate::package::Span;
 use crate::EditRefusal;
 
+use super::super::super::BREAK;
 use super::preview::range_text;
 use super::proof::Value;
 use super::sheet::Sheet;
 use super::xml::{insert_content, prefix, set_attr, whole};
 use super::{address, Point, Rect, Result, DAMAGED, MAX_COL};
+
+pub(super) fn cell_breaks(old: &str, new: &str) -> Result<String> {
+    if !old.contains('\r') {
+        return Ok(new.replace(BREAK, "\n"));
+    }
+    // XML can distinguish a carriage return from a line feed, although the
+    // preview prints the same marker for both. Preserve the separators in
+    // unchanged text and use ordinary Excel line feeds for new markers.
+    let mut breaks = BTreeMap::new();
+    let mut display = String::new();
+    let mut remaining = old;
+    while let Some(at) = remaining.find(['\r', '\n']) {
+        display.push_str(&crate::normalize::text(&remaining[..at]));
+        let rest = &remaining[at..];
+        let len = if rest.starts_with("\r\n") { 2 } else { 1 };
+        breaks.insert(display.len(), &rest[..len]);
+        display.push_str(BREAK);
+        remaining = &rest[len..];
+    }
+    display.push_str(&crate::normalize::text(remaining));
+    let mut result = String::new();
+    let append_equal = |result: &mut String, range: std::ops::Range<usize>| {
+        let mut start = range.start;
+        for (&at, separator) in breaks.range(range.clone()) {
+            if at + BREAK.len() <= range.end {
+                result.push_str(&display[start..at]);
+                result.push_str(separator);
+                start = at + BREAK.len();
+            }
+        }
+        result.push_str(&display[start..range.end]);
+    };
+    let mut start = 0;
+    for edit in crate::edit::diff::words(&display, new)? {
+        append_equal(&mut result, start..edit.old.start);
+        result.push_str(&new[edit.new].replace(BREAK, "\n"));
+        start = edit.old.end;
+    }
+    append_equal(&mut result, start..display.len());
+    Ok(result)
+}
+
+pub(super) fn escape_text(value: &str) -> Result<String> {
+    // XML normalizes physical carriage returns; a character reference keeps
+    // the original character when Excel reads the text back.
+    Ok(escape(value)?.replace('\r', "&#13;"))
+}
 
 pub(super) struct WriteCell {
     pub style: Option<usize>,
@@ -36,7 +84,7 @@ impl WriteCell {
             Value::Bool(value) => format!("<{p}v>{}</{p}v>", u8::from(*value)),
             Value::Text(value) => match &self.rich {
                 Some(runs) => format!("<{p}is xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">{runs}</{p}is>"),
-                None => format!("<{p}is><{p}t xml:space=\"preserve\">{}</{p}t></{p}is>", escape(value)?),
+                None => format!("<{p}is><{p}t xml:space=\"preserve\">{}</{p}t></{p}is>", escape_text(value)?),
             },
             _ => return Err(EditRefusal::UnsupportedStructure),
         })

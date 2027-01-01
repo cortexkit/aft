@@ -116,6 +116,83 @@ pub(super) fn read(bytes: &[u8], book: &Book, decorations: bool) -> Result<Vec<S
     .map_err(|_| DAMAGED)?
 }
 
+/// A row or cell that wasn't written is the same XML, not simply the same
+/// value. A formula cache is the sole exception, and only its <v> may go.
+pub(super) fn prove_elements(
+    bytes: &[u8],
+    book: &Book,
+    plans: &[BTreeMap<Point, super::WriteCell>],
+    clear: &[std::collections::BTreeSet<Point>],
+    limits: &crate::Limits,
+) -> Result<()> {
+    use super::{sheet::Sheet, MAX_COL};
+    use crate::edit::xml::Patches;
+
+    let mut package = crate::package::Package::open(bytes, limits)?;
+    for (index, tab) in book.tabs.iter().enumerate() {
+        let Some(old) = &tab.sheet else { continue };
+        let plan = &plans[index];
+        let clear = &clear[index];
+        if plan.is_empty() && clear.is_empty() {
+            continue;
+        }
+        let actual = Sheet::read(&mut package, &old.path).map_err(|_| EditRefusal::ProofRead)?;
+        for (&number, row) in &old.rows {
+            let rerendered = actual
+                .rows
+                .get(&number)
+                .ok_or(EditRefusal::ProofStructure)?;
+            let columns = (number, 0)..=(number, MAX_COL);
+            if plan.range(columns.clone()).next().is_none() {
+                let mut patches = Patches::default();
+                for pos in clear.range(columns.clone()) {
+                    if let Some(value) = old.cells.get(pos).and_then(|cell| cell.v) {
+                        patches.replace(value.whole(), String::new());
+                    }
+                }
+                if !patches.prove_reversible_region(
+                    &old.bytes,
+                    row.span.whole(),
+                    &actual.bytes[rerendered.span.whole()],
+                )? {
+                    return Err(EditRefusal::ProofStructure);
+                }
+            } else {
+                for (&pos, cell) in old.cells.range(columns.clone()) {
+                    if plan.contains_key(&pos) {
+                        continue;
+                    }
+                    let reread = actual.cells.get(&pos).ok_or(EditRefusal::ProofStructure)?;
+                    let mut patches = Patches::default();
+                    if let Some(value) = cell.v.filter(|_| clear.contains(&pos)) {
+                        patches.replace(value.whole(), String::new());
+                    }
+                    if !patches.prove_reversible_region(
+                        &old.bytes,
+                        cell.span.whole(),
+                        &actual.bytes[reread.span.whole()],
+                    )? {
+                        return Err(EditRefusal::ProofStructure);
+                    }
+                }
+                if actual
+                    .cells
+                    .range(columns)
+                    .any(|(pos, _)| !old.cells.contains_key(pos) && !plan.contains_key(pos))
+                {
+                    return Err(EditRefusal::ProofStructure);
+                }
+            }
+        }
+        if actual.rows.keys().any(|&row| {
+            !old.rows.contains_key(&row) && plan.range((row, 0)..=(row, MAX_COL)).next().is_none()
+        }) {
+            return Err(EditRefusal::ProofStructure);
+        }
+    }
+    Ok(())
+}
+
 fn read_inner(bytes: &[u8], book: &Book, decorations: bool) -> Result<Vec<Snapshot>> {
     let mut workbook = open_book(bytes)?;
     let mut zip = decorations

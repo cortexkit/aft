@@ -129,6 +129,7 @@ fn gap_phrase(gap: &Gap) -> String {
         GapKind::DeletedText => ("tracked deletion", "tracked deletions"),
         GapKind::Attachment => ("attachment", "attachments"),
         GapKind::RowsLeftOut => ("row left out", "rows left out"),
+        GapKind::ColumnsLeftOut => ("column left out", "columns left out"),
         GapKind::UnreadPart => ("unread part", "unread parts"),
         GapKind::PageWithoutText | GapKind::TextCut => unreachable!(),
     };

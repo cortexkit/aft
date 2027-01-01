@@ -8,7 +8,7 @@ use super::{
 };
 use crate::edit::xml::{escape, Patches};
 use crate::package::{Node, Ns, Positions, Span};
-use crate::readers::word::{styles::Styles, Block, W};
+use crate::readers::word::{inline, styles::Styles, Block, W};
 use crate::EditRefusal;
 
 pub(super) enum Action<'a> {
@@ -94,10 +94,8 @@ pub(super) fn locations<'a>(
             let restriction = restriction.clone().or_else(|| {
                 if child.is(Ns::Mc, "AlternateContent") {
                     Some(EditRefusal::AlternateContent)
-                } else if computed(child) {
-                    Some(EditRefusal::Computed)
                 } else {
-                    None
+                    restriction_for(child)
                 }
             });
             let location = Location {
@@ -134,14 +132,12 @@ pub(super) fn locations<'a>(
     found
 }
 
-fn computed(node: &Node) -> bool {
-    node.is(W, "fldSimple")
-        || (node.is(W, "sdt")
-            && node.child(W, "sdtPr").is_some_and(|p| {
-                ["dataBinding", "docPartObj", "docPartList"]
-                    .iter()
-                    .any(|name| p.child(W, name).is_some())
-            }))
+fn restriction_for(node: &Node) -> Option<EditRefusal> {
+    if node.is(W, "fldSimple") {
+        Some(EditRefusal::Computed)
+    } else {
+        inline::control_refusal(node)
+    }
 }
 
 pub(super) fn patch(
@@ -175,7 +171,10 @@ pub(super) fn patch(
                 list,
             },
         ) => {
-            if parent.ns != W || !matches!(parent.name.as_str(), "body" | "hdr" | "ftr") {
+            if !node.is(W, "p")
+                || parent.ns != W
+                || !matches!(parent.name.as_str(), "body" | "hdr" | "ftr")
+            {
                 return Err(EditRefusal::UnsupportedStructure);
             }
             let at = if after { span.end } else { span.start } as usize;
@@ -241,8 +240,11 @@ pub(super) fn removable(node: &Node) -> Result<()> {
         if child.is(Ns::Mc, "AlternateContent") {
             return Err(EditRefusal::AlternateContent);
         }
-        if computed(child) {
-            return Err(EditRefusal::Computed);
+        if let Some(reason) = restriction_for(child) {
+            return Err(reason);
+        }
+        if inline::unrendered(child) {
+            return Err(EditRefusal::UnsupportedStructure);
         }
         if child.ns != W {
             continue;

@@ -68,7 +68,8 @@ impl Format {
     /// again whose text it has kept.
     pub fn version(self) -> u32 {
         match self {
-            Self::Pdf | Self::Word => 3,
+            Self::Word => 4,
+            Self::Pdf | Self::Excel | Self::OldExcel | Self::OpenSheet => 3,
             _ => 2,
         }
     }

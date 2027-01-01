@@ -7,7 +7,7 @@ use super::{
 };
 use crate::edit::xml::Patches;
 use crate::package::{Node, Positions, Span};
-use crate::readers::word::{paragraphs, styles::Styles};
+use crate::readers::word::{inline, paragraphs, styles::Styles};
 use crate::EditRefusal;
 
 #[allow(clippy::too_many_arguments)]
@@ -35,6 +35,9 @@ pub(super) fn patch(
             return Err(EditRefusal::UnsupportedStructure);
         }
         if edit.block == Block::Paragraph {
+            if !location.node.is(W, "p") {
+                return Err(EditRefusal::UnsupportedStructure);
+            }
             parents.insert(std::ptr::from_ref(location.parent), location.parent);
             match edit.action {
                 Action::Remove => {
@@ -202,7 +205,7 @@ fn span(positions: &Positions, node: &Node) -> Result<Span> {
     positions.get(node).ok_or(EditRefusal::Damaged)
 }
 
-fn paragraph_mark(
+pub(super) fn paragraph_mark(
     xml: &str,
     positions: &Positions,
     node: &Node,
@@ -271,8 +274,27 @@ fn delete_words(
     revisions: &mut Revisions,
     patches: &mut Patches,
 ) -> Result<()> {
+    let mut equations: Vec<Span> = Vec::new();
+    for math in paragraph.descendants().filter(|node| inline::math(node)) {
+        let range = span(positions, math)?;
+        if equations
+            .last()
+            .is_some_and(|parent| range.start < parent.end)
+        {
+            continue;
+        }
+        // Office Math is a single visible unit, so track a paragraph's
+        // equation as a deletion without changing its mathematical runs.
+        let source = xml.get(range.whole()).ok_or(EditRefusal::Damaged)?;
+        patches.replace(range.whole(), revisions.mark(names, "del", Some(source))?);
+        equations.push(range);
+    }
     for run in paragraph.descendants().filter(|node| node.is(W, "r")) {
         let range = span(positions, run)?;
+        let next = equations.partition_point(|math| math.start <= range.start);
+        if next > 0 && equations[next - 1].end >= range.end {
+            continue;
+        }
         let mut words = Patches::default();
         for text in run.children(W, "t") {
             let span = span(positions, text)?;

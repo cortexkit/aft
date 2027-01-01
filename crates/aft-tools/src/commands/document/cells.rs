@@ -344,8 +344,10 @@ pub(super) fn zoom(
         .and_then(|line| super::render::marker_detail(sheet, line))
         .and_then(|detail| Range::parse(detail.split(',').next()?.trim()));
     let was_cut = doc.gaps.iter().any(|gap| {
-        matches!(gap.kind, GapKind::RowsLeftOut | GapKind::TextCut)
-            && gap.place.as_deref() == Some(sheet.label.as_str())
+        matches!(
+            gap.kind,
+            GapKind::RowsLeftOut | GapKind::ColumnsLeftOut | GapKind::TextCut
+        ) && gap.place.as_deref() == Some(sheet.label.as_str())
     });
     let selection = Table::parse(body, first).and_then(|table| table.select(requested));
     let Some(selection) = selection else {

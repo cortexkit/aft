@@ -7,6 +7,7 @@ use super::{
 use crate::edit::diff;
 use crate::package::Origin;
 use crate::{EditNote, EditRefusal};
+use aft_base::line_changes::LineChange;
 
 #[derive(Clone, Copy)]
 pub(super) enum Expected<'a> {
@@ -14,7 +15,12 @@ pub(super) enum Expected<'a> {
     Inserted { list: Option<&'a Origin> },
 }
 
-pub(super) fn alignment(old: &[&str], new: &[&str], places: &Places) -> Result<Vec<diff::Hunk>> {
+pub(super) fn alignment(
+    old: &[&str],
+    new: &[&str],
+    places: &Places,
+    ranges: Option<&[LineChange]>,
+) -> Result<Vec<diff::Hunk>> {
     // Numbered items are anchors by their words, not by the number the reader
     // assigns. Otherwise inserting a numbered item could overwrite its neighbor.
     let has_numbers = places.lines.values().any(|line| {
@@ -22,7 +28,7 @@ pub(super) fn alignment(old: &[&str], new: &[&str], places: &Places) -> Result<V
             .is_some_and(|(_, origin)| matches!(origin, Origin::List { numbered: true, .. }))
     });
     if !has_numbers {
-        return diff::lines(old, new);
+        return align_ranges(old, new, ranges);
     }
     let old: Vec<_> = old
         .iter()
@@ -40,7 +46,27 @@ pub(super) fn alignment(old: &[&str], new: &[&str], places: &Places) -> Result<V
         .iter()
         .map(|text| number_prefix(text).map_or(*text, |range| &text[range.end..]))
         .collect();
-    diff::lines(&old, &new)
+    align_ranges(&old, &new, ranges)
+}
+
+fn align_ranges(
+    old: &[&str],
+    new: &[&str],
+    ranges: Option<&[LineChange]>,
+) -> Result<Vec<diff::Hunk>> {
+    let Some(ranges) = ranges else {
+        return diff::lines(old, new);
+    };
+    let mut edits = Vec::new();
+    for range in ranges {
+        for edit in diff::lines(&old[range.old.clone()], &new[range.new.clone()])? {
+            edits.push(diff::Hunk {
+                old: range.old.start + edit.old.start..range.old.start + edit.old.end,
+                new: range.new.start + edit.new.start..range.new.start + edit.new.end,
+            });
+        }
+    }
+    Ok(edits)
 }
 
 pub(super) fn list_mark(line: &PlacedLine) -> Option<(Range<usize>, &Origin)> {

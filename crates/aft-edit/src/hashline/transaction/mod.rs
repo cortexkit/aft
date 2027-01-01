@@ -1597,6 +1597,7 @@ mod tests {
                     b"new\n".to_vec()
                 },
                 affected: AffectedRegion::default(),
+                line_changes: Vec::new(),
                 remove_file,
                 warnings: Vec::new(),
                 repair_layers: Vec::new(),

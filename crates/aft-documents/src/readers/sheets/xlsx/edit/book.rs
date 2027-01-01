@@ -29,6 +29,7 @@ pub(super) struct Tab {
 #[derive(Default)]
 pub(super) struct Style {
     pub unlocked: bool,
+    pub wrap: bool,
 }
 
 impl Book {
@@ -241,9 +242,20 @@ fn styles(package: &mut Package<'_>, path: &str) -> Result<Vec<Style>> {
                 .map(|base| one(base, "protection"))
                 .transpose()?
                 .flatten());
+            let alignment = if matches!(attr(xf, "applyAlignment"), Some("0" | "false")) {
+                None
+            } else {
+                one(xf, "alignment")?
+            };
+            let alignment = alignment.or(inherited
+                .map(|base| one(base, "alignment"))
+                .transpose()?
+                .flatten());
             values.push(Style {
                 unlocked: protection
                     .is_some_and(|pr| matches!(attr(pr, "locked"), Some("0" | "false"))),
+                wrap: alignment
+                    .is_some_and(|align| matches!(attr(align, "wrapText"), Some("1" | "true"))),
             });
         }
     }
@@ -257,6 +269,7 @@ pub(super) struct Table {
     pub path: String,
     pub name: String,
     pub rect: Rect,
+    pub filter: Option<Rect>,
     pub columns: Vec<String>,
     pub header: u32,
     pub total: u32,
@@ -276,6 +289,9 @@ impl Table {
             return Err(DAMAGED);
         }
         let rect = range(tree.required(Ns::None, "ref")?).ok_or(DAMAGED)?;
+        let filter = one(&tree, "autoFilter")?
+            .map(|node| range(node.required(Ns::None, "ref")?).ok_or(DAMAGED))
+            .transpose()?;
         let name = tree.required(Ns::None, "displayName")?.to_owned();
         let header = attr(&tree, "headerRowCount")
             .map_or(Ok(1), |value| value.parse::<u32>().map_err(|_| DAMAGED))?;
@@ -309,6 +325,7 @@ impl Table {
             path: path.into(),
             name,
             rect,
+            filter,
             columns,
             header,
             total,

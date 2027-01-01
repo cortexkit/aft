@@ -23,8 +23,8 @@ use crate::hashline::syntax::{
 };
 
 pub use edits::{
-    coalesce_replacement_edits, find_replacement_group, join_lines, materialize_edits,
-    terminator_policy, InsertMode, InsertPlace, LineEdit, ReplacementGroup,
+    coalesce_replacement_edits, find_replacement_group, join_lines, terminator_policy, InsertMode,
+    InsertPlace, LineEdit, ReplacementGroup,
 };
 pub use region::{affected_from_line_diff, build_affected_region, RegionDelta};
 pub use registers::{
@@ -122,6 +122,7 @@ pub struct PlannedFile {
     pub requested_path: String,
     pub baseline_bytes: Vec<u8>,
     pub final_bytes: Vec<u8>,
+    pub line_changes: Vec<aft_base::line_changes::LineChange>,
     pub affected: AffectedRegion,
     /// Whole-file removal (REM). Transaction layer deletes rather than writes.
     pub remove_file: bool,
@@ -598,11 +599,19 @@ impl CompositionState {
             let final_lines = baseline_lines(&self.current)?;
             affected_from_line_diff(&original_lines, &final_lines)
         };
+        let mut changes = aft_base::line_changes::LineChanges::default();
+        for (index, origin) in self.origins.iter().enumerate() {
+            if let LineOrigin::Original(line) = origin {
+                changes.keep(line - 1, index);
+            }
+        }
+        let line_changes = changes.finish(self.original.snapshot.total_lines, self.origins.len());
         Ok(PlannedFile {
             canonical_path: self.canonical_path,
             requested_path: self.requested_path,
             baseline_bytes: self.original.bytes,
             final_bytes: self.current.bytes,
+            line_changes,
             affected,
             remove_file: self.remove_file,
             warnings: self.warnings,
@@ -676,6 +685,7 @@ pub fn apply_section_ops(
             requested_path: requested_path.to_string(),
             baseline_bytes: baseline.bytes.clone(),
             final_bytes: Vec::new(),
+            line_changes: Vec::new(),
             affected: AffectedRegion::default(),
             remove_file: true,
             warnings: Vec::new(),
@@ -761,7 +771,8 @@ pub fn apply_section_ops(
         }
     }
 
-    let final_lines = materialize_edits(&original_lines, &repaired.edits);
+    let (final_lines, line_changes) =
+        edits::materialize_with_origins(&original_lines, &repaired.edits);
     let final_bytes = join_lines(&final_lines, default_term, trailing);
     let affected = affected_from_line_diff(&original_lines, &final_lines);
 
@@ -770,6 +781,7 @@ pub fn apply_section_ops(
         requested_path: requested_path.to_string(),
         baseline_bytes: baseline.bytes.clone(),
         final_bytes,
+        line_changes,
         affected,
         remove_file: false,
         warnings: repaired.warnings,

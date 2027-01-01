@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::edit::xml::escape;
 use crate::package::{Node, Ns, Package, Tree};
 use crate::EditRefusal;
 
@@ -81,7 +80,7 @@ impl Rich {
             if !content.is_empty() {
                 result.push_str(&format!(
                     "<r>{properties}<t xml:space=\"preserve\">{}</t></r>",
-                    escape(&content)?
+                    super::write::escape_text(&content)?
                 ));
             }
             offset = next;
