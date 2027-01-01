@@ -1,5 +1,4 @@
 use super::*;
-use std::path::Path;
 
 pub(super) const MAX_PICTURES: usize = if cfg!(target_os = "macos") {
     5000
