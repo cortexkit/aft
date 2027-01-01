@@ -1120,7 +1120,7 @@ impl Meaning {
             max_batch: model.max_batch_size(),
             files_per_round: FILES_PER_ROUND,
         };
-        let priority = priority.filter(|_| !self.filled());
+        let priority = priority.filter(|_| !self.filled() && model.uses_synapse());
         let filled = plane.fill_round_unless_blocked(
             &mut |texts, can_wait| model.embed_fill(texts, can_wait),
             budget,

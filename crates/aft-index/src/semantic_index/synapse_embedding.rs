@@ -6,12 +6,16 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 impl SemanticEmbeddingModel {
+    pub(crate) fn uses_synapse(&self) -> bool {
+        matches!(&self.engine, SemanticEmbeddingEngine::Synapse(_))
+    }
+
     pub(crate) fn embed_fill(
         &mut self,
         texts: Vec<String>,
         can_wait: bool,
     ) -> Result<Vec<Vec<f32>>, String> {
-        if can_wait && matches!(&self.engine, SemanticEmbeddingEngine::Synapse(_)) {
+        if can_wait && self.uses_synapse() {
             let mut budget = self.build_request_budget(texts.len());
             budget.can_wait = true;
             self.embed_texts(texts, EmbeddingRequestPolicy::Build(budget))

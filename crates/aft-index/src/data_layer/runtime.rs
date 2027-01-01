@@ -2858,7 +2858,9 @@ fn record(work: &Arc<Work>, root: &Path, paths: &[PathBuf]) -> usize {
     if relative_paths.is_empty() {
         return 0;
     }
-    work.battery_fill.lock().note_paths(&relative_paths);
+    if work.meaning.enabled() {
+        work.battery_fill.lock().note_paths(&relative_paths);
+    }
     work.document_vectors.note_paths(&relative_paths);
     if let Err(error) = record_paths(&work.checkout, &relative_paths) {
         crate::slog_warn!(

@@ -56,16 +56,17 @@ impl Work {
 
     pub(super) fn park_for_battery(&self) -> bool {
         let revision = self.meaning.revision();
-        let fill = self.battery_fill.lock();
-        let Some(checked) = fill
+        let Some(checked) = self
+            .battery_fill
+            .lock()
             .active_pause(revision)
-            .and_then(|pause| pause.checked_view.as_ref())
+            .and_then(|pause| pause.checked_view.clone())
         else {
             return false;
         };
         self.checkout
             .view()
-            .is_some_and(|view| view.text_generation() == *checked)
+            .is_some_and(|view| view.text_generation() == checked)
     }
 
     pub(super) fn code_fill_round(self: &Arc<Self>) -> Round {

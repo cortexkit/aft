@@ -156,6 +156,7 @@ fn on_battery_document_urgency_is_bounded_per_rolling_hour() {
     edits.pending.insert(b"inbox".to_vec());
     let first = edits.urgent(files.iter().map(PathBuf::as_path), root, now);
     assert_eq!(first, files[..20].iter().cloned().collect());
+    edits.pending.insert(b"inbox/0.pdf".to_vec());
     edits.pending.insert(b"inbox/25.pdf".to_vec());
     let later = edits.urgent(
         files.iter().map(PathBuf::as_path),
@@ -168,7 +169,11 @@ fn on_battery_document_urgency_is_bounded_per_rolling_hour() {
         root,
         now + URGENT_WINDOW,
     );
-    assert!(expired.is_empty(), "the rest of the copy remains idle work");
+    assert_eq!(
+        expired,
+        HashSet::from([files[0].clone()]),
+        "only the re-edited file is still urgent"
+    );
     edits.pending.insert(b"inbox/25.pdf".to_vec());
     assert_eq!(
         edits.urgent(
@@ -176,7 +181,7 @@ fn on_battery_document_urgency_is_bounded_per_rolling_hour() {
             root,
             now + URGENT_WINDOW
         ),
-        HashSet::from([files[25].clone()])
+        HashSet::from([files[0].clone(), files[25].clone()])
     );
 }
 

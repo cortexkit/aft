@@ -80,14 +80,23 @@ impl DocumentEdits {
         paths
             .into_iter()
             .filter_map(|path| {
-                if self.admitted.contains_key(path) {
+                let just_changed = || {
+                    !changed.is_empty()
+                        && path
+                            .strip_prefix(root)
+                            .ok()
+                            .and_then(|path| aft_store::scan::path_bytes(path).ok())
+                            .is_some_and(|relative| {
+                                super::super::vectors::path_was_changed(&changed, &relative)
+                            })
+                };
+                if let Some(at) = self.admitted.get_mut(path) {
+                    if just_changed() {
+                        *at = now;
+                    }
                     return Some(path.to_path_buf());
                 }
-                if self.admitted.len() == URGENT_DOCUMENTS {
-                    return None;
-                }
-                let relative = aft_store::scan::path_bytes(path.strip_prefix(root).ok()?).ok()?;
-                if !super::super::vectors::path_was_changed(&changed, &relative) {
+                if self.admitted.len() == URGENT_DOCUMENTS || !just_changed() {
                     return None;
                 }
                 self.admitted.insert(path.to_path_buf(), now);

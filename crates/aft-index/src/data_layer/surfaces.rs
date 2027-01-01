@@ -2530,6 +2530,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn on_battery_status_preserves_meaning_progress_fields() {
+        let report = MeaningReport {
+            plane: MeaningPlane::Building {
+                stage: super::super::meaning::FILLING_STAGE.into(),
+                files: Some(19),
+                entries_done: Some(0),
+                entries_total: Some(19),
+            },
+            battery_until_ms: Some(900_000),
+            builtin_code_model: false,
+            filling: false,
+            waiting: false,
+            times: Default::default(),
+        };
+        let status = report.status_json();
+        assert_eq!(status["state"], "paused_on_battery");
+        assert_eq!(status["status"], "paused_on_battery");
+        assert_eq!(status["files"], 19);
+        assert_eq!(status["entries_total"], 19);
+        assert!(status.get("error").is_none());
+        let health = report.health();
+        assert_eq!(health.status, "paused_on_battery");
+        assert_eq!(health.paused_until_ms, Some(900_000));
+        assert!(health.reason.is_none());
+    }
+
+    #[test]
     fn builtin_code_model_uses_local_labels_and_the_same_note_in_status_and_health() {
         let mut report = DataStoreReport::both(PlaneReport::of(READY));
         report.meaning = Some(MeaningReport {

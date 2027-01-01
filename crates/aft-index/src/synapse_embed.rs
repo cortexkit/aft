@@ -2062,11 +2062,8 @@ impl SynapseState {
             // A battery refusal is not a lane outage. The background work
             // records its own deadline without blocking queries on this route.
             Err(SynapseEmbeddingError::LanePaused(pause))
-                if pause.cause == PauseCause::OnBattery =>
+                if pause.cause != PauseCause::OnBattery =>
             {
-                self.consecutive_timeouts = 0;
-            }
-            Err(SynapseEmbeddingError::LanePaused(pause)) => {
                 pause.record_id = next_pause_record_id();
                 lane_pauses()
                     .lock()

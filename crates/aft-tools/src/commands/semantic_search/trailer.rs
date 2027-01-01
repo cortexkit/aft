@@ -31,6 +31,54 @@ pub(super) fn battery_paused_lane() -> SemanticLaneState {
     }
 }
 
+pub(super) fn semantic_progress_label(
+    status: Option<&SemanticIndexStatus>,
+    lane: &crate::feature_status::IndexObservation,
+) -> Option<String> {
+    use crate::feature_status::IndexEffective;
+    match status? {
+        SemanticIndexStatus::Ready { refreshing, .. }
+            if !refreshing.is_empty() && lane.is_ready() && !lane.disk_paused() =>
+        {
+            Some("refreshing (previous generation serving)".into())
+        }
+        SemanticIndexStatus::Building {
+            stage,
+            entries_done,
+            entries_total,
+            ..
+        } if lane.effective == IndexEffective::Building => {
+            match (stage.as_str(), entries_done, entries_total) {
+                (BATTERY_PAUSE_STATE, _, _) => Some(BATTERY_PAUSE_LINE.into()),
+                ("waiting_for_onnx_runtime_download", _, _) => {
+                    Some("waiting for ONNX Runtime download".into())
+                }
+                (_, Some(done), Some(total)) if *total > 0 => {
+                    Some(format!("building {}%", done.saturating_mul(100) / total))
+                }
+                ("loading_artifacts", _, _) => Some("loading".into()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn append_lane_labels(text: &str, labels: &[String]) -> String {
+    if !text.contains(BATTERY_PAUSE_LINE) {
+        return format!("{text}\n{}", labels.join("\n"));
+    }
+    let mut result = text.to_string();
+    for label in labels {
+        if label.ends_with(BATTERY_PAUSE_LINE) {
+            continue;
+        }
+        result.push('\n');
+        result.push_str(label);
+    }
+    result
+}
+
 #[cfg(test)]
 mod battery_tests {
     use super::*;
@@ -50,6 +98,11 @@ mod battery_tests {
             Some("The semantic index will continue when the computer is plugged in.")
         );
         assert!(lane.backend_unavailable.is_none());
+        let building = crate::feature_status::IndexObservation::building();
+        let progress = semantic_progress_label(Some(&snapshot), &building).unwrap();
+        assert_eq!(progress, BATTERY_PAUSE_LINE);
+        let text = append_lane_labels(BATTERY_PAUSE_LINE, &[format!("semantic: {progress}")]);
+        assert_eq!(text, BATTERY_PAUSE_LINE);
         let normal = SemanticIndexStatus::Building {
             stage: "filling".into(),
             files: None,
