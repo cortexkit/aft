@@ -241,7 +241,12 @@ pub fn scan_with_notes(
                 result.failed.push((path.clone(), error.to_string()))
             }
             Lookup::Outcome(source::Outcome::Pending) => result.pending += 1,
-            Lookup::PicturePending => result.pending += 1,
+            Lookup::PicturePending { unreadable } => {
+                result.pending += 1;
+                if unreadable {
+                    result.partly_searched.push(path.clone());
+                }
+            }
             Lookup::Filtered(leaves_out_words) => {
                 result.filtered += 1;
                 if leaves_out_words {
@@ -280,7 +285,7 @@ enum Lookup {
     Error(std::io::Error),
     Outcome(source::Outcome),
     Searched(bool),
-    PicturePending,
+    PicturePending { unreadable: bool },
     Filtered(bool),
 }
 
@@ -296,7 +301,12 @@ fn looked_up(
             if stopped() {
                 Lookup::Outcome(source::Outcome::Pending)
             } else if text.format.is_picture() && text.scan_candidates().next().is_some() {
-                Lookup::PicturePending
+                Lookup::PicturePending {
+                    unreadable: text
+                        .gaps
+                        .iter()
+                        .any(|gap| gap.kind == aft_documents::GapKind::UnreadPart),
+                }
             } else {
                 Lookup::Searched(text.leaves_out_words())
             }

@@ -160,7 +160,10 @@ pub(super) fn read_with_capture(
     if let Some(raw) = raw {
         raw_text::attach_lines(req, raw, &mut response);
     }
-    Ok(response)
+    Ok(match photo.zip(photo_bytes) {
+        Some(((format, ctx), bytes)) => super::picture::start(ctx, format, &bytes).finish(response),
+        None => response,
+    })
 }
 
 fn push(window: &mut Window, part: Part<'_>) {

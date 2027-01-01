@@ -20,7 +20,7 @@ fn png() -> Vec<u8> {
 fn context(root: &Path, cache: &Path, scans: bool) -> AppContext {
     let config = Config {
         project_root: Some(root.into()),
-        cache_dir: Some(cache.into()),
+        storage_dir: Some(cache.into()),
         documents_scans: scans,
         ..Default::default()
     };
@@ -71,7 +71,7 @@ fn grep(ctx: &AppContext, include: Option<&str>, file: Option<&Path>) -> Respons
 
 #[test]
 fn pictures_without_text_or_with_scans_off_reply_byte_for_byte_like_legacy_read() {
-    let _guard = super::super::tests::image_decoder_test_guard();
+    let _guard = crate::commands::read::tests::image_decoder_test_guard();
     let root = tempfile::tempdir().unwrap();
     let blank_cache = tempfile::tempdir().unwrap();
     let text_cache = tempfile::tempdir().unwrap();

@@ -113,12 +113,11 @@ class ProcessSample:
 
 class Aft:
     def __init__(self, executable, folder, workspace, log):
-        cache = workspace / "cache"
         storage = workspace / "storage"
         home = workspace / "home"
-        for directory in (cache, storage, home):
+        for directory in (storage, home):
             directory.mkdir(exist_ok=True)
-        env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), AFT_CACHE_DIR=str(cache),
+        env = dict(os.environ, HOME=str(home), USERPROFILE=str(home),
                    AFT_STORAGE_DIR=str(storage), XDG_CONFIG_HOME=str(home / "config"),
                    XDG_DATA_HOME=str(home / "data"), XDG_CACHE_HOME=str(home / "cache"),
                    GIT_CEILING_DIRECTORIES=str(workspace),
@@ -249,7 +248,7 @@ def main():
             after = [test_grep(aft), test_grep(aft)]
     if any(row["pending"] or not row["matches"] for row in after):
         raise RuntimeError(f"warm grep did not find the saved OCR: {after}")
-    cache = args.workspace / "cache"
+    cache = args.workspace / "storage"
     cache_bytes = sum(path.stat().st_size for path in cache.rglob("*") if path.is_file() and
                       ("documents" in path.parts or "document-lists" in path.parts))
     report.update(pictures=len(truth), grep_before=before, grep_after=after,

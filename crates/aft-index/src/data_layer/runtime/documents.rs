@@ -289,6 +289,7 @@ impl Work {
             if format.is_picture() {
                 if settings.scans
                     && plain
+                    && !aft_base::read_deny::holds_target(&path)
                     && crate::document_plane::plain_parent(&path, &mut parents)
                 {
                     if let Ok(relative) = path.strip_prefix(root) {

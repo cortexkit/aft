@@ -95,14 +95,8 @@ pub(in crate::commands) fn read(
 ) -> io::Result<ReadOutcome> {
     let format = Format::candidate(path, scans);
     let photo = format.is_some_and(Format::is_picture);
-    if photo && !scans {
-        return Ok(ReadOutcome {
-            answer: Outcome::NotDocument,
-            remembered: None,
-        });
-    }
     if photo || format.is_some_and(Format::is_mail) {
-        // A timeout opening or loading one email leaves it pending. Neither
+        // A timeout opening or loading one file leaves it pending. Neither
         // step should replace the matches already found with an I/O error.
         let (stamp, prepared) = optional(crate::bounded_io::with_optional_read(|| {
             let open = crate::bounded_io::run(path, Some(deadline), |path| {
