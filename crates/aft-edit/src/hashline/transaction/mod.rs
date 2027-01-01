@@ -1865,7 +1865,7 @@ mod tests {
         write_file(&sentinel, b"keep sentinel");
         symlink(&sentinel, &old_temp).unwrap();
 
-        durable_write(&target, b"new target").unwrap();
+        durable_write(&target, b"new target", b"old target").unwrap();
 
         assert_eq!(fs::read(&sentinel).unwrap(), b"keep sentinel");
         assert_eq!(fs::read(&target).unwrap(), b"new target");

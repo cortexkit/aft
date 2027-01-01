@@ -369,7 +369,12 @@ fn assert_repeated_patch_keeps_save(name: &str, original: &[u8], installed: &str
     crate::helpers::warm_executable(&stub, &["--version"]);
     fs::write(&path, original).unwrap();
     fs::write(&side, "const n = 1;\n").unwrap();
-    let path_env = crate::helpers::prepend_path(&[stub.parent().unwrap().to_path_buf()]);
+    let ambient_path = std::env::var_os("PATH").unwrap_or_default();
+    let path_env = std::env::join_paths(
+        std::iter::once(stub.parent().unwrap().to_path_buf())
+            .chain(std::env::split_paths(&ambient_path)),
+    )
+    .unwrap();
     let mut aft = AftProcess::spawn_with_env(&[("PATH", path_env.as_os_str())]);
     ok(
         &mut aft,
