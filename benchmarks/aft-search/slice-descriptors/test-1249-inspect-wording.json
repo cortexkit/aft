@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "A test of inspect follows the sentence that inspect has shown for file changes that aren't applied yet. No product code changes."
+}
