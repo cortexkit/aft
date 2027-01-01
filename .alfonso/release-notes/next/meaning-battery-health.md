@@ -1,0 +1,1 @@
+- The health report says when the computer is on battery and indexing for search by meaning has paused. The note disappears when indexing resumes.
