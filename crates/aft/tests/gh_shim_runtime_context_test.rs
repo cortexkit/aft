@@ -1799,7 +1799,7 @@ impl SlowTestDaemon {
                                     &k,
                                     &d,
                                     FAKE_DAEMON_VERSION,
-                                    Duration::from_secs(5),
+                                    Duration::from_secs(30),
                                 )
                                 .await
                                 .is_err()

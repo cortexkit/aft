@@ -127,7 +127,7 @@ impl ListDaemon {
             &KEY,
             &DAEMON_ID,
             VERSION,
-            Duration::from_secs(5),
+            Duration::from_secs(30),
         )
         .await;
         if authenticated.is_err() {

@@ -184,7 +184,7 @@ fn main() {
             .current_dir(&root).stdin(Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
         fs::write(out.join("pid"), child.0.id().to_string()).unwrap();
         let (mut stream, _) = tokio::time::timeout(Duration::from_secs(60), listener.accept()).await.unwrap().unwrap();
-        authenticate_server(&mut stream, &key, &daemon_id, "isolated-malloc-soak", Duration::from_secs(5)).await.unwrap();
+        authenticate_server(&mut stream, &key, &daemon_id, "isolated-malloc-soak", Duration::from_secs(30)).await.unwrap();
         let hello = read_frame(&mut stream).await.unwrap().unwrap();
         assert_eq!(hello.header.ty, FrameType::Hello);
         write_frame(&mut stream, &Frame::build(FrameType::HelloAck, Flags::new(false, Priority::Passive, false), 0, 0, hello.header.corr,

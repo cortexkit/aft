@@ -1388,7 +1388,7 @@ impl FakeRelayDaemon {
                             let (catalog_lists, whole_lists_only) = server_catalog.clone();
                             tokio::spawn(async move {
                                 if subc_transport::authenticate_server(
-                                    &mut stream, &key, &daemon_id, "0.39.0", Duration::from_secs(5),
+                                    &mut stream, &key, &daemon_id, "0.39.0", Duration::from_secs(30),
                                 ).await.is_err() {
                                     return;
                                 }

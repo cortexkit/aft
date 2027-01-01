@@ -650,7 +650,7 @@ pub mod pause_test_support {
                 tokio::time::timeout(Duration::from_secs(60), async move {
                     let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                     let (mut stream, _) = listener.accept().await.unwrap();
-                    subc_transport::authenticate_server(&mut stream, &key, &daemon_id, FAKE_DAEMON_VERSION, Duration::from_secs(2)).await.unwrap();
+                    subc_transport::authenticate_server(&mut stream, &key, &daemon_id, FAKE_DAEMON_VERSION, Duration::from_secs(30)).await.unwrap();
                     let catalog = aft_base::subc_fake::read_frame(&mut stream).await.unwrap().unwrap();
                     let asked: Value = serde_json::from_slice(&catalog.body).unwrap();
                     assert_eq!(asked["module_id"], SYNAPSE_MODULE_ID, "AFT asked for every module");

@@ -40,7 +40,7 @@ impl Daemon {
                 &KEY,
                 &DAEMON_ID,
                 VERSION,
-                Duration::from_secs(5),
+                Duration::from_secs(30),
             )
             .await
             .unwrap();

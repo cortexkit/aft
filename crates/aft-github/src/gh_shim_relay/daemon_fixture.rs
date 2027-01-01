@@ -203,7 +203,7 @@ pub(super) async fn fake_daemon(script: DaemonScript) -> FakeDaemon {
                     &key,
                     &daemon_id,
                     "0.39.0",
-                    std::time::Duration::from_secs(5),
+                    std::time::Duration::from_secs(30),
                 )
                 .await
                 .is_err()

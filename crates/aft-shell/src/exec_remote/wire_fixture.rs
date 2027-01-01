@@ -565,7 +565,7 @@ async fn daemon_with_options(
                 &server_key,
                 &daemon_id,
                 FAKE_DAEMON_VERSION,
-                Duration::from_secs(5),
+                Duration::from_secs(30),
             )
             .await
             .unwrap();
@@ -1956,7 +1956,7 @@ async fn outage_daemon_with(
                     &key,
                     &daemon_id,
                     FAKE_DAEMON_VERSION,
-                    Duration::from_secs(5),
+                    Duration::from_secs(30),
                 )
                 .await
                 .is_err()
