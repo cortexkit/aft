@@ -22,6 +22,7 @@ use crate::data_layer::refresh_memory::GROWTH_FILE;
 use crate::path_identity::{canonicalize_normalized, normalize_path};
 
 mod clean;
+mod unread;
 
 #[derive(Default)]
 pub struct VectorCleanup {
@@ -259,6 +260,10 @@ const PASS_TIME: Duration = Duration::from_secs(30);
 /// about.
 const PASS_CACHE: usize = 16 << 20;
 
+/// When a family is looked at again whose segments could not be read, if
+/// nothing is published there before. The failure may have been the disk's.
+const DAMAGED_AGAIN: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Give a first build time to publish and a leftover kept slot time to settle.
 const LEFTOVER_AGE: Duration = Duration::from_secs(60 * 60);
 
@@ -298,6 +303,8 @@ pub struct UpkeepReport {
     pub cleaned: usize,
     pub cleanings: usize,
     pub surveyed: usize,
+    /// Checkout states read to learn what they need from the store.
+    pub states_read: usize,
     pub bytes_written: u64,
     /// Upper bound charged to attempts that did not finish writing a segment.
     pub bytes_reserved: u64,
@@ -319,6 +326,11 @@ pub struct StorageUpkeep {
     /// The name of the family the next pass starts at.
     resume_at: Option<String>,
     no_cleaning: HashMap<PathBuf, clean::NoCleaning>,
+    /// Families in which a generation holds nothing that nobody reads.
+    all_read: HashMap<PathBuf, clean::NoCleaning>,
+    /// Families in which a segment of a generation could not be read, so that
+    /// nothing says what anybody reads from it.
+    damaged: HashMap<PathBuf, clean::NoCleaning>,
     /// How many victims a family's next attempt may take, after a larger one
     /// used up a whole pass. Otherwise each pass would repeat that attempt.
     most_victims: HashMap<PathBuf, usize>,
@@ -456,7 +468,8 @@ impl StorageUpkeep {
     pub fn run(&mut self, request: &UpkeepRequest<'_>) -> UpkeepReport {
         let deadline = Instant::now() + PASS_TIME;
         let report = self.run_checked_on(&crate::data_layer::runtime::layer(), request, deadline);
-        if report.changed() || report.surveyed > 0 || report.write_limited {
+        if report.changed() || report.surveyed > 0 || report.states_read > 0 || report.write_limited
+        {
             tracing::info!(
                 gone = report.gone,
                 unused = report.unused,
@@ -464,6 +477,7 @@ impl StorageUpkeep {
                 orphaned_kept = report.orphaned_kept,
                 families = report.families,
                 surveyed = report.surveyed,
+                states_read = report.states_read,
                 busy = report.busy,
                 cleanings = report.cleanings,
                 bytes_reclaimed = report.freed_bytes,
@@ -516,8 +530,16 @@ impl StorageUpkeep {
         error: &mut Option<String>,
     ) -> UpkeepReport {
         let mut report = UpkeepReport::default();
+        let states_read = layer.facts.states_read();
         let data = request.storage.join("data");
         let families = families_in(&data, error);
+        if error.is_none() {
+            let names = families
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>();
+            layer.facts.keep_families(&data, &names);
+        }
         if families.is_empty() {
             return report;
         }
@@ -589,6 +611,7 @@ impl StorageUpkeep {
             self.resume_at = Some(families[place].0.clone());
         }
         report.surveyed = cleaning.surveyed;
+        report.states_read = layer.facts.states_read() - states_read;
         report.bytes_written = cleaning.budget.written;
         report.bytes_reserved = cleaning.budget.reserved;
         report
@@ -672,12 +695,71 @@ fn visit(
             return Ok(Visit::Done);
         }
     }
-    let Some(retiring) = to_retire(&family, &snapshot, request, in_use, stop)? else {
+    // What each checkout reads is asked first. Its answer also names the
+    // checkout's folder, and a pass that runs out of time here goes on with
+    // the states that are left the next time.
+    let cache = Arc::new(BlockCache::new(PASS_CACHE));
+    let looked_at = unread::Family {
+        layer,
+        dir,
+        snapshot: &snapshot,
+        stop,
+    };
+    let now = request.now;
+    if upkeep
+        .damaged
+        .get(dir)
+        .is_some_and(|memo| memo.holds(snapshot.generation(), now))
+    {
+        return Ok(Visit::Done);
+    }
+    match looked_at.learn(&cache) {
+        Ok(true) => {}
+        Ok(false) => return Ok(Visit::Stopped),
+        Err(error) => {
+            upkeep.remember_damaged(&looked_at, id, now, &error);
+            return Err(error);
+        }
+    }
+    let Some(retiring) = to_retire(layer, &family, &snapshot, request, in_use, stop)? else {
         return Ok(Visit::Stopped);
     };
     family.forget_unnamed_used(newest, request.keep_for, request.now);
     let empty = newest.checkouts().is_empty();
-    let publishes = !retiring.is_empty() || (empty && !newest.segments().is_empty());
+    let all_read = upkeep
+        .all_read
+        .get(dir)
+        .is_some_and(|memo| memo.holds(snapshot.generation(), now));
+    // Publications of changes leave behind what they cannot tell to be
+    // unread, and nothing but a pass gives that back.
+    let remove_segments = if newest.segments().is_empty() || (all_read && retiring.is_empty()) {
+        Vec::new()
+    } else {
+        match looked_at.unread(&retiring, upkeep.limits, &cache) {
+            Err(error) => {
+                upkeep.remember_damaged(&looked_at, id, now, &error);
+                return Err(error);
+            }
+            Ok(unread::Unread::Stopped) => return Ok(Visit::Stopped),
+            Ok(unread::Unread::Found {
+                segments,
+                look_again_at,
+                settled,
+            }) => {
+                if settled && segments.is_empty() && retiring.is_empty() {
+                    upkeep.all_read.insert(
+                        dir.to_path_buf(),
+                        clean::NoCleaning {
+                            generation: snapshot.generation(),
+                            retry_at: look_again_at,
+                        },
+                    );
+                }
+                segments
+            }
+        }
+    };
+    let publishes = !retiring.is_empty() || !remove_segments.is_empty();
     let older = family
         .holds_older_generations(newest)
         .map_err(DataError::store)?;
@@ -694,11 +776,6 @@ fn visit(
         {
             return Ok(Visit::Busy);
         }
-        let remove_segments = if publishes {
-            unread_segments(layer, &snapshot, dir, &retiring)?
-        } else {
-            Vec::new()
-        };
         if stop() {
             return Ok(Visit::Stopped);
         }
@@ -720,17 +797,15 @@ fn visit(
             {
                 return Ok(Visit::Busy);
             }
-            if !retiring.is_empty() || !remove_segments.is_empty() {
-                let outcome = session
-                    .publish(&Publication {
-                        remove_segments,
-                        retire_checkouts: retiring.iter().map(|gone| gone.state.checkout).collect(),
-                        ..Publication::default()
-                    })
-                    .map_err(DataError::store)?;
-                generation = outcome.generation;
-                sync = outcome.sync;
-            }
+            let outcome = session
+                .publish(&Publication {
+                    remove_segments,
+                    retire_checkouts: retiring.iter().map(|gone| gone.state.checkout).collect(),
+                    ..Publication::default()
+                })
+                .map_err(DataError::store)?;
+            generation = outcome.generation;
+            sync = outcome.sync;
             for checkout in &retiring {
                 kept_graph::remove_checkout(&family, checkout.state.checkout);
                 family.forget_used(checkout.state.checkout);
@@ -777,6 +852,9 @@ fn visit(
                     report.freed_bytes += bytes;
                     report.removed_families += 1;
                     upkeep.no_cleaning.remove(dir);
+                    upkeep.all_read.remove(dir);
+                    upkeep.damaged.remove(dir);
+                    layer.facts.forget(dir);
                     upkeep.most_victims.remove(dir);
                 }
                 return Ok(Visit::Done);
@@ -857,7 +935,16 @@ impl StorageUpkeep {
             }
             let room = pass.budget.room();
             let most_victims = self.most_victims.get(dir).copied().unwrap_or(usize::MAX);
-            let plan = match clean::survey(&snapshot, self.limits, room, most_victims, now, stop) {
+            let plan = match clean::survey(
+                &snapshot,
+                layer,
+                dir,
+                self.limits,
+                room,
+                most_victims,
+                now,
+                stop,
+            ) {
                 Ok(clean::Survey::Ready(plan)) => plan,
                 Ok(clean::Survey::Empty(retry_at)) => {
                     self.remember_cleaning(dir, generation, retry_at);
@@ -913,6 +1000,31 @@ impl StorageUpkeep {
         }
     }
 
+    /// After `error` kept a pass from learning what the checkouts of a
+    /// family read: the next ones leave it alone for a while.
+    fn remember_damaged(
+        &mut self,
+        family: &unread::Family<'_>,
+        id: FamilyId,
+        now: SystemTime,
+        error: &DataError,
+    ) {
+        if !matches!(error, DataError::Store(_) | DataError::Damaged(_)) {
+            return;
+        }
+        log_cleaning_skipped(
+            id,
+            "source segments or checkout states could not be verified",
+        );
+        self.damaged.insert(
+            family.dir.to_path_buf(),
+            clean::NoCleaning {
+                generation: family.snapshot.generation(),
+                retry_at: Some(clean::unix_ms(now + DAMAGED_AGAIN)),
+            },
+        );
+    }
+
     fn remember_cleaning(
         &mut self,
         dir: &Path,
@@ -947,6 +1059,7 @@ fn log_cleaning_skipped(id: FamilyId, reason: &str) {
 /// gets one: it was published by a build that made none, and counts as used
 /// now.
 fn to_retire(
+    layer: &DataLayer,
     family: &Family,
     snapshot: &Snapshot,
     request: &UpkeepRequest<'_>,
@@ -968,17 +1081,17 @@ fn to_retire(
             note_used();
             continue;
         }
-        // Its root is all a pass needs from a state, so no two are held.
-        let root = match snapshot.checkout_state(state.checkout) {
-            Ok(Some(state)) => state.root().map(Path::to_path_buf),
-            Ok(None) => continue,
+        let root = match layer.facts.get(family.dir(), state) {
+            Some(state_facts::Fact::Reads(facts)) => facts.root.clone(),
             // An older layout or damaged. It names no root, and nothing
             // says which segments it reads.
-            Err(error) if error.is_unusable_file() => {
+            Some(state_facts::Fact::Unreadable) => {
                 unreadable = true;
                 continue;
             }
-            Err(error) => return Err(DataError::store(error)),
+            // The checkout published since this pass read the states, which
+            // replaced what was known of the older one. So it is in use.
+            None => continue,
         };
         if in_use.holds(root.as_deref()) {
             note_used();
@@ -1029,42 +1142,6 @@ fn still_retires(family: &Family, checkout: &Retiring, request: &UpkeepRequest<'
         .and_then(request.project_keep_for)
         .unwrap_or(request.keep_for);
     age - MARK_EVERY > keep_for
-}
-
-/// The segments of `snapshot` nobody reads once `retiring` left it, by the
-/// rules a publication retires segments by (see [`Checkout::unneeded`]).
-fn unread_segments(
-    layer: &DataLayer,
-    snapshot: &Snapshot,
-    dir: &Path,
-    retiring: &[Retiring],
-) -> Result<Vec<SegmentId>, DataError> {
-    let mut states = Vec::new();
-    for state in snapshot.manifest().checkouts() {
-        if retiring
-            .iter()
-            .any(|gone| gone.state.checkout == state.checkout)
-        {
-            continue;
-        }
-        match snapshot.checkout_state(state.checkout) {
-            Ok(Some(state)) => states.push(state),
-            Ok(None) => {}
-            Err(error) if error.is_unusable_file() => return Ok(Vec::new()),
-            Err(error) => return Err(DataError::store(error)),
-        }
-    }
-    let bound = layer.bound_states(dir);
-    let mut readers = states.iter().collect::<Vec<_>>();
-    let read = segments_read::read_noting(
-        snapshot,
-        &Arc::new(BlockCache::new(PASS_CACHE)),
-        layer.policy.max_indexed_len,
-        &readers,
-        |_, _, _| {},
-    )?;
-    readers.extend(&bound);
-    Ok(Checkout::retired(read, &readers, Vec::new())?.segments)
 }
 
 /// When a checkout's mark was last renewed, so that a use looks at the file

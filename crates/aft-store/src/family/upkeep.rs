@@ -101,10 +101,21 @@ impl Family {
     /// `None` without a mark, when nothing says how long it has been unused.
     #[must_use]
     pub fn last_used(&self, state: &StateRef) -> Option<SystemTime> {
-        let modified = |path: PathBuf| fs::metadata(path).ok()?.modified().ok();
-        let marked = modified(self.layout.used(state.checkout))?;
-        let published = modified(self.layout.state(state.checkout, state.number));
+        let marked = fs::metadata(self.layout.used(state.checkout))
+            .ok()?
+            .modified()
+            .ok()?;
+        let published = self.published_at(state);
         Some(published.map_or(marked, |published| published.max(marked)))
+    }
+
+    /// When `state` was written; `None` when its file is gone.
+    #[must_use]
+    pub fn published_at(&self, state: &StateRef) -> Option<SystemTime> {
+        fs::metadata(self.layout.state(state.checkout, state.number))
+            .ok()?
+            .modified()
+            .ok()
     }
 
     /// Removes the mark of a checkout that left the family.

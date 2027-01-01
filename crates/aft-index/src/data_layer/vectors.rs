@@ -2725,13 +2725,28 @@ pub(super) fn vector_only(segment: &Segment) -> bool {
         .all(|(_, section)| is_vector_section(&section))
 }
 
+/// When the grace period of a vector segment is over (see [`VectorReach`]),
+/// in milliseconds since the Unix epoch.
+pub(super) fn old_at(segment: &Segment) -> u64 {
+    let grace = u64::try_from(MERGE_GRACE.as_millis()).unwrap_or(u64::MAX);
+    segment.created_unix_ms().saturating_add(grace)
+}
+
+/// Whether `segment` holds vectors, with or without other units.
+pub(super) fn has_vectors(segment: &Segment) -> bool {
+    segment
+        .sections()
+        .any(|(_, section)| is_vector_section(&section))
+}
+
 fn is_vector_section(section: &aft_store::segment::SectionInfo) -> bool {
     aft_store::vector::KNOWN
         .iter()
         .any(|known| known.kind == section.id.kind)
 }
 
-fn merge_now_ms() -> u64 {
+/// The time that vector segments' ages are measured at.
+pub(super) fn merge_now_ms() -> u64 {
     #[cfg(test)]
     if let Some(now) = MERGE_NOW_MS.with(std::cell::Cell::get) {
         return now;
@@ -2865,7 +2880,7 @@ fn choose_merge(candidates: &mut [MergeCandidate], budget: usize, pressure: bool
 /// other within `limits.budget` of reached vector bytes. When more than
 /// `limits.merge_at` small ones are eligible but none can be grouped, it
 /// tries the cheapest pair. The new segment keeps the maps and vectors readers
-/// reach, by the rule in [`needed_vector_segments`]: each chunk map of a
+/// reach, by the rule in [`VectorReach`]: each chunk map of a
 /// checkout's path from the newest segment holding it, and each vector its
 /// chunks name from the newest segment holding that. The readers are every
 /// checkout state the generation names, and `bound`: the current states of
@@ -2974,15 +2989,6 @@ fn merge_vector_segments(
         }
     }
     // What the readers reach, by holder.
-    let mut states = Vec::new();
-    for state_ref in snapshot.manifest().checkouts() {
-        match snapshot.checkout_state(state_ref.checkout) {
-            Ok(Some(state)) => states.push(state),
-            Ok(None) => {}
-            Err(error) if error.is_unusable_file() => return Ok(None),
-            Err(error) => return Err(store_error(error)),
-        }
-    }
     let mut reached_maps = HashMap::<usize, Vec<(ContentKey, Vec<u8>)>>::new();
     let mut reached_texts = HashMap::<usize, HashSet<TextDigest>>::new();
     let mut reach_text = |text| {
@@ -3000,7 +3006,7 @@ fn merge_vector_segments(
         )?;
     }
     let mut asked = HashSet::new();
-    for state in states.iter().chain(bound) {
+    let mut reach = |state: &CheckoutState| {
         for record in state.paths() {
             if !record.kind.has_content() {
                 continue;
@@ -3024,6 +3030,20 @@ fn merge_vector_segments(
                 reach_text(chunk.text);
             }
         }
+        Ok::<_, DataError>(())
+    };
+    // One state at a time: a repository can have hundreds of checkouts, and
+    // the states of a large one take gigabytes together.
+    for state_ref in snapshot.manifest().checkouts() {
+        match snapshot.checkout_state(state_ref.checkout) {
+            Ok(Some(state)) => reach(&state)?,
+            Ok(None) => {}
+            Err(error) if error.is_unusable_file() => return Ok(None),
+            Err(error) => return Err(store_error(error)),
+        }
+    }
+    for state in bound {
+        reach(state)?;
     }
 
     let per_vector = VectorSectionsBuilder::bytes_per_vector(model.dimensions as usize);
@@ -3126,6 +3146,12 @@ fn merge_vector_segments(
     Ok(Some(report))
 }
 
+/// Sets the time [`merge_now_ms`] tells on this thread.
+#[cfg(test)]
+pub(crate) fn set_clock_for_test(now: Option<u64>) {
+    MERGE_NOW_MS.with(|clock| clock.set(now));
+}
+
 #[cfg(test)]
 thread_local! {
     static MERGE_WRITER_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -3152,64 +3178,102 @@ fn visit_young_map_texts(
     Ok(())
 }
 
-/// Which of `segments` (one generation's, in manifest order) hold vector
-/// units a reader of `states` needs, by the rule readers follow: for each
-/// member of each state, under each model, the newest segment holding the
-/// member's chunk map, and for each chunk of that map the newest segment
-/// holding its text's vector. A segment whose vectors and maps no member
-/// reaches can be retired once it is past the grace period. Younger vector
-/// segments may belong to unpublished changes in another process. Segments
-/// without vector sections are left to the other planes' rules.
+/// The vector units of one generation's segments and where readers find each:
+/// for a member of a checkout's state, under each model, the newest segment
+/// holding the member's chunk map, and for each chunk of that map the newest
+/// segment holding its text's vector.
 ///
-/// # Errors
-///
-/// When a segment cannot be read.
-pub(crate) fn needed_vector_segments(
-    segments: &[&Segment],
-    states: &[&CheckoutState],
-    now: u64,
-) -> Result<Vec<bool>, DataError> {
-    let mut needed = vec![false; segments.len()];
-    let opened = segments
-        .iter()
-        .map(|segment| VectorSegment::open(segment).map_err(store_error))
-        .collect::<Result<Vec<_>, _>>()?;
-    // Newest holders, by model: later segments replace earlier ones.
-    let mut maps: HashMap<(ModelId, ChunkMapKey), usize> = HashMap::new();
-    let mut texts: HashMap<(ModelId, TextDigest), usize> = HashMap::new();
-    let mut models = Vec::new();
-    let grace = u64::try_from(MERGE_GRACE.as_millis()).unwrap_or(u64::MAX);
-    for (position, opened) in opened.iter().enumerate() {
-        let Some(vectors) = opened else {
-            continue;
-        };
-        needed[position] = now.saturating_sub(segments[position].created_unix_ms()) < grace;
-        let model = vectors.model().id();
-        if !models.contains(&model) {
-            models.push(model);
-        }
-        for key in vectors.chunk_map_keys().map_err(store_error)? {
-            maps.insert((model, key), position);
-        }
-        for text in vectors.texts().map_err(store_error)? {
-            texts.insert((model, text), position);
-        }
-    }
-    if maps.is_empty() {
-        return Ok(needed);
-    }
-    for (position, vectors) in opened.iter().enumerate() {
-        if let Some(vectors) = vectors {
+/// A segment whose vectors and maps no member reaches can be retired once it
+/// is past the grace period. Segments without vector sections are left to the
+/// other planes' rules.
+pub(super) struct VectorReach<'s> {
+    opened: Vec<Option<VectorSegment<'s>>>,
+    /// Newest holders, by model.
+    maps: HashMap<(ModelId, ChunkMapKey), usize>,
+    texts: HashMap<(ModelId, TextDigest), usize>,
+    models: Vec<ModelId>,
+    /// Segments within the grace period, and those a chunk map in one of
+    /// them reads vectors from: they may belong to unpublished changes in
+    /// another process.
+    young: Vec<bool>,
+}
+
+impl<'s> VectorReach<'s> {
+    /// `segments` are one generation's, in manifest order.
+    ///
+    /// # Errors
+    ///
+    /// When a segment cannot be read.
+    pub(super) fn open(
+        segments: impl IntoIterator<Item = &'s Segment>,
+        now: u64,
+    ) -> Result<Self, DataError> {
+        let segments = segments.into_iter().collect::<Vec<_>>();
+        let opened = segments
+            .iter()
+            .map(|segment| VectorSegment::open(segment).map_err(store_error))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut maps = HashMap::new();
+        let mut texts = HashMap::new();
+        let mut models = Vec::new();
+        let mut young = vec![false; segments.len()];
+        let grace = u64::try_from(MERGE_GRACE.as_millis()).unwrap_or(u64::MAX);
+        for (position, opened) in opened.iter().enumerate() {
+            let Some(vectors) = opened else {
+                continue;
+            };
+            young[position] = now.saturating_sub(segments[position].created_unix_ms()) < grace;
             let model = vectors.model().id();
-            visit_young_map_texts(segments[position], vectors, now, grace, |text| {
-                if let Some(&holder) = texts.get(&(model, text)) {
-                    needed[holder] = true;
-                }
-            })?;
+            if !models.contains(&model) {
+                models.push(model);
+            }
+            for key in vectors.chunk_map_keys().map_err(store_error)? {
+                maps.insert((model, key), position);
+            }
+            for text in vectors.texts().map_err(store_error)? {
+                texts.insert((model, text), position);
+            }
         }
+        for (position, vectors) in opened.iter().enumerate() {
+            if let Some(vectors) = vectors {
+                let model = vectors.model().id();
+                visit_young_map_texts(segments[position], vectors, now, grace, |text| {
+                    if let Some(&holder) = texts.get(&(model, text)) {
+                        young[holder] = true;
+                    }
+                })?;
+            }
+        }
+        Ok(Self {
+            opened,
+            maps,
+            texts,
+            models,
+            young,
+        })
     }
-    let mut asked = HashSet::new();
-    for state in states {
+
+    /// Whether the grace period keeps the segment at `position`, whoever
+    /// reads it.
+    pub(super) fn is_young(&self, position: usize) -> bool {
+        self.young[position]
+    }
+
+    /// Marks in `needed` the segments the members of `state` reach. A chunk
+    /// map already in `asked` is passed over.
+    ///
+    /// # Errors
+    ///
+    /// When a segment cannot be read.
+    pub(super) fn mark(
+        &self,
+        state: &CheckoutState,
+        asked: &mut HashSet<ChunkMapKey>,
+        needed: &mut [bool],
+    ) -> Result<(), DataError> {
+        if self.maps.is_empty() {
+            return Ok(());
+        }
         for record in state.paths() {
             if !record.kind.has_content() {
                 continue;
@@ -3218,24 +3282,41 @@ pub(crate) fn needed_vector_segments(
             if !asked.insert(key) {
                 continue;
             }
-            for model in &models {
-                let Some(&holder) = maps.get(&(*model, key)) else {
+            for model in &self.models {
+                let Some(&holder) = self.maps.get(&(*model, key)) else {
                     continue;
                 };
                 needed[holder] = true;
-                let chunks = opened[holder]
+                let chunks = self.opened[holder]
                     .as_ref()
                     .expect("a map holder has vector sections")
                     .chunk_map(map_content(record.content, &record.path), &record.path)
                     .map_err(store_error)?
                     .unwrap_or_default();
                 for chunk in chunks {
-                    if let Some(&text_holder) = texts.get(&(*model, chunk.text)) {
+                    if let Some(&text_holder) = self.texts.get(&(*model, chunk.text)) {
                         needed[text_holder] = true;
                     }
                 }
             }
         }
+        Ok(())
+    }
+}
+
+/// Which of `segments` (one generation's, in manifest order) the rule of
+/// [`VectorReach`] keeps for the members of `states`.
+#[cfg(test)]
+pub(crate) fn needed_vector_segments(
+    segments: &[&Segment],
+    states: &[&CheckoutState],
+    now: u64,
+) -> Result<Vec<bool>, DataError> {
+    let reach = VectorReach::open(segments.iter().copied(), now)?;
+    let mut needed = reach.young.clone();
+    let mut asked = HashSet::new();
+    for state in states {
+        reach.mark(state, &mut asked, &mut needed)?;
     }
     Ok(needed)
 }

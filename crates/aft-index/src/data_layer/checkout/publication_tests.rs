@@ -8,7 +8,6 @@ use std::time::Duration;
 thread_local! {
     static STATE_DECODES: Cell<usize> = const { Cell::new(0) };
     static PUBLISHED_OPENS: Cell<usize> = const { Cell::new(0) };
-    static REUSE: Cell<bool> = const { Cell::new(true) };
     static HOLDER_PROBES: Cell<usize> = const { Cell::new(0) };
     static TIMINGS: RefCell<Option<Vec<(&'static str, f64, f64)>>> = const { RefCell::new(None) };
     static DELTA_COMMIT_GATE: Cell<Option<DeltaCommitGate>> = const { Cell::new(None) };
@@ -29,7 +28,7 @@ pub(super) fn note_state_decode() {
 }
 
 /// What `run` returned, and how many states of other checkouts it read.
-fn counting_state_decodes<T>(run: impl FnOnce() -> T) -> (T, usize) {
+pub(super) fn counting_state_decodes<T>(run: impl FnOnce() -> T) -> (T, usize) {
     STATE_DECODES.with(|count| count.set(0));
     let result = run();
     (result, STATE_DECODES.with(Cell::get))
@@ -115,23 +114,8 @@ pub(in crate::data_layer) fn disk_full_sync_error() -> std::io::Error {
     std::io::Error::from(std::io::ErrorKind::StorageFull)
 }
 
-pub(super) fn reuse_lookups() -> bool {
-    REUSE.with(Cell::get)
-}
-
 pub(super) fn note_holder_probe() {
     HOLDER_PROBES.with(|probes| probes.set(probes.get() + 1));
-}
-
-fn with_reuse<T>(reuse: bool, f: impl FnOnce() -> T) -> T {
-    struct Reset(bool);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            REUSE.with(|value| value.set(self.0));
-        }
-    }
-    let _reset = Reset(REUSE.with(|value| value.replace(reuse)));
-    f()
 }
 
 pub(in crate::data_layer) struct Phase {
@@ -251,131 +235,6 @@ fn scratch() -> tempfile::TempDir {
     tempfile::tempdir_in(base).unwrap()
 }
 
-fn pin_readers(checkout: &Checkout, snapshot: &Snapshot, states: &[&CheckoutState]) {
-    let collect = |reuse| {
-        with_reuse(reuse, || {
-            HOLDER_PROBES.with(|probes| probes.set(0));
-            let mut notes = Vec::new();
-            let read = checkout
-                .segments_read_noting(snapshot, states, |member, unit, holder| {
-                    notes.push(format!("{member}:{unit:?}:{holder}"));
-                })
-                .unwrap();
-            ((read.needed, notes), HOLDER_PROBES.with(Cell::get))
-        })
-    };
-    let (cached, cached_probes) = collect(true);
-    let (original, original_probes) = collect(false);
-    assert_eq!(cached, original, "newest holders and every member callback");
-    assert!(cached_probes < original_probes, "shared units must not probe each sibling's tables again: {cached_probes} vs {original_probes}");
-}
-
-fn pin_retirement(checkout: &Checkout, own: &CheckoutState) {
-    for own_reads in [false, true] {
-        let collect = |reuse| {
-            with_reuse(reuse, || {
-                let retired = checkout.unneeded(own, own_reads, &[]).unwrap();
-                (retired.segments, retired.checkouts)
-            })
-        };
-        assert_eq!(
-            collect(true),
-            collect(false),
-            "retirement, own_reads={own_reads}"
-        );
-    }
-    // A publication of changes combines what the other checkouts read with
-    // what it reads itself, instead of looking all of them up together.
-    let snapshot = checkout.family.snapshot().unwrap();
-    let others = checkout.other_readers(&snapshot).unwrap();
-    let combined = checkout
-        .unneeded_with(&snapshot, &others, own, &[])
-        .unwrap();
-    let together = checkout.unneeded(own, true, &[]).unwrap();
-    assert_eq!(
-        (combined.segments, combined.checkouts),
-        (together.segments, together.checkouts),
-        "retirement from the states read once"
-    );
-}
-
-#[test]
-fn publication_holder_memo_preserves_retirement_and_member_holders() {
-    let dir = scratch();
-    let store = dir.path().join("store");
-    let layer = Arc::new(DataLayer::new(8 << 20, 2));
-    let mut checkouts = Vec::new();
-    for (index, text) in ["shared", "shared", "partly shared", "unshared"]
-        .iter()
-        .enumerate()
-    {
-        let root = dir.path().join(format!("checkout-{index}"));
-        write(&root, "Cargo.toml", "[package]\nname = \"demo\"\n");
-        write(
-            &root,
-            "src/lib.rs",
-            "mod util; pub fn caller() { util::callee(); }\n",
-        );
-        write(&root, "src/util.rs", "pub fn callee() {}\n");
-        write(&root, "notes.txt", text);
-        if index == 3 {
-            write(&root, "src/util.rs", "pub fn separate() {}\n");
-            write(
-                &root,
-                "src/lib.rs",
-                "mod util; pub fn alone() { util::separate(); }\n",
-            );
-        }
-        let checkout = Checkout::bind(Arc::clone(&layer), &store, family(), &root).unwrap();
-        checkout.build().unwrap();
-        checkouts.push(checkout);
-    }
-    let checkout = &checkouts[0];
-    for round in 0..4 {
-        if round == 2 {
-            // A sibling disappears after a previous holder computation. No
-            // answer may survive into a later snapshot or hide its retirement.
-            std::fs::remove_dir_all(checkouts[3].root()).unwrap();
-        }
-        let snapshot = checkout.family.snapshot().unwrap();
-        let states = snapshot
-            .manifest()
-            .checkouts()
-            .iter()
-            .map(|entry| snapshot.checkout_state(entry.checkout).unwrap().unwrap())
-            .collect::<Vec<_>>();
-        pin_readers(checkout, &snapshot, &states.iter().collect::<Vec<_>>());
-        // Repeated missing keys are memoized and still produce no holder.
-        let mut missing_paths = states[0].paths().to_vec();
-        missing_paths[0].content = ContentKey::from_digest(Digest128::of(b"absent content"));
-        missing_paths[0].language = "rust".into();
-        let fragments = vec![Some(Digest128::of(b"absent fragment")); missing_paths.len()];
-        let missing = CheckoutState::new(Vec::new(), Digest128::of(b"missing"), missing_paths)
-            .unwrap()
-            .with_fragments_for(fragments, EXTRACTOR_VERSION)
-            .unwrap();
-        pin_readers(checkout, &snapshot, &[&missing, &missing]);
-        let own = checkout.view().unwrap().state().clone();
-        pin_retirement(checkout, &own);
-        if round == 2 {
-            assert!(checkout
-                .unneeded(&own, true, &[])
-                .unwrap()
-                .checkouts
-                .contains(&checkouts[3].checkout));
-        }
-        write(
-            checkout.root(),
-            "src/util.rs",
-            &format!("pub fn callee() {{}}\npub fn round_{round}() {{ callee(); }}\n"),
-        );
-        checkout.record_paths(&[b"src/util.rs".to_vec()]).unwrap();
-        checkout.refresh_callgraph().unwrap();
-        checkout.publish_changes().unwrap().unwrap();
-        pin_retirement(checkout, checkout.view().unwrap().state());
-    }
-}
-
 /// `count` checkouts with one shared and one private file, all built.
 pub(super) fn small_family(dir: &Path, count: usize) -> Vec<Checkout> {
     let layer = Arc::new(DataLayer::new(8 << 20, 2));
@@ -445,116 +304,6 @@ pub(super) fn publish_vector(checkout: &Checkout, text: &[u8]) {
     assert_eq!(outcome.sync, aft_store::family::PublishSync::Synced);
 }
 
-/// The report's segment counts, worked out again from every stored state.
-fn recounted(checkout: &Checkout) -> (usize, usize) {
-    let snapshot = checkout.family.snapshot().unwrap();
-    let own = snapshot.checkout_state(checkout.checkout).unwrap().unwrap();
-    let own = checkout.segments_read_by(&snapshot, &[&own]).unwrap();
-    let states = snapshot
-        .manifest()
-        .checkouts()
-        .iter()
-        .filter(|entry| entry.checkout != checkout.checkout)
-        .map(|entry| snapshot.checkout_state(entry.checkout).unwrap().unwrap())
-        .collect::<Vec<_>>();
-    let others = checkout
-        .segments_read_by(&snapshot, &states.iter().collect::<Vec<_>>())
-        .unwrap();
-    let only_own = own
-        .needed
-        .iter()
-        .zip(&others.needed)
-        .filter(|(own, other)| **own && !**other)
-        .count();
-    (only_own, own.needed.iter().filter(|own| **own).count())
-}
-
-#[test]
-fn publishing_an_edit_reads_each_sibling_state_once() {
-    for siblings in [1, 4] {
-        let dir = scratch();
-        let checkouts = small_family(dir.path(), siblings + 1);
-        for round in 0..3 {
-            let (_, decodes) = counting_state_decodes(|| {
-                publish_edit(
-                    &checkouts[0],
-                    "src/own.rs",
-                    &format!("pub fn edited_{round}() {{}}\n"),
-                )
-            });
-            assert_eq!(decodes, siblings, "round {round}");
-        }
-    }
-}
-
-#[test]
-fn publication_report_counts_match_a_recount_of_every_state() {
-    let dir = scratch();
-    let checkouts = small_family(dir.path(), 4);
-    for round in 0..3 {
-        for (index, checkout) in checkouts.iter().enumerate() {
-            // Every other edit stores contents a sibling already reads.
-            let text = if round == 1 {
-                "pub fn same_everywhere() {}\n".to_string()
-            } else {
-                format!("pub fn edited_{index}_{round}() {{}}\n")
-            };
-            for path in ["src/own.rs", "src/shared.rs"] {
-                let report = publish_edit(checkout, path, &text);
-                assert_eq!(
-                    (report.segments, report.read_segments),
-                    recounted(checkout),
-                    "round {round}, checkout {index}, {path}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn a_unit_siblings_were_missing_counts_as_theirs_once_published() {
-    let dir = scratch();
-    let checkouts = small_family(dir.path(), 2);
-    let checkout = &checkouts[0];
-    let text = "pub fn missing_elsewhere() {}\n";
-    // A sibling state that names contents no segment holds yet.
-    let state = checkout.view().unwrap().state().clone();
-    let mut paths = state.paths().to_vec();
-    paths[0].content = ContentKey::of(text.as_bytes());
-    let sibling_root = dir.path().join("missing");
-    std::fs::create_dir_all(&sibling_root).unwrap();
-    let missing = CheckoutState::new(Vec::new(), Digest128::of(b"missing"), paths)
-        .unwrap()
-        .with_root(&sibling_root);
-    publish_state(
-        checkout,
-        CheckoutId::from_digest(Digest128::of(b"missing")),
-        &missing,
-    );
-
-    let (report, decodes) = counting_state_decodes(|| publish_edit(checkout, "src/own.rs", text));
-    assert_eq!((report.segments, report.read_segments), recounted(checkout));
-    assert_eq!(decodes, 2 * 2, "the siblings now read the new segment");
-}
-
-#[test]
-fn a_later_generation_reads_the_sibling_states_again_for_the_report() {
-    let dir = scratch();
-    let checkouts = small_family(dir.path(), 2);
-    let checkout = &checkouts[0];
-    let before = checkout.family.snapshot().unwrap();
-    let others = checkout.other_readers(&before).unwrap();
-    publish_edit(&checkouts[1], "src/own.rs", "pub fn moved_on() {}\n");
-    let after = checkout.family.snapshot().unwrap();
-    let segment = after.manifest().segments().last().unwrap().id;
-    let (read, decodes) = counting_state_decodes(|| {
-        checkout
-            .read_by_others_after(&after, before.generation(), segment, &others)
-            .unwrap()
-    });
-    assert_eq!(decodes, 1);
-    assert_eq!(read, checkout.other_readers(&after).unwrap().needed);
-    assert!(read.last().unwrap(), "the sibling reads its new segment");
-}
-
+mod others;
+pub(super) use others::{retire_as_older_versions_do, unread_by_newest_holder};
 mod encode_once;
