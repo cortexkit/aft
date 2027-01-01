@@ -4,8 +4,27 @@
 
 use std::process::ExitCode;
 
+/// Answers a test runner's question for the tests as Rust's own harness does,
+/// which is asked again for the ignored ones only. Cargo's long form ends with
+/// a count; `--format terse` has none.
+fn list(args: &[std::ffi::OsString], tests: &[&str]) {
+    let has = |word: &str| args.iter().any(|arg| arg == word);
+    let tests = if has("--ignored") { &[] } else { tests };
+    for test in tests {
+        println!("{test}: test");
+    }
+    if !has("terse") {
+        let plural = if tests.len() == 1 { "" } else { "s" };
+        println!("\n{} test{plural}, 0 benchmarks", tests.len());
+    }
+}
+
 #[cfg(not(unix))]
 fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.iter().any(|arg| arg == "--list") {
+        list(&args, &[]);
+    }
     ExitCode::SUCCESS
 }
 
@@ -30,12 +49,8 @@ fn main() -> ExitCode {
             return aft_documents::process::probe_confinement(parent);
         }
     }
-    // A test runner asks for the tests first, as it asks Rust's own harness,
-    // and asks again for the ignored ones only.
     if args.iter().any(|arg| arg == "--list") {
-        if !args.iter().any(|arg| arg == "--ignored") {
-            println!("{TEST_NAME}: test");
-        }
+        list(&args, &[TEST_NAME]);
         return ExitCode::SUCCESS;
     }
     let probe = std::process::Command::new(std::env::current_exe().unwrap())
