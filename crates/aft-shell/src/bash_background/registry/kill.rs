@@ -188,6 +188,7 @@ fn pty_kill_owns_exit(task: &BgTask) -> bool {
 }
 
 impl BgTaskRegistry {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn kill_relaxed(
         &self,
         task_id: &str,

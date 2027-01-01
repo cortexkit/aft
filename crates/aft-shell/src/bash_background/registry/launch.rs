@@ -353,6 +353,7 @@ impl BgTaskRegistry {
         .map_err(|error| error.to_string())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_pty_with_shell(
         &self,
@@ -1187,6 +1188,7 @@ impl BgTaskRegistry {
         Ok(task_id)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_pty(
         &self,

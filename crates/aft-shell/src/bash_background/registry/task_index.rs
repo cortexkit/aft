@@ -976,6 +976,7 @@ impl BgTaskRegistry {
     /// The task a requester started under `call_key`: the `(requester,
     /// call_key)` pair a consumer uses to recognise its own call. A call that
     /// came without a key is found under its task id, which stands in for it.
+    #[cfg(feature = "test-support")]
     pub fn task_id_for_call_key(&self, requester: &str, call_key: &str) -> Option<String> {
         let compacted = self.compact_tasks_where(|entry| {
             entry

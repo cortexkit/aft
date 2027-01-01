@@ -28,6 +28,7 @@ pub struct ServiceResponder {
 
 impl ServiceResponder {
     /// Set the approval state advertised on the settings watch stream.
+    #[cfg(feature = "test-hooks")]
     pub fn with_settings_approval(mut self, enabled: bool) -> Self {
         self.settings_approval = enabled;
         self

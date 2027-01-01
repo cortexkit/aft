@@ -20,6 +20,7 @@ pub(crate) use crate::powershell_payload::{powershell_payload, powershell_single
 #[cfg(windows)]
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+#[cfg(all(test, windows))]
 use std::process::Command;
 
 /// POSIX shells that can be invoked as `<shell> -c <command>`. Matches
@@ -112,46 +113,6 @@ impl WindowsShell {
             ],
             WindowsShell::Posix(_) => vec![wrapper_path.display().to_string()],
         }
-    }
-
-    /// Build a `Command` that runs an inline background wrapper script.
-    ///
-    /// Production background bash writes private wrapper files, so paths
-    /// containing `!` remain literal and cmd.exe does not have to parse a long inline wrapper. This
-    /// helper is retained for tests that exercise the legacy shell-arg shape.
-    #[allow(dead_code)]
-    pub(crate) fn bg_command(&self, wrapper: &str) -> Command {
-        let binary = self.binary();
-        let mut cmd = Command::new(binary.as_ref());
-        // PowerShell variants accept the wrapper string directly via
-        // `-Command`; the shell's `-Command` parser is generally happy
-        // with embedded quotes when the script doesn't contain literal
-        // `"` (we use only single quotes in the PS wrapper for that
-        // reason — see `wrapper_script` for `Pwsh|Powershell`).
-        //
-        // For cmd.exe the wrapper contains `cmd_quote`-quoted paths
-        // which CAN survive cmd's /C parser, but only if we add `/S`
-        // to enable simple-quote-stripping mode. Even with /S the
-        // interaction with Rust's std-lib argument quoting is fragile,
-        // so we rely on `args()` for cmd and live with the constraints.
-        //
-        // `/D` skips AutoRun macros; `/S` enables simple quote-stripping.
-        //
-        // POSIX shells (git-bash etc.) take `-c <wrapper>` and execute
-        // the wrapper as a normal shell script — the wrapper's `trap` and
-        // `printf "$?"` mechanics are POSIX-standard, so no special flags.
-        match self {
-            WindowsShell::Pwsh | WindowsShell::Powershell => {
-                cmd.args(self.args(wrapper));
-            }
-            WindowsShell::Cmd => {
-                cmd.args(["/D", "/S", "/C", wrapper]);
-            }
-            WindowsShell::Posix(_) => {
-                cmd.args(["-c", wrapper]);
-            }
-        }
-        cmd
     }
 
     /// Build shell text for a background command. PowerShell status is recorded

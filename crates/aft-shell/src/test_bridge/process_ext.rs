@@ -39,6 +39,7 @@ pub trait BgTaskRegistryTestExt: Sized {
     fn task_access_work(&self) -> (usize, usize, usize);
     fn set_project_replay_scan_budget_for_test(&self, entries: usize, duration: Duration);
     fn project_replay_scan_total_examined_for_test(&self) -> Option<usize>;
+    #[cfg(unix)]
     fn expire_project_replay_backoff_for_test(&self);
     fn pause_watchdog_registration_for_test(
         &self,
@@ -205,6 +206,7 @@ impl BgTaskRegistryTestExt for BgTaskRegistry {
     fn project_replay_scan_total_examined_for_test(&self) -> Option<usize> {
         Self::project_replay_scan_total_examined_for_test(self)
     }
+    #[cfg(unix)]
     fn expire_project_replay_backoff_for_test(&self) {
         Self::expire_project_replay_backoff_for_test(self);
     }
