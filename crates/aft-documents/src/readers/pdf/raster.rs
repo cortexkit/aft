@@ -106,7 +106,9 @@ mod tests {
                 .env(MODE, mode).stdin(std::process::Stdio::null()).output().unwrap();
             assert!(
                 run.status.success(),
-                "{mode} Helvetica measurement did not run"
+                "{mode} Helvetica measurement did not run: {} {}",
+                run.status,
+                String::from_utf8_lossy(&run.stderr)
             );
             let output = String::from_utf8_lossy(&run.stdout);
             let result = output

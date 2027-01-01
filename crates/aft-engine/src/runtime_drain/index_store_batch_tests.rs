@@ -129,7 +129,8 @@ fn a_watcher_path_keeps_a_literal_backslash() {
     check_watcher_path_bytes(b"dir\\a.rs");
 }
 
-#[cfg(unix)]
+// A Mac's file system refuses such a name.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn a_watcher_path_keeps_non_utf8_bytes() {
     check_watcher_path_bytes(b"invalid-\xff.rs");
