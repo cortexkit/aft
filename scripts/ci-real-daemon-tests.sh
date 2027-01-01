@@ -57,18 +57,18 @@ printf '==> Building and running ignored real-daemon tool-provider tests\n'
 heartbeat=$!
 
 # The real daemon is the dev-only subc-daemon dependency pinned in Cargo.toml.
-# fetch-subc-core.sh supplies a different daemon for the plugin suites, not these tests.
+# The scope-watch fallback test also exercises the pinned older daemon binary.
 # The filter names the whole module rather than a test-name prefix: every
 # ignored test there needs the real daemon, and a prefix silently skips tests
 # named differently (the runner_notice_real_daemon_* tests).
-selection=(--features wasm-grammars -p agent-file-tools --test rest --features test-hooks,test-scope-owner,test-settings-protection)
+selection=(--features wasm-grammars -p agent-file-tools --test rest --features "test-hooks,test-scope-owner,test-settings-protection,test-timing-hooks")
 rc=0
 # Without stored dependencies the build alone takes up to 14 minutes, so the
 # limit that ends hung tests starts after it.
 cargo nextest run "${selection[@]}" --no-run > "$log" 2>&1 || rc=$?
 if (( rc == 0 )); then
   timeout 10m cargo nextest run "${selection[@]}" --profile gate --no-fail-fast \
-    --run-ignored only --test-threads 2 --failure-output final \
+    --no-tests fail --run-ignored only --test-threads 2 --failure-output final \
     --status-level pass --final-status-level fail \
     -E 'test(/^tool_provider_subc_e2e::/)' >> "$log" 2>&1 || rc=$?
 fi
