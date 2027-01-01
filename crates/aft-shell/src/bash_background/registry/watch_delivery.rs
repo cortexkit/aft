@@ -1031,6 +1031,9 @@ impl BgTaskRegistry {
                 .watch_registry
                 .lock()
                 .map_err(|_| "watch_registry_poisoned")?;
+            if let Some(watch_id) = registry.same_active(&task_id, &pattern, once, each_line) {
+                return Ok(watch_id.to_owned());
+            }
             let watch_id = registry.register(task_id.clone(), pattern.clone(), once)?;
             if each_line {
                 registry.enable_each_line(&watch_id);
