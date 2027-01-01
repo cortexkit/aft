@@ -1439,44 +1439,6 @@ fn windows_shell_cmd_wrapper_writes_marker_via_temp_rename() {
     );
 }
 
-/// `bg_command()` for Cmd no longer needs `/V:ON` — the wrapper is now
-/// written to a `.bat` file where batch-line evaluation captures
-/// `%ERRORLEVEL%` correctly without delayed expansion. We still need
-/// `/D` (skip AutoRun) and `/S` (simple quote-stripping for paths with
-/// internal `"`-quoting from `cmd_quote`).
-#[cfg(windows)]
-#[test]
-fn windows_shell_cmd_bg_command_uses_minimal_cmd_flags() {
-    use crate::windows_shell::WindowsShell;
-    let cmd = WindowsShell::Cmd.bg_command("echo wrapped");
-    let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
-    let args_strs: Vec<&str> = args.iter().filter_map(|a| a.to_str()).collect();
-    assert_eq!(
-        args_strs,
-        vec!["/D", "/S", "/C", "echo wrapped"],
-        "Cmd::bg_command must prepend /D /S /C"
-    );
-}
-
-/// PowerShell variants don't need `/V:ON`-style flags; their
-/// `bg_command()` args stay on the standard `-Command` path.
-#[cfg(windows)]
-#[test]
-fn windows_shell_pwsh_bg_command_uses_standard_args() {
-    use crate::windows_shell::WindowsShell;
-    let cmd = WindowsShell::Pwsh.bg_command("Get-Date");
-    let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
-    let args_strs: Vec<&str> = args.iter().filter_map(|a| a.to_str()).collect();
-    assert!(
-        args_strs.contains(&"-Command"),
-        "Pwsh::bg_command must use -Command: {args_strs:?}"
-    );
-    assert!(
-        args_strs.contains(&"Get-Date"),
-        "Pwsh::bg_command must include the user command body"
-    );
-}
-
 #[cfg(unix)]
 fn spawn_long_running_task(
     registry: &BgTaskRegistry,

@@ -188,6 +188,7 @@ fn pty_kill_owns_exit(task: &BgTask) -> bool {
 }
 
 impl BgTaskRegistry {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn kill_relaxed(
         &self,
         task_id: &str,
@@ -533,7 +534,7 @@ impl BgTaskRegistry {
     }
 
     /// The task's current hard-kill limit in milliseconds since it started.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn hard_kill_limit_ms_for_test(
         &self,
         task_id: &str,
@@ -546,7 +547,7 @@ impl BgTaskRegistry {
 
     /// Replaces the task's hard-kill limit, so a test can bring the kill close
     /// without waiting out the 30-minute default.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn set_hard_kill_limit_ms_for_test(
         &self,
         task_id: &str,

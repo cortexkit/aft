@@ -398,7 +398,7 @@ impl BgTask {
 }
 
 impl BgTaskRegistry {
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn task_registration_identity_for_test(&self, task_id: &str) -> Option<usize> {
         self.task(task_id).map(|task| Arc::as_ptr(&task) as usize)
     }
@@ -537,7 +537,7 @@ impl BgTaskRegistry {
 
     /// Drop a task's in-memory record, as the delivered-task cleanup does
     /// once the task's retention ends.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn forget_task_record_for_test(&self, task_id: &str) {
         if let Ok(mut tasks) = self.inner.tasks.lock() {
             tasks.remove(task_id);
@@ -976,6 +976,7 @@ impl BgTaskRegistry {
     /// The task a requester started under `call_key`: the `(requester,
     /// call_key)` pair a consumer uses to recognise its own call. A call that
     /// came without a key is found under its task id, which stands in for it.
+    #[cfg(feature = "test-support")]
     pub fn task_id_for_call_key(&self, requester: &str, call_key: &str) -> Option<String> {
         let compacted = self.compact_tasks_where(|entry| {
             entry

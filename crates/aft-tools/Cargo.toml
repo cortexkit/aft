@@ -84,6 +84,8 @@ cortexkit-role-tool-provider = "=0.15.50"
 subc-protocol = "=0.40.32"
 subc-client-rs = "=0.52.50"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 # Shared native sandbox mechanism (Seatbelt, bubblewrap, Landlock) from
 # github.com/cortexkit/commons; AFT keeps its own policy, texts and Windows MXC.
 cortexkit-sandbox = "=0.3.15"
@@ -121,4 +123,6 @@ cortexkit-role-tool-provider = { version = "=0.15.50", features = ["test-vectors
 tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
 filetime = "0.2"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 cortexkit-sandbox = { version = "=0.3.15", features = ["test-support"] }

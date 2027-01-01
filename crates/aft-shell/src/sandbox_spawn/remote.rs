@@ -49,7 +49,7 @@ mod unix;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub use unix::prepare;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[cfg(all(target_os = "linux", feature = "test-support"))]
 pub(crate) use unix::prepare_with_launcher;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]

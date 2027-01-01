@@ -43,8 +43,6 @@ cortexkit-bus-client = "=0.7.6"
 cortexkit-bus-naming = "=0.5.41"
 cortexkit-exec-remote-types = "=0.2.27"
 cortexkit-worktree-include = "=0.1.1"
-# Shared native sandbox profile type; AFT translates its own profile at launch.
-cortexkit-sandbox = "=0.3.15"
 cortexkit-role-agent-orchestrator = "=0.3.0"
 cortexkit-role-llm-runner = "=0.10.120"
 cortexkit-role-tool-display = "=0.1.19"
@@ -90,6 +88,10 @@ url = "2"
 which = "7"
 zeroize = "1"
 
+[target.'cfg(unix)'.dependencies]
+# Shared native sandbox profile type; AFT translates its own profile at launch.
+cortexkit-sandbox = "=0.3.15"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 libproc = "0.14"
 security-framework = "=3.7.0"
@@ -117,9 +119,11 @@ aft-index = { path = "../aft-index", version = "0.90.0", features = ["test-suppo
 aft-inspect = { path = "../aft-inspect", version = "0.90.0", features = ["test-support"] }
 cortexkit-role-llm-runner = { version = "=0.10.120", features = ["test-vectors"] }
 cortexkit-role-tool-provider = { version = "=0.15.50", features = ["test-vectors"] }
-cortexkit-sandbox = { version = "=0.3.15", features = ["test-support"] }
 cortexkit-test-support = "=0.1.21"
 filetime = "0.2"
 ignore = "0.4"
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+cortexkit-sandbox = { version = "=0.3.15", features = ["test-support"] }

@@ -185,7 +185,7 @@ impl BgTaskRegistry {
 
     // Only the Unix unreadable-session replay test uses this; Windows cannot
     // make a session directory unreadable the same way.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(all(unix, feature = "test-support"))]
     pub(crate) fn expire_project_replay_backoff_for_test(&self) {
         if let Some(cursor) = self.inner.project_replay_scan.lock().unwrap().as_mut() {
             for failure in cursor.failures.values_mut() {

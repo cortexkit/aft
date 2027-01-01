@@ -54,6 +54,7 @@ pub fn register_task(
         .insert(task_id.into(), task);
 }
 
+#[cfg(feature = "test-support")]
 pub fn refuse_reclaim_kills(registry: &BgTaskRegistry) {
     registry
         .inner
@@ -61,6 +62,7 @@ pub fn refuse_reclaim_kills(registry: &BgTaskRegistry) {
         .store(true, Ordering::SeqCst);
 }
 
+#[cfg(feature = "test-support")]
 pub fn kill_attempts(registry: &BgTaskRegistry) -> usize {
     registry.inner.reclaim_kill_attempts.load(Ordering::SeqCst)
 }
@@ -72,6 +74,7 @@ pub fn completion_attempts(registry: &BgTaskRegistry) -> usize {
         .load(Ordering::SeqCst)
 }
 
+#[cfg(feature = "test-support")]
 pub fn deliver_terminal_and_remove_output(registry: &BgTaskRegistry, id: &str) {
     let task = registry.task_for_session(id, "reclaim").unwrap();
     fs::write(&task.paths.stdout, "finished\n").unwrap();
@@ -95,6 +98,7 @@ pub fn deliver_terminal_and_remove_output(registry: &BgTaskRegistry, id: &str) {
     fs::remove_file(&task.paths.stderr).unwrap();
 }
 
+#[cfg(feature = "test-support")]
 pub fn disown_group_identities(registry: &BgTaskRegistry, id: &str) {
     let task = registry.task_for_session(id, "reclaim").unwrap();
     let mut state = task.lock_state().unwrap();
@@ -136,6 +140,7 @@ impl Drop for OwnedGroup {
     }
 }
 
+#[cfg(feature = "test-support")]
 pub fn finish_task(registry: &BgTaskRegistry, id: &str) {
     registry
         .task_for_session(id, "reclaim")
@@ -146,6 +151,7 @@ pub fn finish_task(registry: &BgTaskRegistry, id: &str) {
         .status = BgTaskStatus::Killed;
 }
 
+#[cfg(feature = "test-support")]
 pub fn clear_descendant_sample(registry: &BgTaskRegistry, id: &str) {
     registry
         .task_for_session(id, "reclaim")
@@ -156,11 +162,13 @@ pub fn clear_descendant_sample(registry: &BgTaskRegistry, id: &str) {
         .live_descendants = None;
 }
 
+#[cfg(feature = "test-support")]
 pub fn while_task_map_locked<T>(registry: &BgTaskRegistry, call: impl FnOnce() -> T) -> T {
     let _held = registry.inner.tasks.lock().unwrap();
     call()
 }
 
+#[cfg(feature = "test-support")]
 pub fn reclaim_group_samples(
     registry: &BgTaskRegistry,
     root: &crate::path_identity::ProjectRootId,
