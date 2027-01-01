@@ -152,14 +152,6 @@ pub(super) fn candidates(
                 }
             }
         }
-        #[cfg(feature = "test-support")]
-        if reuse_walk {
-            if let Some(before_walk) =
-                super::super::BEFORE_DIRECTORY_WALK.with_borrow_mut(Option::take)
-            {
-                before_walk();
-            }
-        }
         let walk = collect_fallback_walk(
             &root.filter_root,
             &root.search_root,
