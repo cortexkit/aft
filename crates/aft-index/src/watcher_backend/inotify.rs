@@ -257,8 +257,7 @@ impl ProjectWatcher {
         let thread_count = Arc::clone(&watched_directory_count);
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown);
-        let repair = thread_repair;
-        let lifetime = repair.lifetime();
+        let lifetime = thread_repair.lifetime();
         let mut exclusions = exclusions;
         let mut exclusion_paths = exclusion_paths;
         let mut exclusion_state = exclusion_state;
@@ -283,6 +282,7 @@ impl ProjectWatcher {
         let worker = workers::backend().map_err(notify::Error::io)?.submit(
             move || {
                 let _keep_repair_alive = &lifetime;
+                let repair = &thread_repair;
                 for _ in 0..workers::EVENTS_PER_TURN {
                     if thread_shutdown.load(Ordering::Acquire) {
                         return Turn::Done;
