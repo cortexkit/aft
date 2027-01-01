@@ -8,6 +8,7 @@ use super::{
 };
 
 const MAX_ERROR_BYTES: usize = 4096;
+const MAX_ERROR_CHARS: usize = 300;
 
 impl Request {
     pub(in crate::process) fn write(self, out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
@@ -94,7 +95,13 @@ pub(in crate::process) fn read_reply(
             }
             let mut message = vec![0; len];
             input.read_exact(&mut message)?;
-            Ok(Err(String::from_utf8_lossy(&message).into_owned()))
+            // The child has read a file from anywhere, and an agent reads this
+            // text, so it stays one short line.
+            Ok(Err(String::from_utf8_lossy(&message)
+                .chars()
+                .filter(|character| !character.is_control())
+                .take(MAX_ERROR_CHARS)
+                .collect()))
         }
         [1] => {
             let [orientation, animated, opaque, layout] = read_array(input)?;
@@ -218,6 +225,26 @@ fn raster(width: u32, height: u32, color: ColorType, pixels: Vec<u8>) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_error_is_one_short_line() {
+        let request = Request {
+            format: MediaFormat::Png,
+            original_fits: true,
+        };
+        let text = format!(
+            "image decode failed: a\n[new line]\u{1b}[2J{}",
+            "x".repeat(2000)
+        );
+        let mut frame = vec![0];
+        frame.extend((text.len() as u16).to_le_bytes());
+        frame.extend(text.as_bytes());
+        let Ok(Err(message)) = read_reply(&mut frame.as_slice(), request, Vec::new()) else {
+            panic!("the child's error did not arrive");
+        };
+        assert!(message.starts_with("image decode failed: a[new line][2Jx"));
+        assert_eq!(message.chars().count(), MAX_ERROR_CHARS);
+    }
 
     fn header(layout: u8, width: u32, height: u32) -> Vec<u8> {
         [

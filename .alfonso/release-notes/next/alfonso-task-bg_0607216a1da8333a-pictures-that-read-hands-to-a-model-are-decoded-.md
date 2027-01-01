@@ -1,1 +1,2 @@
-Repaired: Transparent WebP pictures keep their transparency when AFT scales them for the model.
+- Pictures that a Fonso opens are decoded in AFT's closed reader, as PDF and Office files are. A damaged or malicious picture can't reach your files or the network there.
+- A transparent WebP picture keeps its transparency when AFT scales it for the model.
