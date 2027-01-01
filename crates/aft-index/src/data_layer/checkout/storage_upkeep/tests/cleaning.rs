@@ -713,6 +713,8 @@ fn cleaning_stands_down_if_a_publication_wins_or_a_builder_holds_scratch() {
     let family = fixture.store.family();
     let plan = |snapshot: &Snapshot| match clean::survey(
         snapshot,
+        &fixture.store.layer,
+        &fixture.store.family_dir(),
         fixture.store.upkeep.limits,
         fixture.store.upkeep.limits.max_written,
         usize::MAX,
@@ -841,6 +843,8 @@ fn cleaning_takes_fewer_segments_when_the_replacement_gets_too_large() {
         let limits = fixture.store.upkeep.limits;
         let clean::Survey::Ready(mut plan) = clean::survey(
             &snapshot,
+            &fixture.store.layer,
+            &fixture.store.family_dir(),
             limits,
             limits.max_written,
             usize::MAX,
@@ -905,6 +909,8 @@ fn a_replacement_that_used_up_a_whole_pass_is_tried_smaller_in_the_next_one() {
     let limits = fixture.store.upkeep.limits;
     let Ok(clean::Survey::Ready(mut plan)) = clean::survey(
         &snapshot,
+        &fixture.store.layer,
+        &fixture.store.family_dir(),
         limits,
         limits.max_written,
         usize::MAX,
@@ -952,6 +958,8 @@ fn cleaning_recovers_after_writer_exits_with_a_complete_staged_segment() {
         };
         let clean::Survey::Ready(plan) = clean::survey(
             &snapshot,
+            &DataLayer::new(1 << 20, 1),
+            Path::new(&dir),
             limits,
             limits.max_written,
             usize::MAX,

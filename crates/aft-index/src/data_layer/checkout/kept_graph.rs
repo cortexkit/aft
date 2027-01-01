@@ -502,7 +502,6 @@ impl Checkout {
             None
         };
         self.clear_engine_for_build();
-        let bound = self.bound_states();
         let graph_path = slot.dir.join(GRAPH);
         let mut work = RefreshWork {
             guard: Some(guard),
@@ -629,7 +628,14 @@ impl Checkout {
             let installed = writer
                 .write_checkout_state(self.checkout, &state)
                 .map_err(DataError::store)?;
-            let unneeded = self.unneeded(&state, true, &bound)?;
+            let reading = self.reading_after(
+                &writer,
+                &self.family.snapshot().map_err(DataError::store)?,
+                &[graph, delta],
+                self.checkout,
+                &state,
+            )?;
+            let unneeded = reading.unneeded;
             attempt.commit_delta(
                 writer,
                 &Publication {
@@ -639,6 +645,7 @@ impl Checkout {
                     retire_checkouts: unneeded.checkouts,
                 },
             )?;
+            self.note_facts(installed, reading.facts);
             drop(engine);
             drop(base);
             let _ = slot.remove();

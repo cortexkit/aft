@@ -22,6 +22,8 @@
 //! current, and the store's writer checks that it still is before it lets
 //! this checkout's state name them too.
 
+use super::family_units::{OpenSegments, Units};
+use super::state_facts::{Fact, Graph, Sketch, StateFacts};
 use super::unread_graph::DifferingFiles;
 use super::*;
 use aft_store::family::StateRef;
@@ -128,65 +130,162 @@ impl BuildCourse {
     }
 }
 
-/// Other checkouts of `snapshot`'s family that hold a usable state (see the
-/// module's description), read one at a time.
-fn siblings(
-    snapshot: &Snapshot,
-    own: CheckoutId,
-) -> impl Iterator<Item = Result<(StateRef, CheckoutState, String), DataError>> + '_ {
-    snapshot
-        .manifest()
-        .checkouts()
-        .iter()
-        .filter(move |state_ref| state_ref.checkout != own)
-        .filter_map(|state_ref| {
-            let mut dependencies = crate::data_layer::content::GraphDependencies::default();
-            match snapshot
-                .checkout_state_with_paths(state_ref.checkout, |path| dependencies.observe(path))
-            {
-                Ok(Some(state)) if !state.root().is_some_and(folder_is_gone) => dependencies
-                    .validate(&state)
-                    .map(|version| Ok((*state_ref, state, version))),
-                Ok(_) => None,
-                // One this build cannot read is no place to start from.
-                Err(error) if error.is_unusable_file() => None,
-                Err(error) => Some(Err(DataError::store(error))),
-            }
-        })
+/// How many states one search reads at most. In a family of hundreds of
+/// worktrees, reading all of them took longer than the build it was to save.
+const LOOKS: usize = 8;
+
+/// A state is close enough to end the search when it differs in at most this
+/// many paths, or one in [`CLOSE_SHARE`] of them: a refresh from there takes
+/// about as long as from the very closest one.
+const CLOSE: usize = 64;
+const CLOSE_SHARE: usize = 200;
+
+/// Another checkout's state, read and found usable (see the module's
+/// description).
+struct Candidate {
+    published_as: StateRef,
+    state: CheckoutState,
+    graph_version: String,
 }
 
-/// The one of `siblings` that differs least from `now`, among those that
-/// differ in at most `most` paths.
-fn closest(
-    siblings: impl Iterator<Item = Result<(StateRef, CheckoutState, String), DataError>>,
-    now: &CheckoutState,
-    most: usize,
-) -> Result<Option<Sibling>, DataError> {
-    let mut found: Option<Sibling> = None;
-    for sibling in siblings {
-        let (published_as, state, graph_version) = sibling?;
-        let limit = found
-            .as_ref()
-            .map_or(most.saturating_add(1), |found| found.differing);
-        let differing = differing_members(&state, now, limit);
-        if differing < limit {
-            found = Some(Sibling {
-                published_as,
-                state,
-                graph_version,
-                differing,
-            });
+/// The search for the closest of a family's published states.
+struct Search<'s> {
+    snapshot: &'s Snapshot,
+    /// States known to have a usable call graph, with a sketch of their
+    /// files.
+    known: Vec<(StateRef, Arc<StateFacts>)>,
+    /// States nothing is known about, the one published last at the end.
+    unknown: Vec<StateRef>,
+    /// The first usable one of the unknown states, when one had to be read
+    /// to learn that there is any.
+    first: Option<Candidate>,
+    looks: usize,
+}
+
+impl<'s> Search<'s> {
+    fn new(checkout: &Checkout, snapshot: &'s Snapshot) -> Self {
+        let mut known = Vec::new();
+        let mut unknown = Vec::new();
+        for state in snapshot.manifest().checkouts() {
+            if state.checkout == checkout.checkout {
+                continue;
+            }
+            match checkout.layer.facts.get(checkout.family.dir(), state) {
+                Some(Fact::Reads(facts)) => {
+                    if facts.graph == Graph::Current
+                        && !facts.root.as_deref().is_some_and(folder_is_gone)
+                    {
+                        known.push((*state, facts));
+                    }
+                }
+                Some(Fact::Unreadable) => {}
+                None => unknown.push(*state),
+            }
         }
-        if differing == 0 {
-            break;
+        // A worktree is mostly made from one that was worked on lately.
+        unknown.sort_by_cached_key(|state| checkout.family.published_at(state));
+        Self {
+            snapshot,
+            known,
+            unknown,
+            first: None,
+            looks: LOOKS,
         }
     }
-    Ok(found)
+
+    /// Whether there is any usable state, reading unknown ones until one is
+    /// found: without one, the caller need not read its own files.
+    fn finds_any(&mut self) -> Result<bool, DataError> {
+        if self.known.is_empty() && self.first.is_none() {
+            self.first = self.next_unknown()?;
+        }
+        Ok(!self.known.is_empty() || self.first.is_some())
+    }
+
+    fn next_unknown(&mut self) -> Result<Option<Candidate>, DataError> {
+        while self.looks > 0 {
+            let Some(state) = self.unknown.pop() else {
+                break;
+            };
+            if let Some(candidate) = self.look_at(state)? {
+                return Ok(Some(candidate));
+            }
+        }
+        Ok(None)
+    }
+
+    fn look_at(&mut self, state_ref: StateRef) -> Result<Option<Candidate>, DataError> {
+        self.looks -= 1;
+        #[cfg(test)]
+        publication_tests::note_state_decode();
+        let mut dependencies = crate::data_layer::content::GraphDependencies::default();
+        match self
+            .snapshot
+            .checkout_state_with_paths(state_ref.checkout, |path| dependencies.observe(path))
+        {
+            Ok(Some(state)) if !state.root().is_some_and(folder_is_gone) => Ok(dependencies
+                .validate(&state)
+                .map(|graph_version| Candidate {
+                    published_as: state_ref,
+                    state,
+                    graph_version,
+                })),
+            Ok(_) => Ok(None),
+            // One this build cannot read is no place to start from.
+            Err(error) if error.is_unusable_file() => Ok(None),
+            Err(error) => Err(DataError::store(error)),
+        }
+    }
+
+    /// The state that differs least from `now`, of those looked at that
+    /// differ in at most `most` paths. The states with a sketch come first,
+    /// by how much they seem to differ, then the others, newest first. The
+    /// first one that is close enough ends the search.
+    fn closest(mut self, now: &CheckoutState, most: usize) -> Result<Option<Sibling>, DataError> {
+        let close = CLOSE.max(now.paths().len() / CLOSE_SHARE);
+        let sketch = Sketch::of(now);
+        // The best one last, to take from the end.
+        let mut known = std::mem::take(&mut self.known);
+        known.sort_by_cached_key(|(_, facts)| std::cmp::Reverse(facts.sketch.differing(&sketch)));
+        let mut found: Option<Sibling> = None;
+        loop {
+            let candidate = match known.pop().filter(|_| self.looks > 0) {
+                Some((state, _)) => match self.look_at(state)? {
+                    Some(candidate) => candidate,
+                    None => continue,
+                },
+                None => match self.first.take() {
+                    Some(first) => first,
+                    None => match self.next_unknown()? {
+                        Some(candidate) => candidate,
+                        None => break,
+                    },
+                },
+            };
+            let limit = found
+                .as_ref()
+                .map_or(most.saturating_add(1), |found| found.differing);
+            let differing = differing_members(&candidate.state, now, limit);
+            if differing < limit {
+                found = Some(Sibling {
+                    published_as: candidate.published_as,
+                    state: candidate.state,
+                    graph_version: candidate.graph_version,
+                    differing,
+                });
+                if differing <= close {
+                    break;
+                }
+            }
+        }
+        Ok(found)
+    }
 }
 
 impl Checkout {
     /// Builds a checkout with nothing published from the publication of the
-    /// checkout whose files differ least from this one's. When only workers
+    /// checkout whose files differ least from this one's, among those the
+    /// search looks at ([`Search::closest`]). When only workers
     /// use this checkout, what differs waits for the first reader of its call
     /// graph (see [`unread_graph`]). A worktree made from another checkout
     /// differs from it in a handful of files, and every new one used to read
@@ -215,8 +314,8 @@ impl Checkout {
         if snapshot.manifest().checkout(self.checkout).is_some() {
             return Ok(SiblingStart::Nowhere);
         }
-        let mut found = siblings(&snapshot, self.checkout).peekable();
-        if found.peek().is_none() {
+        let mut search = Search::new(self, &snapshot);
+        if !search.finds_any()? {
             return Ok(SiblingStart::Nowhere);
         }
         checkpoint()?;
@@ -224,7 +323,7 @@ impl Checkout {
         let scanned = scan(&self.root, &self.layer.policy, None, &ContentOnly)
             .map_err(|error| DataError::Scan(error.to_string()))?;
         let scan_ms = elapsed_ms(started);
-        let mut sibling = closest(found, &scanned.state, usize::MAX - 1)?;
+        let mut sibling = search.closest(&scanned.state, usize::MAX - 1)?;
         drop(snapshot);
         let mut tries = 1;
         let sibling = loop {
@@ -250,11 +349,8 @@ impl Checkout {
                 TakeOver::Gone if tries < TRIES => {
                     tries += 1;
                     let snapshot = self.family.snapshot().map_err(DataError::store)?;
-                    sibling = closest(
-                        siblings(&snapshot, self.checkout),
-                        &scanned.state,
-                        usize::MAX - 1,
-                    )?;
+                    sibling =
+                        Search::new(self, &snapshot).closest(&scanned.state, usize::MAX - 1)?;
                 }
                 TakeOver::Gone => return Ok(SiblingStart::Nowhere),
                 TakeOver::Unreadable => return Ok(SiblingStart::GaveUp),
@@ -334,7 +430,7 @@ impl Checkout {
         let most = self.most_worth_taking_over(&now, course);
         let snapshot = self.family.snapshot().map_err(DataError::store)?;
         let before = snapshot.manifest().checkout(self.checkout).copied();
-        let sibling = closest(siblings(&snapshot, self.checkout), &now, most)?;
+        let sibling = Search::new(self, &snapshot).closest(&now, most)?;
         let compare_ms = elapsed_ms(started);
         let Some(sibling) = sibling else {
             crate::slog_info!(
@@ -436,28 +532,39 @@ impl Checkout {
         snapshot: &Snapshot,
         state: &CheckoutState,
     ) -> Result<Option<HashSet<SegmentId>>, DataError> {
-        let read = match self.segments_read_by(snapshot, &[state]) {
+        let segments = OpenSegments::of(snapshot, &self.layer.cache);
+        let read = segments.and_then(|segments| {
+            let facts = Units::open(&segments)?.facts_of(
+                state,
+                Graph::Current,
+                self.layer.policy.max_indexed_len,
+            )?;
+            Ok((segments, facts))
+        });
+        let (segments, facts) = match read {
             Ok(read) => read,
             Err(DataError::Store(_)) => return Ok(Some(HashSet::new())),
             Err(error) => return Err(error),
         };
         let mut damaged = HashSet::new();
-        for (index, segment) in read.opened.iter().enumerate() {
-            if !read.needed[index] {
-                continue;
-            }
+        for (entry, segment) in segments.entries.iter().zip(&segments.opened) {
             checkpoint()?;
-            if segment
-                .as_ref()
-                .is_none_or(|segment| segment.verify().is_err())
-            {
-                damaged.insert(read.entries[index].id);
+            let whole = match segment {
+                Some(segment) => {
+                    !facts.reads.iter().any(|read| read.segment() == entry.id)
+                        || segment.verify().is_ok()
+                }
+                None => !facts.wants_unusable,
+            };
+            if !whole {
+                damaged.insert(entry.id);
             }
         }
-        let missing = read
-            .unheld
-            .iter()
-            .any(|unit| matches!(unit, ReadUnit::Fragment(_)));
+        let missing = facts.many_missing
+            || facts
+                .missing
+                .iter()
+                .any(|unit| matches!(unit, ReadUnit::Fragment(_)));
         Ok((missing || !damaged.is_empty()).then_some(damaged))
     }
 
@@ -522,6 +629,22 @@ impl Checkout {
         let written = session
             .write_checkout_state(self.checkout, &start)
             .map_err(DataError::store)?;
+        // The new state names what the other one names.
+        let facts = match self
+            .layer
+            .facts
+            .get(self.family.dir(), &sibling.published_as)
+        {
+            Some(Fact::Reads(theirs)) => Arc::new(StateFacts {
+                root: start.root().map(Path::to_path_buf),
+                ..(*theirs).clone()
+            }),
+            _ => {
+                let snapshot = self.family.snapshot().map_err(DataError::store)?;
+                self.reading_after(&session, &snapshot, &[], self.checkout, &start)?
+                    .facts
+            }
+        };
         attempt.publish(
             &mut session,
             &Publication {
@@ -529,6 +652,7 @@ impl Checkout {
                 ..Publication::default()
             },
         )?;
+        self.note_facts(written, facts);
         drop(session);
         self.adopt_newest()?;
         attempt.next_phase()?;
