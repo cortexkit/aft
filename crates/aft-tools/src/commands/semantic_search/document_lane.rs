@@ -75,6 +75,15 @@ impl Scope {
         {
             return Ok(scope);
         }
+        // A bounded walk of a whole disk or home folder would answer from
+        // whichever part it reached first. The caller must name a folder there.
+        if !named
+            && folder.is_none()
+            && ctx.root_too_broad()
+            && project == grep_executor::project_root(ctx)
+        {
+            return Ok(scope);
+        }
         let deadline = crate::commands::document::deadline();
         let query = rank::Query::new(query);
         let corpus = Mutex::new(rank::Corpus::new(&query));
