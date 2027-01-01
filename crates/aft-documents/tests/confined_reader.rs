@@ -260,6 +260,20 @@ mod confined {
     }
 
     #[cfg(target_os = "macos")]
+    fn children() -> Vec<i32> {
+        let mut pids = [0i32; 64];
+        let count = unsafe {
+            libc::proc_listchildpids(
+                libc::getpid(),
+                pids.as_mut_ptr().cast(),
+                std::mem::size_of_val(&pids) as i32,
+            )
+        };
+        assert!(count >= 0);
+        pids[..count as usize].to_vec()
+    }
+
+    #[cfg(target_os = "macos")]
     fn footprint(pid: i32) -> Option<u64> {
         let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
         let rc =
