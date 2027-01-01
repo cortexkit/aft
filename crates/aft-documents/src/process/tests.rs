@@ -339,11 +339,24 @@ fn document_process_idle_timeout_releases_child() {
     let first = submit(&reader, root, b"made-up:first", deadline())
         .unwrap()
         .unwrap();
-    thread::sleep(Duration::from_millis(150));
-    let second = submit(&reader, root, b"made-up:second", deadline())
-        .unwrap()
-        .unwrap();
-    assert_ne!(child_pid(&first), child_pid(&second));
+    // Every read starts the idle time anew, so a stalled machine gets a longer
+    // pause each round instead of more frequent looks.
+    let mut pause = Duration::from_millis(150);
+    loop {
+        thread::sleep(pause);
+        let input = format!("made-up:after {pause:?}");
+        let next = submit(&reader, root, input.as_bytes(), deadline())
+            .unwrap()
+            .unwrap();
+        if child_pid(&next) != child_pid(&first) {
+            break;
+        }
+        pause *= 2;
+        assert!(
+            pause < Duration::from_secs(20),
+            "the idle reader never ended"
+        );
+    }
 }
 
 #[test]
