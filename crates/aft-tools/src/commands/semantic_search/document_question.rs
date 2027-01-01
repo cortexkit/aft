@@ -100,6 +100,7 @@ impl Request {
         };
         let mut materialize = Materialize {
             cache: ctx.cache_dir(),
+            scans: aft_documents::SCANS_SUPPORTED && ctx.config().documents_scans,
             root: root.to_path_buf(),
             list: DocumentList::load(&ctx.cache_dir(), root),
             files: HashMap::new(),
@@ -226,6 +227,7 @@ struct Candidate {
 
 struct Materialize {
     cache: PathBuf,
+    scans: bool,
     root: PathBuf,
     list: DocumentList,
     files: HashMap<PathBuf, Vec<Candidate>>,
@@ -237,6 +239,7 @@ impl Materialize {
     fn file(&mut self, path: &Path) -> &[Candidate] {
         let Self {
             cache,
+            scans,
             root,
             list,
             files,
@@ -249,7 +252,8 @@ impl Materialize {
             if !document_plane::plain_parent(path, plain) {
                 return candidates;
             }
-            let Some((document, note)) = Self::open(path, root, cache, list, deadline) else {
+            let Some((document, note)) = Self::open(path, root, cache, *scans, list, deadline)
+            else {
                 return candidates;
             };
             let text = document
@@ -296,6 +300,7 @@ impl Materialize {
         path: &Path,
         root: &Path,
         cache: &Path,
+        scans: bool,
         list: &DocumentList,
         deadline: Instant,
     ) -> Option<(Option<Arc<aft_documents::DocumentText>>, Option<String>)> {
@@ -312,9 +317,12 @@ impl Materialize {
                 .as_ref()
                 .zip(path.strip_prefix(root).ok())
                 .and_then(|(stamp, relative)| list.known(relative, stamp))
-                .and_then(|identity| source::known(cache, &identity));
-            let text = known
-                .or_else(|| crate::commands::grep::documents::read(path, cache, deadline).ok())?;
+                .and_then(|identity| source::known(cache, identity, scans));
+            let text = known.or_else(|| {
+                crate::commands::grep::documents::read(path, cache, deadline, scans)
+                    .ok()
+                    .map(|read| read.answer)
+            })?;
             let source::Outcome::Text(text) = text else {
                 return None;
             };
