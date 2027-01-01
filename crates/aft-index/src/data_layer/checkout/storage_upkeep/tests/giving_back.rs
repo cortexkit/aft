@@ -42,9 +42,11 @@ impl Store {
         segments.iter().map(|entry| entry.len).sum()
     }
 
-    /// Runs a pass here, and in a copy of the store a pass that takes every
-    /// unit from the newest segment that holds it, as the versions before
-    /// this one did. Nothing may be left here that leaves there.
+    /// Runs passes here, and in a copy of the store for a process that knows
+    /// nothing of any state yet. That one learns every state anew and finds
+    /// each unit in the newest segment that holds it, which is how segments
+    /// were retired before what a state reads was kept. Nothing may be left
+    /// here that leaves there.
     fn pass_gives_back_as_much_as_before(&mut self, roots: &[PathBuf]) {
         let mut before = self.restarted();
         before.upkeep.limits = self.upkeep.limits;
@@ -347,8 +349,8 @@ fn a_pass_gives_back_vectors_only_when_no_state_and_no_change_needs_them() {
     let held = store.pass(SystemTime::now(), &roots);
     assert_eq!(vectors(&store), both, "{held:?}");
 
-    // The other checkout never had these files' vectors looked up, and is
-    // asked once nobody else is known to read a segment.
+    // Nobody is known to read the edit's vectors after this, so the pass
+    // looks them up for the other checkout too before it removes them.
     publish_edit(
         &checkout,
         "src/other.rs",

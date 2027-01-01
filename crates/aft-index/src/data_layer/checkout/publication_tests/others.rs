@@ -31,8 +31,10 @@ fn read_now(checkout: &Checkout) -> (Snapshot, Vec<(CheckoutId, HashSet<SegmentI
     (snapshot, read)
 }
 
-/// The segments of the newest generation that no reader would take a unit
-/// from, apart from those with vectors: what versions before this one retire.
+/// The segments of the newest generation that no checkout reads from, when
+/// each takes every unit from the newest segment that holds it. Segments with
+/// vectors are left out. Versions of AFT that keep no record of what a state
+/// reads retire exactly these.
 pub(in crate::data_layer::checkout) fn unread_by_newest_holder(
     checkout: &Checkout,
 ) -> Vec<SegmentId> {
@@ -45,7 +47,9 @@ pub(in crate::data_layer::checkout) fn unread_by_newest_holder(
         .collect()
 }
 
-/// Retires what versions before this one do, and returns how many segments.
+/// Publishes a generation without the segments that
+/// [`unread_by_newest_holder`] finds, as an older AFT on the same store may
+/// do at any time, and returns how many they were.
 pub(in crate::data_layer::checkout) fn retire_as_older_versions_do(checkout: &Checkout) -> usize {
     let unread = unread_by_newest_holder(checkout);
     let count = unread.len();

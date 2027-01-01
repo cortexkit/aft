@@ -130,8 +130,8 @@ impl<'a> Family<'a> {
         };
         Ok(Unread::Found {
             segments: (0..segments.entries.len())
-                // Nothing is known of what a damaged segment holds, and no
-                // publication is waiting for its place.
+                // What a damaged segment holds is unknown, so somebody may
+                // miss a unit of it without the facts saying so.
                 .filter(|place| !readers.reads(*place) && units.sections(*place).is_some())
                 .filter(|place| !segments.has_vectors(*place) || vectors.contains(place))
                 .map(|place| segments.entries[place].id)

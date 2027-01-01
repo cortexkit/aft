@@ -389,7 +389,6 @@ impl Checkout {
     /// `staged`, which `session` finished, have joined those of `snapshot`;
     /// and what the publication that does so can leave out. `graph` says whose
     /// call graph the state names.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn reading_after(
         &self,
         session: &WriteSession<'_>,
