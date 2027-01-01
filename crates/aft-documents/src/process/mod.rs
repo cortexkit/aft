@@ -2,6 +2,7 @@
 
 mod child;
 mod platform;
+pub(crate) mod scan;
 mod transport;
 mod wire;
 
@@ -28,6 +29,10 @@ use crate::{
 pub use child::probe_confinement;
 pub(crate) use child::recover_pdf;
 pub use child::{run_entry, ENTRY_ARG};
+pub use scan::SUPPORTED as SCANS_SUPPORTED;
+#[cfg(target_os = "macos")]
+pub use scan::{run_recogniser_entry, verify_recogniser_box, RECOGNISER_ENTRY_ARG};
+pub use scan::{scans_can_fill, ScanInput};
 pub(crate) use wire::MAX_ANSWER_BYTES;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -77,6 +82,31 @@ impl DocumentReader {
         Key::new(root, text.format, content).put(&Ok(Arc::new(text)), &mut Default::default());
     }
 
+    /// Add the current recogniser's saved text after the caller has checked
+    /// access to the original document. Never write the merged view back as
+    /// native text; it may differ across versions and settings.
+    pub fn with_saved_scans(
+        &self,
+        root: &Path,
+        content: ContentKey,
+        base: Arc<DocumentText>,
+    ) -> Arc<DocumentText> {
+        if !crate::SCANS_SUPPORTED || base.scan_candidates().next().is_none() {
+            return base;
+        }
+        Key::new(root, base.format, content)
+            .scans(scan::version())
+            .and_then(|layer| layer.apply(&base))
+            .map_or(base, Arc::new)
+    }
+
+    pub fn scan_summary(&self, root: &Path, content: ContentKey) -> Option<crate::ScanSummary> {
+        if !crate::SCANS_SUPPORTED {
+            return None;
+        }
+        Key::new(root, Format::Pdf, content).scan_summary(scan::version())
+    }
+
     #[cfg(feature = "test-support")]
     pub fn keep_for_test(&self, root: &Path, content: ContentKey, text: DocumentText) {
         self.keep(root, content, text);
@@ -93,8 +123,10 @@ impl DocumentReader {
         bytes: Vec<u8>,
         deadline: Instant,
     ) -> Result<Option<Arc<DocumentText>>, DocumentError> {
+        #[cfg(target_os = "macos")]
+        scan::foreground();
         let limits = Limits::default();
-        let request = wire::Request { format, limits };
+        let request = wire::Request::native(format, limits);
         let key = Key::new(root, format, content);
         let (pending, tx) = self.worker()?;
         let flight = {
@@ -132,6 +164,8 @@ impl DocumentReader {
         request: EditRequest<'_>,
         deadline: Instant,
     ) -> Result<Option<EditedDocument>, EditRefusal> {
+        #[cfg(target_os = "macos")]
+        scan::foreground();
         let limits = Limits::default();
         crate::edit::check_request(format, bytes.len(), request, &limits)?;
         if Instant::now() >= deadline {
@@ -158,7 +192,7 @@ impl DocumentReader {
                 return Ok(None);
             }
             jobs.send(Job::Edit(EditJob {
-                request: wire::Request { format, limits },
+                request: wire::Request::native(format, limits),
                 bytes,
                 edit: wire::EditText {
                     old: request.old.into(),
@@ -229,6 +263,8 @@ impl Flight {
 enum Job {
     Read(ReadJob),
     Edit(EditJob),
+    #[cfg(target_os = "macos")]
+    Scan(scan::RasterJob),
 }
 
 impl Job {
@@ -237,6 +273,8 @@ impl Job {
         match self {
             Self::Read(job) => job.bytes.len(),
             Self::Edit(job) => job.bytes.len() + job.edit.old.len() + job.edit.new.len(),
+            #[cfg(target_os = "macos")]
+            Self::Scan(job) => job.bytes.len(),
         }
     }
 }
@@ -345,6 +383,11 @@ fn run_queue(rx: mpsc::Receiver<Job>, pending: &Pending, idle: Duration, timeout
             Job::Read(read) => read,
             Job::Edit(edit) => {
                 edit_in_child(edit, &mut child, timeout);
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            Job::Scan(scan) => {
+                scan::render(scan, &mut child, timeout);
                 continue;
             }
         };

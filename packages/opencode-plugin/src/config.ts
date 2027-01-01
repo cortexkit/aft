@@ -709,6 +709,7 @@ const AftConfigFieldsSchema = z.object({
    * Default: false — the argument is not offered and a call passing it is refused.
    */
   revision_reads: z.boolean().optional(),
+  documents: z.object({ scans: z.boolean().optional() }).strict().optional(),
   /**
    * Maximum seconds an external formatter is allowed to run before AFT
    * kills it and reports `format_skipped_reason: "timeout"`. Bounded
@@ -974,6 +975,12 @@ function applyActiveHarnessOverride(config: AftConfig, trusted: boolean): AftCon
   const indexes = mergeIndexes(base.indexes, override.indexes, !trusted);
   if (indexes === undefined) delete merged.indexes;
   else merged.indexes = indexes;
+  if (override.documents?.scans === false || (trusted && override.documents?.scans === true)) {
+    merged.documents = override.documents;
+  } else {
+    merged.documents = base.documents;
+    if (merged.documents === undefined) delete merged.documents;
+  }
   const idle = mergeIdleConfig(base.idle, override.idle);
   if (idle === undefined) delete merged.idle;
   else merged.idle = idle;
@@ -1845,6 +1852,7 @@ const PROJECT_SAFE_TOP_LEVEL_FIELDS = new Set<keyof AftConfig>([
   "format_on_edit",
   // Reads git objects of the session's own repository under the same read rules.
   "revision_reads",
+  "documents",
   "validate_on_edit",
   "configure_warnings_delivery",
   // "indexes" handled separately — a project can only switch an index off.
@@ -2050,6 +2058,7 @@ function mergeConfigs(base: AftConfig, override: AftConfig): AftConfig {
   // would wipe out user's `bash: { rewrite: true }`.
   const safeOverride = pickProjectSafeFields(override);
   delete safeOverride.indexes;
+  delete safeOverride.documents;
   delete safeOverride.bash;
   delete safeOverride.inspect;
   delete safeOverride.idle;
@@ -2058,6 +2067,7 @@ function mergeConfigs(base: AftConfig, override: AftConfig): AftConfig {
   return {
     ...base,
     ...safeOverride,
+    ...(override.documents?.scans === false ? { documents: { scans: false } } : {}),
     // Deep-merge language-scoped maps instead of replacing
     ...(Object.keys(formatter).length > 0 ? { formatter } : {}),
     ...(Object.keys(checker).length > 0 ? { checker } : {}),

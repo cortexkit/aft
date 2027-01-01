@@ -182,7 +182,6 @@ fn decodable(text: &str) -> bool {
 
 fn shows_something(bytes: &[u8]) -> Result<bool, Error> {
     let operators = parse_content_stream(bytes).map_err(|_| Error::Unreadable)?;
-    let has_text = |text: &[u8]| text.iter().any(|byte| !byte.is_ascii_whitespace());
     let mut stack = Vec::new();
     let (mut white_fill, mut white_stroke) = (false, false);
     Ok(operators.iter().any(|op| match op {
@@ -242,14 +241,27 @@ fn shows_something(bytes: &[u8]) -> Result<bool, Error> {
         | Operator::FillStrokeEvenOdd
         | Operator::CloseFillStroke
         | Operator::CloseFillStrokeEvenOdd => !white_fill || !white_stroke,
+        op => paints_text(op),
+    }))
+}
+
+fn paints_text(op: &Operator) -> bool {
+    let has_text = |text: &[u8]| text.iter().any(|byte| !byte.is_ascii_whitespace());
+    match op {
         Operator::Tj { text } | Operator::Quote { text } | Operator::DoubleQuote { text, .. } => {
             has_text(text)
         }
         Operator::TJ { array } => array
             .iter()
-            .any(|item| matches!(item, TextElement::String(text) if has_text(text))),
+            .any(|entry| matches!(entry, TextElement::String(text) if has_text(text))),
         _ => false,
-    }))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn has_text_operators(bytes: &[u8]) -> Result<bool, Error> {
+    let operators = parse_content_stream(bytes).map_err(|_| Error::Unreadable)?;
+    Ok(operators.iter().any(paints_text))
 }
 
 fn join_lines(text: &str) -> Vec<String> {

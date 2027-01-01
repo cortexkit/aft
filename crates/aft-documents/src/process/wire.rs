@@ -21,6 +21,24 @@ const MAX_TEXT_BYTES: usize = 32 << 20;
 pub(super) struct Request {
     pub format: Format,
     pub limits: Limits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan: Option<ScanRequest>,
+}
+
+impl Request {
+    pub(super) fn native(format: Format, limits: Limits) -> Self {
+        Self {
+            format,
+            limits,
+            scan: None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct ScanRequest {
+    pub page: u32,
+    pub idle: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -131,6 +149,15 @@ pub(super) fn read_request(mut input: impl Read) -> io::Result<Option<Incoming>>
         edit,
         author,
     } = serde_json::from_slice(&header[..header_len])?;
+    if let Some(scan) = &request.scan {
+        if !crate::SCANS_SUPPORTED
+            || scan.page == 0
+            || request.format != Format::Pdf
+            || edit.is_some()
+        {
+            return Err(invalid_frame());
+        }
+    }
     let defaults = Limits::default();
     request.limits.file_bytes = request.limits.file_bytes.min(defaults.file_bytes);
     request.limits.unpacked_bytes = request.limits.unpacked_bytes.min(defaults.unpacked_bytes);
@@ -207,11 +234,18 @@ pub(super) fn read_answer(input: impl Read) -> io::Result<Answer> {
     read_json(input)
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(mut input: impl Read) -> io::Result<T> {
+fn read_json<T: serde::de::DeserializeOwned>(input: impl Read) -> io::Result<T> {
+    read_json_with_limit(input, MAX_ANSWER_BYTES)
+}
+
+fn read_json_with_limit<T: serde::de::DeserializeOwned>(
+    mut input: impl Read,
+    limit: usize,
+) -> io::Result<T> {
     let mut bytes = [0; 4];
     input.read_exact(&mut bytes)?;
     let length = u32::from_le_bytes(bytes) as usize;
-    if length == 0 || length > MAX_ANSWER_BYTES {
+    if length == 0 || length > limit {
         return Err(invalid_frame());
     }
     let mut frame = input.take(length as u64);
@@ -295,10 +329,7 @@ mod tests {
 
     #[test]
     fn document_edit_wire_carries_utf8_text_and_raw_zip_in_separate_fields() {
-        let request = Request {
-            format: Format::Word,
-            limits: Limits::default(),
-        };
+        let request = Request::native(Format::Word, Limits::default());
         let text = EditText {
             old: "one\0\n".into(),
             new: "iki\n".into(),

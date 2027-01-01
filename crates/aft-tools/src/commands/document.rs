@@ -2,11 +2,12 @@
 
 pub(super) mod cells;
 mod render;
+pub(super) mod scans;
 #[cfg(test)]
 mod tests;
 
 pub(super) use render::{
-    bounded_label, count_label, gaps_line, outline, zoom, zoom_lines, Summary,
+    bounded_label, count_label, gaps_line, outline, zoom, zoom_lines, zoom_range, Summary,
 };
 
 use std::fs::{File, Metadata};
@@ -84,6 +85,10 @@ impl Input {
     }
 
     pub(crate) fn resolve(self, root: &Path, mode: Mode) -> Outcome {
+        self.resolve_with_saved_scans(root, mode, false)
+    }
+
+    pub(crate) fn resolve_with_saved_scans(self, root: &Path, mode: Mode, scans: bool) -> Outcome {
         if self.oversized {
             return Outcome::Error(DocumentError::FileTooLarge {
                 limit: Limits::default().file_bytes,
@@ -91,20 +96,35 @@ impl Input {
         }
         let reader = DocumentReader::global();
         let content = ContentKey::of(&self.bytes);
-        match reader.known(root, self.format, &content) {
-            Some(Ok(text)) => Outcome::Text(text),
-            Some(Err(error)) => Outcome::Error(error),
-            None => match mode {
-                Mode::Known => Outcome::Pending,
-                Mode::Read(deadline) => {
-                    match reader.read(root, self.format, content, self.bytes, deadline) {
-                        Ok(Some(text)) => Outcome::Text(text),
-                        Ok(None) => Outcome::Pending,
-                        Err(error) => Outcome::Error(error),
-                    }
-                }
-            },
+        let outcome = resolve_base(root, self.format, content, mode, || self.bytes);
+        match outcome {
+            Outcome::Text(text) if scans => {
+                Outcome::Text(reader.with_saved_scans(root, content, text))
+            }
+            other => other,
         }
+    }
+}
+
+fn resolve_base(
+    root: &Path,
+    format: Format,
+    content: ContentKey,
+    mode: Mode,
+    bytes: impl FnOnce() -> Vec<u8>,
+) -> Outcome {
+    let reader = DocumentReader::global();
+    match reader.known(root, format, &content) {
+        Some(Ok(text)) => Outcome::Text(text),
+        Some(Err(error)) => Outcome::Error(error),
+        None => match mode {
+            Mode::Known => Outcome::Pending,
+            Mode::Read(deadline) => match reader.read(root, format, content, bytes(), deadline) {
+                Ok(Some(text)) => Outcome::Text(text),
+                Ok(None) => Outcome::Pending,
+                Err(error) => Outcome::Error(error),
+            },
+        },
     }
 }
 

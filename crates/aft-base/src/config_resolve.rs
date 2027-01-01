@@ -157,6 +157,7 @@ pub struct RawAftConfig {
         description = "Let agents read a file as it was at a past Git revision, such as a branch, tag or commit."
     )]
     pub revision_reads: Option<bool>,
+    pub documents: Option<RawDocuments>,
     #[serde(deserialize_with = "deserialize_opt_timeout_secs")]
     #[schemars(range(min = 1, max = 600))]
     #[schemars(
@@ -260,6 +261,13 @@ pub struct RawAftConfig {
     /// configure harness. Unknown harness names are intentionally ignored.
     #[schemars(description = "Override settings for one agent app only, such as OpenCode or Pi.")]
     pub harnesses: Option<BTreeMap<String, Value>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawDocuments {
+    #[schemars(description = "Read text in scans and photos.")]
+    pub scans: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, schemars::JsonSchema)]
@@ -2482,6 +2490,9 @@ fn apply_harness_override(
             // A project harness block, like the project base, may only turn an
             // index off; a user harness block overrides the user base.
             let override_indexes = override_config.indexes.take();
+            if !trusted && override_config.documents.as_ref().and_then(|d| d.scans) == Some(true) {
+                override_config.documents = None;
+            }
             // Refuse bad nixfmt pairs inside the block before it folds into
             // this file's map, so the block's other formatter entries (and
             // the rest of the block) survive and the warning names where the
@@ -2572,6 +2583,12 @@ fn merge_trusted_config(base: &mut RawAftConfig, override_config: RawAftConfig) 
     }
     if override_config.format_on_edit.is_some() {
         base.format_on_edit = override_config.format_on_edit;
+    }
+    if let Some(scans) = override_config
+        .documents
+        .and_then(|documents| documents.scans)
+    {
+        base.documents = Some(RawDocuments { scans: Some(scans) });
     }
     if override_config.revision_reads.is_some() {
         base.revision_reads = override_config.revision_reads;
@@ -2728,6 +2745,11 @@ fn merge_project_config(base: &mut RawAftConfig, project: RawAftConfig) {
     }
     // A project may switch an index off but never back on.
     base.indexes = merge_indexes(base.indexes, project.indexes, true);
+    // Like index fill, scan recognition can be declined by a project but a
+    // project cannot turn it back on for someone who switched it off.
+    if project.documents.and_then(|documents| documents.scans) == Some(false) {
+        base.documents = Some(RawDocuments { scans: Some(false) });
+    }
 
     merge_formatter_map(&mut base.formatter, project.formatter);
     merge_checker_map(&mut base.checker, project.checker);
@@ -3866,6 +3888,9 @@ fn apply_resolved_config(
     }
     if let Some(value) = raw.revision_reads {
         config.revision_reads = value;
+    }
+    if let Some(value) = raw.documents.as_ref().and_then(|documents| documents.scans) {
+        config.documents_scans = value;
     }
     if let Some(value) = raw.formatter_timeout_secs {
         config.formatter_timeout_secs = value;
@@ -7570,6 +7595,25 @@ mod tests {
             ),
         ]);
         assert_eq!(higher.config.inspect.diagnostics_timeout_ms, 240_000);
+    }
+
+    #[test]
+    fn document_scans_defaults_on_but_project_cannot_reenable_it() {
+        assert!(resolve_config(&[]).config.documents_scans);
+        let tiers = [
+            tier("user", r#"{"documents":{"scans":false}}"#),
+            tier("project", r#"{"documents":{"scans":true}}"#),
+        ];
+        assert!(!resolve_config(&tiers).config.documents_scans);
+        let tier = tier(
+            "project",
+            r#"{"documents":{"scans":false},"harnesses":{"pi":{"documents":{"scans":true}}}}"#,
+        );
+        assert!(
+            !resolve_config_for_harness(&[tier], Some(&Harness::Pi))
+                .config
+                .documents_scans
+        );
     }
 
     #[test]

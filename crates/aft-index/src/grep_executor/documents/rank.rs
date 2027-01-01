@@ -214,8 +214,7 @@ impl Query {
                     last_line: passage.last_line,
                     place: passage
                         .part
-                        .map_or("document", |part| &part.label)
-                        .to_owned(),
+                        .map_or_else(|| "document".to_owned(), aft_documents::Part::search_place),
                     lines,
                     exact: position.exact,
                     score: 0.0,

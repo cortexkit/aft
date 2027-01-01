@@ -95,6 +95,52 @@ impl DocumentIdentity {
         self
     }
 
+    /// Resolve the OCR header only for a native PDF that could gain text.
+    /// A root's stamp can name the same scan as another root's stamp, so use
+    /// the current metadata from that shared content entry rather than a copy.
+    pub(crate) fn with_scan_metadata(&self, cache: &Path) -> Option<Self> {
+        let Self::Document {
+            format: Format::Pdf,
+            content: Some(key),
+            leaves_out_words: true,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let summary =
+            aft_documents::DocumentReader::global().scan_summary(cache, Self::content_key(*key))?;
+        let mut current = self.clone();
+        if let Self::Document {
+            trigrams,
+            leaves_out_words,
+            passage_totals,
+            ..
+        } = &mut current
+        {
+            *trigrams = Some(summary.trigrams);
+            *leaves_out_words = summary.leaves_out_words;
+            *passage_totals = Some(summary.totals);
+        }
+        Some(current)
+    }
+
+    pub(crate) fn might_have_scans(&self, cache: &Path) -> bool {
+        let Self::Document {
+            format: Format::Pdf,
+            content: Some(content),
+            leaves_out_words: true,
+            failure: None,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        aft_documents::DocumentReader::global()
+            .scan_summary(cache, Self::content_key(*content))
+            .is_none_or(|summary| summary.pending_pages > 0)
+    }
+
     pub(crate) fn passage_totals(&self) -> Option<aft_documents::passages::Totals> {
         match self {
             Self::Document { passage_totals, .. } => *passage_totals,

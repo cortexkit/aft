@@ -216,7 +216,11 @@ fn surface_matches_file(command: &str, file: &str) -> bool {
                 || file == "commands/parent_query/engine.rs"
                 || file == "subc_format.rs"
         }
-        "read" => file == "commands/read.rs" || file == "subc_format.rs",
+        "read" => matches!(
+            file,
+            "commands/read.rs" | "commands/document/scans.rs" | "subc_format.rs"
+        ),
+        "zoom" => file == "commands/document/scans.rs",
         "outline" => file == "commands/outline.rs" || file == "subc_format.rs",
         "inspect" => {
             file == "commands/inspect.rs"

@@ -141,6 +141,7 @@ export function aftLiveConfigKeys<C>(
     pathKey<C>("sandbox.escape"),
     pathKey<C>("sandbox.programs"),
     pathKey<C>("revision_reads"),
+    pathKey<C>("documents.scans"),
     pathKey<C>("durability.macos_full_sync"),
     pathKey<C>("backup.enabled"),
     pathKey<C>("inspect.diagnostics_timeout_ms"),

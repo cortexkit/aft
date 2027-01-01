@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use aft_documents::{DocumentText, Format, Part, PartKind};
+use aft_documents::{DocumentText, Format, Part, PartKind, PartSource};
 use parking_lot::Mutex;
 
 use super::{empty_grep_result, merge::GrepMerge, GrepParams, GrepScope, PathFilters};
@@ -117,7 +117,7 @@ pub fn search(
     pattern: &CompiledPattern,
     deadline: Instant,
     open: impl Fn(&Path, Instant) -> std::io::Result<Option<aft_base::native_stat::NativeStat>> + Sync,
-    read: impl Fn(&Path, &Path, Instant) -> std::io::Result<source::Outcome>,
+    read: impl Fn(&Path, &Path, Instant, bool) -> std::io::Result<source::Outcome>,
 ) -> Option<DocumentGrep> {
     let matches = PatternMatches::new(pattern, deadline, params.max_results);
     let report = scan(
@@ -261,7 +261,11 @@ fn place(
             return format!("{label}!{column}{row}");
         }
     }
-    label
+    if part.source == Some(PartSource::Scan) {
+        format!("{label}, scan")
+    } else {
+        label
+    }
 }
 
 fn sheet_cell<'a>(header: &'a str, line: &str, byte: usize) -> Option<(&'a str, u32)> {
@@ -342,6 +346,45 @@ mod tests {
             assert_eq!(rows.len(), 1, "{pattern}: {rows:?}");
             assert_eq!(rows[0].line, 4);
             assert_eq!(rows[0].place.as_deref(), Some("Budget!AC12"));
+        }
+    }
+
+    #[test]
+    fn document_scan_words_have_the_same_place_in_grep_and_search() {
+        let mut builder = TextBuilder::new(4096);
+        builder.begin(
+            PartKind::Page,
+            "page 4",
+            None,
+            1,
+            Locator::Page { number: 4 },
+        );
+        builder.line("Alder lanterns 7352");
+        builder.begin(
+            PartKind::Page,
+            "page 5",
+            None,
+            1,
+            Locator::Page { number: 5 },
+        );
+        builder.line("Timber rails 2436");
+        let mut document = builder.finish(Format::Pdf, None);
+        document.parts[0].source = Some(PartSource::Scan);
+        for (word, expected) in [("lanterns", "page 4, scan"), ("rails", "page 5")] {
+            let rows = grep(word, &document);
+            let query = rank::Query::new(word);
+            let hits = query
+                .scan(
+                    Path::new("receipt.pdf"),
+                    &document,
+                    Instant::now() + std::time::Duration::from_secs(5),
+                )
+                .ranked();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(rows[0].place.as_deref(), Some(expected));
+            assert_eq!(hits[0].place, expected);
+            assert_eq!(hits[0].first_line, rows[0].line as u32);
         }
     }
 }

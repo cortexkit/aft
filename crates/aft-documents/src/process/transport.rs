@@ -17,6 +17,8 @@ struct Transfer {
 enum Operation {
     Read(mpsc::Sender<io::Result<wire::Answer>>),
     Edit(wire::EditText, mpsc::Sender<io::Result<wire::EditAnswer>>),
+    #[cfg(target_os = "macos")]
+    Scan(mpsc::Sender<io::Result<super::scan::pixels::Picture>>),
 }
 
 impl Operation {
@@ -24,6 +26,8 @@ impl Operation {
         match self {
             Self::Read(_) => None,
             Self::Edit(text, _) => Some(text),
+            #[cfg(target_os = "macos")]
+            Self::Scan(_) => None,
         }
     }
 }
@@ -162,13 +166,51 @@ impl Reader {
         rx: mpsc::Receiver<io::Result<T>>,
         deadline: Instant,
     ) -> Result<T, DocumentError> {
+        self.wait_while(rx, deadline, cfg!(target_os = "macos"), || true)?
+            .ok_or_else(|| ended("document reader work was cancelled"))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn scan(
+        &mut self,
+        request: wire::Request,
+        bytes: Vec<u8>,
+        deadline: Instant,
+        keep_running: impl Fn() -> bool,
+    ) -> Result<Option<super::scan::pixels::Picture>, DocumentError> {
+        let (tx, rx) = mpsc::channel();
+        self.tx
+            .as_ref()
+            .unwrap()
+            .send(Transfer {
+                request,
+                bytes,
+                operation: Operation::Scan(tx),
+            })
+            .map_err(|_| ended("document reader closed its pipes"))?;
+        self.wait_while(rx, deadline, true, keep_running)
+    }
+
+    fn wait_while<T>(
+        &self,
+        rx: mpsc::Receiver<io::Result<T>>,
+        deadline: Instant,
+        poll: bool,
+        keep_running: impl Fn() -> bool,
+    ) -> Result<Option<T>, DocumentError> {
         loop {
+            if !keep_running() {
+                return Ok(None);
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(ended("document reader exceeded its time limit"));
             }
-            #[cfg(target_os = "macos")]
-            let remaining = remaining.min(std::time::Duration::from_millis(20));
+            let remaining = if poll {
+                remaining.min(std::time::Duration::from_millis(20))
+            } else {
+                remaining
+            };
             let result = rx.recv_timeout(remaining);
             #[cfg(target_os = "macos")]
             if !matches!(
@@ -181,7 +223,7 @@ impl Reader {
                 ));
             }
             match result {
-                Ok(Ok(answer)) if Instant::now() <= deadline => return Ok(answer),
+                Ok(Ok(answer)) if Instant::now() <= deadline => return Ok(Some(answer)),
                 Ok(Ok(_)) => return Err(ended("document reader exceeded its time limit")),
                 Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(ended("document reader ended or returned an invalid answer"));
@@ -240,6 +282,11 @@ fn transfer_frames(
             Operation::Edit(_, tx) => send_answer(
                 tx,
                 written.and_then(|()| wire::read_edit_answer(&mut output)),
+            ),
+            #[cfg(target_os = "macos")]
+            Operation::Scan(tx) => send_answer(
+                tx,
+                written.and_then(|()| super::scan::pixels::Picture::read(&mut output)),
             ),
         };
         if !still_open {

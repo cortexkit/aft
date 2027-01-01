@@ -99,6 +99,11 @@ fn serve() -> io::Result<()> {
         edit,
     }) = wire::read_request(&mut input)?
     {
+        #[cfg(target_os = "macos")]
+        if let Some(scan) = request.scan {
+            super::scan::draw_page(bytes, scan, request.limits)?.write(&mut output)?;
+            continue;
+        }
         if let Some(edit) = edit {
             #[cfg(test)]
             super::tests::fixture_answer(request.format, &bytes);
@@ -122,7 +127,7 @@ fn serve() -> io::Result<()> {
 /// confine a process that holds a socket. This comes before the parent watch,
 /// whose queue macOS lists as a pipe.
 #[cfg(all(unix, not(test)))]
-fn close_inherited() -> io::Result<()> {
+pub(super) fn close_inherited() -> io::Result<()> {
     use cortexkit_sandbox::{open_files, OpenFileKind};
 
     for file in open_files()? {
@@ -154,6 +159,6 @@ fn confine_self() -> io::Result<()> {
 }
 
 #[cfg(any(not(unix), test))]
-fn close_inherited() -> io::Result<()> {
+pub(super) fn close_inherited() -> io::Result<()> {
     Ok(())
 }

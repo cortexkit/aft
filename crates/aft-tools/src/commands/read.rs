@@ -233,12 +233,14 @@ impl PreparedPathRead {
         let (raw_bytes, media) = match self {
             Self::Response(response) => return response,
             Self::Document(input) => {
+                let config = ctx.config();
                 return document::read_with_capture(
                     req,
-                    &crate::root_cache::cache_root(&ctx.config()),
+                    &crate::root_cache::cache_root(&config),
                     input,
+                    config.documents_scans,
                     capture_source,
-                )
+                );
             }
             Self::Floor { fallback, .. } => {
                 return Response::error(id, "denied_floor", fallback);

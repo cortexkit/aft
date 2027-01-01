@@ -118,6 +118,11 @@ fn changing_trailer_wording_fails_every_capped_fixture_assertion() {
             fixture
                 .rendered
                 .replace("Not searched (ignore rules):", "Ignored:")
+        } else if fixture.surface.list_id == "payload.document_scan_pages" {
+            // Both document replies put the cap in the scan notice.
+            fixture
+                .rendered
+                .replace("Scans not read yet:", "Pending scans:")
         } else {
             fixture.rendered.replace("shown ", "displayed ")
         };

@@ -35,7 +35,7 @@ pub fn scan(
     named_formats: &[Format],
     deadline: Instant,
     open: impl Fn(&Path, Instant) -> std::io::Result<Option<NativeStat>> + Sync,
-    read: impl Fn(&Path, &Path, Instant) -> std::io::Result<source::Outcome>,
+    read: impl Fn(&Path, &Path, Instant, bool) -> std::io::Result<source::Outcome>,
     may_match: impl Fn(&Path, &DocumentIdentity) -> bool + Sync,
     visit: impl Fn(&Path, &DocumentText) + Sync,
 ) -> Option<DocumentReport> {
@@ -53,6 +53,7 @@ pub fn scan(
         .canonical_cache_root_opt()
         .unwrap_or_else(|| project.to_path_buf());
     let cache = ctx.cache_dir();
+    let scans = aft_documents::SCANS_SUPPORTED && ctx.config().documents_scans;
     let list = DocumentList::load(&cache, &canonical_root);
     let io = crate::bounded_io::capture();
     let fence = crate::data_layer::read_fence::capture();
@@ -80,10 +81,16 @@ pub fn scan(
                     .ok()
                     .zip(stamp.as_ref())
                     .and_then(|(relative, stamp)| list.known(relative, stamp));
+                let updated = if scans {
+                    identity.and_then(|identity| identity.with_scan_metadata(&cache))
+                } else {
+                    None
+                };
+                let identity = updated.as_ref().or(identity);
                 if let Some(identity) = identity.filter(|identity| !may_match(path, identity)) {
                     return Lookup::Filtered(identity.leaves_out_words());
                 }
-                let known = identity.and_then(|identity| source::known(&cache, identity));
+                let known = identity.and_then(|identity| source::known(&cache, identity, scans));
                 match known {
                     Some(answer) => looked_up(answer, path, &stopped, &visit),
                     None => Lookup::Cold,
@@ -104,7 +111,7 @@ pub fn scan(
         let path = candidate.path;
         let lookup = match lookup {
             Lookup::Cold if stopped() => Lookup::Outcome(source::Outcome::Pending),
-            Lookup::Cold => match read(&path, &cache, deadline) {
+            Lookup::Cold => match read(&path, &cache, deadline, scans) {
                 Ok(answer) => looked_up(answer, &path, &stopped, &visit),
                 Err(error) => Lookup::Error(error),
             },

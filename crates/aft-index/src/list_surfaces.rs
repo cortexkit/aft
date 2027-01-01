@@ -443,6 +443,32 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
     },
     SurfaceEntry {
         requires: None,
+        command: "read",
+        mode: "document",
+        list_id: "payload.document_scan_pages",
+        unit: Unit::Items,
+        narrow: &["startLine", "endLine"],
+        reasons: &[ReasonEntry {
+            reason: Reason::Cap,
+            kind: ReasonKind::Selecting,
+            predicate_name: "append, MAX_DISPLAY_SCAN_NOTE_BYTES",
+        }],
+    },
+    SurfaceEntry {
+        requires: None,
+        command: "zoom",
+        mode: "document",
+        list_id: "payload.document_scan_pages",
+        unit: Unit::Items,
+        narrow: &["symbols", "startLine", "endLine"],
+        reasons: &[ReasonEntry {
+            reason: Reason::Cap,
+            kind: ReasonKind::Selecting,
+            predicate_name: "append, MAX_DISPLAY_SCAN_NOTE_BYTES",
+        }],
+    },
+    SurfaceEntry {
+        requires: None,
         command: "inspect",
         mode: "",
         list_id: "payload.details",

@@ -1228,6 +1228,8 @@ pub struct Config {
     /// a file as it is at a git revision (default: false). While it is off,
     /// the argument is neither advertised nor accepted.
     pub revision_reads: bool,
+    /// Recognize and show text from scanned pages where a recogniser is available.
+    pub documents_scans: bool,
     /// Whether the hashline edit/read surface is enabled for eligible sessions.
     /// Resolved from the public `edit_mode` enum in aft.jsonc.
     pub hashline_enabled: bool,
@@ -1386,6 +1388,7 @@ impl Default for Config {
             format_on_edit: false,
             user_formatting: UserFormatting::default(),
             revision_reads: false,
+            documents_scans: true,
             hashline_enabled: false,
             validate_on_edit: None,
             formatter: HashMap::new(),

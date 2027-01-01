@@ -51,8 +51,15 @@ pub(super) fn read_with_capture(
             file_size,
         )? {
             crate::run_tool_call::read_trace::note_file(input.size);
-            let root = crate::root_cache::cache_root(&ctx.config());
-            return Ok(super::document::read_with_capture(req, &root, input, None));
+            let config = ctx.config();
+            let root = crate::root_cache::cache_root(&config);
+            return Ok(super::document::read_with_capture(
+                req,
+                &root,
+                input,
+                config.documents_scans,
+                None,
+            ));
         }
     }
     if let Some(media) = sniff_media(&buffer[..filled.min(MEDIA_MAGIC_BYTES)]) {

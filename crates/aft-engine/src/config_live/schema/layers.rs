@@ -76,9 +76,11 @@ pub(super) fn set(node: &mut Map<String, Value>, path: &str) {
             "raise_only",
             Some(json!(["off", "credentials", "standard", "strict"])),
         ),
-        "remote_exec.enabled" | "indexes.trigram" | "indexes.semantic" | "indexes.callgraph" => {
-            ("lower_only", Some(json!([false, true])))
-        }
+        "documents.scans"
+        | "remote_exec.enabled"
+        | "indexes.trigram"
+        | "indexes.semantic"
+        | "indexes.callgraph" => ("lower_only", Some(json!([false, true]))),
         "lsp.max_servers"
         | "lsp.worker_rust_analyzers"
         | "lsp.idle_minutes"

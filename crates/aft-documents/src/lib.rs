@@ -18,7 +18,10 @@ mod package;
 pub mod passages;
 pub mod process;
 pub mod readers;
+mod scans;
 mod text;
+#[doc(hidden)]
+pub mod trigrams;
 
 pub use edit::{
     lock_file_beside, EditAuthor, EditNote, EditRefusal, EditRequest, EditedDocument,
@@ -28,7 +31,9 @@ pub use error::DocumentError;
 pub use format::{Format, HEAD_BYTES};
 pub use normalize::nfc;
 pub use process::DocumentReader;
-pub use text::{DocumentText, Gap, GapKind, Locator, Part, PartKind, TextBuilder};
+pub use process::SCANS_SUPPORTED;
+pub use scans::{ScanCandidate, ScanSummary, SCAN_TEXT_WARNING};
+pub use text::{DocumentText, Gap, GapKind, Locator, Part, PartKind, PartSource, TextBuilder};
 
 /// What one document may cost. A reader checks these while it works, not afterwards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

@@ -97,6 +97,13 @@ fn one_line(line: &str) -> String {
     format!("BT /F1 12 Tf 72 710 Td ({line}) Tj ET")
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn unembedded_helvetica() -> Vec<u8> {
+    let mut pdf = Pdf::new();
+    pdf.text("BT /F1 30 Tf 72 710 Td (Birch lantern 7352) Tj ET", "");
+    pdf.finish("")
+}
+
 pub(crate) fn simple_pdf() -> Vec<u8> {
     let mut pdf = Pdf::new();
     pdf.text(&one_line("A page of text"), "");
