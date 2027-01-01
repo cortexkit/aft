@@ -1,0 +1,1 @@
+- **Find words in photos and screenshots.** Search the text in pictures and scans, or open a picture to see its text. Everything stays on your computer.

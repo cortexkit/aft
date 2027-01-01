@@ -75,6 +75,10 @@ impl Key {
             Format::Email => "email",
             Format::Mailbox => "mailbox",
             Format::Pdf => "pdf",
+            Format::Jpeg => "jpeg",
+            Format::Png => "png",
+            Format::Webp => "webp",
+            Format::Tiff => "tiff",
             Format::Unsupported(probe) => probe.cache_key(),
         };
         (

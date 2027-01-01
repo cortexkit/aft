@@ -18,6 +18,7 @@ pub struct Computer {
     /// The module is in the daemon's catalog. A configured module can be
     /// missing from it while the daemon starts.
     pub listed: bool,
+    pub module_version: &'static str,
     /// The `models.list` reply.
     pub models: Value,
     /// The `models.catalog` reply; `None` for a Synapse without a catalog.
@@ -44,6 +45,7 @@ impl Computer {
         Self {
             installed: true,
             listed: true,
+            module_version: "1",
             models: json!({"result": {"alias_rows": [], "models": [], "module_generation": 1, "table_epoch": 2}}),
             replies: None,
             catalog: catalog.map(|states| {
@@ -324,7 +326,8 @@ impl Daemon {
                                     }
                                     let reply = match value["op"].as_str() {
                                         Some("catalog.list") => {
-                                            let mut module = json!({"module_id":"synapse","module_version":"1","roles":[{"role":"management_surface",
+                                            let version = computer.as_ref().map_or("1", |computer| computer.module_version);
+                                            let mut module = json!({"module_id":"synapse","module_version":version,"roles":[{"role":"management_surface",
                                                 "operations":[{"name":"models.list","kind":"query"},{"name":"embed.query","kind":"query"},{"name":"embed.batch","kind":"query"},{"name":"rerank.score","kind":"query"}],
                                                 "config_schema":{"type":"object"},"observability":[],"identity_scope":[]}],"control_ops":[]});
                                             if let Some(state) = state {

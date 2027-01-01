@@ -9,7 +9,7 @@ use objc2_core_foundation::{CFRetained, CFString, CFType};
 
 use crate::process::wire::ScanRequest;
 use crate::readers::pdf::raster;
-use crate::Limits;
+use crate::{Format, Limits};
 
 use super::pixels::Picture;
 
@@ -67,6 +67,7 @@ pub(super) fn recogniser_command(root: &Path) -> io::Result<(Command, TcpListene
 
 pub(in crate::process) fn draw_page(
     bytes: Vec<u8>,
+    format: Format,
     scan: ScanRequest,
     limits: Limits,
 ) -> io::Result<Picture> {
@@ -82,7 +83,11 @@ pub(in crate::process) fn draw_page(
             ));
         }
     }
-    Ok(raster::picture(bytes, scan.page, limits.unpacked_bytes))
+    if format.is_picture() {
+        Ok(super::picture::raster(&bytes, format, scan.page))
+    } else {
+        Ok(raster::picture(bytes, scan.page, limits.unpacked_bytes))
+    }
 }
 
 pub(super) fn version() -> &'static str {

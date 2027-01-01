@@ -336,7 +336,7 @@ impl Materialize {
                 .and_then(|(stamp, relative)| list.known(relative, stamp))
                 .and_then(|identity| source::known(cache, identity, scans));
             let text = known.or_else(|| {
-                crate::commands::grep::documents::read(path, cache, deadline, scans)
+                crate::commands::grep::documents::read(path, cache, deadline, scans, None)
                     .ok()
                     .map(|read| read.answer)
             })?;

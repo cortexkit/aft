@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use aft_base::file_identity::FileIdentity;
 use aft_documents::{
-    DocumentError, DocumentReader, DocumentText, Format, Limits, UnsupportedProbe, HEAD_BYTES,
+    DocumentError, DocumentReader, DocumentText, Format, UnsupportedProbe, HEAD_BYTES,
 };
 use aft_store::ContentKey;
 
@@ -62,7 +62,20 @@ impl Input {
         file: &mut impl Read,
         size: Option<u64>,
     ) -> io::Result<Option<Self>> {
-        let Some(format) = Format::detect(path, &prefix[..prefix.len().min(HEAD_BYTES)]) else {
+        Self::prepare_if(path, prefix, file, size, |format| !format.is_picture())
+    }
+
+    pub(super) fn prepare_if(
+        path: &Path,
+        prefix: &[u8],
+        file: &mut impl Read,
+        size: Option<u64>,
+        admit: impl FnOnce(Format) -> bool,
+    ) -> io::Result<Option<Self>> {
+        let Some(format) =
+            Format::detect_candidate(path, &prefix[..prefix.len().min(HEAD_BYTES)], true)
+                .filter(|format| admit(*format))
+        else {
             return Ok(None);
         };
         Self::collect(format, prefix, file, size).map(Some)
@@ -86,7 +99,7 @@ impl Input {
         file: &mut impl Read,
         size: Option<u64>,
     ) -> io::Result<Self> {
-        let limit = Limits::default().file_bytes;
+        let limit = format.file_limit();
         if let Some(size) = size.filter(|size| *size > limit) {
             return Ok(Self {
                 format,
@@ -125,7 +138,7 @@ impl Input {
     pub(crate) fn resolve_with_saved_scans(self, root: &Path, mode: Mode, scans: bool) -> Outcome {
         if self.oversized {
             return Outcome::Error(DocumentError::FileTooLarge {
-                limit: Limits::default().file_bytes,
+                limit: self.format.file_limit(),
             });
         }
         let reader = DocumentReader::global();
@@ -264,14 +277,16 @@ impl Opened {
     /// Returns `Ok(None)` when the bytes and name don't identify a document,
     /// for example a `.pdf` file with no PDF signature.
     pub(crate) fn prepare(&self) -> io::Result<Option<Input>> {
-        self.prepare_for(false)
+        self.prepare_for(false, false)
     }
 
-    fn prepare_for(&self, named: bool) -> io::Result<Option<Input>> {
+    fn prepare_for(&self, named: bool, scans: bool) -> io::Result<Option<Input>> {
         let mut file = self.file();
         let prefix = head(&mut file)?;
         let size = Some(self.metadata().len());
-        let input = Input::prepare(&self.path, &prefix, &mut file, size)?;
+        let input = Input::prepare_if(&self.path, &prefix, &mut file, size, |format| {
+            scans || !format.is_picture()
+        })?;
         if named && input.is_none() {
             return Input::prepare_unsupported(&self.path, &prefix, &mut file, size);
         }
@@ -282,18 +297,18 @@ impl Opened {
 /// A bounded open for outline and zoom, after they have authorized the path.
 /// If the probe fails before recognizing a format, the original tool still
 /// gets to handle that path, including any access or deadline refusal.
-pub(super) fn probe(path: &Path, allow_cloud: bool) -> Option<Input> {
-    probe_for(path, allow_cloud, false)
+pub(super) fn probe(path: &Path, allow_cloud: bool, scans: bool) -> Option<Input> {
+    probe_for(path, allow_cloud, false, scans)
 }
 
-pub(super) fn probe_named(path: &Path, allow_cloud: bool) -> Option<Input> {
-    probe_for(path, allow_cloud, true)
+pub(super) fn probe_named(path: &Path, allow_cloud: bool, scans: bool) -> Option<Input> {
+    probe_for(path, allow_cloud, true, scans)
 }
 
-fn probe_for(path: &Path, allow_cloud: bool, named: bool) -> Option<Input> {
+fn probe_for(path: &Path, allow_cloud: bool, named: bool, scans: bool) -> Option<Input> {
     crate::bounded_io::with_optional_read(|| {
         crate::bounded_io::run(path, None, move |path| {
-            Opened::open(&path, allow_cloud, |_| Ok(()))?.prepare_for(named)
+            Opened::open(&path, allow_cloud, |_| Ok(()))?.prepare_for(named, scans)
         })
     })?
     .ok()

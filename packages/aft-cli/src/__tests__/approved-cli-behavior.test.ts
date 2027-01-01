@@ -2,9 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { versionedBinaryPath } from "@cortexkit/aft-bridge";
 import { linkCachedExecutable } from "../../../aft-bridge/src/__tests__/test-utils/cached-executable.js";
-import { getAftBinaryName } from "../lib/paths.js";
 import { getSelfVersion } from "../lib/self-version.js";
 
 const commands = ["index", "cache", "backups"] as const;
@@ -19,11 +19,12 @@ function temporary<T>(fn: (root: string) => T): T {
 }
 
 function binary(root: string, version: string, exitCode: number): void {
-  const dir = join(root, "cache", "bin", `v${version}`);
+  const program = versionedBinaryPath(join(root, "cache", "bin"), version);
+  const dir = dirname(program);
   mkdirSync(dir, { recursive: true });
   // The resolver spawns aft.exe directly on Windows, so the fixture must be a
   // real executable. Bun loads the forwarded command's script from our cwd.
-  copyFileSync(process.execPath, join(dir, getAftBinaryName()));
+  copyFileSync(process.execPath, program);
   writeFileSync(join(dir, "exit-code"), String(exitCode));
   const scriptDir = join(root, "commands");
   mkdirSync(scriptDir, { recursive: true });
@@ -40,9 +41,10 @@ function binary(root: string, version: string, exitCode: number): void {
 }
 
 function signalBinary(root: string, version: string): void {
-  const dir = join(root, "cache", "bin", `v${version}`);
+  const program = versionedBinaryPath(join(root, "cache", "bin"), version);
+  const dir = dirname(program);
   mkdirSync(dir, { recursive: true });
-  linkCachedExecutable(join(dir, getAftBinaryName()), "#!/bin/sh\nkill -TERM $$\n");
+  linkCachedExecutable(program, "#!/bin/sh\nkill -TERM $$\n");
 }
 
 function forwarded(root: string, command: string, versionOverride?: string) {

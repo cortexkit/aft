@@ -274,6 +274,65 @@ pub fn plain_parent(path: &Path, checked: &mut HashMap<PathBuf, bool>) -> bool {
         .or_insert_with(|| crate::grep_executor::documents::is_plain(parent))
 }
 
+const MIN_PICTURE_BYTES: u64 = 30 * 1024;
+
+/// A metadata-only eligibility check shared by idle OCR and broad search.
+pub(crate) fn picture_can_fill(root: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let excluded = relative
+        .parent()
+        .into_iter()
+        .flat_map(Path::components)
+        .any(|component| {
+            let name = component.as_os_str().to_string_lossy().to_ascii_lowercase();
+            [".photoslibrary", ".lrdata", ".aplibrary", ".app"]
+                .iter()
+                .any(|ending| name.ends_with(ending))
+                || matches!(
+                    name.as_str(),
+                    "applications"
+                        | "application support"
+                        | "appdata"
+                        | "program files"
+                        | "program files (x86)"
+                        | "windowsapps"
+                        | "cache"
+                        | "caches"
+                        | ".cache"
+                )
+        });
+    !excluded
+        && std::fs::symlink_metadata(path).is_ok_and(|meta| {
+            meta.is_file()
+                && (MIN_PICTURE_BYTES..=aft_documents::PICTURE_FILE_BYTES).contains(&meta.len())
+                && aft_base::cloud_files::require_local_metadata(path, &meta).is_ok()
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn pictures_idle_skips_small_files_and_excluded_trees_below_the_indexed_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("AppData/Local/Temp/project");
+    for (name, bytes, expected) in [
+        ("mail.jpg", MIN_PICTURE_BYTES, true),
+        ("tiny.jpg", MIN_PICTURE_BYTES - 1, false),
+        ("Family.PhotosLibrary/mail.jpg", MIN_PICTURE_BYTES, false),
+        ("Catalog.lrdata/mail.jpg", MIN_PICTURE_BYTES, false),
+        ("Mail.aplibrary/mail.jpg", MIN_PICTURE_BYTES, false),
+        ("Suite.app/Contents/mail.jpg", MIN_PICTURE_BYTES, false),
+        ("AppData/Local/mail.jpg", MIN_PICTURE_BYTES, false),
+        (".cache/mail.jpg", MIN_PICTURE_BYTES, false),
+    ] {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, vec![0; bytes as usize]).unwrap();
+        assert_eq!(picture_can_fill(&root, &path), expected, "{name}");
+    }
+}
+
 fn identity(model: &str, dimensions: usize) -> Option<ModelIdentity> {
     Some(ModelIdentity {
         name: MODEL.into(),

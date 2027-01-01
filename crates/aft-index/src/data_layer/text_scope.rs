@@ -121,8 +121,14 @@ impl ViewScope {
         Self::for_paths(view, search_root, |_| true)
     }
 
-    pub(crate) fn for_documents(view: CheckoutView, search_root: &Path) -> Option<Self> {
-        Self::for_paths(view, search_root, is_document_path)
+    pub(crate) fn for_documents(
+        view: CheckoutView,
+        search_root: &Path,
+        scans: bool,
+    ) -> Option<Self> {
+        Self::for_paths(view, search_root, |path| {
+            document_format(path, scans).is_some()
+        })
     }
 
     fn for_paths(
@@ -270,17 +276,21 @@ impl ViewScope {
         })
     }
 
-    pub(crate) fn document_rows(&self) -> impl Iterator<Item = (PathBuf, SystemTime)> + '_ {
+    pub(crate) fn document_rows(
+        &self,
+        scans: bool,
+    ) -> impl Iterator<Item = (PathBuf, SystemTime)> + '_ {
         let root = self.view.root();
         let published = self
             .view
             .published_documents()
             .iter()
-            .filter_map(|&position| {
+            .filter_map(move |&position| {
                 let record = &self.view.state().paths()[position];
                 let path = record.path.as_slice();
                 if !in_scope(&self.relative, path)
                     || self.changed.contains_key(path)
+                    || (!scans && document_format(path, false).is_none())
                     || !admits_data_path(self.close_cortexkit_data, root, path)
                     || !admits_member(self.denied.as_deref(), path)
                 {
@@ -381,18 +391,18 @@ impl ViewScope {
 }
 
 pub(crate) fn is_document_path(path: &[u8]) -> bool {
+    document_format(path, true).is_some()
+}
+
+fn document_format(path: &[u8], scans: bool) -> Option<aft_documents::Format> {
     let basename = path.rsplit(|byte| *byte == b'/').next().unwrap_or(path);
-    let Some(dot) = basename
+    let dot = basename
         .iter()
         .rposition(|byte| *byte == b'.')
-        .filter(|dot| *dot > 0)
-    else {
-        return false;
-    };
+        .filter(|dot| *dot > 0)?;
     std::str::from_utf8(&basename[dot + 1..])
         .ok()
-        .and_then(aft_documents::Format::from_extension)
-        .is_some()
+        .and_then(|extension| aft_documents::Format::candidate_extension(extension, scans))
 }
 
 fn admits_data_path(close: bool, root: &Path, path: &[u8]) -> bool {

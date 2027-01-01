@@ -1,0 +1,1 @@
+- **On a laptop's battery, the first index for search by meaning waits** until the computer is plugged in, if the processor has to compute it. Questions and files that you've just changed aren't held back. This needs Local AI Engine 0.1.0-alpha.13, whose settings have the switch.

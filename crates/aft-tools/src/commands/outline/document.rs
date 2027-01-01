@@ -17,7 +17,7 @@ pub(super) fn outline_named(
     path: &Path,
     file: &str,
 ) -> Option<Response> {
-    let input = document::probe_named(path, false)?;
+    let input = document::probe_named(path, false, ctx.config().documents_scans)?;
     if matches!(input.format, Format::Unsupported(_)) {
         return input.conversion_response(&crate::root_cache::cache_root(&ctx.config()), &req.id);
     }
@@ -153,7 +153,7 @@ impl DocumentSummaries {
         if discovered {
             self.probe(path).map(|summary| summary.row(label))
         } else {
-            document::probe(path, false)
+            document::probe(path, false, self.scans)
                 .map(|input| document_outline_row(req, ctx, input, path, label))
         }
     }
@@ -190,7 +190,7 @@ impl DocumentSummaries {
             }
             len += read;
         }
-        let Some(format) = Format::detect(path, &sample[..len]) else {
+        let Some(format) = Format::detect_candidate(path, &sample[..len], self.scans) else {
             return Ok((len, None));
         };
         let outcome = self

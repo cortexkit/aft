@@ -35,6 +35,7 @@ pub const DATA_LAYER_BUILD_STAGE: &str = "data_layer_build";
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct DataMeaning {
+    battery_until_ms: Option<u64>,
     pub snapshot: MeaningSnapshot,
     admitted_coverage: Option<Coverage>,
     /// The last fill's failure, kept until a fill succeeds.
@@ -42,6 +43,12 @@ pub struct DataMeaning {
 }
 
 impl DataMeaning {
+    #[doc(hidden)]
+    pub fn battery_paused(&self) -> bool {
+        self.battery_until_ms
+            .is_some_and(|until| until > crate::semantic_index::unix_millis_now())
+    }
+
     /// Names what the lane's answers come from: the view's text generation
     /// and the generation of the vectors. A recorded change and a fill that
     /// lands each change it, so a list cached under it is never served over
@@ -198,9 +205,11 @@ impl DataSemantic {
         // generation reload or a member-cache build.
         let checkout = waits::timed(SearchWait::CheckoutSlot, || ctx.data_checkout())?;
         let _wait = waits::time(SearchWait::MeaningView);
-        Self::from_state(checkout.meaning(|| ctx.data_meaning_config()), || {
-            checkout.last_failure()
-        })
+        Self::from_state(
+            checkout.meaning(|| ctx.data_meaning_config()),
+            checkout.meaning_battery_pause_until_ms(),
+            || checkout.last_failure(),
+        )
     }
 
     /// As [`Self::current`] for status reads: never binds a checkout and
@@ -221,13 +230,25 @@ impl DataSemantic {
     /// left it; starts nothing. `None` while semantic search is off for it.
     #[doc(hidden)]
     pub fn of_checkout(checkout: &crate::data_layer::runtime::DataCheckout) -> Option<Self> {
-        Self::from_state(checkout.meaning_status(), || checkout.last_failure())
+        Self::from_state(
+            checkout.meaning_status(),
+            checkout.meaning_battery_pause_until_ms(),
+            || checkout.last_failure(),
+        )
     }
 
     pub(crate) fn from_state(
         state: MeaningState,
+        battery_until_ms: Option<u64>,
         build_failure: impl FnOnce() -> Option<crate::data_layer::checkout::Failure>,
     ) -> Option<Self> {
+        let stage = |otherwise| {
+            if battery_until_ms.is_some() {
+                aft_base::semantic_status::BATTERY_PAUSE_STATE
+            } else {
+                otherwise
+            }
+        };
         Some(match state {
             MeaningState::Off => return None,
             MeaningState::Unpublished => Self::NotServing(match build_failure() {
@@ -239,7 +260,9 @@ impl DataSemantic {
                 }
                 _ => building(DATA_LAYER_BUILD_STAGE, None),
             }),
-            MeaningState::Starting => Self::NotServing(building(meaning::STARTING_STAGE, None)),
+            MeaningState::Starting => {
+                Self::NotServing(building(stage(meaning::STARTING_STAGE), None))
+            }
             MeaningState::Blocked(failure) => Self::NotServing(blocked(&failure, None)),
             MeaningState::Serving { snapshot, failure } => {
                 let close_data =
@@ -259,6 +282,7 @@ impl DataSemantic {
                     })
                 });
                 let meaning = DataMeaning {
+                    battery_until_ms,
                     snapshot,
                     failure,
                     admitted_coverage,
@@ -279,7 +303,7 @@ impl DataSemantic {
                         // Names no file, so it is safe to show in full.
                         Some(FillFailure::Off(off)) => SemanticIndexStatus::Off(*off),
                         Some(failure) if coverage.is_some() => blocked(failure, coverage),
-                        None => building(meaning::FILLING_STAGE, coverage),
+                        None => building(stage(meaning::FILLING_STAGE), coverage),
                         Some(_) => building(meaning::FILLING_STAGE, None),
                     })
                 }

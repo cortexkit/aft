@@ -63,6 +63,8 @@ fn main() -> ExitCode {
         "a reader still reaches a file, the network or another program: {probe}"
     );
     confined::every_format_is_read();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    confined::empty_picture_is_saved_without_starting_recognition();
     #[cfg(target_os = "macos")]
     confined::recogniser_box_denies_files_and_connections();
     #[cfg(target_os = "macos")]
@@ -122,6 +124,59 @@ mod confined {
             assert!(!text.text.trim().is_empty(), "{format:?}");
             assert!(text.text.contains(expected), "{format:?}: {}", text.text);
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn empty_picture_is_saved_without_starting_recognition() {
+        use aft_documents::process::ScanInput;
+        use image::{DynamicImage, GrayImage, ImageFormat, Luma};
+        use std::sync::Arc;
+
+        let directory = aft_base::private_storage::create_temp_dir_in(
+            &std::env::temp_dir(),
+            "aft-confined-picture",
+        )
+        .unwrap();
+        let mut bytes = Cursor::new(Vec::new());
+        DynamicImage::ImageLuma8(GrayImage::from_pixel(800, 600, Luma([255])))
+            .write_to(&mut bytes, ImageFormat::Png)
+            .unwrap();
+        let bytes = bytes.into_inner();
+        let content = ContentKey::of(&bytes);
+        let reader = DocumentReader::global();
+        let base = reader
+            .read(
+                directory.path(),
+                Format::Png,
+                content,
+                bytes.clone(),
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(base.picture_long_side, Some(800));
+        assert_eq!(base.scan_candidates().next().unwrap().label, "photo");
+        let finished = reader
+            .read_scan(ScanInput {
+                root: directory.path(),
+                content,
+                bytes: &bytes,
+                base: Arc::clone(&base),
+                page: 1,
+                idle: false,
+                deadline: Instant::now() + Duration::from_secs(10),
+                #[cfg(target_os = "linux")]
+                prepare: |_| panic!("a white picture must not need a recogniser"),
+                #[cfg(target_os = "linux")]
+                model_storage: directory.path(),
+            })
+            .unwrap();
+        assert!(!finished.leaves_out_words());
+        let again = reader.with_saved_scans(directory.path(), content, base);
+        assert_eq!(finished, again);
+        assert!(again.scan_candidates().next().is_none());
+        assert!(again.parts.iter().all(|part| part.source.is_none()));
+        println!("confined_reader: a picture without ink was saved without recognition");
     }
 
     #[cfg(target_os = "macos")]

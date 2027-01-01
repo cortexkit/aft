@@ -15,6 +15,9 @@ pub struct DocumentText {
     /// In the order of the text. A part ends where the next one begins.
     pub parts: Vec<Part>,
     pub gaps: Vec<Gap>,
+    /// Longest side of a picture, or of its largest TIFF page, from its header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_long_side: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,7 +44,7 @@ pub enum PartSource {
 
 impl Part {
     pub fn search_place(&self) -> String {
-        if self.source == Some(PartSource::Scan) {
+        if self.source == Some(PartSource::Scan) && self.label != "photo" {
             format!("{}, scan", self.label)
         } else {
             self.label.clone()
@@ -338,6 +341,7 @@ impl TextBuilder {
             self.text.pop();
         }
         DocumentText {
+            picture_long_side: None,
             format,
             title: title
                 .map(|title| crate::normalize::text(&title).into_owned())

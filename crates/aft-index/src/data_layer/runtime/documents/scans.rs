@@ -1,8 +1,14 @@
 use super::*;
 
+pub(super) const MAX_PICTURES: usize = if cfg!(target_os = "macos") {
+    5000
+} else {
+    1000
+};
 pub(super) struct Round {
     pub remaining: VecDeque<PathBuf>,
     pub list: DocumentList,
+    pub since_write: usize,
 }
 
 impl Work {
@@ -45,11 +51,18 @@ impl Work {
             let Ok(relative) = path.strip_prefix(root) else {
                 continue;
             };
+            let picture = Format::candidate(&path, true).is_some_and(Format::is_picture);
+            let identity = NativeStat::read(&path)
+                .ok()
+                .and_then(|stamp| round.list.known(relative, &stamp));
             if aft_base::read_deny::holds_target(&path)
-                || !NativeStat::read(&path)
-                    .ok()
-                    .and_then(|stamp| round.list.known(relative, &stamp))
-                    .is_some_and(|identity| identity.might_have_scans(&settings.cache))
+                || (if picture {
+                    !crate::document_plane::picture_can_fill(root, &path)
+                        || identity
+                            .is_some_and(|identity| !identity.might_have_scans(&settings.cache))
+                } else {
+                    !identity.is_some_and(|identity| identity.might_have_scans(&settings.cache))
+                })
             {
                 continue;
             }
@@ -57,13 +70,22 @@ impl Work {
             let Ok(open) = source::OpenDocument::open_search(&path, deadline) else {
                 continue;
             };
-            let Ok(input) = open.prepare(&path, &settings.cache, deadline) else {
+            let stamp = open.stamp.clone();
+            let Ok(mut input) = open.prepare(&path, &settings.cache, deadline) else {
                 continue;
             };
             if self.documents_stopped() || !self.scan_round_matches(&settings) {
                 return false;
             }
-            match input.scan_one(&settings.cache, &settings.model_storage, deadline) {
+            let progress = input.scan_one(&settings.cache, &settings.model_storage, deadline);
+            if picture && identity.is_none() {
+                if let Some((stamp, identity)) = stamp.zip(input.extract(&settings.cache, deadline))
+                {
+                    round.list.insert(relative.to_owned(), stamp, identity);
+                    round.since_write += 1;
+                }
+            }
+            match progress {
                 source::IdleScan::Done => {}
                 source::IdleScan::More => round.remaining.push_front(path),
                 source::IdleScan::Wait => {
@@ -90,16 +112,28 @@ impl Work {
                 .is_some_and(|now| Arc::ptr_eq(now, settings))
     }
 
-    fn save_scan_round(&self, settings: &Arc<Settings>, round: Round) {
+    fn save_scan_round(&self, settings: &Arc<Settings>, mut round: Round) {
         let mut state = self.documents.state.lock();
         if !state.dirty
-            && !round.remaining.is_empty()
             && state
                 .settings
                 .as_ref()
                 .is_some_and(|now| Arc::ptr_eq(now, settings))
         {
-            state.scans = Some(round);
+            if round.since_write > 0
+                && (round.remaining.is_empty() || round.since_write >= CHECKPOINT_FILES)
+            {
+                if round
+                    .list
+                    .publish(&settings.cache, self.checkout.root())
+                    .is_ok()
+                {
+                    round.since_write = 0;
+                }
+            }
+            if !round.remaining.is_empty() {
+                state.scans = Some(round);
+            }
         }
     }
 

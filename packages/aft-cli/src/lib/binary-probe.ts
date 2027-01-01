@@ -1,13 +1,14 @@
 import { existsSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import {
   compareSemver,
   findExecutablesOnPath,
   isNativeExecutable,
   PLATFORM_ARCH_MAP,
   spawnSync,
+  versionedBinaryPath,
 } from "@cortexkit/aft-bridge";
 import { CLI } from "./cli.js";
 import { getAftBinaryCacheDir, getAftBinaryName } from "./paths.js";
@@ -200,14 +201,14 @@ interface BinarySearchLocation {
 }
 
 /**
- * Newest binary cached under `<cache>/v<semver>/<name>`.
+ * Newest binary in the versioned cache.
  *
  * Versions are compared semantically, not lexically or by mtime: `v0.9.0` must
  * not beat `v0.10.0`, and a leftover `v0.0.0` directory must not win by sorting.
  * Only directories that actually hold the binary are considered, so an
  * interrupted download cannot shadow a complete older install.
  */
-function newestCachedBinary(cacheDir: string, binaryName: string): string | null {
+function newestCachedBinary(cacheDir: string): string | null {
   let entries: string[];
   try {
     entries = readdirSync(cacheDir);
@@ -220,7 +221,7 @@ function newestCachedBinary(cacheDir: string, binaryName: string): string | null
   for (const entry of entries) {
     const version = entry.match(CACHE_VERSION_DIR)?.[1];
     if (!version) continue;
-    const path = join(cacheDir, entry, binaryName);
+    const path = versionedBinaryPath(cacheDir, version);
     try {
       if (!existsSync(path)) continue;
     } catch {
@@ -238,24 +239,23 @@ function newestCachedBinary(cacheDir: string, binaryName: string): string | null
  */
 function cacheLocation(preferredVersion?: string): BinarySearchLocation {
   const cacheDir = getAftBinaryCacheDir();
-  const binaryName = getAftBinaryName();
   const label = "binary cache";
   const installedHere = `\`${CLI} doctor --fix\` installs here`;
 
   if (preferredVersion) {
-    const tag = preferredVersion.startsWith("v") ? preferredVersion : `v${preferredVersion}`;
+    const path = versionedBinaryPath(cacheDir, preferredVersion);
     return {
       label,
-      paths: [join(cacheDir, tag, binaryName)],
-      emptyReason: `no ${tag}/${binaryName} under ${cacheDir} (${installedHere})`,
+      paths: [path],
+      emptyReason: `no ${relative(cacheDir, path)} under ${cacheDir} (${installedHere})`,
     };
   }
 
-  const newest = newestCachedBinary(cacheDir, binaryName);
+  const newest = newestCachedBinary(cacheDir);
   return {
     label,
     paths: newest ? [newest] : [],
-    emptyReason: `no v<version>/${binaryName} under ${cacheDir} (${installedHere})`,
+    emptyReason: `no ${relative(cacheDir, versionedBinaryPath(cacheDir, "<version>"))} under ${cacheDir} (${installedHere})`,
   };
 }
 
