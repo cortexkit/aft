@@ -1436,6 +1436,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_standing_bind_ack_does_not_derive_a_session_cache_key() {
+        let _storage = crate::test_env::without_storage_override();
         let storage = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
         let ctx = Arc::new(AppContext::from_app(
@@ -1697,10 +1698,12 @@ mod tests {
         root: ProjectRootId,
         standing: StandingActor,
         _volume: crate::walk_boundary::simulated_volumes::SimulatedVolume,
+        _storage_override: crate::test_env::StorageOverrideGuard,
     }
 
     impl BoundCacheSession {
         fn start() -> Self {
+            let storage_override = crate::test_env::without_storage_override();
             let temp = tempfile::tempdir().unwrap();
             let project = temp.path().join("project");
             let storage = temp.path().join("storage");
@@ -1737,6 +1740,7 @@ mod tests {
                 root,
                 standing,
                 _volume: volume,
+                _storage_override: storage_override,
             }
         }
 
@@ -2312,12 +2316,14 @@ mod tests {
         session: Arc<AppContext>,
         actor: StandingActor,
         standing_root: ProjectRootId,
+        _storage_override: crate::test_env::StorageOverrideGuard,
     }
 
     impl OwnedActorFixture {
         fn new() -> Self {
             use crate::config::{IndexConfig, IndexRootConfig};
 
+            let storage_override = crate::test_env::without_storage_override();
             let storage = tempfile::tempdir().unwrap();
             let session_dir = tempfile::tempdir().unwrap();
             let standing_dir = tempfile::tempdir().unwrap();
@@ -2353,6 +2359,7 @@ mod tests {
                 session,
                 actor,
                 standing_root: ProjectRootId::from_path(&standing).unwrap(),
+                _storage_override: storage_override,
             }
         }
 
@@ -2724,6 +2731,7 @@ mod tests {
 
     #[test]
     fn standing_builds_unrelated_roots_while_a_bound_session_holds_its_lifecycle() {
+        let _storage = crate::test_env::without_storage_override();
         use crate::config::{IndexConfig, IndexRootConfig};
         use std::time::{Duration, Instant};
 
@@ -2843,12 +2851,14 @@ mod tests {
         actor: StandingActor,
         config: Config,
         entry: StandingRootEntry,
+        _storage_override: crate::test_env::StorageOverrideGuard,
     }
 
     impl StandingFixture {
         fn new(indexes: Vec<IndexKind>) -> Self {
             use crate::config::{IndexConfig, IndexRootConfig};
 
+            let storage_override = crate::test_env::without_storage_override();
             let storage = tempfile::tempdir().unwrap();
             let project = tempfile::tempdir().unwrap();
             let root = std::fs::canonicalize(project.path()).unwrap();
@@ -2886,6 +2896,7 @@ mod tests {
                 actor,
                 config,
                 entry,
+                _storage_override: storage_override,
             }
         }
 

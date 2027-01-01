@@ -1141,9 +1141,11 @@ pub(crate) fn start(connection_file: &Path, app: &Arc<crate::context::App>, stor
         return;
     }
     let (wake, receiver) = tokio::sync::mpsc::channel(1);
+    let mut outbox = Outbox::new();
+    outbox.staging = Some(Default::default());
     if SENDER
         .set(Writer {
-            outbox: parking_lot::Mutex::new(Outbox::new()),
+            outbox: parking_lot::Mutex::new(outbox),
             wake,
             limits: parking_lot::Mutex::new(outbox::ceilings()),
             store: store::Store::new(app.clone(), storage_dir.join("aft.db")),
@@ -1153,6 +1155,7 @@ pub(crate) fn start(connection_file: &Path, app: &Arc<crate::context::App>, stor
         count(StartExisting);
         return;
     }
+    tokio::spawn(stage_records(SENDER.get().expect("display writer started")));
     tokio::spawn(send_loop(connection_file.to_path_buf(), receiver));
     tokio::spawn(notice_pull::flush_pending());
     tokio::spawn(notice_pull::restore_awaited());
@@ -1161,9 +1164,63 @@ pub(crate) fn start(connection_file: &Path, app: &Arc<crate::context::App>, stor
 
 /// Write what the display store still collects. Called once the module's
 /// connection has ended, before the process exits.
-pub(in crate::subc) fn stop() {
+pub(in crate::subc) async fn stop() {
     if let Some(writer) = SENDER.get() {
-        writer.store.stop();
+        let deadline = Instant::now() + store::STOP_WAIT;
+        with_staging(writer, |queue| {
+            queue.closing = true;
+            queue.wake.notify_one();
+        });
+        let _ = tokio::time::timeout_at(deadline.into(), async {
+            while with_staging(writer, |queue| queue.unstored()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        report_staging_loss(with_staging(writer, |queue| {
+            queue.report(Instant::now(), true)
+        }));
+        writer
+            .store
+            .stop(deadline.saturating_duration_since(Instant::now()));
+    }
+}
+
+fn with_staging<T>(writer: &Writer, f: impl FnOnce(&mut outbox::staging::Staging) -> T) -> T {
+    f(writer
+        .outbox
+        .lock()
+        .staging
+        .as_mut()
+        .expect("staging enabled"))
+}
+
+fn report_staging_loss(record_count: usize) {
+    if record_count > 0 {
+        counters::count_many(StagingLost, record_count as u64);
+        tracing::warn!(
+            record_count,
+            "display records were lost before they could be announced"
+        );
+    }
+}
+
+async fn stage_records(writer: &Writer) {
+    let wake = with_staging(writer, |queue| queue.wake.clone());
+    loop {
+        let (batch, lost) = with_staging(writer, |queue| {
+            let now = Instant::now();
+            (queue.batch(now), queue.report(now, false))
+        });
+        report_staging_loss(lost);
+        if batch.is_empty() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), wake.notified()).await;
+        } else if let Ok(stored @ 1..) = writer.store.stage(batch).await {
+            with_staging(writer, |queue| queue.stored(stored));
+            crate::late_result_bus::display_committed();
+        } else {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 }
 
@@ -1740,22 +1797,31 @@ pub(crate) fn bash_terminal(
 
 pub(crate) use crate::late_result_bus::display::declared_display;
 
-pub(crate) fn take_due_read() -> Option<(String, Vec<u8>)> {
-    with_outbox(|outbox| {
-        let now = std::time::Instant::now();
-        let id = outbox.reads.due(now)?;
+pub(crate) fn take_due_read() -> Option<(String, Option<Vec<u8>>)> {
+    with_outbox(due_read).flatten()
+}
+
+fn due_read(outbox: &mut Outbox) -> Option<(String, Option<Vec<u8>>)> {
+    let now = Instant::now();
+    if let Some(id) = outbox.reads.due(now) {
         let bytes = outbox.reads.read(&id, now)?;
-        Some((id, bytes))
-    })
-    .flatten()
+        return Some((id, Some(bytes)));
+    }
+    Some((outbox.staging.as_ref()?.due(now)?, None))
 }
 
 pub(crate) fn mark_read_published(id: &str, published: bool) {
-    with_outbox(|outbox| {
-        outbox
-            .reads
-            .published(id, published, std::time::Instant::now());
-    });
+    if let Some(writer) = SENDER.get() {
+        read_published(&mut writer.outbox.lock(), id, published);
+    }
+}
+
+fn read_published(outbox: &mut Outbox, id: &str, published: bool) {
+    let now = Instant::now();
+    outbox.reads.published(id, published, now);
+    if let Some(staging) = &mut outbox.staging {
+        staging.published(id, published, now);
+    }
 }
 
 pub(crate) fn with_outbox<T>(f: impl FnOnce(&mut Outbox) -> T) -> Option<T> {
@@ -1766,7 +1832,7 @@ pub(crate) fn with_outbox<T>(f: impl FnOnce(&mut Outbox) -> T) -> Option<T> {
 
 pub(crate) async fn announce(
     id: String,
-    bytes: Vec<u8>,
+    bytes: Option<Vec<u8>>,
     publish: impl std::future::Future<Output = Result<(), &'static str>>,
 ) -> Result<(), &'static str> {
     let writer = SENDER.get().ok_or("display_store_not_started")?;
@@ -1776,11 +1842,13 @@ pub(crate) async fn announce(
 async fn announce_retained(
     writer: &Writer,
     id: String,
-    bytes: Vec<u8>,
+    bytes: impl Into<Option<Vec<u8>>>,
     publish: impl std::future::Future<Output = Result<(), &'static str>>,
 ) -> Result<(), &'static str> {
-    if !writer.store.persist(id.clone(), bytes).await? {
-        return Err("display_store_deferred");
+    if let Some(bytes) = bytes.into() {
+        if !writer.store.persist(id.clone(), bytes).await? {
+            return Err("display_store_deferred");
+        }
     }
     publish.await?;
     writer.store.acknowledged(id).await
@@ -1854,7 +1922,7 @@ async fn read_for_reader(
         // Pending notices are not readable from memory before they reach the store.
         return writer.store.read(request.record_id, now_ms).await;
     }
-    let memory = writer.outbox.lock().reads.read(&request.record_id, now);
+    let memory = writer.outbox.lock().read(&request.record_id, now);
     if let Some(bytes) = memory {
         return Ok(bytes);
     }

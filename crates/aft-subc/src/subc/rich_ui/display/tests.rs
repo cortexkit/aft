@@ -1856,7 +1856,7 @@ async fn display_read_restart_reopens_identical_frozen_bytes_and_preserves_reade
     .await
     .unwrap();
     writer.outbox.lock().reads.published(&id, true, now);
-    writer.store.stop();
+    writer.store.stop(store::STOP_WAIT);
     drop(writer);
     let reopened = crate::db::open(&path).unwrap();
     let ack: i64 = reopened
@@ -2131,7 +2131,7 @@ async fn a_collected_acceptance_is_dropped_when_the_record_is_announced_again() 
     })
     .await
     .unwrap_err();
-    writer.store.stop();
+    writer.store.stop(store::STOP_WAIT);
     assert_eq!(acknowledged_records(&path), ["once"]);
 }
 
@@ -2142,7 +2142,7 @@ async fn a_stop_writes_collected_acceptances_and_later_ones_at_once() {
     let writer = test_writer(path.clone());
     announce_accepted(&writer, "a").await;
     assert!(acknowledged_records(&path).is_empty());
-    writer.store.stop();
+    writer.store.stop(store::STOP_WAIT);
     assert_eq!(acknowledged_records(&path), ["a"]);
     announce_accepted(&writer, "b").await;
     assert_eq!(acknowledged_records(&path), ["a", "b"]);

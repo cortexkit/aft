@@ -169,6 +169,7 @@ async fn start_with(
     says: Says,
     views: Vec<Option<Value>>,
 ) -> (Arc<Session>, Arc<AppContext>, Vec<String>) {
+    let _env = crate::test_env::process_env_lock();
     let (writer, mut written) = mpsc::channel(16);
     let (incoming_tx, mut incoming_rx) = mpsc::channel(16);
     let replies = readiness::PendingControlReplies::default();

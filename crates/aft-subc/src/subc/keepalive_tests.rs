@@ -54,6 +54,7 @@ struct Harness {
 
 impl Harness {
     async fn start(support: bool, cap: u64) -> Self {
+        let _storage = crate::test_env::without_storage_override();
         let corr = NEXT.fetch_add(1, Ordering::SeqCst);
         let (dir, root) = test_support::test_root("call-keepalive");
         let user = test_support::bind_config_without_indexes(dir.path());

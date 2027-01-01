@@ -1,0 +1,1 @@
+- **Display cards** are kept in order through bursts of tool activity, even when the display service is slow to answer.

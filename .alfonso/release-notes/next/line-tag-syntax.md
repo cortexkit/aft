@@ -1,0 +1,1 @@
+- **Line-tag edits** now warn when a change leaves invalid syntax, while keeping the edit on disk.
