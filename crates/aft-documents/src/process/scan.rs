@@ -10,6 +10,9 @@ use crate::DocumentText;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod job;
+mod model_source;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(super) mod picture;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod pixels;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -73,12 +76,12 @@ pub struct ScanInput<'a> {
     pub root: &'a Path,
     pub content: ContentKey,
     pub bytes: &'a [u8],
-    /// The PDF's own text, so search metadata can be rebuilt with the scan.
+    /// The document's own text and page places, so search metadata can be rebuilt.
     pub base: Arc<DocumentText>,
     pub page: u32,
     pub idle: bool,
     pub deadline: Instant,
-    /// Called only once the PDF reader has found nonblank pixels, and off the
+    /// Called only once the document reader has found nonblank pixels, and off the
     /// caller's thread so a model download cannot block the tool's reply.
     /// `Ok(None)` leaves the page pending while assets are being installed.
     #[cfg(any(target_os = "linux", windows))]
@@ -97,15 +100,27 @@ impl super::DocumentReader {
     pub fn read_scan(&self, _: ScanInput<'_>) -> Option<Arc<DocumentText>> {
         None
     }
-}
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-impl super::DocumentReader {
-    pub fn scan_unavailable(&self, _: &Path, _: ContentKey, _: u32) -> Option<ScanUnavailable> {
+    pub fn read_scan_geometry(&self, _: ScanInput<'_>) -> Option<Arc<DocumentText>> {
         None
     }
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+impl super::DocumentReader {
+    pub fn scan_unavailable(
+        &self,
+        _: &Path,
+        _: crate::Format,
+        _: ContentKey,
+        _: u32,
+    ) -> Option<ScanUnavailable> {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(in crate::process) mod heic;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -120,7 +135,7 @@ pub(super) fn version() -> &'static str {
     }
     #[cfg(any(target_os = "linux", windows))]
     {
-        "pp-ocrv6-small-28fe5895-b8f84f0b-7330ab7-2"
+        "pp-ocrv6-small-28fe5895-b8f84f0b-7330ab7-3"
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {

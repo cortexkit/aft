@@ -494,6 +494,7 @@ pub(crate) fn run(dispatch: Dispatch) {
 
     input_budget.close();
     let shutdown_started = Instant::now();
+    aft_engine::shutdown_lsp_install_processes_at_exit();
     aft::slog_info!(
         "shutdown phase=begin graceful_stdin={}",
         graceful_stdin_shutdown

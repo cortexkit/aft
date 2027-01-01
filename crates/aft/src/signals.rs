@@ -79,6 +79,14 @@ unsafe extern "system" fn windows_console_handler(ctrl_type: u32) -> i32 {
             | CTRL_LOGOFF_EVENT
             | CTRL_SHUTDOWN_EVENT
     ) {
+        // Windows keeps AFT running after Ctrl+C or Ctrl+Break is handled.
+        // Stop accepting installer children only for events that end the process.
+        if matches!(
+            ctrl_type,
+            CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
+        ) {
+            aft_engine::shutdown_lsp_install_processes_at_exit();
+        }
         if let Some((bg_registries, lsp_children)) = WINDOWS_SIGNAL_REGISTRIES.get() {
             for registry in bg_registries {
                 registry.detach();

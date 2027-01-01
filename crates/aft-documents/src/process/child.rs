@@ -101,7 +101,8 @@ fn serve() -> io::Result<()> {
     {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if let Some(scan) = request.scan {
-            super::scan::draw_page(bytes, scan, request.limits)?.write(&mut output)?;
+            super::scan::draw_page(bytes, request.format, scan, request.limits)?
+                .write(&mut output)?;
             continue;
         }
         if let Some(edit) = edit {
@@ -113,6 +114,12 @@ fn serve() -> io::Result<()> {
         }
         #[cfg(test)]
         if let Some(answer) = super::tests::fixture_answer(request.format, &bytes) {
+            wire::write_answer(&mut output, &answer)?;
+            continue;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if request.format.is_picture() {
+            let answer = super::scan::picture::describe(request.format, &bytes, request.limits);
             wire::write_answer(&mut output, &answer)?;
             continue;
         }

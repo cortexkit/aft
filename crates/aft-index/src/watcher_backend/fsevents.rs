@@ -194,6 +194,11 @@ impl ProjectWatcher {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown);
+        let native_exit = {
+            let shutdown = Arc::clone(&shutdown);
+            let wake = Arc::clone(&wake);
+            tx.register_native_stop(move || request_stop(&shutdown, &wake))
+        };
         #[cfg(test)]
         let batch_lstats = Arc::new(std::sync::Mutex::new(Vec::new()));
         #[cfg(test)]
@@ -201,6 +206,7 @@ impl ProjectWatcher {
         let join = thread::Builder::new()
             .name("aft-fsevents-backend".to_string())
             .spawn(move || {
+                let _native_exit = native_exit;
                 // Drop the stream before retiring the directory it watches.
                 let _marker_directory = marker_directory;
                 let mut stream = stream;
@@ -284,7 +290,7 @@ impl ProjectWatcher {
                                 &last_delivered_id,
                                 &tx,
                             ) {
-                                let _ = tx.send(Err(error));
+                                tx.send_terminal_error(error);
                                 return;
                             }
                         }
@@ -336,7 +342,7 @@ impl ProjectWatcher {
                                     &last_delivered_id,
                                     &tx,
                                 ) {
-                                    let _ = tx.send(Err(error));
+                                    tx.send_terminal_error(error);
                                     return;
                                 }
                                 installed_paths = paths;
@@ -420,10 +426,15 @@ fn replace_stream_exclusions(
     Ok(())
 }
 
+fn request_stop(shutdown: &AtomicBool, wake: &Wake) {
+    if !shutdown.swap(true, Ordering::AcqRel) {
+        wake.signal();
+    }
+}
+
 impl Drop for ProjectWatcher {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        self.wake.signal();
+        request_stop(&self.shutdown, &self.wake);
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }

@@ -22,11 +22,51 @@ pub(super) fn narrow(
     scope: &GrepScope,
     filters: PathFilters,
 ) -> Result<PathFilters, String> {
+    let Some(named) = collect(params, scope, |pattern| vec![pattern.map(str::to_owned)])? else {
+        return Ok(filters);
+    };
+    Ok(filters.with_named_paths(named))
+}
+
+pub(super) fn pictures(params: &Value, scope: &GrepScope) -> (Option<PathFilters>, bool) {
+    let only = params["path_patterns"].as_array().is_some_and(|patterns| {
+        !patterns.is_empty()
+            && patterns.iter().all(|pattern| {
+                pattern.as_str().is_some_and(|glob| {
+                    super::expand_braces(glob)
+                        .iter()
+                        .all(|glob| super::documents::picture_glob(glob))
+                })
+            })
+    });
+    let paths = collect(params, scope, |pattern| {
+        pattern
+            .into_iter()
+            .flat_map(super::expand_braces)
+            .filter(|glob| super::documents::picture_glob(glob))
+            .map(Some)
+            .collect()
+    });
+    (
+        paths
+            .ok()
+            .flatten()
+            .filter(|paths| !paths.is_empty())
+            .map(|paths| PathFilters::default().with_named_paths(paths)),
+        only,
+    )
+}
+
+fn collect(
+    params: &Value,
+    scope: &GrepScope,
+    select: impl Fn(Option<&str>) -> Vec<Option<String>>,
+) -> Result<Option<Vec<NamedPath>>, String> {
     let (Some(paths), Some(patterns)) = (
         params["path"].as_array(),
         params["path_patterns"].as_array(),
     ) else {
-        return Ok(filters);
+        return Ok(None);
     };
     let roots = scope
         .roots
@@ -41,9 +81,12 @@ pub(super) fn narrow(
             let below = own.strip_prefix(resolved).ok()?;
             Some(root.join(below))
         });
-        named.push(NamedPath::new(&folder.unwrap_or(own), pattern.as_str())?);
+        let folder = folder.unwrap_or(own);
+        for selected in select(pattern.as_str()) {
+            named.push(NamedPath::new(&folder, selected.as_deref())?);
+        }
     }
-    Ok(filters.with_named_paths(named))
+    Ok(Some(named))
 }
 
 fn resolved(path: &Path) -> PathBuf {

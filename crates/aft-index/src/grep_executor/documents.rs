@@ -49,8 +49,9 @@ struct Accumulator {
     rows: BTreeMap<(PathBuf, u32), GrepMatch>,
 }
 
+pub use scope::PictureSelection;
 pub use scope::{is_plain, Omitted};
-pub use visit::{scan, scan_with_notes, DocumentReport};
+pub use visit::{scan, scan_with_notes, DocumentReport, PictureRead};
 
 /// A grep matcher that shares the original-file access check and text read
 /// with passage ranking.
@@ -134,6 +135,7 @@ pub fn search(
     params: &GrepParams,
     named_files: &[PathBuf],
     named_formats: &[Format],
+    pictures: &PictureSelection,
     pattern: &CompiledPattern,
     deadline: Instant,
     open: impl Fn(&Path, Instant) -> std::io::Result<Option<aft_base::native_stat::NativeStat>> + Sync,
@@ -143,6 +145,7 @@ pub fn search(
             Instant,
             bool,
             Option<&source::SearchBatch>,
+            Option<PictureRead<'_>>,
         ) -> std::io::Result<source::ReadOutcome>
         + Sync,
 ) -> Option<DocumentGrep> {
@@ -155,6 +158,7 @@ pub fn search(
         params,
         named_files,
         named_formats,
+        pictures,
         deadline,
         true,
         open,
@@ -308,7 +312,9 @@ fn place(
         Format::Word | Format::OpenText => PartKind::Heading,
         Format::Excel | Format::OldExcel | Format::OpenSheet => PartKind::Sheet,
         Format::PowerPoint | Format::OpenPresentation => PartKind::Slide,
-        Format::Pdf => PartKind::Page,
+        Format::Pdf | Format::Jpeg | Format::Png | Format::Webp | Format::Tiff => PartKind::Page,
+        #[cfg(target_os = "macos")]
+        Format::Heic => PartKind::Page,
         Format::Epub => PartKind::Chapter,
         Format::Email | Format::Mailbox => PartKind::Message,
         Format::Unsupported(_) => return "document".into(),
@@ -335,7 +341,7 @@ fn place(
             return format!("{label}!{column}{row}");
         }
     }
-    if part.source == Some(PartSource::Scan) {
+    if part.source == Some(PartSource::Scan) && !(format.is_picture() && label == "photo") {
         format!("{label}, scan")
     } else {
         label
@@ -386,7 +392,11 @@ mod tests {
         };
         let matches = Mutex::new(Accumulator::default());
         match_document(
-            Path::new("Budget.xlsx"),
+            Path::new(if text.format == Format::Pdf {
+                "receipt.pdf"
+            } else {
+                "Budget.xlsx"
+            }),
             &text.text,
             &text.parts,
             Some(text.format),
@@ -467,5 +477,78 @@ mod tests {
             assert_eq!(hits[0].place, expected);
             assert_eq!(hits[0].first_line, rows[0].line as u32);
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn page_model_grep_finds_literal_punctuation_in_a_saved_table() {
+        use aft_documents::{
+            page_model::{self, Block, Kind, Reading, Rect, SavedPage, SimplePage},
+            DocumentReader, GapKind,
+        };
+        use aft_store::ContentKey;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let content = ContentKey::of(b"invented scanned form");
+        let mut builder = TextBuilder::new(4096);
+        builder.begin(
+            PartKind::Page,
+            "page 4",
+            None,
+            1,
+            Locator::Page { number: 4 },
+        );
+        builder.gap(GapKind::PageWithoutText, Some("page 4".into()), 1);
+        let base = Arc::new(builder.finish(Format::Pdf, None));
+        let reader = DocumentReader::global();
+        reader.keep_simple_page_for_test(dir.path(), content, 4, "First reading".into(), &base);
+        let block = Block {
+            kind: Kind::Table,
+            rect: Rect([0, 0, 10, 10]),
+            order: 0,
+            score: 0.9,
+        };
+        let simple = SimplePage {
+            turns: 0,
+            unknown_letters: false,
+            lines: vec![("First reading".into(), [0.1, 0.1, 0.8, 0.8])],
+        };
+        let word = "Müller_INV&[<Söhne>]";
+        let joined = page_model::join(
+            &simple,
+            (10, 10),
+            &[Reading {
+                block,
+                text: "<table><tr><td>Müller_INV&amp;[&lt;Söhne&gt;]</td></tr></table>".into(),
+            }],
+        );
+        assert!(grep(
+            &regex::escape(word),
+            &reader.with_saved_scans(dir.path(), content, Arc::clone(&base))
+        )
+        .is_empty());
+        reader.keep_model_page(
+            dir.path(),
+            content,
+            4,
+            SavedPage {
+                fingerprint: "fake-form-model".into(),
+                blocks_version: page_model::BLOCKS_VERSION,
+                whole: false,
+                rendered: joined.map(|joined| joined.text),
+                blocks: vec![block.rect],
+            },
+            &base,
+        );
+        let saved = reader.with_saved_scans(dir.path(), content, base);
+        let rows = grep(&regex::escape(word), &saved);
+        assert_eq!(
+            rows.len(),
+            1,
+            "literal cell spelling was lost: {}",
+            saved.text
+        );
+        assert_eq!(rows[0].place.as_deref(), Some("page 4, scan"));
     }
 }

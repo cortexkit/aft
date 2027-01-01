@@ -3,13 +3,17 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 
 const WORKERS: usize = 2;
-const MAX_WORKERS: usize = 64;
+#[cfg(target_os = "linux")]
+const MAX_BACKEND_WORKERS: usize = 64;
+// Even if 64 filter turns are blocked in OS calls, ordinary roots can run.
+const MAX_FILTER_WORKERS: usize = 66;
 const STALLED_TURN: Duration = Duration::from_millis(500);
 const EXTRA_WORKER_IDLE: Duration = Duration::from_secs(2);
 pub(crate) const EVENTS_PER_TURN: usize = 32;
@@ -24,6 +28,7 @@ type Job = Box<dyn FnMut() -> Turn + Send>;
 
 pub(crate) struct Pool {
     name: &'static str,
+    max_workers: usize,
     supervisor: &'static Arc<Supervisor>,
     state: Mutex<State>,
     changed: Condvar,
@@ -57,6 +62,7 @@ enum Phase {
 pub(crate) struct Signal {
     pool: Arc<Pool>,
     id: u64,
+    wake_queued: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for Pool {
@@ -70,6 +76,23 @@ impl std::fmt::Debug for Pool {
 impl Signal {
     pub(crate) fn wake(&self) {
         let mut state = self.pool.state.lock();
+        self.wake_locked(&mut state);
+    }
+
+    pub(crate) fn wake_without_waiting(&self) {
+        if let Some(mut state) = self.pool.state.try_lock() {
+            self.wake_locked(&mut state);
+        } else if !self.wake_queued.swap(true, Ordering::AcqRel) {
+            // A native producer must not wait for the worker queue lock.
+            let _ = self
+                .pool
+                .supervisor
+                .control
+                .send(Control::Wake(self.clone()));
+        }
+    }
+
+    fn wake_locked(&self, state: &mut State) {
         let Some(entry) = state.entries.get_mut(&self.id) else {
             return;
         };
@@ -82,7 +105,7 @@ impl Signal {
                     state.deadlines.remove(&(at, self.id));
                 }
                 state.ready.push_back(self.id);
-                self.pool.arm_if_needed(&mut state);
+                self.pool.arm_if_needed(state);
                 self.pool.changed.notify_one();
             }
         }
@@ -110,23 +133,26 @@ impl Signal {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn backend() -> io::Result<&'static Arc<Pool>> {
     static POOL: OnceLock<Option<Arc<Pool>>> = OnceLock::new();
-    pool(&POOL, "aft-inotify-work")
+    pool(&POOL, "aft-inotify-work", MAX_BACKEND_WORKERS)
 }
 
 pub(crate) fn filter() -> io::Result<&'static Arc<Pool>> {
     static POOL: OnceLock<Option<Arc<Pool>>> = OnceLock::new();
-    pool(&POOL, "aft-watcher-work")
+    pool(&POOL, "aft-watcher-work", MAX_FILTER_WORKERS)
 }
 
 fn pool(
     slot: &'static OnceLock<Option<Arc<Pool>>>,
     name: &'static str,
+    max_workers: usize,
 ) -> io::Result<&'static Arc<Pool>> {
     slot.get_or_init(|| {
         let pool = Arc::new(Pool {
             name,
+            max_workers,
             supervisor: Supervisor::shared()?,
             state: Mutex::new(State {
                 workers: WORKERS,
@@ -160,7 +186,7 @@ fn pool(
 
 impl Pool {
     fn stall_alarm(&self, state: &State, now: Instant) -> Option<Instant> {
-        if state.running.len() != state.workers || state.workers >= MAX_WORKERS {
+        if state.running.len() != state.workers || state.workers >= self.max_workers {
             return None;
         }
         let due = if state.ready.is_empty() {
@@ -236,6 +262,7 @@ impl Pool {
         let signal = Signal {
             pool: self.clone(),
             id,
+            wake_queued: Arc::new(AtomicBool::new(false)),
         };
         // The first turn checks queues that filled during attachment. Later
         // sends wake this entry, including ones concurrent with that turn.
@@ -335,10 +362,13 @@ impl Pool {
     }
 }
 
-#[derive(Default)]
 struct Supervisor {
-    alarms: Mutex<HashMap<usize, (Instant, Weak<Pool>)>>,
-    changed: Condvar,
+    control: crossbeam_channel::Sender<Control>,
+}
+
+enum Control {
+    Arm(Instant, Weak<Pool>),
+    Wake(Signal),
 }
 
 impl Supervisor {
@@ -346,44 +376,50 @@ impl Supervisor {
         static SUPERVISOR: OnceLock<Option<Arc<Supervisor>>> = OnceLock::new();
         SUPERVISOR
             .get_or_init(|| {
-                let supervisor = Arc::new(Self::default());
-                let worker = supervisor.clone();
+                let (control, inbox) = crossbeam_channel::unbounded();
                 std::thread::Builder::new()
                     .name("aft-watch-alarm".into())
-                    .spawn(move || worker.run())
+                    .spawn(move || Self::run(inbox))
                     .ok()?;
-                Some(supervisor)
+                Some(Arc::new(Self { control }))
             })
             .as_ref()
     }
 
     fn arm(&self, pool: &Arc<Pool>, at: Instant) {
-        self.alarms
-            .lock()
-            .insert(Arc::as_ptr(pool) as usize, (at, Arc::downgrade(pool)));
-        self.changed.notify_one();
+        let _ = self.control.send(Control::Arm(at, Arc::downgrade(pool)));
     }
 
-    fn next_alarm(&self) -> (Instant, Weak<Pool>) {
-        let mut alarms = self.alarms.lock();
+    fn run(inbox: crossbeam_channel::Receiver<Control>) {
+        let mut alarms = HashMap::<usize, (Instant, Weak<Pool>)>::new();
         loop {
-            let Some((&key, &(at, _))) = alarms.iter().min_by_key(|(_, (at, _))| *at) else {
-                self.changed.wait(&mut alarms);
-                continue;
-            };
-            if at <= Instant::now() {
-                return alarms.remove(&key).expect("due watcher alarm");
-            }
-            self.changed.wait_until(&mut alarms, at);
-        }
-    }
-
-    fn run(&self) {
-        loop {
-            let (at, pool) = self.next_alarm();
-            if let Some(pool) = pool.upgrade() {
-                // Never acquire a pool lock while holding the alarm lock.
-                pool.on_alarm(at);
+            let control =
+                if let Some((&key, &(at, _))) = alarms.iter().min_by_key(|(_, (at, _))| *at) {
+                    if at <= Instant::now() {
+                        let (_, pool) = alarms.remove(&key).expect("due watcher alarm");
+                        if let Some(pool) = pool.upgrade() {
+                            pool.on_alarm(at);
+                        }
+                        continue;
+                    }
+                    match inbox.recv_deadline(at) {
+                        Ok(control) => control,
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+                    }
+                } else if let Ok(control) = inbox.recv() {
+                    control
+                } else {
+                    return;
+                };
+            match control {
+                Control::Arm(at, pool) => {
+                    alarms.insert(pool.as_ptr() as usize, (at, pool));
+                }
+                Control::Wake(signal) => {
+                    signal.wake_queued.store(false, Ordering::Release);
+                    signal.wake();
+                }
             }
         }
     }
@@ -395,9 +431,63 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
+    fn a_native_inbox_wake_survives_repeated_pool_lock_contention() {
+        use crate::watcher_filter::raw_inbox::raw_event_channel_with_capacity;
+
+        const ROUNDS: u32 = 2048;
+        const TIMEOUT: Duration = Duration::from_secs(3);
+        static POOL: OnceLock<Option<Arc<Pool>>> = OnceLock::new();
+        let pool = pool(&POOL, "aft-test-watch-wake", MAX_FILTER_WORKERS).unwrap();
+        let (raw, inbox) = raw_event_channel_with_capacity(1);
+        let waker = inbox.waker();
+        let (report, ran) = mpsc::channel();
+        let signal = pool.submit(
+            move || match inbox.try_recv() {
+                Ok(Ok(event)) => {
+                    let id = event.info().unwrap().parse::<u32>().unwrap();
+                    report.send(id).unwrap();
+                    Turn::Park(None)
+                }
+                Err(mpsc::TryRecvError::Disconnected) => Turn::Done,
+                Err(mpsc::TryRecvError::Empty) => Turn::Park(None),
+                Ok(Err(error)) => panic!("unexpected raw error: {error}"),
+            },
+            |signal| waker.connect(signal),
+        );
+        let (send_event, requested) = mpsc::channel::<u32>();
+        let (sent, enqueued) = mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            for id in requested {
+                raw.send(Ok(
+                    notify::Event::new(notify::EventKind::Other).set_info(&id.to_string())
+                ))
+                .unwrap();
+                sent.send(()).unwrap();
+            }
+        });
+        for id in 0..ROUNDS {
+            let deadline = Instant::now() + TIMEOUT;
+            let mut state = pool.state.lock();
+            while !matches!(state.entries[&signal.id].phase, Phase::Parked(None)) {
+                assert!(Instant::now() < deadline, "turn {id} did not park");
+                pool.changed
+                    .wait_for(&mut state, Duration::from_micros(250));
+            }
+            send_event.send(id).unwrap();
+            let result = enqueued.recv_timeout(TIMEOUT);
+            drop(state);
+            result.expect("the producer waited for the pool lock");
+            assert_eq!(ran.recv_timeout(TIMEOUT), Ok(id), "turn {id} lost its wake");
+        }
+        drop(send_event);
+        sender.join().unwrap();
+        signal.wait();
+    }
+
+    #[test]
     fn deadlines_get_workers_without_another_wake_even_after_a_spare_retires() {
         static POOL: OnceLock<Option<Arc<Pool>>> = OnceLock::new();
-        let pool = pool(&POOL, "aft-test-watch").unwrap();
+        let pool = pool(&POOL, "aft-test-watch", MAX_FILTER_WORKERS).unwrap();
         let due = Instant::now() + Duration::from_secs(2);
         let timer = |at| {
             let (report, ran) = mpsc::channel();

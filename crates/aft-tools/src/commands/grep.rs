@@ -322,6 +322,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     let named_formats = document_enabled
         .then(|| documents::include_formats(&params.include))
         .unwrap_or_default();
+    let pictures = documents::picture_selection(req, &scope, &params.include);
     let mut document_result = document_enabled
         .then(|| {
             grep_executor::documents::search(
@@ -332,6 +333,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
                 &params,
                 &file_roots,
                 &named_formats,
+                &pictures,
                 &compiled,
                 super::document::deadline(),
                 documents::stamp,

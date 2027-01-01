@@ -17,6 +17,17 @@ pub(super) struct Candidate {
     pub(super) path: PathBuf,
     pub(super) list_root: PathBuf,
     modified: SystemTime,
+    pub(super) picture: bool,
+    pub(super) recognize_picture: bool,
+    pub(super) omit_picture: bool,
+}
+
+#[derive(Default)]
+pub struct PictureSelection {
+    pub includes: PathFilters,
+    pub paths: Option<PathFilters>,
+    /// At least one of the request's selectors can only name pictures.
+    pub only: bool,
 }
 
 pub(super) struct Candidates {
@@ -53,12 +64,15 @@ pub(super) fn candidates(
     params: &GrepParams,
     named_files: &[PathBuf],
     named_formats: &[Format],
+    pictures: &PictureSelection,
+    scans: bool,
     notes: bool,
     deadline: Instant,
     reuse_walk: bool,
 ) -> Option<Candidates> {
     let mut files = HashMap::new();
     let mut note_folders = HashMap::new();
+    let mut picture_folders = HashMap::new();
     let mut omitted = Omitted::default();
     let mut incomplete = false;
     let current = view(ctx);
@@ -68,7 +82,7 @@ pub(super) fn candidates(
     for root in &mut scope.roots {
         let named_file = named_files.contains(&root.search_root);
         if named_file
-            && Format::from_name(&root.search_root).is_none()
+            && Format::candidate(&root.search_root, scans).is_none()
             && !(notes && crate::document_plane::is_note(&root.search_root))
         {
             continue;
@@ -78,6 +92,7 @@ pub(super) fn candidates(
             continue;
         }
         let filters = root.path_filters(filters, named_file);
+        let photo_includes = root.path_filters(&pictures.includes, named_file);
         let check = root
             .external_read_request
             .as_ref()
@@ -86,7 +101,15 @@ pub(super) fn candidates(
             });
         let mut consider =
             |path: &Path, time: Option<SystemTime>, single_name, can_note_omission| {
-                let format = Format::from_name(path);
+                let format = Format::candidate(path, scans);
+                let picture = format.is_some_and(Format::is_picture);
+                let named_picture = picture
+                    && (named_file
+                        || photo_includes.matches_include_name(&root.filter_root, path)
+                        || pictures
+                            .paths
+                            .as_ref()
+                            .is_some_and(|paths| paths.matches(&root.filter_root, path)));
                 if format.is_none() && !(notes && plain && crate::document_plane::is_note(path)) {
                     return;
                 }
@@ -101,8 +124,11 @@ pub(super) fn candidates(
                 {
                     return;
                 }
+                let outside_picture_scope = picture
+                    && !named_picture
+                    && (!plain || !crate::document_plane::plain_parent(path, &mut picture_folders));
                 if let Some(format) = format {
-                    if !plain && !format.is_mail() && !named_formats.contains(&format) {
+                    if !picture && !plain && !format.is_mail() && !named_formats.contains(&format) {
                         if can_note_omission {
                             omitted.add(path, format);
                         }
@@ -111,22 +137,45 @@ pub(super) fn candidates(
                 } else if !crate::document_plane::plain_parent(path, &mut note_folders) {
                     return;
                 }
+                let recognize_picture = named_picture && (named_file || pictures.only);
+                let list_root = if path.starts_with(&canonical_root) {
+                    canonical_root.clone()
+                } else if let Some(source) = &root.held_source {
+                    source.0.view.root().to_path_buf()
+                } else if named_file {
+                    path.parent().unwrap_or(path).to_path_buf()
+                } else {
+                    root.search_root.clone()
+                };
+                let omit_picture = outside_picture_scope
+                    || (picture && !recognize_picture && {
+                        let indexed_root = list_root.clone();
+                        !crate::bounded_io::run(path, Some(deadline), move |path| {
+                            Ok(crate::document_plane::picture_can_fill(
+                                &indexed_root,
+                                &path,
+                            ))
+                        })
+                        .unwrap_or(false)
+                    });
                 files
                     .entry(path.to_path_buf())
+                    .and_modify(|candidate: &mut Candidate| {
+                        candidate.recognize_picture |= recognize_picture;
+                        candidate.omit_picture &= omit_picture;
+                    })
                     .or_insert_with(|| Candidate {
                         path: path.to_path_buf(),
-                        modified: time
-                            .or_else(|| crate::bounded_io::metadata(path).ok()?.modified().ok())
-                            .unwrap_or(SystemTime::UNIX_EPOCH),
-                        list_root: if path.starts_with(&canonical_root) {
-                            canonical_root.clone()
-                        } else if let Some(source) = &root.held_source {
-                            source.0.view.root().to_path_buf()
-                        } else if named_file {
-                            path.parent().unwrap_or(path).to_path_buf()
+                        picture,
+                        recognize_picture,
+                        omit_picture,
+                        modified: if picture && !recognize_picture {
+                            SystemTime::UNIX_EPOCH
                         } else {
-                            root.search_root.clone()
+                            time.or_else(|| crate::bounded_io::metadata(path).ok()?.modified().ok())
+                                .unwrap_or(SystemTime::UNIX_EPOCH)
                         },
+                        list_root,
                     });
             };
         if named_file {
@@ -163,11 +212,11 @@ pub(super) fn candidates(
                     }
                     continue;
                 }
-            } else if let Some(listing) = source
-                .and_then(|source| ViewScope::for_documents(source.view.clone(), &root.search_root))
-            {
+            } else if let Some(listing) = source.and_then(|source| {
+                ViewScope::for_documents(source.view.clone(), &root.search_root, scans)
+            }) {
                 if listing.covers_directory() {
-                    for (path, modified) in listing.document_rows() {
+                    for (path, modified) in listing.document_rows(scans) {
                         if filters.matches(&root.filter_root, &path) {
                             consider(&path, Some(modified), false, true);
                         }
@@ -214,15 +263,22 @@ pub(super) fn candidates(
             .cmp(&a.modified)
             .then_with(|| a.path.cmp(&b.path))
     });
-    let excess = files.len().saturating_sub(MAX_DOCUMENTS);
-    let excess_mail = files
-        .get(MAX_DOCUMENTS..)
-        .unwrap_or_default()
-        .iter()
-        .filter(|file| Format::from_name(&file.path).is_some_and(Format::is_mail))
-        .map(|file| file.path.clone())
-        .collect();
-    files.truncate(MAX_DOCUMENTS);
+    let mut documents = 0;
+    let mut excess_mail = Vec::new();
+    files.retain(|file| {
+        if file.picture {
+            return true;
+        }
+        documents += 1;
+        if documents <= MAX_DOCUMENTS {
+            return true;
+        }
+        if Format::from_name(&file.path).is_some_and(Format::is_mail) {
+            excess_mail.push(file.path.clone());
+        }
+        false
+    });
+    let excess = documents.saturating_sub(MAX_DOCUMENTS);
     Some(Candidates {
         files,
         excess,
@@ -273,6 +329,9 @@ fn format_name(format: Format) -> &'static str {
         Format::Epub => "EPUB",
         Format::Email | Format::Mailbox => "email",
         Format::Pdf => "PDF",
+        Format::Jpeg | Format::Png | Format::Webp | Format::Tiff => "pictures",
+        #[cfg(target_os = "macos")]
+        Format::Heic => "pictures",
         Format::Unsupported(_) => "unsupported document",
     }
 }

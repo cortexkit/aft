@@ -1,9 +1,11 @@
 //! What the filter has noted by the time a cookie arrives.
 
+use super::runtime::wake_for_shutdown;
 use super::*;
 use crate::watcher_backend::counters::WatcherCounters;
 use notify::event::{CreateKind, DataChange, MetadataKind, ModifyKind};
 use notify::{Event, EventKind};
+use std::thread::JoinHandle;
 
 struct Fixture {
     root: PathBuf,
@@ -93,7 +95,7 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        wake_for_shutdown(&self.shutdown);
+        wake_for_shutdown(&self.shutdown, false);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

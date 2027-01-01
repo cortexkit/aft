@@ -264,3 +264,6 @@ impl SemanticIndexStatus {
 pub const SEMANTIC_MASS_REFRESH_MIN_FILES: usize = 32;
 pub const BUILTIN_CODE_MODEL_NOTE: &str =
     "The Local AI Engine has no model for code on this computer, so AFT uses its own small one.";
+pub const BATTERY_PAUSE_STATE: &str = "paused_on_battery";
+pub const BATTERY_PAUSE_LINE: &str =
+    "The semantic index will continue when the computer is plugged in.";

@@ -98,7 +98,8 @@ impl Scope {
         let folder = folder_scope::folder();
         let named_document = file
             .as_deref()
-            .is_some_and(|path| Format::from_name(path).is_some());
+            .and_then(|path| Format::candidate(path, ctx.config().documents_scans))
+            .is_some();
         let mut scope = Self {
             named: named_document,
             documents: None,
@@ -183,6 +184,7 @@ impl Scope {
             &params,
             &named_files,
             &[],
+            &Default::default(),
             deadline,
             false,
             grep::documents::stamp,
@@ -447,6 +449,7 @@ impl Documents {
     pub(super) fn bounded(&self) -> bool {
         self.pattern_capped
             || self.report.pending > 0
+            || self.report.unknown_pictures() > 0
             || self.report.excess > 0
             || self.report.incomplete_walk
             || !self.report.partly_searched.is_empty()
@@ -718,7 +721,64 @@ pub(super) struct GrepPage {
     pub(super) shown: usize,
 }
 
+/// One result from ordinary text files: a single matching line, or a file with
+/// all the lines that are listed for it.
+pub(super) struct TextRow<'a> {
+    pub(super) lines: &'a [GrepMatch],
+    /// Matching lines of the file that aren't listed.
+    pub(super) more_in_file: usize,
+    pub(super) value: Value,
+}
+
+impl<'a> TextRow<'a> {
+    pub(super) fn line(line: &'a GrepMatch, value: Value) -> Self {
+        Self {
+            lines: std::slice::from_ref(line),
+            more_in_file: 0,
+            value,
+        }
+    }
+
+    fn push(&self, out: &mut snippet_bounds::BudgetedText, project: &Path, index: usize) -> bool {
+        let first = &self.lines[0];
+        let file = first.file.strip_prefix(project).unwrap_or(&first.file);
+        let file = aft_base::windows_path::display_path_text(file);
+        let separator = if out.is_empty() { "" } else { "\n\n" };
+        if self.lines.len() == 1 && self.more_in_file == 0 {
+            return out.push(&format!("{separator}{file}:{}", first.line))
+                && snippet_bounds::push_snippet_lines(out, index, &first.line_text);
+        }
+        let mut listed = self
+            .lines
+            .iter()
+            .map(|line| format!("{}: {}", line.line, line.line_text.trim_end()))
+            .collect::<Vec<_>>();
+        if self.more_in_file > 0 {
+            listed.push(format!("+{} more in this file", self.more_in_file));
+        }
+        out.push(&format!("{separator}{file}"))
+            && snippet_bounds::push_snippet_lines(out, index, &listed.join("\n"))
+    }
+}
+
 impl GrepPage {
+    /// The page of a pattern search. Its rows can be cut by the page or the text
+    /// budget, so the count of matching files and lines stands under them.
+    pub(super) fn pattern_text(
+        &self,
+        ranked_files: Option<usize>,
+        summary: &GrepResult,
+        interpreted_as: &str,
+    ) -> String {
+        let mut text = self.text.clone();
+        if ranked_files.is_some_and(|files| files > 0) {
+            text.push_str("\n\nBesides documents, ");
+            text.push_str(&regex_route::ranked_count_line(summary));
+        }
+        text.push_str(&format!("\n[interpreted_as: {interpreted_as}]"));
+        text
+    }
+
     pub(super) fn build(
         request: ValidatedPageRequest,
         matches: &[GrepMatch],
@@ -730,21 +790,25 @@ impl GrepPage {
         let text_hits: Vec<_> = match ranked {
             Some(ranked) => ranked
                 .iter()
-                .map(|file| (&file.lines[0], Some(file)))
+                .map(|file| (file.lines.as_slice(), Some(file)))
                 .collect(),
-            None => matches.iter().map(|line| (line, None)).collect(),
+            None => matches
+                .iter()
+                .map(|line| (std::slice::from_ref(line), None))
+                .collect(),
         };
         Self::from_text(
             request,
             text_hits,
             |_| true,
             project,
-            |(line, ranked)| {
-                let value = ranked.map_or_else(
-                    || grep_match_to_json(line, source),
+            |(lines, ranked)| TextRow {
+                lines,
+                more_in_file: ranked.map_or(0, |file| file.more_in_file),
+                value: ranked.map_or_else(
+                    || grep_match_to_json(&lines[0], source),
                     |file| ranked_file_to_json(file, source),
-                );
-                (line, value)
+                ),
             },
         )
     }
@@ -754,7 +818,7 @@ impl GrepPage {
         rows: impl IntoIterator<Item = T>,
         exact: impl Fn(&T) -> bool,
         project: &Path,
-        render: impl Fn(T) -> (&'a GrepMatch, Value),
+        render: impl Fn(T) -> TextRow<'a>,
     ) -> Option<Self> {
         let documents = active().filter(|documents| documents.has_hits())?;
         let page = documents.page(rows, exact, request);
@@ -764,16 +828,9 @@ impl GrepPage {
         for (index, item) in page.rows.into_iter().enumerate() {
             let (value, printed) = match item {
                 Item::Text(item) => {
-                    let (line, value) = render(item);
-                    let file = line.file.strip_prefix(project).unwrap_or(&line.file);
-                    let separator = if out.is_empty() { "" } else { "\n\n" };
-                    let printed =
-                        out.push(&format!(
-                            "{separator}{}:{}",
-                            aft_base::windows_path::display_path_text(file),
-                            line.line
-                        )) && snippet_bounds::push_snippet_lines(&mut out, index, &line.line_text);
-                    (value, printed)
+                    let row = render(item);
+                    let printed = row.push(&mut out, project, index);
+                    (row.value, printed)
                 }
                 Item::Document(id) => {
                     let row = documents.result(id);

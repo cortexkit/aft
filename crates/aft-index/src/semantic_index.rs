@@ -974,9 +974,7 @@ fn finish_semantic_index_build(
 ///
 /// Keep readers in sync with this list so they can explain each status to users.
 ///
-/// `empty` is absent on purpose: it was the loaded index object's entry count
-/// wearing a status word, and it is no longer emitted. Readers still recognise
-/// it, because a daemon older than that change can still send it.
+/// Older daemons emitted `empty` for a loaded index with no entries.
 pub const SEMANTIC_INDEX_STATUS_WORDS: &[&str] = &[
     "backend_unavailable",
     "building",
@@ -986,6 +984,7 @@ pub const SEMANTIC_INDEX_STATUS_WORDS: &[&str] = &[
     "failed",
     "loading",
     "off",
+    "paused_on_battery",
     "ready",
     "refreshing",
     "unavailable",
@@ -1321,6 +1320,7 @@ pub fn with_query_budget_for_test<R>(timeout_ms: u64, action: impl FnOnce() -> R
 struct BuildRequestBudget {
     batch_size: usize,
     deadline_ms: u64,
+    can_wait: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2940,6 +2940,7 @@ impl SemanticEmbeddingModel {
         BuildRequestBudget {
             batch_size,
             deadline_ms: self.build_request_deadline_ms(batch_size),
+            can_wait: false,
         }
     }
 
@@ -11365,6 +11366,7 @@ Connection: close
             EmbeddingRequestPolicy::Build(BuildRequestBudget {
                 batch_size: 1,
                 deadline_ms: 5_000,
+                can_wait: false,
             }),
             None,
             None,

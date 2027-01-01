@@ -1,6 +1,6 @@
 [package]
 name = "aft-index"
-version = "0.89.0"
+version = "0.90.0"
 edition = "2021"
 description = "Search indexes and filesystem watchers for Agent Foundational Toolkit"
 license = "MIT"
@@ -31,18 +31,19 @@ test-timing-hooks = ["aft-base/test-timing-hooks", "aft-db/test-timing-hooks", "
 test-hooks = ["aft-base/test-hooks", "aft-base/test-support", "aft-compress/test-support", "aft-db/test-hooks", "aft-db/test-support", "aft-edit/test-hooks", "aft-edit/test-support", "aft-parse/test-hooks", "aft-parse/test-support", "aft-net/test-hooks", "aft-net/test-support"]
 
 [dependencies]
-aft-base = { path = "../aft-base", version = "0.89.0" }
-aft-net = { path = "../aft-net", version = "0.89.0" }
-aft-compress = { path = "../aft-compress", version = "0.89.0" }
-aft-db = { path = "../aft-db", version = "0.89.0" }
-aft-documents = { path = "../aft-documents", version = "0.89.0" }
-aft-edit = { path = "../aft-edit", version = "0.89.0" }
-aft-parse = { path = "../aft-parse", version = "0.89.0" }
-aft-store = { path = "../aft-store", version = "0.89.0" }
+aft-base = { path = "../aft-base", version = "0.90.0" }
+aft-net = { path = "../aft-net", version = "0.90.0" }
+aft-compress = { path = "../aft-compress", version = "0.90.0" }
+aft-db = { path = "../aft-db", version = "0.90.0" }
+aft-documents = { path = "../aft-documents", version = "0.90.0" }
+aft-edit = { path = "../aft-edit", version = "0.90.0" }
+aft-parse = { path = "../aft-parse", version = "0.90.0" }
+aft-store = { path = "../aft-store", version = "0.90.0" }
 log = "0.4"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+semver = "1"
 crossbeam-channel = "0.5"
 parking_lot = "0.12"
 libc = "0.2"
@@ -61,6 +62,7 @@ globset = "0.4"
 sha1 = "0.10"
 sha2 = { version = "0.10", features = ["compress"] }
 crc32fast = "1"
+base64 = "0.22"
 blake3 = "1"
 rustc-hash = "2"
 rusqlite = { version = "0.43", features = ["bundled", "backup", "trace", "functions"] }
@@ -102,12 +104,12 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-aft-documents = { path = "../aft-documents", version = "0.89.0", features = ["test-support"] }
-aft-store = { path = "../aft-store", version = "0.89.0", features = ["test-support"] }
-aft-base = { path = "../aft-base", version = "0.89.0", features = ["test-support"] }
-aft-db = { path = "../aft-db", version = "0.89.0", features = ["test-support"] }
-aft-edit = { path = "../aft-edit", version = "0.89.0", features = ["test-support"] }
-aft-parse = { path = "../aft-parse", version = "0.89.0", features = ["test-support"] }
+aft-documents = { path = "../aft-documents", version = "0.90.0", features = ["test-support"] }
+aft-store = { path = "../aft-store", version = "0.90.0", features = ["test-support"] }
+aft-base = { path = "../aft-base", version = "0.90.0", features = ["test-support"] }
+aft-db = { path = "../aft-db", version = "0.90.0", features = ["test-support"] }
+aft-edit = { path = "../aft-edit", version = "0.90.0", features = ["test-support"] }
+aft-parse = { path = "../aft-parse", version = "0.90.0", features = ["test-support"] }
 rustls.workspace = true
 ring = "0.17"
 rcgen = "0.13"

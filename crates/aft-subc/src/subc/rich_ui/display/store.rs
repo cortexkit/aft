@@ -32,8 +32,9 @@ pub(super) struct Store {
     app: Arc<App>,
     accepted: Arc<parking_lot::Mutex<Accepted>>,
     database: PathBuf,
-    pending_awaited: Arc<AtomicUsize>,
-    deferred_awaited: parking_lot::Mutex<HashMap<String, (Instant, Duration)>>,
+    started_at_ms: i64,
+    pending_notices: Arc<AtomicUsize>,
+    deferred_notices: parking_lot::Mutex<HashMap<String, (Instant, Duration)>>,
 }
 
 impl Store {
@@ -42,8 +43,9 @@ impl Store {
             app,
             accepted: Default::default(),
             database,
-            pending_awaited: Default::default(),
-            deferred_awaited: Default::default(),
+            started_at_ms: display_records::now_ms(),
+            pending_notices: Default::default(),
+            deferred_notices: Default::default(),
         }
     }
 
@@ -170,12 +172,13 @@ impl Store {
     }
 
     pub(super) async fn activate_awaited_notice(&self, id: String) -> Result<(), &'static str> {
-        let pending = self.pending_awaited.clone();
+        let pending = self.pending_notices.clone();
+        let started_at_ms = self.started_at_ms;
         self.run(move |conn| {
             let now = display_records::now_ms();
             display_records::activate_awaited_notice(conn, &id, now)?;
             pending.store(
-                display_records::count_pending_awaited_notices(conn, now)?,
+                display_records::count_pending_notices(conn, now, started_at_ms)?,
                 Ordering::Release,
             );
             Ok(())
@@ -195,35 +198,40 @@ impl Store {
             .await
     }
 
-    pub(super) async fn restore_awaited_count(&self) -> Result<usize, &'static str> {
-        let pending = self.pending_awaited.clone();
+    pub(super) async fn restore_pending_notice_count(&self) -> Result<usize, &'static str> {
+        let pending = self.pending_notices.clone();
+        let started_at_ms = self.started_at_ms;
         self.run(move |conn| {
-            let count =
-                display_records::count_pending_awaited_notices(conn, display_records::now_ms())?;
+            let count = display_records::count_pending_notices(
+                conn,
+                display_records::now_ms(),
+                started_at_ms,
+            )?;
             pending.store(count, Ordering::Release);
             Ok(count)
         })
         .await
     }
 
-    pub(super) async fn pending_awaited_notice(&self) -> Result<Option<String>, &'static str> {
-        if self.pending_awaited.load(Ordering::Acquire) == 0 {
+    pub(super) async fn pending_notice(&self) -> Result<Option<String>, &'static str> {
+        if self.pending_notices.load(Ordering::Acquire) == 0 {
             return Ok(None);
         }
         let now = Instant::now();
         let deferred = self
-            .deferred_awaited
+            .deferred_notices
             .lock()
             .iter()
             .filter_map(|(id, (next, _))| (*next > now).then(|| id.clone()))
             .collect::<Vec<_>>();
-        let pending = self.pending_awaited.clone();
+        let pending = self.pending_notices.clone();
+        let started_at_ms = self.started_at_ms;
         self.run(move |conn| {
             let now = display_records::now_ms();
-            let selected = display_records::pending_awaited_notice(conn, now, &deferred)?;
+            let selected = display_records::pending_notice(conn, now, started_at_ms, &deferred)?;
             if selected.is_none() {
                 pending.store(
-                    display_records::count_pending_awaited_notices(conn, now)?,
+                    display_records::count_pending_notices(conn, now, started_at_ms)?,
                     Ordering::Release,
                 );
             }
@@ -232,26 +240,27 @@ impl Store {
         .await
     }
 
-    pub(super) async fn acknowledged_awaited_notice(&self, id: String) -> Result<(), &'static str> {
-        let pending = self.pending_awaited.clone();
+    pub(super) async fn acknowledge_pending_notice(&self, id: String) -> Result<(), &'static str> {
+        let pending = self.pending_notices.clone();
+        let started_at_ms = self.started_at_ms;
         let stored_id = id.clone();
         self.run(move |conn| {
             let now = display_records::now_ms();
             display_records::acknowledged(conn, &stored_id, now)?;
             pending.store(
-                display_records::count_pending_awaited_notices(conn, now)?,
+                display_records::count_pending_notices(conn, now, started_at_ms)?,
                 Ordering::Release,
             );
             Ok(())
         })
         .await?;
-        self.deferred_awaited.lock().remove(&id);
+        self.deferred_notices.lock().remove(&id);
         Ok(())
     }
 
-    pub(super) fn defer_awaited_notice(&self, id: String) {
+    pub(super) fn defer_notice(&self, id: String) {
         let now = Instant::now();
-        let mut deferred = self.deferred_awaited.lock();
+        let mut deferred = self.deferred_notices.lock();
         deferred
             .retain(|_, (next, _)| now.saturating_duration_since(*next) < Duration::from_secs(60));
         let entry = deferred

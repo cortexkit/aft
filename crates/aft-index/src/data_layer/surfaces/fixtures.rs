@@ -52,6 +52,7 @@ pub fn settled(ctx: &dyn IndexHost) -> DataStoreReport {
 pub fn largest_meaning_fill_health() -> serde_json::Value {
     let fill = MeaningReport {
         builtin_code_model: false,
+        battery_until_ms: None,
         plane: MeaningPlane::Serving {
             complete: false,
             refreshing: false,

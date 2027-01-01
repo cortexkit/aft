@@ -24,6 +24,9 @@ use tokio::net::{TcpListener, TcpStream};
 const SESSION_ID: &str = "subc-detach-session";
 const ROUTE_CHANNEL: u16 = 1;
 
+#[path = "subc_detach_test/installer.rs"]
+mod installer;
+
 #[test]
 fn subc_background_bash_survives_module_process_group_restart() {
     background_bash_survives_restart(None);
@@ -816,6 +819,7 @@ fn drain_with_live_lsp_servers_and_writer(
             flush_hold,
             phase_rendezvous.then_some(phase_events_path.as_path()),
             None,
+            &[],
         );
         let mut stream = accept_module(&listener).await;
         for (index, project) in projects.iter().enumerate() {
@@ -1261,6 +1265,7 @@ impl ModuleProcess {
             None,
             None,
             None,
+            &[],
         )
     }
 
@@ -1282,6 +1287,7 @@ impl ModuleProcess {
             None,
             None,
             delay_ms,
+            &[],
         )
     }
 
@@ -1297,6 +1303,7 @@ impl ModuleProcess {
         flush_hold: Option<&str>,
         phase_events_path: Option<&Path>,
         database_open_delay_ms: Option<u64>,
+        extra_env: &[(&str, &std::ffi::OsStr)],
     ) -> Self {
         use std::os::unix::process::CommandExt;
 
@@ -1371,6 +1378,7 @@ impl ModuleProcess {
                 ),
             );
         }
+        command.envs(extra_env.iter().copied());
         #[cfg(all(target_os = "linux", feature = "test-hooks"))]
         crate::test_helpers::subc_pin::prepare(&command).expect("prepare module fixture pin");
         unsafe {

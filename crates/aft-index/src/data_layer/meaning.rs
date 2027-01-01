@@ -27,7 +27,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use super::checkout::{Checkout, CheckoutView, DataError};
 use super::old_index::OldIndex;
 use super::status::MeaningOff;
-use super::vectors::{Coverage, FillBudget, FillProgress, MeaningSnapshot, Producer, VectorPlane};
+use super::vectors::{
+    Coverage, FillBudget, FillPriority, FillProgress, MeaningSnapshot, Producer, VectorPlane,
+};
 use crate::config::{SemanticBackend, SemanticBackendConfig};
 use crate::ort_install::managed::{late_onnx_runtime_for_backend, WAITING_FOR_RUNTIME};
 use crate::semantic_index::{model::EmbeddingSelection, SemanticEmbeddingModel};
@@ -150,6 +152,10 @@ pub(crate) enum Round {
     Waiting,
     /// The family is already paused; no new write was attempted.
     DiskFullWaiting,
+    /// The engine declined a deferrable batch until power returns.
+    OnBattery(crate::synapse_embed::LanePause),
+    /// Only deferrable files remain, and the engine's battery wait is active.
+    BatteryWaiting,
     /// The round failed; the fill is tried again later.
     Failed(FillFailure),
 }
@@ -610,6 +616,12 @@ impl Meaning {
             .is_some_and(|config| config.backend.is_some())
     }
 
+    pub(super) fn revision(&self) -> Option<u64> {
+        let current = lock(&self.config);
+        let current = current.as_ref()?;
+        current.backend.as_ref().map(|_| current.revision)
+    }
+
     fn config(&self) -> Option<(u64, SemanticBackendConfig)> {
         let current = lock(&self.config);
         let current = current.as_ref()?;
@@ -915,7 +927,11 @@ impl Meaning {
     /// Runs one round of the fill for `checkout`: loads the model if no
     /// round of this fill has, makes the plane if no round under this
     /// configuration has, and fills one round of files.
-    pub(crate) fn round(&self, checkout: &Arc<Checkout>) -> Round {
+    pub(super) fn round(
+        &self,
+        checkout: &Arc<Checkout>,
+        priority: Option<FillPriority<'_>>,
+    ) -> Round {
         let _alloc_label = crate::alloc_trace::scope(
             crate::alloc_trace::Label::MEANING_FILL,
             Some(checkout.root()),
@@ -932,7 +948,7 @@ impl Meaning {
         }
         self.note_round_started();
         let mut model = lock(&self.model);
-        let outcome = self.fill_round(checkout, &config, revision, &mut model);
+        let outcome = self.fill_round(checkout, &config, revision, &mut model, priority);
         // A superseded round must not update the new configuration's fill status.
         let current = lock(&self.config);
         if !current
@@ -949,7 +965,7 @@ impl Meaning {
                 *lock(&self.failure) = None;
                 crate::semantic_index::clear_embedding_backend_retry_status(checkout.root());
             }
-            Round::Done | Round::Idle => {
+            Round::Done | Round::Idle | Round::OnBattery(_) | Round::BatteryWaiting => {
                 *model = None;
                 *lock(&self.failure) = None;
                 crate::semantic_index::clear_embedding_backend_retry_status(checkout.root());
@@ -1021,6 +1037,7 @@ impl Meaning {
         config: &SemanticBackendConfig,
         revision: u64,
         model: &mut Option<(SemanticBackendConfig, SemanticEmbeddingModel)>,
+        priority: Option<FillPriority<'_>>,
     ) -> Round {
         #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
         if main_parity_vectors::uses_constant_vectors(checkout.root()) {
@@ -1103,10 +1120,15 @@ impl Meaning {
             max_batch: model.max_batch_size(),
             files_per_round: FILES_PER_ROUND,
         };
-        let filled =
-            plane.fill_round_unless_blocked(&mut |texts| model.embed(texts), budget, &mut |step| {
+        let priority = priority.filter(|_| !self.filled() && model.uses_synapse());
+        let filled = plane.fill_round_unless_blocked(
+            &mut |texts, can_wait| model.embed_fill(texts, can_wait),
+            budget,
+            priority,
+            &mut |step| {
                 self.note_progress(step);
-            });
+            },
+        );
         if let Ok(report) = &filled {
             let mut totals = lock(&self.totals);
             totals.files += report.files_filled;
@@ -1116,8 +1138,14 @@ impl Meaning {
         match filled {
             Err(error) => Round::from_write_error(error),
             Ok(report) => match report.error {
-                Some(error) => Round::Failed(self.failure(checkout.root(), error, None)),
+                Some(error) => match crate::synapse_embed::LanePause::from_error(&error) {
+                    Some(pause) if pause.cause == crate::synapse_embed::PauseCause::OnBattery => {
+                        Round::OnBattery(pause)
+                    }
+                    _ => Round::Failed(self.failure(checkout.root(), error, None)),
+                },
                 None if report.blocked_by_other_fill => Round::Waiting,
+                None if report.waiting_for_power => Round::BatteryWaiting,
                 None if report.files_left > 0 => Round::More,
                 None => Round::Done,
             },

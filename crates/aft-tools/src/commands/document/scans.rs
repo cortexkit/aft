@@ -6,10 +6,14 @@ use std::time::Instant;
 
 use aft_documents::process::ScanInput;
 use aft_documents::{DocumentReader, DocumentText, Format, PartKind, PartSource};
+use aft_index::synapse_embed::scan_page_model;
 use aft_store::ContentKey;
 use serde_json::{json, Value};
 
 use super::{bounded_label, resolve_base, Input, Mode, Outcome};
+
+#[path = "page_model.rs"]
+mod page_model;
 
 const PAGES_PER_OPEN: usize = 5;
 const MAX_DISPLAY_SCAN_NOTE_BYTES: usize = crate::tool_output::LIST_BODY_BYTES / 4;
@@ -49,7 +53,7 @@ pub(in crate::commands) fn with_budget<T>(run: impl FnOnce() -> T) -> T {
         }
     }
     let _restore = Restore(REMAINING.replace(PAGES_PER_OPEN));
-    run()
+    page_model::with_budget(run)
 }
 
 #[derive(Default)]
@@ -58,6 +62,7 @@ pub(in crate::commands) struct Notice {
     pending: HashSet<u32>,
     inserted: Vec<(usize, usize)>,
     unavailable: Option<aft_documents::process::ScanUnavailable>,
+    model: page_model::Notice,
 }
 
 impl Notice {
@@ -90,10 +95,11 @@ impl Notice {
                 end = end.saturating_add(count);
             }
         }
-        (start, end)
+        self.model.range(start, end)
     }
 
     pub fn append(&self, value: &mut Value, field: &str, doc: &DocumentText) {
+        self.append_model(value, field);
         if self.changed {
             value["document_scan_lines_changed"] = json!(true);
             append(value, field, LINES_CHANGED);
@@ -137,6 +143,10 @@ impl Notice {
         value["document_scan_pages_pending"] = json!(self.pending.len());
         value["document_scan_pages"] = json!(pages);
         value["complete"] = json!(false);
+    }
+
+    pub fn append_model(&self, value: &mut Value, field: &str) {
+        self.model.append(value, field);
     }
 }
 
@@ -213,16 +223,18 @@ impl Input {
         deadline: Instant,
         enabled: bool,
         session: &str,
+        page_engine: Option<std::path::PathBuf>,
         select: impl FnOnce(&DocumentText) -> Vec<u32>,
     ) -> (Outcome, Notice) {
         let mode = Mode::Read(deadline);
         if !enabled
             || !aft_documents::SCANS_SUPPORTED
-            || self.format != Format::Pdf
+            || !self.format.supports_scans()
             || self.oversized
         {
             return (self.resolve(cache, mode), Notice::default());
         }
+        let page_engine = page_engine.filter(|_| self.format == Format::Pdf);
         let content = ContentKey::of(&self.bytes);
         let outcome = resolve_base(cache, self.format, content, mode, || self.bytes.clone());
         let Outcome::Text(native) = outcome else {
@@ -237,11 +249,23 @@ impl Input {
         let mut text = Arc::clone(&first);
         let mut unavailable = None;
         let mut refused = HashSet::new();
+        let needs_simple: HashSet<_> = first
+            .scan_candidates()
+            .map(|candidate| candidate.number)
+            .collect();
+        let mut opened = Vec::new();
         for &page in &pages {
             if Instant::now() >= deadline || REMAINING.get() == 0 {
                 break;
             }
+            if !needs_simple.contains(&page) && page_engine.is_none() {
+                continue;
+            }
             REMAINING.set(REMAINING.get() - 1);
+            opened.push(page);
+            if !needs_simple.contains(&page) {
+                continue;
+            }
             if let Some(updated) = reader.read_scan(ScanInput {
                 root: cache,
                 content,
@@ -256,10 +280,41 @@ impl Input {
                 model_storage: _model_storage,
             }) {
                 text = updated;
-            } else if let Some(reason) = reader.scan_unavailable(cache, content, page) {
+            } else if let Some(reason) = reader.scan_unavailable(cache, self.format, content, page)
+            {
                 unavailable = Some(reason);
                 refused.insert(page);
             }
+        }
+        let before_model = Arc::clone(&text);
+        let mut model = page_model::Notice::default();
+        if let Some(connection) = page_engine {
+            let candidates: HashSet<_> = text
+                .scan_open_candidates()
+                .map(|candidate| candidate.number)
+                .collect();
+            let pdf = Arc::new(self.bytes);
+            for page in opened.into_iter().filter(|page| candidates.contains(page)) {
+                let result = scan_page_model::open(
+                    scan_page_model::OpenPage {
+                        cache: cache.to_owned(),
+                        connection: connection.clone(),
+                        content,
+                        base: Arc::clone(&native),
+                        pdf: Arc::clone(&pdf),
+                        number: page,
+                        session: ContentKey::of(session.as_bytes()),
+                        #[cfg(any(target_os = "linux", windows))]
+                        model_storage: _model_storage.to_owned(),
+                    },
+                    page_model::deadline(deadline),
+                );
+                if result.saved {
+                    text = reader.with_saved_scans(cache, content, Arc::clone(&native));
+                }
+                model.add(result);
+            }
+            model.compare(&before_model, &text);
         }
         let wanted: HashSet<_> = pages.into_iter().collect();
         let pending = text
@@ -269,12 +324,12 @@ impl Input {
             })
             .collect();
         let changed_between_calls = layout_changed(session, content, &text);
-        let inserted = if Arc::ptr_eq(&text, &first) {
+        let inserted = if Arc::ptr_eq(&before_model, &first) {
             Vec::new()
         } else {
-            insertions(&first, &text)
+            insertions(&first, &before_model)
         };
-        let changed = changed_between_calls || !inserted.is_empty();
+        let changed = changed_between_calls || !inserted.is_empty() || model.lines_changed();
         (
             Outcome::Text(text),
             Notice {
@@ -282,6 +337,7 @@ impl Input {
                 pending,
                 inserted,
                 unavailable,
+                model,
             },
         )
     }

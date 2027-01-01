@@ -9,7 +9,7 @@ pub(crate) struct Line {
     pub confidence: f32,
 }
 
-pub(crate) fn reading_order(mut lines: Vec<Line>) -> Vec<String> {
+pub(crate) fn ordered_lines(mut lines: Vec<Line>) -> Vec<Line> {
     // Sort from the top of the page. A separate row pass can compare nearby
     // baselines with a tolerance without giving sort a non-transitive order.
     lines.sort_by(|a, b| b.top.total_cmp(&a.top).then(a.left.total_cmp(&b.left)));
@@ -30,7 +30,7 @@ pub(crate) fn reading_order(mut lines: Vec<Line>) -> Vec<String> {
             // columns rather than the first line of the left column.
             result.extend(rows(std::mem::take(&mut left)));
             result.extend(rows(std::mem::take(&mut right)));
-            result.push(line.text);
+            result.push(line);
         }
     }
     result.extend(rows(left));
@@ -38,7 +38,7 @@ pub(crate) fn reading_order(mut lines: Vec<Line>) -> Vec<String> {
     result
 }
 
-fn rows(mut lines: Vec<Line>) -> Vec<String> {
+fn rows(mut lines: Vec<Line>) -> Vec<Line> {
     let mut start = 0;
     while let Some(first) = lines.get(start) {
         let tolerance = (first.top - first.bottom) * 0.35;
@@ -47,7 +47,15 @@ fn rows(mut lines: Vec<Line>) -> Vec<String> {
         lines[start..end].sort_by(|a, b| a.left.total_cmp(&b.left));
         start = end;
     }
-    lines.into_iter().map(|line| line.text).collect()
+    lines
+}
+
+#[cfg(test)]
+fn reading_order(lines: Vec<Line>) -> Vec<String> {
+    ordered_lines(lines)
+        .into_iter()
+        .map(|line| line.text)
+        .collect()
 }
 
 fn gutter(lines: &[Line]) -> Option<f64> {

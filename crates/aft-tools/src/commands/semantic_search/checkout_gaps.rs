@@ -85,6 +85,7 @@ pub(super) struct CheckoutSemanticGaps {
     /// Files whose current content has no vectors yet (awaiting a fill, or
     /// edited since the last one).
     pending: Vec<PathBuf>,
+    battery_paused: bool,
     /// Terminal failures extracting a file's outline or embedding its chunks.
     failed: Vec<(PathBuf, String)>,
     /// The watcher could not vouch for membership, so the checkout was
@@ -214,6 +215,7 @@ impl CheckoutSemanticGaps {
     pub(super) fn from_data(meaning: &crate::commands::data_search::DataMeaning) -> Self {
         let mut gaps = Self::from_coverage(meaning.coverage());
         gaps.fill_failure = meaning.failure().map(str::to_string);
+        gaps.battery_paused = meaning.battery_paused();
         gaps
     }
 
@@ -234,6 +236,7 @@ impl CheckoutSemanticGaps {
             unvouched: false,
             unavailable: None,
             fill_failure: None,
+            battery_paused: false,
             past_cap: coverage.past_cap,
         }
     }
@@ -246,6 +249,7 @@ impl CheckoutSemanticGaps {
             unvouched: false,
             unavailable: Some(reason),
             fill_failure: None,
+            battery_paused: false,
             past_cap: 0,
         }
     }
@@ -357,6 +361,9 @@ impl CheckoutSemanticGaps {
         }
         if !pending.is_empty() {
             lines.push(named("not yet embedded", &pending));
+            if self.battery_paused {
+                lines.push(aft_base::semantic_status::BATTERY_PAUSE_LINE.into());
+            }
         }
         let named_failed = self
             .failed

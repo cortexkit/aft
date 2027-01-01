@@ -50,6 +50,7 @@ pub(super) fn respond(out: &mut impl Write, pixels: Raster) -> io::Result<()> {
                 Reply::Observation(quality::Observation {
                     lines: (0..4097).map(|_| fixture()).collect(),
                     covered: None,
+                    unread: 0,
                 }),
             )
         }
@@ -71,6 +72,7 @@ pub(super) fn respond(out: &mut impl Write, pixels: Raster) -> io::Result<()> {
                         },
                     ],
                     covered: Some(0.9),
+                    unread: 0,
                 }),
             )
         }
@@ -90,6 +92,7 @@ pub(super) fn respond(out: &mut impl Write, pixels: Raster) -> io::Result<()> {
                         },
                     ],
                     covered: Some(0.9),
+                    unread: 0,
                 }),
             )
         }
@@ -102,6 +105,7 @@ pub(super) fn respond(out: &mut impl Write, pixels: Raster) -> io::Result<()> {
                         ..fixture()
                     }],
                     covered: None,
+                    unread: 0,
                 }),
             )
         }
@@ -122,6 +126,7 @@ pub(super) fn respond(out: &mut impl Write, pixels: Raster) -> io::Result<()> {
                 Reply::Observation(quality::Observation {
                     lines: vec![fixture()],
                     covered: Some(0.74),
+                    unread: 0,
                 }),
             )
         }
@@ -134,6 +139,7 @@ pub(super) fn respond(out: &mut impl Write, pixels: Raster) -> io::Result<()> {
                         ..fixture()
                     }],
                     covered: None,
+                    unread: 0,
                 }),
             )
         }
@@ -150,6 +156,7 @@ pub(super) fn respond(out: &mut impl Write, pixels: Raster) -> io::Result<()> {
                         ..fixture()
                     }],
                     covered: Some(0.63),
+                    unread: 0,
                 },
             );
             // Both rotations would pass the ordinary upright rule, but the
@@ -157,6 +164,7 @@ pub(super) fn respond(out: &mut impl Write, pixels: Raster) -> io::Result<()> {
             let no_shapes = quality::Observation {
                 lines: vec![fixture()],
                 covered: None,
+                unread: 0,
             };
             let uncertain = quality::Observation {
                 lines: vec![
@@ -168,6 +176,7 @@ pub(super) fn respond(out: &mut impl Write, pixels: Raster) -> io::Result<()> {
                     },
                 ],
                 covered: Some(0.8),
+                unread: 0,
             };
             assert!(no_shapes.accepted() && uncertain.accepted());
             attempts.record(1, uncertain);
@@ -182,6 +191,7 @@ pub(super) fn respond(out: &mut impl Write, pixels: Raster) -> io::Result<()> {
                 quality::Observation {
                     lines: vec![],
                     covered: None,
+                    unread: 0,
                 },
             );
             attempts.record(
@@ -192,6 +202,7 @@ pub(super) fn respond(out: &mut impl Write, pixels: Raster) -> io::Result<()> {
                         ..fixture()
                     }],
                     covered: None,
+                    unread: 0,
                 },
             );
             attempts.record(
@@ -199,6 +210,7 @@ pub(super) fn respond(out: &mut impl Write, pixels: Raster) -> io::Result<()> {
                 quality::Observation {
                     lines: vec![fixture()],
                     covered: None,
+                    unread: 0,
                 },
             );
             return write_reply(out, selection_reply(attempts.finish()));
@@ -210,6 +222,7 @@ pub(super) fn respond(out: &mut impl Write, pixels: Raster) -> io::Result<()> {
         Reply::Observation(quality::Observation {
             lines: vec![fixture()],
             covered: None,
+            unread: 0,
         }),
     )
 }
@@ -326,6 +339,7 @@ fn scan_recogniser_keeps_good_lines_and_checks_page_wide_confidence_coverage_and
         text,
         partial: true,
         metrics,
+        geometry: Some(geometry),
     })) = read(5)
     else {
         panic!("a low-confidence smudge erased a readable scan")
@@ -333,6 +347,8 @@ fn scan_recogniser_keeps_good_lines_and_checks_page_wide_confidence_coverage_and
     assert_eq!(text, "Alder lanterns 7352");
     assert_eq!(metrics.lines, 2);
     assert_eq!(metrics.lowest, Some(0.2));
+    assert_eq!(geometry.turns, 0);
+    assert_eq!(geometry.boxes.len(), 1);
     assert!(
         matches!(read(6), Ok(Some(ScanPage::Rejected(_)))),
         "one third reliable did not reach 70%"
@@ -370,10 +386,16 @@ fn scan_recogniser_rejects_rotated_noise_and_chooses_the_more_confident_upside_d
     };
     assert_eq!(metrics.lowest, Some(0.3));
     assert_eq!(metrics.covered, Some(0.63));
-    let Ok(Some(ScanPage::Text { text, .. })) = read(12) else {
+    let Ok(Some(ScanPage::Text {
+        text,
+        geometry: Some(geometry),
+        ..
+    })) = read(12)
+    else {
         panic!("upside-down text should have been readable")
     };
     assert_eq!(text, "Alder lanterns 7352");
+    assert_eq!(geometry.turns, 2);
 }
 
 #[test]

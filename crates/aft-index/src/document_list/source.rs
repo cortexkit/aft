@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aft_base::native_stat::NativeStat;
-use aft_documents::{DocumentError, DocumentReader, DocumentText, Format, Limits, HEAD_BYTES};
+use aft_documents::{DocumentError, DocumentReader, DocumentText, Format, HEAD_BYTES};
 use aft_store::ContentKey;
 
 use super::DocumentIdentity;
@@ -125,10 +125,10 @@ impl OpenDocument {
             (&mut self.file)
                 .take(HEAD_BYTES as u64)
                 .read_to_end(&mut bytes)?;
-            let Some(format) = Format::detect(&path, &bytes) else {
+            let Some(format) = Format::detect_candidate(&path, &bytes, true) else {
                 return Ok(Prepared::NotDocument);
             };
-            let limit = Limits::default().file_bytes;
+            let limit = format.file_limit();
             if self.size > limit {
                 return Ok(Prepared::Refused(
                     format,
@@ -232,30 +232,145 @@ impl Prepared {
         }
     }
 
-    pub(crate) fn scan_one(
+    /// Search only saved layers unless this call expressly selected pictures.
+    /// The budget is debited on a cache miss, not on reuse of a finished scan.
+    pub fn search_picture(
         self,
+        cache: &Path,
+        deadline: Instant,
+        _model_storage: &Path,
+        remaining: &mut usize,
+    ) -> (Outcome, Option<DocumentIdentity>) {
+        let (format, content, bytes, known) = match self {
+            Self::Document {
+                format,
+                content,
+                bytes,
+                known,
+            } if format.is_picture() => (format, content, bytes, known),
+            Self::Refused(format, reason) => {
+                return (
+                    Outcome::Failed(reason.clone()),
+                    Some(DocumentIdentity::refuse(format, reason)),
+                )
+            }
+            _ => return (Outcome::NotDocument, None),
+        };
+        let reader = DocumentReader::global();
+        let mut start = false;
+        let outcome = match known {
+            Some(known) => known,
+            None if *remaining == 0 || Instant::now() >= deadline => {
+                return (Outcome::Pending, None)
+            }
+            None => {
+                *remaining -= 1;
+                start = true;
+                match reader.read(cache, format, content, bytes.clone(), deadline) {
+                    Ok(Some(base)) => Ok(base),
+                    Ok(None) => return (Outcome::Pending, None),
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        let base = match outcome {
+            Ok(base) => base,
+            Err(error) => {
+                let identity = (!matches!(error, DocumentError::ReaderEnded { .. }))
+                    .then(|| DocumentIdentity::from_content(format, content, Some(error.clone())));
+                return (Outcome::Failed(error), identity);
+            }
+        };
+        let identity = DocumentIdentity::from_content(format, content, None).with_text(&base);
+        let mut text = reader.with_saved_scans(cache, content, Arc::clone(&base));
+        if !start
+            && *remaining > 0
+            && text.scan_candidates().next().is_some()
+            && Instant::now() < deadline
+        {
+            *remaining -= 1;
+            start = true;
+        }
+        if start {
+            loop {
+                let Some(page) = text.scan_candidates().next().map(|page| page.number) else {
+                    break;
+                };
+                let Some(scanned) = reader.read_scan(aft_documents::process::ScanInput {
+                    root: cache,
+                    content,
+                    bytes: &bytes,
+                    base: Arc::clone(&base),
+                    page,
+                    idle: false,
+                    deadline,
+                    #[cfg(any(target_os = "linux", windows))]
+                    prepare: crate::scan_models::prepare,
+                    #[cfg(any(target_os = "linux", windows))]
+                    model_storage: _model_storage,
+                }) else {
+                    break;
+                };
+                text = scanned;
+                if text
+                    .scan_candidates()
+                    .any(|candidate| candidate.number == page)
+                {
+                    break;
+                }
+            }
+        }
+        (Outcome::Text(text), Some(identity))
+    }
+
+    pub(crate) fn scan_one(
+        &mut self,
         cache: &Path,
         _model_storage: &Path,
         deadline: Instant,
     ) -> IdleScan {
         let Self::Document {
-            format: Format::Pdf,
+            format,
             content,
             bytes,
-            known: Some(Ok(base)),
+            known,
         } = self
         else {
             return IdleScan::Done;
         };
+        if !format.supports_scans() {
+            return IdleScan::Done;
+        }
         let reader = DocumentReader::global();
-        let text = reader.with_saved_scans(cache, content, Arc::clone(&base));
+        let base = match known {
+            Some(Ok(base)) => Arc::clone(base),
+            Some(Err(_)) => return IdleScan::Done,
+            None if format.is_picture() => {
+                match reader.read(cache, *format, *content, bytes.clone(), deadline) {
+                    Ok(Some(base)) => {
+                        *known = Some(Ok(Arc::clone(&base)));
+                        base
+                    }
+                    Ok(None) => return IdleScan::Wait,
+                    Err(error) => {
+                        *known = Some(Err(error));
+                        return IdleScan::Done;
+                    }
+                }
+            }
+            None => return IdleScan::Done,
+        };
+        if base.picture_long_side.is_some_and(|side| side < 600) {
+            return IdleScan::Done;
+        }
+        let text = reader.with_saved_scans(cache, *content, Arc::clone(&base));
         let Some(page) = text.scan_candidates().next().map(|page| page.number) else {
             return IdleScan::Done;
         };
         match reader.read_scan(aft_documents::process::ScanInput {
             root: cache,
-            content,
-            bytes: &bytes,
+            content: *content,
+            bytes,
             base: Arc::clone(&base),
             page,
             idle: true,
@@ -266,7 +381,7 @@ impl Prepared {
             model_storage: _model_storage,
         }) {
             Some(_) => {
-                let saved = reader.with_saved_scans(cache, content, base);
+                let saved = reader.with_saved_scans(cache, *content, base);
                 let mut remaining = saved.scan_candidates().peekable();
                 if remaining.peek().is_some() && !remaining.any(|p| p.number == page) {
                     IdleScan::More
@@ -388,6 +503,9 @@ pub fn known(cache: &Path, identity: &DocumentIdentity, scans: bool) -> Option<O
             failure,
             ..
         } => {
+            if format.is_picture() && !scans {
+                return Some(Outcome::NotDocument);
+            }
             if let Some(reason) = failure {
                 return Some(Outcome::Failed(reason.clone()));
             }
