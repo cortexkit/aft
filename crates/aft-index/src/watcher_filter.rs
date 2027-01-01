@@ -2754,8 +2754,8 @@ impl WatcherFilterThread {
             }
             return FilterTurn::Ready;
         }
-        if !self.publish_cookies(raw_rx) {
-            return FilterTurn::Stopped;
+        if let Some(turn) = self.publish_cookie(raw_rx) {
+            return turn;
         }
 
         let received = match drive {
