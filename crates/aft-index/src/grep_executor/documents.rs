@@ -124,8 +124,8 @@ impl<'a> PatternMatches<'a> {
     }
 }
 
-/// Document lookups are independent of text postings. Cached text is matched
-/// in parallel; cache misses are extracted one at a time, newest first.
+/// Document lookups are independent of the text index. Cached text matching and
+/// preparation of uncached emails run in parallel; extraction uses one reader.
 pub fn search(
     ctx: &impl IndexHost,
     scope: &mut GrepScope,
@@ -137,10 +137,17 @@ pub fn search(
     pattern: &CompiledPattern,
     deadline: Instant,
     open: impl Fn(&Path, Instant) -> std::io::Result<Option<aft_base::native_stat::NativeStat>> + Sync,
-    read: impl Fn(&Path, &Path, Instant, bool) -> std::io::Result<source::ReadOutcome>,
+    read: impl Fn(
+            &Path,
+            &Path,
+            Instant,
+            bool,
+            Option<&source::SearchBatch>,
+        ) -> std::io::Result<source::ReadOutcome>
+        + Sync,
 ) -> Option<DocumentGrep> {
     let matches = PatternMatches::new(pattern, deadline, params.max_results);
-    let report = scan(
+    let report = visit::scan_documents(
         ctx,
         scope,
         project,
@@ -154,6 +161,8 @@ pub fn search(
         read,
         |_, identity| matches.may_match(identity),
         |path, text| matches.visit(path, text),
+        None::<fn(&Path, &str)>,
+        true,
     )?;
     Some(DocumentGrep {
         report,
