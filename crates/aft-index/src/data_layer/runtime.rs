@@ -4408,16 +4408,26 @@ pub(crate) mod tests {
         (project, storage, checkout, hold)
     }
 
-    /// A worker's or a personal chat's checkout builds only when it's asked. The
-    /// question can come while the build of an earlier bind is still queued.
+    /// A checkout that only builds when it's asked, with a build still queued from
+    /// when it built by itself, for example after its watcher started.
+    fn held_build_that_nobody_asked_for() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Arc<DataCheckout>,
+        BuildHold,
+    ) {
+        let held = held_cold_checkout();
+        let work = &held.2.work;
+        assert!(held.2.first_text_building());
+        // The bind asked for the held build. Nobody did, from here on.
+        work.build_requested.store(false, Ordering::Release);
+        work.background_refresh.store(false, Ordering::Release);
+        held
+    }
+
     #[test]
     fn a_request_is_not_lost_behind_a_queued_build_that_nobody_wants_any_more() {
-        let (_project, _storage, checkout, hold) = held_cold_checkout();
-        assert!(checkout.first_text_building());
-        checkout
-            .work
-            .background_refresh
-            .store(false, Ordering::Release);
+        let (_project, _storage, checkout, hold) = held_build_that_nobody_asked_for();
         checkout.request_refresh();
         drop(hold);
         wait_until(|| checkout.view().is_some());
@@ -4425,11 +4435,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_queued_build_that_nobody_wants_any_more_does_not_run() {
-        let (_project, _storage, checkout, hold) = held_cold_checkout();
-        checkout
-            .work
-            .background_refresh
-            .store(false, Ordering::Release);
+        let (_project, _storage, checkout, hold) = held_build_that_nobody_asked_for();
         drop(hold);
         wait_until(|| !checkout.first_text_building());
         assert!(checkout.view().is_none());
