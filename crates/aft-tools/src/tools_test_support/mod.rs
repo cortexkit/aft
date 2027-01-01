@@ -114,3 +114,25 @@ pub fn ranked_oversized_first_response(
     };
     crate::commands::semantic_search::ranked_response_for_test(request, root, vec![first, second])
 }
+
+/// The test program of a crate above this one can't be started as AFT's picture
+/// reader, so its tests decode pictures themselves.
+pub fn decode_pictures_in_this_process() {
+    aft_documents::process::decode_pictures_in_this_process_for_test();
+}
+
+/// Installs a file watcher that is running but reports nothing, for tests about
+/// answers of a project whose watcher works. It runs until the sender is dropped.
+pub fn install_quiet_watcher(ctx: &crate::context::AppContext) -> std::sync::mpsc::Sender<()> {
+    let (_events, changes) = crate::watcher_filter::watcher_dispatch_channel();
+    let (running, stopped) = std::sync::mpsc::channel::<()>();
+    let thread = std::thread::spawn(move || {
+        let _ = stopped.recv();
+    });
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    ctx.install_watcher_runtime(
+        changes,
+        crate::watcher_filter::WatcherThreadHandle::new(stop, thread),
+    );
+    running
+}

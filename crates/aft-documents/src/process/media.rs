@@ -53,6 +53,10 @@ pub fn decode_picture(
     deadline: Instant,
 ) -> Result<(Vec<u8>, DecodedPicture), String> {
     check_input(&bytes)?;
+    #[cfg(feature = "test-support")]
+    if DECODE_HERE.load(std::sync::atomic::Ordering::Relaxed) {
+        return decode_picture_for_unit_test(bytes, format, original_fits);
+    }
     let mut child = Reader::start_media(deadline).map_err(|error| {
         format!("image decode failed: could not launch document reader: {error}")
     })?;
@@ -190,6 +194,16 @@ pub fn picture_is_opaque(image: &DynamicImage) -> bool {
         DynamicImage::ImageRgba32F(image) => image.pixels().all(|pixel| pixel.0[3] == 1.0),
         _ => !image.color().has_alpha(),
     }
+}
+
+#[cfg(feature = "test-support")]
+static DECODE_HERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For the unit tests of a crate that calls the tools: their test program can't
+/// be started as a reader. AFT itself never calls this, whatever its features.
+#[cfg(feature = "test-support")]
+pub fn decode_pictures_in_this_process_for_test() {
+    DECODE_HERE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Library unit tests have no AFT executable to re-enter. Attachment integration

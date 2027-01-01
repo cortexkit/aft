@@ -1255,6 +1255,7 @@ fn same_root_deferred_inspects_are_single_flight() {
     let (dir, root) = test_root("single-flight-deferred-inspect");
     std::fs::write(dir.path().join("README.md"), "# Fixture\n").expect("fixture");
     let ctx = inspect_context(dir.path());
+    let _watcher = crate::tools_test_support::install_quiet_watcher(&ctx);
     executor.register_actor(root.clone(), Arc::clone(&ctx));
     let (started_rx, release_tx) =
         crate::tools_test_support::install_deferred_inspect_stat_gate_for_test();

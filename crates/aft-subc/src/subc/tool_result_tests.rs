@@ -690,6 +690,7 @@ fn read_requested_window_keeps_completeness_in_structured_reply() {
 
 #[test]
 fn tool_result_images_are_ordered_and_kept_in_structured_content() {
+    crate::tools_test_support::decode_pictures_in_this_process();
     let project = scratch_project();
     let root = project.path();
     let path = root.join("small.png");
@@ -1122,6 +1123,7 @@ async fn tool_result_oversized_first_search_result_is_visible_saved_and_counted_
 
 #[test]
 fn tool_result_builders_fit_large_images_and_bound_ast_matches() {
+    crate::tools_test_support::decode_pictures_in_this_process();
     let project = scratch_project();
     let root = project.path();
     let ctx = context(root);
