@@ -431,6 +431,60 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
+    fn a_native_inbox_wake_survives_repeated_pool_lock_contention() {
+        use crate::watcher_filter::raw_inbox::raw_event_channel_with_capacity;
+
+        const ROUNDS: u32 = 2048;
+        const TIMEOUT: Duration = Duration::from_secs(3);
+        static POOL: OnceLock<Option<Arc<Pool>>> = OnceLock::new();
+        let pool = pool(&POOL, "aft-test-watch-wake", MAX_FILTER_WORKERS).unwrap();
+        let (raw, inbox) = raw_event_channel_with_capacity(1);
+        let waker = inbox.waker();
+        let (report, ran) = mpsc::channel();
+        let signal = pool.submit(
+            move || match inbox.try_recv() {
+                Ok(Ok(event)) => {
+                    let id = event.info().unwrap().parse::<u32>().unwrap();
+                    report.send(id).unwrap();
+                    Turn::Park(None)
+                }
+                Err(mpsc::TryRecvError::Disconnected) => Turn::Done,
+                Err(mpsc::TryRecvError::Empty) => Turn::Park(None),
+                Ok(Err(error)) => panic!("unexpected raw error: {error}"),
+            },
+            |signal| waker.connect(signal),
+        );
+        let (send_event, requested) = mpsc::channel::<u32>();
+        let (sent, enqueued) = mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            for id in requested {
+                raw.send(Ok(
+                    notify::Event::new(notify::EventKind::Other).set_info(&id.to_string())
+                ))
+                .unwrap();
+                sent.send(()).unwrap();
+            }
+        });
+        for id in 0..ROUNDS {
+            let deadline = Instant::now() + TIMEOUT;
+            let mut state = pool.state.lock();
+            while !matches!(state.entries[&signal.id].phase, Phase::Parked(None)) {
+                assert!(Instant::now() < deadline, "turn {id} did not park");
+                pool.changed
+                    .wait_for(&mut state, Duration::from_micros(250));
+            }
+            send_event.send(id).unwrap();
+            let result = enqueued.recv_timeout(TIMEOUT);
+            drop(state);
+            result.expect("the producer waited for the pool lock");
+            assert_eq!(ran.recv_timeout(TIMEOUT), Ok(id), "turn {id} lost its wake");
+        }
+        drop(send_event);
+        sender.join().unwrap();
+        signal.wait();
+    }
+
+    #[test]
     fn deadlines_get_workers_without_another_wake_even_after_a_spare_retires() {
         static POOL: OnceLock<Option<Arc<Pool>>> = OnceLock::new();
         let pool = pool(&POOL, "aft-test-watch", MAX_FILTER_WORKERS).unwrap();

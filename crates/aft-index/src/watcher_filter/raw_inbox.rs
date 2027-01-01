@@ -278,7 +278,7 @@ impl RawInboxWaker {
         }
     }
 
-    pub(super) fn connect(&self, worker: crate::watcher_backend::workers::Signal) {
+    pub(crate) fn connect(&self, worker: crate::watcher_backend::workers::Signal) {
         let _ = self.0.worker.set(worker);
     }
 
