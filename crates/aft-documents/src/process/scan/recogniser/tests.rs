@@ -326,6 +326,7 @@ fn scan_recogniser_keeps_good_lines_and_checks_page_wide_confidence_coverage_and
         text,
         partial: true,
         metrics,
+        ..
     })) = read(5)
     else {
         panic!("a low-confidence smudge erased a readable scan")

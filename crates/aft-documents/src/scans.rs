@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{DocumentText, Format, GapKind, Limits, Locator, PartKind, PartSource};
+use crate::{DocumentText, GapKind, Limits, Locator, PartKind, PartSource};
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 pub(crate) mod order;
@@ -287,7 +287,7 @@ impl ScanLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Part, TextBuilder};
+    use crate::{Format, Part, TextBuilder};
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
