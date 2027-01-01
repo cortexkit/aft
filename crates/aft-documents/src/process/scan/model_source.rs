@@ -114,7 +114,15 @@ impl DocumentReader {
         model: SavedPage,
         base: &DocumentText,
     ) {
-        let _ = Key::new(cache, Format::Pdf, content).keep_page_model(version(), page, model, base);
+        // The reader's own counter: a fresh one would walk the whole cache for
+        // every page.
+        let _ = Key::new(cache, Format::Pdf, content).keep_page_model(
+            version(),
+            page,
+            model,
+            base,
+            &self.writes,
+        );
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]

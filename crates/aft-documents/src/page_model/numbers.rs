@@ -54,8 +54,11 @@ pub(super) fn compare<'a>(
     };
     let first = unmatched(&before, &after);
     let model = unmatched(&after, &before);
+    let differ = first.len().max(model.len());
     Comparison {
-        reject: 4 * first.len().max(model.len()) > before.len().max(after.len()),
+        // One difference is named below the table, however few numbers it has.
+        // It's often the first reading's: it takes the sign ₴ for a zero.
+        reject: differ > 1 && 4 * differ > before.len().max(after.len()),
         before: first,
         after: model,
     }
@@ -176,9 +179,18 @@ mod tests {
     }
 
     #[test]
-    fn page_model_numbers_reject_missing_or_added_value_above_quarter() {
-        assert!(compare(["1", "2", "3"].into_iter(), ["1", "2"].into_iter()).rejected());
-        assert!(compare(["1", "2"].into_iter(), ["1", "2", "3"].into_iter()).rejected());
+    fn page_model_numbers_reject_several_differences_above_quarter() {
+        assert!(compare(["1", "2", "3"].into_iter(), ["1"].into_iter()).rejected());
+        assert!(compare(["1"].into_iter(), ["1", "2", "3"].into_iter()).rejected());
+        let cmp = compare(
+            ["1 240,00", "4,25", "1244,250"].into_iter(),
+            ["1 240,00 ₴", "4,25 ₴", "1 244,25 ₴"].into_iter(),
+        );
+        assert!(!cmp.rejected());
+        assert_eq!(
+            cmp.notice().unwrap(),
+            "Numbers that the first reading saw differently: 1244,250 / 1 244,25"
+        );
         assert!(!compare(["none"].into_iter(), ["none"].into_iter()).rejected());
     }
 }

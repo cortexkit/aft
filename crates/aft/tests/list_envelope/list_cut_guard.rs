@@ -175,7 +175,8 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
                 continue;
             }
             if rel_path == "data_layer/runtime/document_vectors.rs"
-                && !trimmed.contains("files.truncate(")
+                && !(trimmed.starts_with("documents.truncate(")
+                    || trimmed.starts_with(".take(places)"))
             {
                 continue;
             }

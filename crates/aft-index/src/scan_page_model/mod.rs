@@ -22,7 +22,6 @@ use aft_documents::{
 use aft_store::ContentKey;
 
 use self::engine::{Availability, Engine};
-use crate::synapse_embed::page_transport::Fault;
 
 const PAGE_DEADLINE: Duration = Duration::from_secs(90);
 const QUEUED_PAGES: usize = 2;
@@ -254,7 +253,10 @@ fn run(page: OpenPage, flight: &Flight, engine: &mut Engine) -> Outcome {
         if let Some(crop) = raster.crop(block.rect) {
             match model.read(&crop, block.kind, deadline) {
                 Ok(Some(text)) => readings.push(Reading { block, text }),
-                Ok(None) | Err(Fault::Invalid) => {}
+                // The model always picks its likeliest next word, so the same
+                // crop ends at the same limit or repetition every time. Only
+                // another model, with its own fingerprint, can read it.
+                Ok(None) => {}
                 Err(_) => return Outcome::default(),
             }
         }

@@ -246,3 +246,29 @@ fn on_battery_document_fill_parks_idle_work_but_saves_a_recent_edit() {
     });
     assert!(digest(work, "older.md").is_none());
 }
+
+#[test]
+fn pictures_fill_only_the_places_that_documents_leave() {
+    let files = |names: &[(&str, u32)]| -> Vec<_> {
+        names
+            .iter()
+            .map(|(name, modified)| (PathBuf::from(name), *modified))
+            .collect()
+    };
+    let documents = || files(&[("old.pdf", 1), ("new.pdf", 2)]);
+    let pictures = || files(&[("icon.png", 90), ("beach.jpg", 80), ("dog.jpg", 70)]);
+    let mut asked = 0;
+    let mut chosen = |limits| -> Vec<_> {
+        documents_before_pictures(documents(), pictures(), limits, |path| {
+            asked += 1;
+            path != Path::new("icon.png")
+        })
+        .into_iter()
+        .map(|(path, _)| path.to_string_lossy().into_owned())
+        .collect()
+    };
+    assert_eq!(chosen((10, 1)), ["new.pdf", "old.pdf", "beach.jpg"]);
+    assert_eq!(chosen((3, 9)), ["new.pdf", "old.pdf", "beach.jpg"]);
+    assert_eq!(chosen((1, 9)), ["new.pdf"]);
+    assert_eq!(asked, 4, "no picture is checked once its places are taken");
+}

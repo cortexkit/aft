@@ -227,7 +227,9 @@ impl Key {
                     ScanPage::Unreadable
                 });
                 layer.1.0.remove(&page);
-                self.publish_scan(root, dir, name, &layer, base, writes)?;
+                self.publish_scan(root, dir, name, &layer, base, |written| {
+                    writes.should_trim(&self.root, written)
+                })?;
             }
             Ok(layer)
         })
@@ -240,6 +242,7 @@ impl Key {
         page: u32,
         result: crate::page_model::SavedPage,
         base: &DocumentText,
+        writes: &Mutex<Writes>,
     ) -> io::Result<()> {
         let (shard, name) = self.scan_location(&format!("{recogniser}-geometry-1"));
         let name = OsStr::new(&name);
@@ -251,7 +254,10 @@ impl Key {
                 .unwrap_or_default();
             if layer.0.contains_key(&page) {
                 layer.1 .0.insert(page, result);
-                self.publish_scan(root, dir, name, &layer, base, &mut Writes::default())?;
+                // As in `put_shared`, the counter is locked after the shard.
+                self.publish_scan(root, dir, name, &layer, base, |written| {
+                    writes.lock().unwrap().should_trim(&self.root, written)
+                })?;
             }
             Ok(())
         })
@@ -265,7 +271,7 @@ impl Key {
         name: &OsStr,
         layer: &ScanLayer,
         base: &DocumentText,
-        writes: &mut Writes,
+        should_trim: impl FnOnce(u64) -> bool,
     ) -> io::Result<()> {
         let Some(merged) = layer.apply(base) else {
             return Ok(());
@@ -290,9 +296,7 @@ impl Key {
             })?);
         }
         if bytes.len() as u64 <= MAX_CACHE_BYTES {
-            Self::publish(root, dir, name, &bytes, MAX_CACHE_BYTES, |written| {
-                writes.should_trim(&self.root, written)
-            })?;
+            Self::publish(root, dir, name, &bytes, MAX_CACHE_BYTES, should_trim)?;
         }
         Ok(())
     }
@@ -655,12 +659,16 @@ mod tests {
         assert!(new_path.exists());
         assert_eq!(std::fs::read(old_path).unwrap(), legacy_bytes);
 
+        let counted = writes.0[&key.root];
+        let writes = Mutex::new(writes);
         key.keep_page_model("macos-sample-1", 1, crate::page_model::SavedPage {
             fingerprint: "page-model-v1".into(), blocks_version: 1,
             rendered: Some("[table, read by a model]\n| Orchard | Count |\n| --- | --- |\n| quince | 437 |".into()),
             whole: true,
             blocks: vec![crate::page_model::Rect([3, 5, 120, 110])],
-        }, &base).unwrap();
+        }, &base, &writes).unwrap();
+        // It adds to the same count, so a page alone doesn't walk the cache.
+        assert!(writes.lock().unwrap().0[&key.root] > counted);
         let layered = key.scans("macos-sample-1").unwrap();
         assert_eq!(layered.1 .0[&1].fingerprint, "page-model-v1");
         assert_eq!(

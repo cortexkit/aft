@@ -4,6 +4,7 @@ use super::{math, numbers, table, Block, Kind, SimplePage};
 
 const MAX_PAGE_TEXT: usize = 256 * 1024;
 const MAX_OFFER_COLUMNS: usize = 16;
+const TEXT_MARK: &str = "[text, read by a model]\n";
 
 pub struct Reading {
     pub block: Block,
@@ -87,7 +88,7 @@ pub fn join(page: &SimplePage, size: (u32, u32), readings: &[Reading]) -> Option
                 }
             }
             Kind::Text if page.unknown_letters => {
-                let mut rendered = String::from("[text, read by a model]\n");
+                let mut rendered = String::from(TEXT_MARK);
                 for line in text.lines() {
                     rendered.extend(line.chars().filter(|ch| !ch.is_control()));
                     rendered.push('\n');
@@ -110,13 +111,24 @@ pub fn join(page: &SimplePage, size: (u32, u32), readings: &[Reading]) -> Option
         return None;
     }
     let mut out = String::new();
+    // Paragraphs that follow each other share one mark, with a blank line
+    // between them.
+    let mut marked = false;
     for i in 0..=page.lines.len() {
         for piece in at.remove(&i).into_iter().flatten() {
-            out.push_str(&piece);
+            let text = piece.strip_prefix(TEXT_MARK);
+            if let Some(text) = text.filter(|_| marked) {
+                out.push('\n');
+                out.push_str(text);
+            } else {
+                out.push_str(&piece);
+            }
+            marked = text.is_some();
         }
         if let Some((line, _)) = page.lines.get(i).filter(|_| !removed.contains(&i)) {
             out.push_str(line);
             out.push('\n');
+            marked = false;
         }
     }
     (out.len() <= MAX_PAGE_TEXT).then(|| Joined {
@@ -387,6 +399,40 @@ mod tests {
         assert_eq!(
             joined.as_deref(),
             Some("[text, read by a model]\nλέξη_&[<|\\]\nтекст")
+        );
+    }
+
+    #[test]
+    fn page_model_paragraphs_in_a_row_share_one_mark() {
+        let page = SimplePage {
+            turns: 0,
+            unknown_letters: true,
+            lines: vec![line("SEAL 7", 0.1, 0.55)],
+        };
+        let reading = |kind, top, text: &str| Reading {
+            block: Block {
+                kind,
+                rect: Rect([0, top, 100, top + 10]),
+                order: 0,
+                score: 1.0,
+            },
+            text: text.into(),
+        };
+        let joined = join(
+            &page,
+            (100, 100),
+            &[
+                reading(Kind::Text, 10, "Αγαπητή Ελένη,"),
+                reading(Kind::Text, 30, "σας ευχαριστώ."),
+                reading(Kind::Text, 70, "Με τιμή"),
+            ],
+        );
+        assert_eq!(
+            joined.as_deref(),
+            Some(
+                "[text, read by a model]\nΑγαπητή Ελένη,\n\nσας ευχαριστώ.\nSEAL 7\n\
+                 [text, read by a model]\nΜε τιμή"
+            )
         );
     }
 }
