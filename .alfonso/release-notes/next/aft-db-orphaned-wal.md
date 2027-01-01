@@ -1,0 +1,1 @@
+- AFT reports a missing or empty database with a remaining write-ahead log instead of starting over and discarding the log.
