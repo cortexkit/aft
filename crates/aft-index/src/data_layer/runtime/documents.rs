@@ -58,23 +58,34 @@ impl DataCheckout {
             *state = State::default();
             return;
         }
-        let settings = Settings {
-            cache: ctx.cache_dir(),
-            read_deny: ctx.config().sandbox.read_deny.clone(),
-        };
+        if !self.configure_document_text(ctx.cache_dir(), ctx.config().sandbox.read_deny.clone()) {
+            self.work.start_document_vectors(false);
+        }
+    }
+
+    pub(super) fn configure_document_text(&self, cache: PathBuf, read_deny: Vec<PathBuf>) -> bool {
+        let settings = Settings { cache, read_deny };
         let mut state = self.work.documents.state.lock();
-        if state.settings.as_deref() != Some(&settings) {
+        let changed = state.settings.as_deref() != Some(&settings);
+        if changed {
             state.settings = Some(Arc::new(settings));
             state.round = None;
+            state.dirty = true;
         }
+        let pending = state.dirty || state.round.is_some();
         drop(state);
-        let work = Arc::downgrade(&self.work);
-        self.checkout().set_document_fill(Arc::new(move || {
-            if let Some(work) = work.upgrade() {
-                work.documents_changed();
-            }
-        }));
-        self.work.documents_changed();
+        if changed {
+            let work = Arc::downgrade(&self.work);
+            self.checkout().set_document_fill(Arc::new(move || {
+                if let Some(work) = work.upgrade() {
+                    work.documents_changed();
+                }
+            }));
+        }
+        if pending {
+            self.work.start_documents();
+        }
+        pending || self.work.documents.running.load(Ordering::Acquire)
     }
 }
 

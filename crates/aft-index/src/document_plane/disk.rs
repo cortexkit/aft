@@ -55,6 +55,8 @@ impl Store {
     }
 
     pub(super) fn read(path: &Path) -> Result<Option<Membership>, StoreError> {
+        #[cfg(test)]
+        aft_base::project_content::record_open(path);
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),

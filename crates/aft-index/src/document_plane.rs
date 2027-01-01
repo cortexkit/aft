@@ -100,6 +100,10 @@ impl PreparedFile {
             passages: indexed,
         }
     }
+
+    pub(crate) fn digest(&self) -> Digest128 {
+        Digest128::from_bytes(self.digest)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -128,6 +132,16 @@ impl Membership {
         self.files
             .get(path)
             .is_some_and(|old| old.digest == file.digest && old.passages == file.passages)
+    }
+
+    pub(crate) fn cached_rows(
+        &self,
+        path: &Path,
+        digest: Digest128,
+        count: usize,
+    ) -> Option<&[PassageKey]> {
+        let file = self.files.get(path)?;
+        (file.digest() == digest && file.passages.len() == count).then_some(&file.passages)
     }
 
     pub(crate) fn passages(&self) -> usize {
@@ -177,6 +191,11 @@ impl DocumentVectors {
             .copied()
             .filter(|key| index.locate(key.text()).is_none())
             .collect()
+    }
+
+    pub(crate) fn has_rows(&self, keys: &[PassageKey]) -> bool {
+        let index = self.index.index();
+        keys.iter().all(|key| index.locate(key.text()).is_some())
     }
 
     fn existing_vector(&self, key: PassageKey) -> Option<Vec<f32>> {

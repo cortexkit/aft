@@ -4,9 +4,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use aft_base::native_stat::NativeStat;
 use aft_documents::{passages, Format};
+use aft_store::ids::Digest128;
 use parking_lot::Mutex;
 
 use super::{ClearOnDrop, DataCheckout, Pool, Work};
@@ -14,7 +16,7 @@ use crate::config::{DocumentMeaning, SearchConfig, SemanticBackendConfig};
 use crate::data_layer::host::IndexHost;
 use crate::data_layer::text_scope::ViewScope;
 use crate::document_inference::{DocumentEmbedding, DocumentRanking, Unavailable};
-use crate::document_list::{source, DocumentList, MAX_DOCUMENTS};
+use crate::document_list::{source, DocumentIdentity, DocumentList, MAX_DOCUMENTS};
 use crate::document_plane::{
     self, DocumentVectors, PassageKey, PreparedFile, Store, PASSAGES_PER_FOLDER,
 };
@@ -23,6 +25,13 @@ const FILES_PER_ROUND: usize = 256;
 const RECHECK: Duration = Duration::from_secs(30);
 const UNKNOWN_LIMIT: Duration = Duration::from_secs(10 * 60);
 const DISK_CHECK: Duration = Duration::from_secs(60 * 60);
+const BATCH_FAILED: &str = "document_embedding_failed";
+const STORE_UNAVAILABLE: &str = "document_vector_store_unavailable";
+const ON_BATTERY: &str = "on_battery";
+
+#[cfg(test)]
+#[path = "document_vectors/tests.rs"]
+mod tests;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct DocumentProgress {
@@ -53,13 +62,42 @@ struct State {
     progress: DocumentProgress,
     dirty: bool,
     round: Option<Round>,
+    ready_files: Arc<HashMap<PathBuf, ReadyFile>>,
     probed_at: Option<Instant>,
     unknown_since: Option<Instant>,
     notes_ready: bool,
     checked_disk: Option<Instant>,
     retry: Option<crate::shared_timer::Timer>,
+    backoff: Option<(&'static str, Duration)>,
     waiting_for_code: bool,
     probing: bool,
+}
+
+impl State {
+    fn fill_failed(&self) -> bool {
+        matches!(self.progress.cause, Some(BATCH_FAILED | STORE_UNAVAILABLE))
+    }
+
+    fn needs_round(&self) -> bool {
+        self.dirty || self.round.is_some() || self.fill_failed()
+    }
+
+    fn can_retry_round(&self) -> bool {
+        self.model.is_some() && self.progress.cause != Some(ON_BATTERY) && self.needs_round()
+    }
+
+    fn retry_after(&mut self) -> Duration {
+        let Some(cause) = self.progress.cause else {
+            self.backoff = None;
+            return RECHECK;
+        };
+        let delay = match self.backoff {
+            Some((old, delay)) if old == cause => (delay * 2).min(UNKNOWN_LIMIT),
+            _ => RECHECK,
+        };
+        self.backoff = Some((cause, delay));
+        delay
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -79,6 +117,79 @@ struct Round {
     passages: usize,
     excess: usize,
     removals: Vec<(PathBuf, Option<PreparedFile>)>,
+    prune_ready: bool,
+}
+
+impl Round {
+    fn rewind(&mut self, files: Vec<PathBuf>, before: (usize, usize, usize)) {
+        (self.ready, self.passages, self.excess) = before;
+        for path in files.into_iter().rev() {
+            self.files.push_front(path);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Revision {
+    Note,
+    Document(Format, u32, [u8; Digest128::LEN]),
+}
+
+fn text_revision(identity: &DocumentIdentity) -> Option<Revision> {
+    match identity {
+        DocumentIdentity::Document {
+            format,
+            version,
+            content: Some(content),
+            failure: None,
+            leaves_out_words: false,
+            ..
+        } => Some(Revision::Document(*format, *version, *content)),
+        // A later extraction layer can complete text without touching the file.
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+struct SourceProof {
+    stamp: NativeStat,
+    observed_ns: u128,
+    revision: Revision,
+}
+
+impl SourceProof {
+    fn new(stamp: NativeStat, revision: Revision) -> Option<Self> {
+        let observed_ns = SystemTime::UNIX_EPOCH.elapsed().ok()?.as_nanos();
+        stamp.reusable(&stamp, observed_ns).then_some(Self {
+            stamp,
+            observed_ns,
+            revision,
+        })
+    }
+
+    fn still_ready(&self, path: &Path, relative: &Path, list: &DocumentList) -> bool {
+        if aft_base::cloud_files::require_local(path).is_err() {
+            return false;
+        }
+        let Ok(current) = NativeStat::read(path) else {
+            return false;
+        };
+        self.stamp.reusable(&current, self.observed_ns)
+            && (self.revision == Revision::Note
+                || list.known(relative, &current).and_then(text_revision) == Some(self.revision))
+    }
+}
+
+#[derive(Clone)]
+struct ReadyFile {
+    proof: SourceProof,
+    passages: usize,
+    digest: Digest128,
+}
+
+struct SavedInputs {
+    passages: Vec<(PassageKey, String)>,
+    proof: Option<SourceProof>,
 }
 
 pub struct DocumentSearch {
@@ -95,7 +206,7 @@ impl DataCheckout {
             ctx,
             crate::grep_executor::documents::is_plain(self.root()),
         );
-        self.work.start_document_vectors(true);
+        self.work.start_document_vectors(false);
     }
 
     pub(super) fn configure_document_vectors(&self, ctx: &dyn IndexHost, plain: bool) {
@@ -237,6 +348,7 @@ impl Work {
                 if changed {
                     state.dirty = true;
                     state.vectors = None;
+                    state.ready_files = Arc::default();
                 }
                 // A restart can change the engine's model table epoch without changing
                 // the vector format. Reconnect for queries but keep published rows.
@@ -244,15 +356,22 @@ impl Work {
                     state.query = None;
                     state.ranking = None;
                 }
-                state.progress.cause = model.waits_on_battery().then_some("on_battery");
+                if model.waits_on_battery() {
+                    state.dirty |= state.fill_failed() && state.round.is_none();
+                    state.progress.cause = Some(ON_BATTERY);
+                } else if changed || !state.fill_failed() {
+                    state.progress.cause = None;
+                }
                 state.progress.download_bytes = None;
                 state.model_key = Some(model.key().to_owned());
                 state.table_epoch = model.table_epoch();
                 state.model = Some(Arc::new(Mutex::new(model)));
             }
             Err(error) => {
+                // A failed probe does not tell us that a different model will
+                // return. Keep the last fingerprint and its ready-file proofs.
+                state.dirty |= state.model.is_some();
                 state.model = None;
-                state.model_key = None;
                 state.table_epoch = None;
                 state.query = None;
                 state.ranking = None;
@@ -291,7 +410,8 @@ impl Work {
                 return;
             }
             state.dirty |= dirty;
-            if state.waiting_for_code
+            if !state.needs_round()
+                || state.waiting_for_code
                 || self.filling.load(Ordering::Acquire)
                 || self.documents_stopped()
                 || self.checkout.view().is_none()
@@ -307,7 +427,11 @@ impl Work {
             .run_deferred("data-layer-document-vectors", Pool::Documents, move || {
                 let more = !work.documents_stopped() && work.document_vector_round();
                 drop(flag);
-                if more {
+                let new_change = {
+                    let state = work.document_vectors.state.lock();
+                    state.dirty && state.can_retry_round() && !state.fill_failed()
+                };
+                if more || new_change {
                     work.start_document_vectors(false);
                 } else if !work.documents_stopped() {
                     work.retry_document_vectors();
@@ -321,17 +445,45 @@ impl Work {
         if state.settings.is_none() || state.retry.is_some() {
             return;
         }
-        state.retry = self.checkout_retry_timer(Instant::now() + RECHECK, |work| {
+        let delay = state.retry_after();
+        state.retry = self.checkout_retry_timer(Instant::now() + delay, |work| {
             work.document_vectors.state.lock().retry.take();
-            // Text extraction, model installation and battery state can all
-            // change without a notification from the source file's watcher.
-            work.start_document_vectors(true);
+            let work = Arc::clone(work);
+            let run = Arc::clone(&work);
+            work.runner
+                .run_deferred("data-layer-document-model", Pool::Documents, move || {
+                    if !run.documents_stopped() {
+                        run.document_model_timer_turn();
+                    }
+                });
         });
+    }
+
+    fn document_model_timer_turn(self: &Arc<Self>) {
+        let before = self.document_vectors.state.lock().progress;
+        self.probe_document_model(false);
+        let (fill, settings) = {
+            let state = self.document_vectors.state.lock();
+            (state.can_retry_round(), state.settings.clone())
+        };
+        if fill {
+            self.start_document_vectors(false);
+        } else {
+            // After an engine restart, reconnect query handles without rescanning
+            // the folder or reopening its published vector generation.
+            if let Some(settings) = settings {
+                self.prepare_document_query(&settings);
+            }
+            self.retry_document_vectors();
+        }
+        if self.document_vectors.state.lock().progress != before {
+            self.notify_status_change();
+        }
     }
 
     fn document_vector_round(self: &Arc<Self>) -> bool {
         self.probe_document_model(false);
-        let (settings, model, mut round, notes) = {
+        let (settings, model, mut round, notes, dirty, ready_files) = {
             let mut state = self.document_vectors.state.lock();
             let (Some(settings), Some(model)) = (state.settings.clone(), state.model.clone())
             else {
@@ -339,7 +491,14 @@ impl Work {
             };
             let dirty = std::mem::take(&mut state.dirty);
             let round = state.round.take().filter(|_| !dirty);
-            (settings, model, round, state.notes_ready)
+            (
+                settings,
+                model,
+                round,
+                state.notes_ready,
+                dirty,
+                state.ready_files.clone(),
+            )
         };
         let mut model = model.lock();
         let root = self.checkout.root();
@@ -361,11 +520,11 @@ impl Work {
                 && !work.documents_stopped()
         });
         let Ok(store) = Store::open(&settings.cache) else {
-            self.document_vector_failure(&settings, "document_vector_store_unavailable");
+            self.document_vector_failure(&settings, round, dirty);
             return false;
         };
         let Ok(membership) = store.membership(root, model.key()) else {
-            self.document_vector_failure(&settings, "document_vector_store_unavailable");
+            self.document_vector_failure(&settings, round, dirty);
             return false;
         };
         if model.waits_on_battery() {
@@ -385,6 +544,7 @@ impl Work {
                     state.progress.ready = ready.min(total);
                 }
                 state.round = round;
+                state.dirty |= dirty;
             }
             drop(state);
             self.prepare_document_query(&settings);
@@ -403,15 +563,18 @@ impl Work {
             }
         }
         let Ok(known) = store.vectors(membership.clone()) else {
-            self.document_vector_failure(&settings, "document_vector_store_unavailable");
+            self.document_vector_failure(&settings, Some(round), false);
             return false;
         };
         let list = DocumentList::load(&settings.cache, root);
         let mut inputs = Vec::<(PassageKey, String)>::new();
         let mut scheduled = HashSet::new();
-        let mut updates = std::mem::take(&mut round.removals);
+        let mut updates = round.removals.clone();
         let mut awaiting = Vec::new();
         let mut collected_bytes = 0;
+        let before = (round.ready, round.passages, round.excess);
+        let mut visited = Vec::new();
+        let mut ready_updates = Vec::new();
         for _ in 0..FILES_PER_ROUND {
             if self.documents_stopped() || !aft_base::read_deny::may_send() {
                 return false;
@@ -419,6 +582,7 @@ impl Work {
             let Some(path) = round.files.pop_front() else {
                 break;
             };
+            visited.push(path.clone());
             let Some(relative) = path
                 .strip_prefix(root)
                 .ok()
@@ -426,14 +590,32 @@ impl Work {
             else {
                 continue;
             };
+            let capacity = PASSAGES_PER_FOLDER - round.passages;
+            if let Some(ready) = ready_files.get(relative).filter(|ready| {
+                let admitted = capacity.min(ready.passages);
+                admitted != 0
+                    && ready.proof.still_ready(&path, relative, &list)
+                    && membership
+                        .cached_rows(relative, ready.digest, admitted)
+                        .zip(known.as_ref())
+                        .is_some_and(|(rows, view)| view.has_rows(rows))
+            }) {
+                let admitted = capacity.min(ready.passages);
+                round.passages += admitted;
+                round.excess += ready.passages - admitted;
+                round.ready += 1;
+                continue;
+            }
             let deadline = Instant::now() + RECHECK;
-            let Some(passages) = saved_inputs(&path, relative, &settings.cache, &list, deadline)
+            let Some(SavedInputs { passages, proof }) =
+                saved_inputs(&path, relative, &settings.cache, &list, deadline)
             else {
                 // A failed read cannot establish that the saved membership is gone.
+                ready_updates.push((relative.to_path_buf(), None));
                 continue;
             };
             let all = passages.iter().map(|(key, _)| *key).collect::<Vec<_>>();
-            let available = (PASSAGES_PER_FOLDER - round.passages).min(all.len());
+            let available = capacity.min(all.len());
             round.passages += available;
             round.excess += all.len() - available;
             let admitted = &all[..available];
@@ -443,6 +625,14 @@ impl Work {
                 .map_or_else(|| admitted.to_vec(), |view| view.missing(admitted));
             if missing.is_empty() {
                 round.ready += usize::from(available != 0);
+                ready_updates.push((
+                    relative.to_path_buf(),
+                    proof.filter(|_| available != 0).map(|proof| ReadyFile {
+                        proof,
+                        passages: all.len(),
+                        digest: member.digest(),
+                    }),
+                ));
                 if !membership.prepared(relative, &member) {
                     updates.push((relative.to_path_buf(), Some(member)));
                 }
@@ -455,7 +645,7 @@ impl Work {
                     }
                 }
                 let admitted = admitted.to_vec();
-                awaiting.push((relative.to_path_buf(), all, admitted, missing));
+                awaiting.push((relative.to_path_buf(), all, admitted, missing, proof));
             }
             // A few very long books can otherwise turn a file-count round
             // into a large allocation on the lowest-priority worker.
@@ -489,15 +679,27 @@ impl Work {
                 }
             }
         }
-        for (path, all, admitted, missing) in awaiting {
+        for (path, all, admitted, missing, proof) in awaiting {
             let admitted_count = admitted.len();
             let stored: Vec<_> = admitted
                 .into_iter()
                 .filter(|key| !missing.contains(key) || vectors.contains_key(key))
                 .collect();
-            round.ready += usize::from(stored.len() == admitted_count);
+            let ready = stored.len() == admitted_count;
+            round.ready += usize::from(ready);
             if !stored.is_empty() {
-                updates.push((path, Some(PreparedFile::new(&all, stored))));
+                let member = PreparedFile::new(&all, stored);
+                ready_updates.push((
+                    path.clone(),
+                    proof.filter(|_| ready).map(|proof| ReadyFile {
+                        proof,
+                        passages: all.len(),
+                        digest: member.digest(),
+                    }),
+                ));
+                updates.push((path, Some(member)));
+            } else {
+                ready_updates.push((path, None));
             }
         }
         if !aft_base::read_deny::may_send() {
@@ -513,19 +715,28 @@ impl Work {
                 &round.priority,
                 known.as_ref(),
             ) else {
-                self.document_vector_failure(&settings, "document_vector_store_unavailable");
+                round.rewind(visited, before);
+                self.document_vector_failure(&settings, Some(round), false);
                 return false;
             };
-            store.vectors(saved).ok().flatten()
+            round.removals.clear();
+            let Ok(view) = store.vectors(saved) else {
+                round.rewind(visited, before);
+                self.document_vector_failure(&settings, Some(round), false);
+                return false;
+            };
+            view
         } else {
             known
         };
         drop(model);
+        drop(ready_files);
         let mut state = self.document_vectors.state.lock();
         if !current(&state, &settings) {
             return false;
         }
         let clean = done
+            && !backend_failed
             && state
                 .checked_disk
                 .is_none_or(|last| last.elapsed() >= DISK_CHECK);
@@ -538,10 +749,29 @@ impl Work {
             total: round.total,
             passages_over_limit: round.excess,
             bytes: state.vectors.as_ref().map_or(0, |view| view.bytes()),
-            cause: backend_failed.then_some("document_embedding_failed"),
+            cause: backend_failed.then_some(BATCH_FAILED),
             download_bytes: None,
         };
-        state.round = (!done && !backend_failed).then_some(round);
+        let ready_files = Arc::make_mut(&mut state.ready_files);
+        if round.prune_ready {
+            ready_files.retain(|path, _| round.priority.contains_key(path));
+            round.prune_ready = false;
+        }
+        for (path, ready) in ready_updates {
+            if let Some(ready) = ready {
+                ready_files.insert(path, ready);
+            } else {
+                ready_files.remove(&path);
+            }
+        }
+        if backend_failed {
+            // Retry this slice against the newly published rows, without
+            // throwing away the listing or repeating earlier slices.
+            round.rewind(visited, before);
+        } else {
+            state.backoff = None;
+        }
+        state.round = (!done || backend_failed).then_some(round);
         drop(state);
         self.prepare_document_query(&settings);
         if clean {
@@ -577,10 +807,12 @@ impl Work {
         }
     }
 
-    fn document_vector_failure(&self, settings: &Arc<Settings>, cause: &'static str) {
+    fn document_vector_failure(&self, settings: &Arc<Settings>, round: Option<Round>, dirty: bool) {
         let mut state = self.document_vectors.state.lock();
         if current(&state, settings) {
-            state.progress.cause = Some(cause);
+            state.progress.cause = Some(STORE_UNAVAILABLE);
+            state.round = round;
+            state.dirty |= dirty;
         }
     }
 
@@ -628,6 +860,7 @@ impl Work {
             passages: 0,
             excess: 0,
             removals,
+            prune_ready: true,
         })
     }
 }
@@ -645,22 +878,29 @@ fn saved_inputs(
     cache: &Path,
     list: &DocumentList,
     deadline: Instant,
-) -> Option<Vec<(PassageKey, String)>> {
+) -> Option<SavedInputs> {
     let mut inputs = Vec::new();
     let mut collect = |passage: passages::Passage<'_>| {
         let text = document_plane::passage_input(path, &passage);
         inputs.push((PassageKey::of(&text), text));
         true
     };
-    if document_plane::is_note(path) {
-        passages::for_each_note(&source::read_note(path, deadline).ok()?, &mut collect);
+    let proof = if document_plane::is_note(path) {
+        let (text, stamp) = source::read_note_with_stamp(path, deadline).ok()?;
+        passages::for_each_note(&text, &mut collect);
+        stamp.and_then(|stamp| SourceProof::new(stamp, Revision::Note))
     } else {
         let opened = source::OpenDocument::open_search(path, deadline).ok()?;
-        let identity = list.known(relative, opened.stamp.as_ref()?)?;
+        let stamp = opened.stamp?;
+        let identity = list.known(relative, &stamp)?;
         let source::Outcome::Text(text) = source::known(cache, identity)? else {
             return None;
         };
         passages::for_each(&text, &mut collect);
-    }
-    Some(inputs)
+        text_revision(identity).and_then(|revision| SourceProof::new(stamp, revision))
+    };
+    Some(SavedInputs {
+        passages: inputs,
+        proof,
+    })
 }
