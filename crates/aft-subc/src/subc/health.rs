@@ -4856,9 +4856,9 @@ fn assemble_health_report_with_settings(
     };
     for note in [
         rollup.metrics[MEANING_MODEL_NOTE_METRIC].as_str(),
-        rollup
-            .meaning_paused_on_battery
-            .then_some("Search by meaning is paused until this computer is plugged in."),
+        rollup.meaning_paused_on_battery.then_some(
+            "Preparing files for search by meaning is paused until this computer is plugged in.",
+        ),
     ]
     .into_iter()
     .flatten()

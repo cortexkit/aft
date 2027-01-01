@@ -2574,7 +2574,7 @@ fn health_explains_battery_pause_once_and_clears_the_note_when_filling_resumes()
     use crate::synapse_embed::route_fixture::{Computer, Daemon, Reply};
     use std::sync::{atomic::AtomicBool, Mutex};
 
-    const NOTE: &str = "Search by meaning is paused until this computer is plugged in.";
+    const NOTE: &str = "Preparing files for search by meaning is paused until this computer is plugged in.";
     let on_battery = Arc::new(AtomicBool::new(true));
     let power = Arc::clone(&on_battery);
     let daemon = Daemon::with_computer(Arc::new(Mutex::new(Computer {
