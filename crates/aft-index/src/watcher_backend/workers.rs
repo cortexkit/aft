@@ -411,7 +411,7 @@ mod tests {
         let mut held = Vec::new();
         for _ in 0..WORKERS {
             let (entered, running) = mpsc::channel();
-            let (release, proceed) = mpsc::channel();
+            let (release, proceed) = mpsc::channel::<()>();
             let job = pool.submit(
                 move || {
                     let _ = entered.send(());
