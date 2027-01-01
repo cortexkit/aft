@@ -234,6 +234,7 @@ def latency(args, root, connection):
         operation = "Joined the prepared vectors for" if len(folders) > 1 else "Prepared"
         print(f"{operation} {count:,} passages in one folder in {filled:.1f} seconds", flush=True)
         times = []
+        missed = 0
         for question in ("What if I terminate my tenancy early?",
                          "Was passiert, wenn ich den Vertrag vorzeitig kündige?",
                          "How much notice is required before I can leave?"):
@@ -242,12 +243,18 @@ def latency(args, root, connection):
             wall = (time.monotonic() - started) * 1000
             measured = reply.get("document_measurement", {}).get("before_ranking_ms")
             if measured is None:
-                raise RuntimeError("no document question measurement was returned")
+                missed += 1
+                print(f"Search: no before-ranking measurement; {wall:.1f} ms end to end; "
+                      f"documents pending: {reply.get('documents_pending', 0)}", flush=True)
+                continue
             times.append(measured)
             incomplete = reply.get("complete") is False or any(
                 reply.get(key) for key in ("documents_pending", "documents_unreadable", "document_walk_incomplete"))
             print(f"Search: {measured:.1f} ms before ranking; {wall:.1f} ms end to end; complete: {not incomplete}", flush=True)
-        print(f"Median before ranking: {statistics.median(times):.1f} ms")
+        if times:
+            print(f"Median before ranking: {statistics.median(times):.1f} ms")
+        if missed:
+            raise RuntimeError(f"{missed} document questions returned no before-ranking measurement")
 
 
 def main():
