@@ -190,6 +190,46 @@ fn read_picture_reader_rejects_bad_inputs_and_recovers() {
 }
 
 #[test]
+fn read_picture_does_not_decode_locally_without_a_reader() {
+    const ISOLATED: &str = "AFT_TEST_PICTURE_WITHOUT_READER";
+    let temp = tempfile::tempdir().unwrap();
+    if std::env::var_os(ISOLATED).is_none() {
+        // The reader executable override is process-wide. Set it in an isolated
+        // harness invocation, leaving every other test on the real reader.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "read_producer_bounds_test::read_picture_does_not_decode_locally_without_a_reader",
+            ])
+            .env(ISOLATED, "1")
+            .env(
+                "AFT_TEST_AFT_BINARY",
+                temp.path().join("reader-does-not-exist"),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+
+    let path = temp.path().join("valid.png");
+    image::DynamicImage::new_rgb8(5, 6).save(&path).unwrap();
+    let reply = read_response(temp.path(), &path, json!({}));
+    assert!(reply.success, "{}", reply.data);
+    assert_eq!(reply.data["attachments"], json!([]));
+    assert!(reply.data["attachment_omitted_reason"]
+        .as_str()
+        .unwrap()
+        .starts_with("image decode failed: could not launch document reader:"));
+}
+
+#[test]
 fn read_picture_preserves_alpha_and_applies_orientation_through_pipe() {
     use base64::Engine as _;
     use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder, Rgba, RgbaImage};

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use aft_index::zero_gaps::{self, is_binary_bytes as is_binary};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 #[cfg(test)]
-use image::{DynamicImage, GenericImageView};
+use image::GenericImageView;
 use serde_json::Value;
 
 use crate::context::AppContext;

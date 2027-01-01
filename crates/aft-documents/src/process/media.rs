@@ -10,7 +10,7 @@ use std::time::Instant;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 
 use super::transport::Reader;
-use crate::PICTURE_FILE_BYTES;
+use crate::{DocumentError, PICTURE_FILE_BYTES};
 
 pub use resize::shrink_picture;
 pub(super) use wire::read_reply;
@@ -51,7 +51,7 @@ pub fn decode_picture(
     format: MediaFormat,
     original_fits: bool,
     deadline: Instant,
-) -> Reply {
+) -> Result<(Vec<u8>, DecodedPicture), String> {
     check_input(&bytes)?;
     let mut child = Reader::start_media(deadline).map_err(|error| {
         format!("image decode failed: could not launch document reader: {error}")
@@ -65,7 +65,10 @@ pub fn decode_picture(
             bytes,
             deadline,
         )
-        .map_err(|error| format!("image decode failed: {error}"))?
+        .map_err(|error| match error {
+            DocumentError::ReaderEnded { what } => format!("image decode failed: {what}"),
+            other => format!("image decode failed: {other}"),
+        })?
 }
 
 fn check_input(bytes: &[u8]) -> Result<(), String> {
@@ -196,7 +199,7 @@ pub fn decode_picture_for_unit_test(
     bytes: Vec<u8>,
     format: MediaFormat,
     original_fits: bool,
-) -> Reply {
+) -> Result<(Vec<u8>, DecodedPicture), String> {
     let request = Request {
         format,
         original_fits,
