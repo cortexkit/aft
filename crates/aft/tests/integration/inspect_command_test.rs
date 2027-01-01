@@ -6295,23 +6295,11 @@ fn wait_for_completed_rust_check(
     expected_errors: u64,
     ready: impl FnOnce(),
 ) -> Result<PathBuf, String> {
-    use notify::Watcher;
-
-    let directory = storage.join("rust-completed-checks");
-    let (event_tx, event_rx) = std::sync::mpsc::channel();
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        if !matches!(&event, Ok(event) if event.kind.is_access()) {
-            let _ = event_tx.send(event);
-        }
-    })
-    .map_err(|error| format!("watch completed checks: {error}"))?;
-    watcher
-        .watch(&directory, notify::RecursiveMode::NonRecursive)
-        .map_err(|error| format!("watch {}: {error}", directory.display()))?;
     ready();
-    // Watch before reading so the rename can't slip between. Record contents prove
-    // the expected check reached disk; it trails the first error until cargo check
-    // ends, many seconds on loaded CI, so this positive wait is generous.
+    // The record's contents prove that the expected check reached disk. Its
+    // folder appears only with the first record, so there's nothing to watch
+    // before that. The record trails the first error until cargo check ends,
+    // many seconds on loaded CI, so this positive wait is generous.
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(record) = completed_rust_check_record(storage, expected_errors) {
@@ -6322,12 +6310,7 @@ fn wait_for_completed_rust_check(
                 "no completed check with {expected_errors} errors was persisted"
             ));
         }
-        event_rx
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|error| {
-                format!("no completed check with {expected_errors} errors was persisted: {error}")
-            })?
-            .map_err(|error| format!("completed-check watch failed: {error}"))?;
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 

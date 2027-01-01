@@ -349,7 +349,7 @@ impl Daemon {
     }
     /// Answers what the module asked on its own. A request read after the
     /// module ended has nobody left to take the answer.
-    async fn answer(&mut self, ty: FrameType, corr: u64, value: Option<Value>) {
+    async fn answer_unless_gone(&mut self, ty: FrameType, corr: u64, value: Option<Value>) {
         let written = self.write(ty, 0, 0, corr, value).await;
         if self.child.try_wait().unwrap().is_none() {
             written.unwrap();
@@ -400,7 +400,8 @@ impl Daemon {
                 String::from_utf8_lossy(&frame.body)
             ));
             if frame.header.ty == FrameType::Ping {
-                self.answer(FrameType::Pong, frame.header.corr, None).await;
+                self.answer_unless_gone(FrameType::Pong, frame.header.corr, None)
+                    .await;
                 continue;
             }
             if frame.header.ty == FrameType::Push {
@@ -412,7 +413,7 @@ impl Daemon {
                 if op == "scope.watch" {
                     // This fixture isolates describe and polling. A refused
                     // watch exercises polling without pretending the op is absent.
-                    self.answer(
+                    self.answer_unless_gone(
                         FrameType::Error,
                         frame.header.corr,
                         Some(json!({"code":"busy","message":"watch temporarily unavailable"})),
@@ -426,7 +427,7 @@ impl Daemon {
                     } else {
                         json!({"op":"catalog.update"})
                     };
-                    self.answer(FrameType::Response, frame.header.corr, Some(response))
+                    self.answer_unless_gone(FrameType::Response, frame.header.corr, Some(response))
                         .await;
                     continue;
                 }
