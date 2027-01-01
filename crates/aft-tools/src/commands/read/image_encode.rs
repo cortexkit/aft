@@ -149,7 +149,13 @@ pub(super) fn encode_fitted_image(
     allow_webp: bool,
     deadline: Instant,
 ) -> Result<(Vec<u8>, &'static str), String> {
-    if kind == ImageKind::Jpeg && allow_lossy {
+    let prefer_jpeg = match kind {
+        ImageKind::Jpeg => true,
+        #[cfg(target_os = "macos")]
+        ImageKind::Heic => true,
+        _ => false,
+    };
+    if prefer_jpeg && allow_lossy {
         return encode_jpeg(image).map(|bytes| (bytes, ImageKind::Jpeg.mime()));
     }
     // Lossless encoding retains alpha on transparent images and full precision

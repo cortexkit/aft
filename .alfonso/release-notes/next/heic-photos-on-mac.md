@@ -1,1 +1,0 @@
-- **Read and search iPhone photos on a Mac.** Open HEIC and HEIF pictures and find words in them with grep or search.

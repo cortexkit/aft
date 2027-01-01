@@ -89,7 +89,18 @@ impl Header {
 
 struct Reply {
     header: Header,
-    pixels: Option<Raster>,
+    pixels: Pixels,
+}
+
+enum Pixels {
+    Header,
+    Scan(Raster),
+    Media(Vec<u8>),
+}
+
+fn media_len(width: u32, height: u32) -> Option<usize> {
+    ((1..=MEDIA_SIDE).contains(&width) && (1..=MEDIA_SIDE).contains(&height))
+        .then(|| (width * height * 3) as usize)
 }
 
 pub(in crate::process) fn describe(
@@ -130,14 +141,14 @@ pub(super) fn raster(
     if !keep_running() {
         return None;
     }
-    Some(match reply.ok().flatten().and_then(|reply| reply.pixels) {
-        Some(pixels) if pixels.is_blank() => Picture::Blank,
-        Some(pixels) => Picture::Image(pixels),
-        None => Picture::Unreadable,
+    Some(match reply.ok().flatten().map(|reply| reply.pixels) {
+        Some(Pixels::Scan(pixels)) if pixels.is_blank() => Picture::Blank,
+        Some(Pixels::Scan(pixels)) => Picture::Image(pixels),
+        _ => Picture::Unreadable,
     })
 }
 
-/// A bounded grayscale image. The untrusted container is never passed to an
+/// A bounded sRGB image. The untrusted container is never passed to an
 /// in-process image codec or attached to the response.
 pub struct DecodedHeic {
     pub width: u32,
@@ -145,24 +156,27 @@ pub struct DecodedHeic {
     pub source_width: u32,
     pub source_height: u32,
     pub orientation_applied: bool,
-    pub gray: Vec<u8>,
+    pub rgb: Vec<u8>,
 }
 
 /// Called under the media decoder's admission and deadline, even with OCR off.
 pub fn decode_media(bytes: Vec<u8>, deadline: Instant) -> io::Result<DecodedHeic> {
     let reply = transport::decode(bytes, Mode::Media, false, deadline, || true)?
         .ok_or_else(|| io::Error::other("HEIC picture is unreadable"))?;
-    let pixels = reply.pixels.ok_or_else(invalid)?;
+    let Pixels::Media(rgb) = reply.pixels else {
+        return Err(invalid());
+    };
+    let (width, height) = reply.header.upright(reply.header.target(Mode::Media));
     let (source_width, source_height) = reply
         .header
         .upright((reply.header.width, reply.header.height));
     Ok(DecodedHeic {
-        width: pixels.width,
-        height: pixels.height,
+        width,
+        height,
         source_width,
         source_height,
         orientation_applied: reply.header.orientation != 1,
-        gray: pixels.gray,
+        rgb,
     })
 }
 
@@ -216,8 +230,10 @@ fn serve(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
             output.write_all(&[1, header.orientation])?;
             output.write_all(&header.width.to_le_bytes())?;
             output.write_all(&header.height.to_le_bytes())?;
-            if let Some(pixels) = reply.pixels {
-                output.write_all(&pixels.gray)?;
+            match reply.pixels {
+                Pixels::Header => {}
+                Pixels::Scan(pixels) => output.write_all(&pixels.gray)?,
+                Pixels::Media(rgb) => output.write_all(&rgb)?,
             }
         }
     }

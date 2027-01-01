@@ -2,16 +2,17 @@
 
 use std::ptr::NonNull;
 
-use image::{metadata::Orientation, DynamicImage, GrayImage};
+use image::{metadata::Orientation, DynamicImage, GrayImage, RgbImage};
 use objc2_core_foundation::{
     CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect,
     CGSize,
 };
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGColorSpace, CGContext, CGDataProvider, CGImage, CGImageAlphaInfo,
+    kCGColorSpaceSRGB, CGBitmapContextCreate, CGColorSpace, CGContext, CGDataProvider, CGImage,
+    CGImageAlphaInfo,
 };
 
-use super::{Header, Mode, Raster, Reply};
+use super::{media_len, Header, Mode, Pixels, Raster, Reply};
 use crate::Format;
 
 type Dictionary = CFDictionary<CFString, CFType>;
@@ -85,7 +86,7 @@ pub(super) fn decode(bytes: &[u8], mode: Mode) -> Option<Reply> {
     if matches!(mode, Mode::Header) {
         return Some(Reply {
             header,
-            pixels: None,
+            pixels: Pixels::Header,
         });
     }
 
@@ -122,7 +123,7 @@ pub(super) fn decode(bytes: &[u8], mode: Mode) -> Option<Reply> {
     let image_width = CGImage::width(Some(&image));
     let image_height = CGImage::height(Some(&image));
     let dimensions_match = if shrunk {
-        // Thumbnail dimensions may be rounded differently. The final gray
+        // Thumbnail dimensions may be rounded differently. The final
         // raster still uses the size we computed from the header.
         image_width.max(image_height) <= width.max(height) as usize
     } else {
@@ -142,39 +143,19 @@ pub(super) fn decode(bytes: &[u8], mode: Mode) -> Option<Reply> {
     if CGDataProvider::data(Some(&provider))?.length() <= 0 {
         return None;
     }
-    let pixels = draw(
-        &image,
-        width,
-        height,
-        Orientation::from_exif(header.orientation)?,
-    )?;
-    Some(Reply {
-        header,
-        pixels: Some(pixels),
-    })
+    let orientation = Orientation::from_exif(header.orientation)?;
+    let pixels = match mode {
+        Mode::Header => Pixels::Header,
+        Mode::Scan => Pixels::Scan(draw_gray(&image, width, height, orientation)?),
+        Mode::Media => Pixels::Media(draw_rgb(&image, width, height, orientation)?),
+    };
+    Some(Reply { header, pixels })
 }
 
-fn draw(image: &CGImage, width: u32, height: u32, orientation: Orientation) -> Option<Raster> {
-    let mut gray = vec![0; Raster::pixel_count(width, height)?];
-    let gray_space = CGColorSpace::new_device_gray()?;
-    // SAFETY: The buffer has width * height bytes and remains owned here until
-    // the bitmap context is dropped; no other writes access it in that time.
-    let ctx = unsafe {
-        CGBitmapContextCreate(
-            gray.as_mut_ptr().cast(),
-            width as usize,
-            height as usize,
-            8,
-            width as usize,
-            Some(&gray_space),
-            CGImageAlphaInfo::None.0,
-        )
-    }?;
-    let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width as _, height as _));
-    CGContext::set_gray_fill_color(Some(&ctx), 1.0, 1.0);
-    CGContext::fill_rect(Some(&ctx), rect);
-    CGContext::draw_image(Some(&ctx), rect, Some(image));
-    drop(ctx);
+fn draw_gray(image: &CGImage, width: u32, height: u32, orientation: Orientation) -> Option<Raster> {
+    Raster::pixel_count(width, height)?;
+    let space = CGColorSpace::new_device_gray()?;
+    let gray = draw_bitmap(image, width, height, &space, 1, CGImageAlphaInfo::None)?;
     let mut oriented = DynamicImage::ImageLuma8(GrayImage::from_raw(width, height, gray)?);
     oriented.apply_orientation(orientation);
     let gray = oriented.into_luma8();
@@ -183,4 +164,56 @@ fn draw(image: &CGImage, width: u32, height: u32, orientation: Orientation) -> O
         height: gray.height(),
         gray: gray.into_raw(),
     })
+}
+
+fn draw_rgb(image: &CGImage, width: u32, height: u32, orientation: Orientation) -> Option<Vec<u8>> {
+    media_len(width, height)?;
+    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
+    // Quartz's sRGB bitmap uses four bytes per pixel even without alpha.
+    let rgbx = draw_bitmap(
+        image,
+        width,
+        height,
+        &space,
+        4,
+        CGImageAlphaInfo::NoneSkipLast,
+    )?;
+    let rgb = rgbx
+        .chunks_exact(4)
+        .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+        .collect();
+    let mut oriented = DynamicImage::ImageRgb8(RgbImage::from_raw(width, height, rgb)?);
+    oriented.apply_orientation(orientation);
+    Some(oriented.into_rgb8().into_raw())
+}
+
+fn draw_bitmap(
+    image: &CGImage,
+    width: u32,
+    height: u32,
+    space: &CGColorSpace,
+    bytes_per_pixel: usize,
+    alpha: CGImageAlphaInfo,
+) -> Option<Vec<u8>> {
+    let stride = width as usize * bytes_per_pixel;
+    let mut pixels = vec![0; stride * height as usize];
+    // SAFETY: The buffer has stride * height bytes. It belongs to this function
+    // until the bitmap context is dropped, with no other access in that time.
+    let ctx = unsafe {
+        CGBitmapContextCreate(
+            pixels.as_mut_ptr().cast(),
+            width as usize,
+            height as usize,
+            8,
+            stride,
+            Some(space),
+            alpha.0,
+        )
+    }?;
+    let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width as _, height as _));
+    CGContext::set_gray_fill_color(Some(&ctx), 1.0, 1.0);
+    CGContext::fill_rect(Some(&ctx), rect);
+    CGContext::draw_image(Some(&ctx), rect, Some(image));
+    drop(ctx);
+    Some(pixels)
 }

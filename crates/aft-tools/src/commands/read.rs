@@ -669,7 +669,7 @@ fn process_image_with_budget_timeout(
             }
             #[cfg(target_os = "macos")]
             if kind == ImageKind::Heic {
-                let _ = tx.send(heic::process(raw_bytes, budget, deadline, allow_webp));
+                let _ = tx.send(heic::process(raw_bytes, budget, deadline));
                 return;
             }
             let result = match budget {

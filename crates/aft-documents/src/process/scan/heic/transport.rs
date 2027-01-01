@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 
 use aft_base::private_storage::{self, PrivateTempDir};
 
-use super::{invalid, platform, Header, Mode, Raster, Reply, ENTRY_ARG, PICTURE_FILE_BYTES, READY};
+use super::{
+    invalid, media_len, platform, Header, Mode, Pixels, Raster, Reply, ENTRY_ARG,
+    PICTURE_FILE_BYTES, READY,
+};
 
 pub(super) fn decode(
     bytes: Vec<u8>,
@@ -168,18 +171,27 @@ pub(super) fn read_reply(mut output: impl Read, mode: Mode) -> io::Result<Option
     if !header.valid() {
         return Err(invalid());
     }
-    let pixels = if matches!(mode, Mode::Header) {
-        None
-    } else {
-        let (width, height) = header.upright(header.target(mode));
-        let count = Raster::pixel_count(width, height).ok_or_else(invalid)?;
-        let mut gray = vec![0; count];
-        output.read_exact(&mut gray)?;
-        Some(Raster {
-            width,
-            height,
-            gray,
-        })
+    let (width, height) = header.upright(header.target(mode));
+    let pixels = match mode {
+        Mode::Header => Pixels::Header,
+        Mode::Scan => {
+            let count = Raster::pixel_count(width, height).ok_or_else(invalid)?;
+            let mut gray = vec![0; count];
+            output.read_exact(&mut gray)?;
+            Pixels::Scan(Raster {
+                width,
+                height,
+                gray,
+            })
+        }
+        Mode::Media => {
+            // The request and header determine the exact payload size. Never
+            // allocate based on a length sent by the decoder.
+            let count = media_len(width, height).ok_or_else(invalid)?;
+            let mut rgb = vec![0; count];
+            output.read_exact(&mut rgb)?;
+            Pixels::Media(rgb)
+        }
     };
     Ok(Some(Reply { header, pixels }))
 }

@@ -44,31 +44,53 @@ fn heic_decoder_proves_the_box_before_reading_any_picture() {
 
 #[test]
 fn heic_decoder_reads_bounded_pixels_but_not_a_cut_off_picture() {
-    let sandboxed = |bytes, mode| {
-        let exe = std::env::current_exe().unwrap();
-        let (command, _home, _network) = transport::sandbox_command(&exe).unwrap();
-        launch(command, bytes, mode).unwrap()
-    };
     let header = sandboxed(CARD.into(), Mode::Header).expect("synthetic HEIC header");
     assert_eq!((header.header.width, header.header.height), (720, 480));
-    assert!(header.pixels.is_none());
-    let pixels = sandboxed(CARD.into(), Mode::Scan)
+    assert!(matches!(header.pixels, Pixels::Header));
+    let Pixels::Scan(pixels) = sandboxed(CARD.into(), Mode::Scan)
         .expect("ImageIO should decode the invented HEIC in the restricted profile")
         .pixels
-        .unwrap();
+    else {
+        panic!("expected a grayscale scan raster")
+    };
     assert_eq!((pixels.width, pixels.height), (720, 480));
     assert!(!pixels.is_blank());
     assert!(pixels.gray[15] < 30, "upper-left marker should be dark");
     assert!(pixels.gray[500] > 230, "upper field should be light");
     assert!(sandboxed(CARD[..CARD.len() / 2].into(), Mode::Scan).is_none());
-
-    let scaled = sandboxed(LARGE_CARD.into(), Mode::Media)
-        .expect("ImageIO should decode a large HEIC as a thumbnail");
-    assert_eq!((scaled.header.width, scaled.header.height), (1440, 960));
-    let pixels = scaled.pixels.unwrap();
-    assert_eq!((pixels.width, pixels.height), (1024, 683));
-    assert!(!pixels.is_blank());
     assert!(sandboxed(LARGE_CARD[..LARGE_CARD.len() / 2].into(), Mode::Media).is_none());
+}
+
+fn sandboxed(bytes: Vec<u8>, mode: Mode) -> Option<Reply> {
+    let exe = std::env::current_exe().unwrap();
+    let (command, _home, _network) = transport::sandbox_command(&exe).unwrap();
+    launch(command, bytes, mode).unwrap()
+}
+
+#[test]
+fn heic_media_preserves_the_color_field_after_orientation_six() {
+    for (bytes, orientation, dims, xy) in [
+        (CARD, 1, (720, 480), (225, 90)),
+        (LARGE_CARD, 6, (683, 1024), (555, 320)),
+    ] {
+        let reply =
+            sandboxed(bytes.into(), Mode::Media).expect("ImageIO should decode the colored card");
+        assert_eq!(reply.header.orientation, orientation);
+        assert_eq!(reply.header.upright(reply.header.target(Mode::Media)), dims);
+        let Pixels::Media(rgb) = reply.pixels else {
+            panic!("expected packed RGB")
+        };
+        assert_eq!(rgb.len(), dims.0 as usize * dims.1 as usize * 3);
+        let offset = ((xy.1 * dims.0 + xy.0) * 3) as usize;
+        let field = &rgb[offset..offset + 3];
+        assert!(
+            field
+                .iter()
+                .zip([224, 42, 72])
+                .all(|(&actual, expected)| actual.abs_diff(expected) <= 12),
+            "the red field at {xy:?} has wrong color for orientation {orientation}: {field:?}"
+        );
+    }
 }
 
 #[test]
@@ -87,10 +109,26 @@ fn heic_decoder_rejects_bad_dimensions_and_short_rasters() {
     assert!(
         transport::read_reply(reply(2, 3, 6, &[1, 2, 3, 4, 5]).as_slice(), Mode::Scan).is_err()
     );
-    let valid = transport::read_reply(reply(2, 3, 6, &[1, 2, 3, 4, 5, 6]).as_slice(), Mode::Scan)
-        .unwrap()
-        .unwrap()
-        .pixels
-        .unwrap();
+    let Pixels::Scan(valid) =
+        transport::read_reply(reply(2, 3, 6, &[1, 2, 3, 4, 5, 6]).as_slice(), Mode::Scan)
+            .unwrap()
+            .unwrap()
+            .pixels
+    else {
+        panic!("expected a scan raster")
+    };
     assert_eq!((valid.width, valid.height), (3, 2));
+
+    assert!(transport::read_reply(reply(2, 3, 6, &[0; 17]).as_slice(), Mode::Media).is_err());
+    let Pixels::Media(rgb) =
+        transport::read_reply(reply(2, 3, 6, &[177; 18]).as_slice(), Mode::Media)
+            .unwrap()
+            .unwrap()
+            .pixels
+    else {
+        panic!("expected packed RGB")
+    };
+    assert_eq!(rgb, [177; 18]);
+    assert_eq!(media_len(1024, 1024), Some(3 * 1024 * 1024));
+    assert_eq!(media_len(1025, 1), None);
 }
