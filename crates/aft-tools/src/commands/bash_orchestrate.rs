@@ -1592,6 +1592,7 @@ fn finished_reply(request_id: &str, snapshot: BgTaskSnapshot, service: bool) -> 
                 snapshot.saved_key_write_refused,
                 snapshot.macos_exec_refusal,
                 snapshot.windows_msys_refusal,
+                snapshot.linux_namespace_refusal.as_ref(),
                 snapshot.secret_restart_notice_at,
                 None,
             );
@@ -1615,6 +1616,7 @@ fn finished_reply(request_id: &str, snapshot: BgTaskSnapshot, service: bool) -> 
                 snapshot.saved_key_write_refused,
                 snapshot.macos_exec_refusal,
                 snapshot.windows_msys_refusal,
+                snapshot.linux_namespace_refusal.as_ref(),
                 snapshot.secret_restart_notice_at,
                 None,
             );
@@ -2149,6 +2151,25 @@ mod tests {
     }
 
     #[test]
+    fn linux_namespace_refusal_appears_in_the_direct_reply_and_status() {
+        const DIAGNOSTIC: &str = "unshare: unshare failed: No space left on device";
+        const NOTICE: &str = "The sandbox doesn't let a command create its own user namespace, which container builds need. Ask to run this command outside the sandbox.";
+        let mut task = snapshot(DIAGNOSTIC, false, None, BgTaskStatus::Failed, Some(1));
+        task.linux_namespace_refusal = serde_json::from_value(json!({ "can_ask": true })).unwrap();
+        let reply = foreground_result_response("request", task.clone());
+        assert_eq!(
+            reply.data["output"],
+            format!("{DIAGNOSTIC}\n[exit code: 1]\n{NOTICE}\n[task bash-test]")
+        );
+        crate::commands::bash_status::append_ending_notices(&mut task);
+        assert_eq!(task.output_preview, format!("{DIAGNOSTIC}\n{NOTICE}"));
+        assert!(serde_json::to_value(task)
+            .unwrap()
+            .get("linux_namespace_refusal")
+            .is_none());
+    }
+
+    #[test]
     fn windows_msys_refusal_appears_below_output_in_the_direct_reply_and_status() {
         const CRASH: &str = r"git.exe: *** fatal error - NtCreateDirectoryObject(\BaseNamedObjects\msys-2.0S5-example): 0xC0000022";
         const NOTICE: &str = "Git hooks and Git Bash can't start in the sandbox with this Git for Windows. They work from version 2.98.0 on. Ask to run this command outside the sandbox.";
@@ -2200,6 +2221,7 @@ mod tests {
             secret_restart_notice_at: None,
             macos_exec_refusal: None,
             windows_msys_refusal: None,
+            linux_namespace_refusal: None,
             settings_protection_notice: false,
             changed_files: None,
             exit_marker_unavailable: None,

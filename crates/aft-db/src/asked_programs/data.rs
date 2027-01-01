@@ -18,6 +18,16 @@ const CONFIGURE: &[Subcommand] = &[C("configure")];
 const NODE_LOGIN: &[Subcommand] = &[C("login"), C("adduser")];
 const PROVIDER_LOGINS: &[&str] = &["aws", "gcloud", "az"];
 
+// Buildah's persistent pre-run hook re-execs in a user namespace, except for
+// these commands. See cmd/buildah/main.go (before) and cmd/buildah/sftp.go.
+const BUILDAH_NAMESPACE: CallRule = CallRule::Except(&[
+    C("help"),
+    C("version"),
+    C("mount"),
+    C("mount-sshfs"),
+    C("umount-sshfs"),
+]);
+
 // kubernetes/kubectl pkg/cmd/util/helpers.go wraps the transport error from
 // kubernetes/client-go plugin/pkg/client/auth/exec/exec.go.
 const KUBECTL_FAILURE: &[&str] = &["Unable to connect to the server: getting credentials:"];
@@ -60,6 +70,7 @@ const fn program(name: &'static str, group: Group) -> Program {
         uses_logins: &[],
         outside_store: OutsideStore::None,
         env: EnvRules::NONE,
+        own_namespace: None,
         privileged: false,
         service_places: &[],
         failure_hints: &[],
@@ -171,6 +182,7 @@ pub static PROGRAMS: &[Program] = &[
     row!(ContainersAndVms, "docker" { sign_in: LOGIN }, own_logins: l::DOCKER, env: e::DOCKER, outside_store: OutsideStore::Possible, service_places: s::DOCKER, broad: &[AnyFolder, RunsProjectCode], failure_hints: DOCKER_FAILURE),
     row!(ContainersAndVms, "docker-compose", uses_logins: &["docker"], env: env!(carrying: &[N("COMPOSE_FILE"), N("COMPOSE_ENV_FILES"), N("COMPOSE_PROFILES")], choosing: &["COMPOSE_PROJECT_NAME"], inherits: &[e::DOCKER]), service_places: s::DOCKER, broad: &[AnyFolder, RunsProjectCode]),
     row!(ContainersAndVms, "podman" { sign_in: LOGIN }, own_logins: l::PODMAN, uses_logins: &["docker"], env: e::PODMAN, service_places: s::PODMAN, broad: &[AnyFolder, RunsProjectCode]),
+    row!(ContainersAndVms, "buildah" { global_options: o::BUILDAH, sign_in: LOGIN }, uses_logins: &["podman", "docker"], env: e::BUILDAH, own_namespace: Some(BUILDAH_NAMESPACE), broad: &[AnyFolder, RunsProjectCode]),
     row!(ContainersAndVms, "nerdctl" { sign_in: LOGIN }, uses_logins: &["docker"], env: env!(pointing: &[path("CONTAINERD_ADDRESS"), path("NERDCTL_TOML")], choosing: &["CONTAINERD_NAMESPACE"], inherits: &[e::DOCKER]), service_places: s::CONTAINERD, broad: &[AnyFolder, RunsProjectCode]),
     row!(ContainersAndVms, "colima", env: env!(pointing: &[path("COLIMA_HOME")], choosing: &["COLIMA_PROFILE"], inherits: &[e::DOCKER]), service_places: s::COLIMA),
     row!(ContainersAndVms, "orb", service_places: s::ORBSTACK, broad: &[AnyFolder, RunsProjectCode]),

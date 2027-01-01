@@ -61,6 +61,8 @@ pub struct Program {
     pub uses_logins: &'static [&'static str],
     pub outside_store: OutsideStore,
     pub env: EnvRules,
+    /// Calls that create a user namespace when run rootless on Linux.
+    pub own_namespace: Option<CallRule>,
     pub privileged: bool,
     pub broad: &'static [Broad],
     pub service_places: &'static [ServicePlace],
@@ -150,7 +152,16 @@ impl ProgramEntry {
     ) -> bool {
         self.program.can_skip_without_login(macos)
             && !self.is_sign_in(args)
+            && !self.needs_own_namespace(args)
             && !self.program.login_places().any(login_exists)
+    }
+
+    /// Whether a rootless call needs to create a Linux user namespace.
+    pub fn needs_own_namespace(self, args: &[impl AsRef<str>]) -> bool {
+        cfg!(target_os = "linux")
+            && self.program.own_namespace.is_some_and(|rule| {
+                self.invocation.global_options.has_command(args) && rule.asks(self.invocation, args)
+            })
     }
 
     /// Once the call and user setting permit asking, check the command's
