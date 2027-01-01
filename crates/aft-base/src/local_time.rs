@@ -28,8 +28,9 @@ fn fields() -> [i32; 6] {
 
 #[cfg(windows)]
 fn fields() -> [i32; 6] {
-    // SAFETY: the call returns its result by value.
-    let now = unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime() };
+    let mut now = windows_sys::Win32::Foundation::SYSTEMTIME::default();
+    // SAFETY: the call only fills in the struct it gets.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now) };
     [
         now.wYear,
         now.wMonth,
