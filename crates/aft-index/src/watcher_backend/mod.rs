@@ -18,7 +18,6 @@ pub mod flush;
 mod mailbox;
 #[doc(hidden)]
 pub mod watch_repair;
-#[cfg(target_os = "linux")]
 pub(crate) mod workers;
 
 #[cfg(any(test, feature = "test-support"))]

@@ -9,6 +9,8 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+#[cfg(any(test, target_os = "macos", windows))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::Duration;
 
@@ -41,22 +43,46 @@ struct InboxState {
     attachment_root: OnceLock<PathBuf>,
     queue: Mutex<Queue>,
     ready: Condvar,
-    #[cfg(target_os = "linux")]
     worker: OnceLock<crate::watcher_backend::workers::Signal>,
+    #[cfg(any(test, target_os = "macos", windows))]
+    native: OnceLock<NativeStop>,
+    #[cfg(any(test, target_os = "macos", windows))]
+    stopping: AtomicBool,
 }
 
 impl InboxState {
-    #[cfg(target_os = "linux")]
     fn kick_worker(&self) {
         if let Some(worker) = self.worker.get() {
-            worker.wake();
+            worker.wake_without_waiting();
         }
+    }
+}
+
+#[cfg(any(test, target_os = "macos", windows))]
+struct NativeStop {
+    signal: Box<dyn Fn() + Send + Sync>,
+    ended: AtomicBool,
+}
+
+/// Kept by the native thread until its platform resources have been released.
+#[cfg(any(test, target_os = "macos", windows))]
+pub(crate) struct NativeExit(Arc<InboxState>);
+
+#[cfg(any(test, target_os = "macos", windows))]
+impl Drop for NativeExit {
+    fn drop(&mut self) {
+        self.0
+            .native
+            .get()
+            .unwrap()
+            .ended
+            .store(true, Ordering::Release);
+        self.0.kick_worker();
     }
 }
 
 struct Queue {
     events: VecDeque<RawEvent>,
-    #[cfg(target_os = "linux")]
     terminal_error: Option<notify::Error>,
     sender_count: usize,
     receiver_alive: bool,
@@ -67,10 +93,7 @@ struct Queue {
 impl Queue {
     fn pop_event(&mut self, max_events: usize) -> Option<RawEvent> {
         let Some(event) = self.events.pop_front() else {
-            #[cfg(target_os = "linux")]
             return self.terminal_error.take().map(Err);
-            #[cfg(not(target_os = "linux"))]
-            return None;
         };
         // Retain a small buffer after a burst without reserving any slots at startup.
         if self.events.is_empty() {
@@ -83,11 +106,7 @@ impl Queue {
     }
 
     fn waiting_for_event(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        if self.terminal_error.is_some() {
-            return false;
-        }
-        self.events.is_empty() && self.sender_count != 0
+        self.events.is_empty() && self.terminal_error.is_none() && self.sender_count != 0
     }
 }
 
@@ -110,7 +129,7 @@ impl Drop for SenderKind {
             queue.sender_count -= 1;
             if queue.sender_count == 0 {
                 state.ready.notify_all();
-                #[cfg(target_os = "linux")]
+                drop(queue);
                 state.kick_worker();
             }
         }
@@ -124,9 +143,29 @@ impl From<mpsc::Sender<RawEvent>> for RawEventSender {
 }
 
 impl RawEventSender {
+    #[cfg(any(test, target_os = "macos", windows))]
+    pub(crate) fn register_native_stop(
+        &self,
+        signal: impl Fn() + Send + Sync + 'static,
+    ) -> Option<NativeExit> {
+        let SenderKind::Inbox(state) = &self.0 else {
+            return None;
+        };
+        let stop = state.native.get_or_init(|| NativeStop {
+            signal: Box::new(signal),
+            ended: AtomicBool::new(false),
+        });
+        // Either registration sees the request, or the requester sees the
+        // registration. The native stop signal tolerates both calling it.
+        if state.stopping.load(Ordering::SeqCst) {
+            (stop.signal)();
+        }
+        Some(NativeExit(Arc::clone(state)))
+    }
+
     /// Report a backend that will not send again, even if ordinary events
     /// have filled the queue. The filter still sees retained events first.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn send_terminal_error(&self, error: notify::Error) {
         match &self.0 {
             SenderKind::Inbox(state) => {
@@ -134,6 +173,7 @@ impl RawEventSender {
                 if queue.receiver_alive {
                     queue.terminal_error = Some(error);
                     state.ready.notify_one();
+                    drop(queue);
                     state.kick_worker();
                 }
             }
@@ -183,7 +223,7 @@ impl RawEventSender {
             queue.events.push_back(event);
             state.ready.notify_one();
         }
-        #[cfg(target_os = "linux")]
+        drop(queue);
         state.kick_worker();
         Ok(())
     }
@@ -194,7 +234,7 @@ pub struct RawEventReceiver {
     state: Arc<InboxState>,
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 #[test]
 fn terminal_error_follows_retained_events_even_when_the_raw_inbox_is_full() {
     let (sender, receiver) = raw_event_channel_with_capacity(1);
@@ -210,12 +250,7 @@ fn terminal_error_follows_retained_events_even_when_the_raw_inbox_is_full() {
 
 impl Drop for RawEventReceiver {
     fn drop(&mut self) {
-        let events = {
-            let mut queue = self.state.queue.lock();
-            queue.receiver_alive = false;
-            std::mem::take(&mut queue.events)
-        };
-        drop(events);
+        self.close();
     }
 }
 
@@ -238,14 +273,36 @@ impl RawInboxWaker {
         if queue.receiver_alive && !queue.wake_pending {
             queue.wake_pending = true;
             self.0.ready.notify_all();
-            #[cfg(target_os = "linux")]
+            drop(queue);
             self.0.kick_worker();
         }
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn connect(&self, worker: crate::watcher_backend::workers::Signal) {
         let _ = self.0.worker.set(worker);
+    }
+
+    pub(super) fn request_shared_shutdown(&self) {
+        #[cfg(any(test, target_os = "macos", windows))]
+        self.request_native_stop();
+        self.0.kick_worker();
+    }
+
+    #[cfg(any(test, target_os = "macos", windows))]
+    pub(super) fn request_native_stop(&self) {
+        if !self.0.stopping.swap(true, Ordering::SeqCst) {
+            if let Some(native) = self.0.native.get() {
+                (native.signal)();
+            }
+        }
+    }
+
+    #[cfg(any(test, target_os = "macos", windows))]
+    pub(super) fn native_is_running(&self) -> bool {
+        self.0
+            .native
+            .get()
+            .is_some_and(|native| !native.ended.load(Ordering::Acquire))
     }
 }
 
@@ -263,7 +320,6 @@ pub fn raw_event_channel_with_capacity(capacity: usize) -> (RawEventSender, RawE
         attachment_root: OnceLock::new(),
         queue: Mutex::new(Queue {
             events: VecDeque::new(),
-            #[cfg(target_os = "linux")]
             terminal_error: None,
             sender_count: 1,
             receiver_alive: true,
@@ -271,8 +327,11 @@ pub fn raw_event_channel_with_capacity(capacity: usize) -> (RawEventSender, RawE
             wake_pending: false,
         }),
         ready: Condvar::new(),
-        #[cfg(target_os = "linux")]
         worker: OnceLock::new(),
+        #[cfg(any(test, target_os = "macos", windows))]
+        native: OnceLock::new(),
+        #[cfg(any(test, target_os = "macos", windows))]
+        stopping: AtomicBool::new(false),
     });
     (
         RawEventSender(SenderKind::Inbox(Arc::clone(&state)), None),
@@ -281,8 +340,25 @@ pub fn raw_event_channel_with_capacity(capacity: usize) -> (RawEventSender, RawE
 }
 
 impl RawEventReceiver {
+    pub(super) fn close(&self) {
+        let retained = {
+            let mut queue = self.state.queue.lock();
+            queue.receiver_alive = false;
+            (
+                std::mem::take(&mut queue.events),
+                queue.terminal_error.take(),
+            )
+        };
+        drop(retained);
+    }
+
     pub(super) fn attachment_root(&self) -> Option<&Path> {
         self.state.attachment_root.get().map(PathBuf::as_path)
+    }
+
+    pub(super) fn is_caught_up(&self) -> bool {
+        let queue = self.state.queue.lock();
+        queue.events.is_empty() && !queue.overflowed && queue.terminal_error.is_none()
     }
 
     #[must_use]
@@ -309,16 +385,40 @@ impl RawEventReceiver {
             |q| !q.wake_pending && q.waiting_for_event(),
             timeout,
         );
-        self.poll_queue(&mut queue)
+        self.poll_queue(&mut queue, false)
             .unwrap_or(Err(mpsc::RecvTimeoutError::Timeout))
     }
 
-    #[cfg(target_os = "linux")]
-    pub(super) fn poll(&self) -> Option<Result<RawEvent, mpsc::RecvTimeoutError>> {
-        self.poll_queue(&mut self.state.queue.lock())
+    pub(super) fn recv_timeout_for_filter(
+        &self,
+        timeout: Duration,
+    ) -> Result<RawEvent, mpsc::RecvTimeoutError> {
+        let mut queue = self.state.queue.lock();
+        self.state.ready.wait_while_for(
+            &mut queue,
+            |q| !q.overflowed && !q.wake_pending && q.waiting_for_event(),
+            timeout,
+        );
+        self.poll_queue(&mut queue, true)
+            .unwrap_or(Err(mpsc::RecvTimeoutError::Timeout))
     }
 
-    fn poll_queue(&self, queue: &mut Queue) -> Option<Result<RawEvent, mpsc::RecvTimeoutError>> {
+    pub(super) fn poll(&self) -> Option<Result<RawEvent, mpsc::RecvTimeoutError>> {
+        self.poll_queue(&mut self.state.queue.lock(), true)
+    }
+
+    fn poll_queue(
+        &self,
+        queue: &mut Queue,
+        include_loss: bool,
+    ) -> Option<Result<RawEvent, mpsc::RecvTimeoutError>> {
+        // A producer can fill the inbox between two consumer operations.
+        // Inspect loss and remove the next event under the same lock.
+        if include_loss && std::mem::take(&mut queue.overflowed) {
+            return Some(Ok(Ok(notify::Event::new(notify::EventKind::Other)
+                .set_flag(notify::event::Flag::Rescan)
+                .set_info(RAW_INBOX_OVERFLOW_INFO))));
+        }
         // Prefer the wake when both are ready, leaving queued events for later receives.
         if std::mem::take(&mut queue.wake_pending) {
             return Some(Err(mpsc::RecvTimeoutError::Timeout));

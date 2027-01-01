@@ -1,0 +1,1 @@
+- **Open projects** use fewer threads on macOS and Windows, with one fewer thread for each watched project.
