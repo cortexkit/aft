@@ -92,8 +92,9 @@ impl Observation {
         (perfect * 10 >= total * 9).then_some(perfect)
     }
 
-    pub fn page(self) -> ScanPage {
-        let metrics = self.metrics();
+    pub fn page(self, turns: u8) -> ScanPage {
+        let mut metrics = self.metrics();
+        metrics.turns = Some(turns);
         if !self.accepted() {
             return ScanPage::Rejected(metrics);
         }
@@ -104,10 +105,27 @@ impl Observation {
             .collect();
         let partial =
             lines.len() < metrics.lines || metrics.covered.is_some_and(|share| share < 1.0);
+        let lines = order::ordered_lines(lines);
+        let boxes = lines
+            .iter()
+            .map(|line| {
+                [
+                    line.left as f32,
+                    (1.0 - line.top) as f32,
+                    line.right as f32,
+                    (1.0 - line.bottom) as f32,
+                ]
+            })
+            .collect();
         ScanPage::Text {
-            text: order::reading_order(lines).join("\n"),
+            text: lines
+                .into_iter()
+                .map(|line| line.text)
+                .collect::<Vec<_>>()
+                .join("\n"),
             partial,
             metrics,
+            geometry: Some(super::ScanGeometry { turns, boxes }),
         }
     }
 
@@ -120,6 +138,7 @@ impl Observation {
                 .map(|line| line.confidence)
                 .min_by(f32::total_cmp),
             covered: self.covered,
+            turns: None,
         }
     }
 }
@@ -132,8 +151,8 @@ fn characters(line: &order::Line) -> usize {
 #[derive(Default)]
 pub(crate) struct Rotations {
     upright_had_no_shapes: bool,
-    best: Option<(usize, Observation)>,
-    rejected: Option<Observation>,
+    best: Option<(usize, u8, Observation)>,
+    rejected: Option<(u8, Observation)>,
 }
 
 pub(crate) enum Selected {
@@ -151,12 +170,12 @@ impl Rotations {
         if turns == 0 {
             self.upright_had_no_shapes = observation.covered.is_none();
             if observation.accepted() {
-                self.best = Some((0, observation));
+                self.best = Some((0, turns, observation));
                 return true;
             }
         } else if let Some(score) = observation.rotation_score(self.upright_had_no_shapes) {
-            if self.best.as_ref().is_none_or(|(best, _)| score > *best) {
-                self.best = Some((score, observation));
+            if self.best.as_ref().is_none_or(|(best, _, _)| score > *best) {
+                self.best = Some((score, turns, observation));
             }
             return false;
         }
@@ -164,9 +183,9 @@ impl Rotations {
         if self
             .rejected
             .as_ref()
-            .is_none_or(|old| old.lines.is_empty() && old.covered.is_none())
+            .is_none_or(|(_, old)| old.lines.is_empty() && old.covered.is_none())
         {
-            self.rejected = Some(observation);
+            self.rejected = Some((turns, observation));
         }
         false
     }
@@ -175,12 +194,12 @@ impl Rotations {
         self.best.is_some()
     }
 
-    pub fn finish(self) -> Option<Selected> {
+    pub fn finish(self) -> Option<(u8, Selected)> {
         self.best
-            .map(|(_, observation)| Selected::Accepted(observation))
+            .map(|(_, turns, observation)| (turns, Selected::Accepted(observation)))
             .or_else(|| {
                 self.rejected
-                    .map(|observation| Selected::Rejected(observation.metrics()))
+                    .map(|(turns, observation)| (turns, Selected::Rejected(observation.metrics())))
             })
     }
 }

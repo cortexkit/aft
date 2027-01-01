@@ -137,6 +137,11 @@ impl Key {
     }
 
     pub(crate) fn scans(&self, recogniser: &str) -> Option<ScanLayer> {
+        self.scans_at(&format!("{recogniser}-geometry-1"))
+            .or_else(|| self.scans_at(recogniser))
+    }
+
+    fn scans_at(&self, recogniser: &str) -> Option<ScanLayer> {
         let (shard, name) = self.scan_location(recogniser);
         let dir = pin_cache_child_directory(&self.root.join(shard)).ok()?;
         let name = OsStr::new(&name);
@@ -148,6 +153,11 @@ impl Key {
     }
 
     pub(crate) fn scan_summary(&self, recogniser: &str) -> Option<ScanSummary> {
+        self.scan_summary_at(&format!("{recogniser}-geometry-1"))
+            .or_else(|| self.scan_summary_at(recogniser))
+    }
+
+    fn scan_summary_at(&self, recogniser: &str) -> Option<ScanSummary> {
         let (shard, name) = self.scan_location(recogniser);
         let dir = pin_cache_child_directory(&self.root.join(shard)).ok()?;
         let name = OsStr::new(&name);
@@ -167,22 +177,26 @@ impl Key {
         base: &DocumentText,
         writes: &mut Writes,
     ) -> io::Result<ScanLayer> {
-        let (shard, name) = self.scan_location(recogniser);
+        let (_, legacy) = self.scan_location(recogniser);
+        // Old versions look only for the old name. Keep that file intact so
+        // they can still use their text or recognise the page independently.
+        let (shard, name) = self.scan_location(&format!("{recogniser}-geometry-1"));
         let name = OsStr::new(&name);
         self.lock_shard(&shard, |root, dir| {
-            let mut layer = dir
-                .open_file(name, false)
-                .ok()
-                .and_then(|mut file| scan_payload(&mut file))
+            let open = |name| dir.open_file(name, false).ok().and_then(scan_payload);
+            let mut layer = open(name)
+                .or_else(|| open(OsStr::new(&legacy)))
                 .unwrap_or_default();
-            // Write-once within this version. Concurrent reads must not replace
-            // text (and move its lines) because the recogniser ran twice.
+            let old = layer.0.get(&page);
+            let refresh = old.is_some_and(ScanPage::needs_geometry)
+                && (matches!(&result, ScanPage::Text { geometry: Some(_), .. })
+                    || matches!((old, &result), (Some(ScanPage::Rejected(_)), ScanPage::Rejected(metrics)) if metrics.turns.is_some()));
             let remaining = Limits::default()
                 .text_bytes
                 .saturating_sub(base.text.len())
-                .saturating_sub(layer.text_cost());
-            if let std::collections::btree_map::Entry::Vacant(slot) = layer.0.entry(page) {
-                slot.insert(if result.text_cost() <= remaining {
+                .saturating_sub(layer.text_cost() - old.map_or(0, ScanPage::text_cost));
+            if old.is_none() || refresh && result.text_cost() <= remaining {
+                layer.0.insert(page, if result.text_cost() <= remaining {
                     result
                 } else {
                     ScanPage::Unreadable
@@ -494,11 +508,19 @@ mod tests {
                 text: "peculiar zebras 437".into(),
                 partial: false,
                 metrics: crate::scans::ScanMetrics::default(),
+                geometry: None,
             },
             &base,
             &mut writes,
         )
         .unwrap();
+        let (_, new_name) = key.scan_location("macos-sample-1-geometry-1");
+        let (shard, old_name) = key.scan_location("macos-sample-1");
+        let old_path = key.root.join(&shard).join(old_name);
+        let new_path = key.root.join(shard).join(new_name);
+        assert!(!old_path.exists());
+        std::fs::rename(&new_path, &old_path).unwrap();
+        let legacy_bytes = std::fs::read(&old_path).unwrap();
         assert_eq!(std::fs::read(native_path).unwrap(), native_bytes);
         assert_eq!(key.get(), Some(Ok(Arc::clone(&base))));
         assert!(key.scans("macos-sample-2").is_none());
@@ -519,6 +541,31 @@ mod tests {
             )
             .unwrap();
         assert_eq!(again.apply(&base), Some(merged));
+        assert!(!new_path.exists());
+        let refreshed = key
+            .keep_scan(
+                "macos-sample-1",
+                1,
+                ScanPage::Text {
+                    text: "peculiar zebras 437".into(),
+                    partial: false,
+                    metrics: crate::scans::ScanMetrics::default(),
+                    geometry: Some(crate::scans::ScanGeometry {
+                        turns: 2,
+                        boxes: vec![[0.1, 0.2, 0.3, 0.4]],
+                    }),
+                },
+                &base,
+                &mut writes,
+            )
+            .unwrap();
+        assert!(!refreshed.0[&1].needs_geometry());
+        let saved = key.scans("macos-sample-1").unwrap();
+        assert!(
+            matches!(&saved.0[&1], ScanPage::Text { geometry: Some(geometry), .. } if geometry.turns == 2 && geometry.boxes == [[0.1, 0.2, 0.3, 0.4]])
+        );
+        assert!(new_path.exists());
+        assert_eq!(std::fs::read(old_path).unwrap(), legacy_bytes);
     }
 
     #[test]

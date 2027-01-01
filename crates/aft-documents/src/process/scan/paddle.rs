@@ -178,7 +178,7 @@ impl Paddle {
         Ok(observation)
     }
 
-    pub fn read(&mut self, raster: &Raster) -> Result<Option<Selected>, Failure> {
+    pub fn read(&mut self, raster: &Raster) -> Result<Option<(u8, Selected)>, Failure> {
         if raster.is_blank() {
             return Ok(None);
         }
@@ -188,7 +188,9 @@ impl Paddle {
         let turns = prediction.correction();
         let turned = (turns != 0).then(|| image::turn(raster, turns));
         let observation = self.observe(turned.as_ref().unwrap_or(raster))?;
-        Ok(Some(language::select(observation)))
+        // Paddle's correction rotates counterclockwise; the saved page uses
+        // clockwise quarter turns on every platform.
+        Ok(Some(((4 - turns) % 4, language::select(observation))))
     }
 }
 
