@@ -5,6 +5,7 @@ use super::*;
 
 #[tokio::test]
 async fn standing_tick_skips_busy_lifecycle_and_acks_another_root_bind() {
+    let _storage = crate::test_env::without_storage_override();
     let (dir, busy_root) = test_root("standing-busy-lifecycle");
     let healthy_path = dir.path().join("healthy-root");
     std::fs::create_dir_all(&healthy_path).unwrap();
@@ -189,6 +190,7 @@ async fn standing_tick_skips_busy_lifecycle_and_acks_another_root_bind() {
 
 #[tokio::test]
 async fn standing_actor_lock_contention_does_not_block_route_binds_or_health() {
+    let _storage = crate::test_env::without_storage_override();
     let (dir, root) = test_root("standing-frame-isolation");
     let app = crate::test_app();
     let executor = Arc::new(Executor::new());

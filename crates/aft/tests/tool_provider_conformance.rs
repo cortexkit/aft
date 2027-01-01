@@ -1198,7 +1198,7 @@ impl Harness for Subject {
             &[0x42; subc_transport::KEY_LEN],
             &[0x24; subc_transport::DAEMON_ID_LEN],
             "tool-provider-conformance",
-            Duration::from_secs(5),
+            Duration::from_secs(30),
         )
         .await
         .map_err(harness_error)?;

@@ -1,4 +1,8 @@
+use std::ffi::{OsStr, OsString};
 use std::io;
+use std::net::{Ipv4Addr, TcpListener};
+use std::path::Path;
+use std::process::Command;
 use std::ptr::NonNull;
 
 use objc2_core_foundation::{CFRetained, CFString, CFType};
@@ -8,6 +12,58 @@ use crate::readers::pdf::raster;
 use crate::Limits;
 
 use super::pixels::Picture;
+
+pub(super) fn recogniser_command(root: &Path) -> io::Result<(Command, TcpListener)> {
+    let failed = || io::Error::other("scan recogniser home is unavailable");
+    let home = root.join("documents/recogniser-home");
+    aft_base::cache_location::refuse_durable_cache_write(&home)?;
+    aft_base::private_storage::create_dir_all(&home)?;
+    // Never turn a symlink at this cache entry into a write grant to its
+    // target. Seatbelt needs the canonical name of the pinned directory.
+    let _home_dir = aft_base::cache_location::pin_cache_child_directory(&home)?;
+    let home = home.canonicalize()?;
+    let parent = home.parent().ok_or_else(failed)?;
+    let proof = parent.join("recogniser-proof");
+    let directory = aft_base::cache_location::pin_cache_child_directory(parent)?;
+    match directory.open_new_file(OsStr::new("recogniser-proof")) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            directory.open_file(OsStr::new("recogniser-proof"), false)?;
+        }
+        Err(error) => return Err(error),
+    }
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let executable = aft_base::pinned_executable::path()?.canonicalize()?;
+    let executable_dir = executable.parent().ok_or_else(failed)?;
+    let caller_home = aft_base::read_deny::home_folder();
+    if !caller_home.is_absolute() {
+        return Err(failed());
+    }
+    // Pass paths as parameters so even a path containing quotes cannot alter
+    // the Seatbelt profile source.
+    let mut command = Command::new("/usr/bin/sandbox-exec");
+    command.arg("-p").arg(include_str!("recogniser.sb"));
+    for (name, value) in [
+        ("AFT_EXECUTABLE", executable.as_path()),
+        ("AFT_EXECUTABLE_DIR", executable_dir),
+        ("AFT_HOME", home.as_path()),
+        ("AFT_HOME_PARENT", parent),
+        ("AFT_CALLER_HOME", caller_home.as_path()),
+    ] {
+        let mut parameter = OsString::from(format!("{name}="));
+        parameter.push(value.as_os_str());
+        command.arg("-D").arg(parameter);
+    }
+    command
+        .arg(executable)
+        .current_dir("/")
+        .env_clear()
+        .env("HOME", &home)
+        .env("CFFIXED_USER_HOME", &home)
+        .env("AFT_SCAN_PROOF", proof)
+        .env("AFT_SCAN_PROOF_ADDR", listener.local_addr()?.to_string());
+    Ok((command, listener))
+}
 
 pub(in crate::process) fn draw_page(
     bytes: Vec<u8>,

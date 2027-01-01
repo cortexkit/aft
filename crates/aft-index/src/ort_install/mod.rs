@@ -37,10 +37,66 @@ struct Worker {
     active: bool,
 }
 
+impl Worker {
+    fn ensure_started(&mut self, spawn: impl FnOnce() -> bool) -> bool {
+        if !self.started {
+            self.started = true;
+            self.active = spawn();
+        }
+        self.active
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RuntimeStorage<'a> {
     route: &'a Path,
     module: Option<&'a Path>,
+}
+
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn pinned_scan_runtime(
+    storage: &Path,
+) -> Result<Option<PathBuf>, aft_documents::process::ScanUnavailable> {
+    pinned_scan_runtime_with(
+        RuntimeStorage::for_route(storage),
+        crate::ort_pin::capture_spawn_ort_dylib_path().map(Path::new),
+        managed::accepted_hash,
+        managed::find_pinned_managed_onnx_runtime,
+        ensure_background,
+    )
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn pinned_scan_runtime_with(
+    roots: RuntimeStorage<'_>,
+    override_path: Option<&Path>,
+    accepted: impl FnOnce(&Path) -> bool,
+    find: impl Fn(&Path) -> Option<PathBuf>,
+    start: impl FnOnce(&Path) -> bool,
+) -> Result<Option<PathBuf>, aft_documents::process::ScanUnavailable> {
+    use aft_documents::process::ScanUnavailable;
+
+    if let Some(path) = override_path {
+        return accepted(path)
+            .then(|| Some(path.to_owned()))
+            .ok_or(ScanUnavailable::ForeignRuntime);
+    }
+    if let Some(path) = roots.discover(&find) {
+        return Ok(Some(path));
+    }
+    if start(roots.install_root())
+        || managed::onnx_runtime_download_in_progress(roots.route)
+        || roots
+            .module_fallback()
+            .is_some_and(managed::onnx_runtime_download_in_progress)
+    {
+        return Ok(None);
+    }
+    // The installer can publish between the first lookup and checking its status.
+    roots
+        .discover(find)
+        .map(Some)
+        .ok_or(ScanUnavailable::Network)
 }
 
 impl<'a> RuntimeStorage<'a> {
@@ -134,40 +190,36 @@ pub(crate) fn eligible(
     supervised && enabled_native_backend && !spawn_override
 }
 
-/// Called only after automatic discovery found no usable runtime. Mark the
-/// install active before starting its thread so the caller reports waiting
-/// even before the cross-process lock becomes visible.
+/// Called only after automatic discovery found no usable runtime. Keep the
+/// worker lock through spawn so callers see the install before its file lock.
 pub(crate) fn ensure_background(storage: &Path) -> bool {
     if draining() {
         return false;
     }
-    let mut worker = WORKER.lock();
-    if worker.started {
-        return worker.active;
-    }
     let Some(pin) = platform_pin(std::env::consts::OS, std::env::consts::ARCH) else {
         return false;
     };
-    worker.started = true;
-    worker.active = true;
-    let storage = storage.to_owned();
-    if let Err(error) = std::thread::Builder::new()
-        .name("aft-ort-install".into())
-        .spawn(move || {
-            let _active = Active;
-            match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime.block_on(run(&storage, pin)),
-                Err(error) => log_failure(&error, 1),
+    WORKER.lock().ensure_started(|| {
+        let storage = storage.to_owned();
+        match std::thread::Builder::new()
+            .name("aft-ort-install".into())
+            .spawn(move || {
+                let _active = Active;
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime.block_on(run(&storage, pin)),
+                    Err(error) => log_failure(&error, 1),
+                }
+            }) {
+            Ok(_) => true,
+            Err(error) => {
+                log_failure(&error, 1);
+                false
             }
-        })
-    {
-        worker.active = false;
-        log_failure(&error, 1);
-    }
-    worker.active
+        }
+    })
 }
 
 struct Active;

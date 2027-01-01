@@ -519,6 +519,98 @@ impl SearchIndexSnapshot {
     ) -> std::io::Result<Vec<ExactPassMatch>> {
         #[cfg(any(test, feature = "test-support"))]
         let measured_start = Instant::now();
+        let (candidate_file_ids, unscoped_candidates) = self.exact_candidate_ids(query, scope)?;
+        let verifier =
+            exact_lane::ExactFileQuery::new(query, scope == &ExactEvidenceScope::Declaration);
+        let started = Instant::now();
+        let candidate_count = candidate_file_ids.len();
+        let mut files_read = 0usize;
+        let mut bytes_read = 0usize;
+        let mut files_hashed = 0usize;
+        let mut matches = Vec::new();
+        let request_files = crate::search_state::request_files::current();
+
+        for path in self.scoped_exact_paths(candidate_file_ids, search_root, candidate_filter) {
+            files_read += 1;
+            let RequestCorpusFile::Eligible {
+                file,
+                generated,
+                fresh,
+            } = read_request_corpus_file(request_files.as_deref(), path, self.max_file_size)
+            else {
+                continue;
+            };
+            bytes_read += file.bytes().len();
+            let text = file.lossy_text();
+            let digest = file.digest();
+            files_hashed += 1;
+            let verified =
+                verifier.verify(path, text, || exact_lane::prepare_exact_text(text, digest));
+            if verified.is_none() && fresh {
+                if let Some(files) = &request_files {
+                    files.release(path);
+                }
+            }
+            if let Some(candidates) = verified {
+                let digest = digest.to_hex().to_string();
+                for mut cand in candidates {
+                    cand.evidence.generated = generated;
+                    matches.push(ExactPassMatch {
+                        path: cand.path,
+                        symbol_range: cand.symbol_range,
+                        evidence: cand.evidence,
+                        content_digest: digest.clone(),
+                    });
+                }
+            }
+        }
+
+        #[cfg(any(test, feature = "test-support"))]
+        crate::search_test_counts::record(|counts| {
+            counts.exact_passes += 1;
+            counts.exact_pass_candidates += candidate_count;
+            counts.exact_pass_reads += files_read;
+            counts.exact_pass_micros += measured_start.elapsed().as_micros() as usize;
+        });
+        crate::slog_debug!(
+            "exact pass: {} of {} candidate files kept for {:?}, {} read, {} bytes, {} hashed, {} matches in {:?}",
+            candidate_count,
+            unscoped_candidates,
+            scope,
+            files_read,
+            bytes_read,
+            files_hashed,
+            matches.len(),
+            started.elapsed(),
+        );
+        Ok(matches)
+    }
+
+    /// The same candidates as a single pass, for a caller verifying multiple
+    /// passes against one read of each file.
+    #[doc(hidden)]
+    pub fn exact_candidate_paths(
+        &self,
+        query: &str,
+        search_root: &Path,
+        candidate_filter: Option<&dyn Fn(&Path) -> bool>,
+        scope: &ExactEvidenceScope,
+    ) -> std::io::Result<(Vec<PathBuf>, u64)> {
+        let (ids, _) = self.exact_candidate_ids(query, scope)?;
+        Ok((
+            self.scoped_exact_paths(ids, search_root, candidate_filter)
+                .into_iter()
+                .map(Path::to_path_buf)
+                .collect(),
+            self.max_file_size,
+        ))
+    }
+
+    fn exact_candidate_ids(
+        &self,
+        query: &str,
+        scope: &ExactEvidenceScope,
+    ) -> std::io::Result<(BTreeSet<u32>, usize)> {
         let declaration = (scope == &ExactEvidenceScope::Declaration)
             .then(|| exact_lane::DeclarationQuery::new(query))
             .flatten();
@@ -599,15 +691,17 @@ impl SearchIndexSnapshot {
             });
         }
 
-        let started = Instant::now();
-        let candidate_count = candidate_file_ids.len();
-        let mut files_read = 0usize;
-        let mut bytes_read = 0usize;
-        let mut files_hashed = 0usize;
-        let mut matches = Vec::new();
-        let search_root_canon = canonicalize_for_search_membership(search_root);
-        let request_files = crate::search_state::request_files::current();
+        Ok((candidate_file_ids, unscoped_candidates))
+    }
 
+    fn scoped_exact_paths<'a>(
+        &'a self,
+        candidate_file_ids: BTreeSet<u32>,
+        search_root: &Path,
+        candidate_filter: Option<&dyn Fn(&Path) -> bool>,
+    ) -> Vec<&'a Path> {
+        let search_root_canon = canonicalize_for_search_membership(search_root);
+        let mut paths = Vec::new();
         for file_id in candidate_file_ids {
             let Some(file_entry) = self.files.get(file_id as usize) else {
                 continue;
@@ -634,77 +728,9 @@ impl SearchIndexSnapshot {
                 }
             }
 
-            files_read += 1;
-            let RequestCorpusFile::Eligible {
-                file,
-                generated,
-                fresh,
-            } = read_request_corpus_file(
-                request_files.as_deref(),
-                &file_entry.path,
-                self.max_file_size,
-            )
-            else {
-                continue;
-            };
-            bytes_read += file.bytes().len();
-            let text = file.lossy_text();
-            let digest = file.digest();
-            files_hashed += 1;
-
-            let verified = if let Some(declaration) = &declaration {
-                declaration.verify(&file_entry.path, text)
-            } else {
-                exact_lane::verify_cached_exact_matches_in_text_with_member(
-                    &file_entry.path,
-                    text,
-                    digest,
-                    &norm_phrase,
-                    &content_tokens,
-                    member.as_ref().map(|member| member.member.as_str()),
-                )
-            };
-            if verified.is_none() && fresh {
-                // Read only for this check, and it found nothing: later
-                // phases are not expected to want the file.
-                if let Some(files) = &request_files {
-                    files.release(&file_entry.path);
-                }
-            }
-            if let Some(candidates) = verified {
-                // The same digest addresses prepared text and backs memo checks.
-                let digest = digest.to_hex().to_string();
-                for mut cand in candidates {
-                    cand.evidence.generated = generated;
-                    matches.push(ExactPassMatch {
-                        path: cand.path,
-                        symbol_range: cand.symbol_range,
-                        evidence: cand.evidence,
-                        content_digest: digest.clone(),
-                    });
-                }
-            }
+            paths.push(file_entry.path.as_path());
         }
-
-        #[cfg(any(test, feature = "test-support"))]
-        crate::search_test_counts::record(|counts| {
-            counts.exact_passes += 1;
-            counts.exact_pass_candidates += candidate_count;
-            counts.exact_pass_reads += files_read;
-            counts.exact_pass_micros += measured_start.elapsed().as_micros() as usize;
-        });
-        crate::slog_debug!(
-            "exact pass: {} of {} candidate files kept for {:?}, {} read, {} bytes, {} hashed, {} matches in {:?}",
-            candidate_count,
-            unscoped_candidates,
-            scope,
-            files_read,
-            bytes_read,
-            files_hashed,
-            matches.len(),
-            started.elapsed()
-        );
-        Ok(matches)
+        paths
     }
 
     fn exact_evidence_bound(

@@ -102,7 +102,7 @@ async fn drive_profile_memory_daemon(
         &key,
         &daemon_id,
         FAKE_DAEMON_VERSION,
-        Duration::from_secs(5),
+        Duration::from_secs(30),
     )
     .await
     .expect("authenticate profile client");

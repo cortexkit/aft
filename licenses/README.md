@@ -25,7 +25,7 @@ components that only ship on some targets.
 | Other ported code | `aft-edit` (OpenCode, oh-my-pi), `aft-inspect` (fallow), `aft-parse` (ast-grep, codegraph, OpenCode) and `aft-subc` (Codex, oh-my-opencode) each have a component list whose entries name what the port covers. The lists are published with their crates, and the action reads them for the ZIPs. |
 
 The release links ONNX Rust bindings with `load-dynamic`. The ONNX Runtime
-shared library and embedding/reranking model and tokenizer snapshots are
+shared library and embedding, reranking and scan-reading model snapshots are
 installed separately; none are included in these ZIPs. The repository's
 [`grammars/`](../grammars/README.md) pins, test fixtures and grammar release
 pipeline do not supply packaged binaries here; AFT embeds its own download
@@ -34,6 +34,13 @@ configuration, tool schemas and templates are not third-party components.
 
 In particular, `aft-subc/src/subc/rich_ui/notices/` contains AFT's notification
 UI, not licensing notices. Its empty component list records that distinction.
+
+PaddlePaddle publishes the scan-reading downloads under the
+[Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0):
+
+- [PP-OCRv6 small detection](https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/tree/28fe5895c24fd108c19eb3e8479f4ab385fbfc62), commit `28fe5895c24fd108c19eb3e8479f4ab385fbfc62`.
+- [PP-OCRv6 small recognition and its character list](https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/tree/b8f84f0b80c529de40b4fbb3544b84fa7233a513), commit `b8f84f0b80c529de40b4fbb3544b84fa7233a513`.
+- [PP-LCNet document orientation](https://huggingface.co/PaddlePaddle/PP-LCNet_x1_0_doc_ori_onnx/tree/7330ab7039123e46af2dc03154b9969aa412c61d), commit `7330ab7039123e46af2dc03154b9969aa412c61d`.
 
 ## Published notices
 

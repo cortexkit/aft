@@ -12327,7 +12327,7 @@ INHERITED FLAGS
                                         &k,
                                         &d,
                                         "0.39.0",
-                                        Duration::from_secs(5),
+                                        Duration::from_secs(30),
                                     )
                                     .await
                                     .is_err()

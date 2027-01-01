@@ -257,6 +257,7 @@ mod parent_query_tests;
 mod unscanned_task;
 
 pub(crate) mod document;
+pub mod document_author;
 #[doc(hidden)]
 pub mod edit_approval;
 mod edit_target;

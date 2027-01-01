@@ -75,7 +75,7 @@ CARGO_STEP = re.compile(
     r"package|publish|run|rustc|test|tree|update|verify-project|[bcrt]|-[vV]|--config|--version)\b"
     r"|(?:scripts|checks)/(?:check-(?:crate-source-paths\.py|path-deps\.py|secret-test-fake\.sh|"
     r"shell-registration\.py)|ci-(?:real-daemon-tests\.sh|deps-cache\.py|timing-tests\.py)|dependency-direction\.py|"
-    r"publish-crates\.sh|rust-test-gate\.sh|rust-test-inventory-proof\.py)\b"
+    r"grammar-ci(?:\.py|-check\.sh)|publish-crates\.sh|rust-test-gate\.sh|rust-test-inventory-proof\.py)\b"
     r"|\bbun run (?:build:all|build:rust|format(?::check)?|test:rust)(?![\w:-])"
 )
 CARGO_INCREMENTAL = "CARGO_INCREMENTAL"
@@ -1631,6 +1631,96 @@ jobs:
         self.assertLess(steps.index(toolchain), steps.index(install))
         self.assertLess(steps.index(install), steps.index(nextest))
         self.assertIn("/lib/rustlib/src/rust/library/Cargo.lock", install["run"])
+
+
+class GrammarIntelWorkflowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        path = Path(__file__).resolve().parents[2] / ".github/workflows/grammar-loader.yml"
+        self.jobs = workflow_gates.parse_workflow(str(path))["jobs"]
+
+    def test_intel_check_is_independent_of_the_matrix_and_fails_on_a_bad_build(self) -> None:
+        native, build, intel = (self.jobs[job] for job in ("loader", "build-loader-intel", "loader-intel"))
+        self.assertNotIn("macos-26-intel", str(native["strategy"]["matrix"]))
+        self.assertNotIn("needs", native)
+        self.assertEqual(build["runs-on"], "macos-26")
+        self.assertEqual(build["if"], "github.event_name != 'pull_request'")
+        self.assertEqual(intel["runs-on"], "macos-26-intel")
+        self.assertEqual(intel["name"], "loader (macos-26-intel)")
+        self.assertEqual(intel["needs"], "build-loader-intel")
+        self.assertEqual(intel["if"], "${{ !cancelled() && github.event_name != 'pull_request' }}")
+        guard = intel["steps"][0]
+        self.assertNotIn("if", guard)
+        self.assertNotIn("continue-on-error", guard)
+        self.assertEqual(guard["env"]["BUILD_RESULT"], "${{ needs.build-loader-intel.result }}")
+        for result in ("success", "failure", "cancelled", "skipped"):
+            with self.subTest(result=result):
+                check = subprocess.run(["bash", "-e", "-c", guard["run"]], capture_output=True,
+                                       env={**os.environ, "BUILD_RESULT": result})
+                self.assertEqual(check.returncode, 0 if result == "success" else 1, check.stderr)
+
+    def test_intel_downloader_and_loader_matrix_share_the_actual_checks(self) -> None:
+        native = {s.get("name"): s for s in self.jobs["loader"]["steps"]}
+        build = self.jobs["build-loader-intel"]["steps"]
+        intel = self.jobs["loader-intel"]["steps"]
+        upload = next(s for s in build if s.get("uses") == "actions/upload-artifact@v4")
+        download = next(s for s in intel if s.get("uses") == "actions/download-artifact@v4")
+        self.assertEqual(upload["with"]["name"], download["with"]["name"])
+        self.assertEqual(upload["with"]["if-no-files-found"], "error")
+        unpack = next(s for s in intel if s.get("name") == "Unpack Intel grammar tests")
+        self.assertLess(intel.index(download), intel.index(unpack))
+        self.assertIn("AFT_GRAMMAR_ARTIFACT_DIR=", unpack["run"])
+        names = [
+            "Loader state and compile tests",
+            "HLSL outline and zoom with the published grammar",
+            "Process restart and concurrent publication",
+            "SystemVerilog outline and zoom with the published grammar",
+            "Verify offline SystemVerilog reading and missing-grammar errors",
+            "Luau extraction tests",
+            "Hardened Pulley smoke without executable-memory entitlements",
+            "Fixed Pulley engine and no native cache",
+        ]
+        self.assertEqual([s["name"] for s in intel[intel.index(unpack) + 1:]], names)
+        for step in intel[intel.index(unpack) + 1:]:
+            self.assertNotIn("if", step)
+            self.assertNotIn("continue-on-error", step)
+            self.assertEqual(step["run"], native[step["name"]]["run"])
+
+    @unittest.skipIf(os.name == "nt", "uses executable shell stand-ins for the archived programs")
+    def test_archived_integration_uses_package_fixtures_and_its_own_aft(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        scratch = root / "target/scratch"
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            artifact = Path(directory)
+            group = artifact / "systemverilog"
+            group.mkdir()
+            child, harness = group / "aft", group / "integration"
+            child.write_text("#!/bin/sh\necho 'archived AFT child'\n")
+            harness.write_text(
+                "#!/bin/sh\nset -eu\n"
+                'test "$PWD" = "$CARGO_MANIFEST_DIR"\n'
+                'test -f "tests/fixtures/systemverilog/top.sv"\n'
+                'test "$*" = "systemverilog_outline_test --include-ignored"\n'
+                'exec "$AFT_TEST_AFT_BINARY"\n'
+            )
+            for path in (child, harness):
+                path.chmod(0o755)
+            manifest = artifact / "manifest.json"
+            data = {"workspace": str(root), "tests": {"systemverilog": [
+                {"package": "crates/aft", "binary": "integration"},
+            ]}}
+            command = [sys.executable, str(root / "scripts/grammar-ci.py"), "test", "systemverilog",
+                       "systemverilog_outline_test", "--include-ignored"]
+            env = {**os.environ, "AFT_GRAMMAR_ARTIFACT_DIR": directory, "PATH": directory}
+            manifest.write_text(json.dumps(data))
+            good = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(good.stdout, "archived AFT child\n")
+            data["workspace"] = str(artifact)
+            manifest.write_text(json.dumps(data))
+            wrong = subprocess.run(command, env=env, capture_output=True, text=True)
+            self.assertEqual(wrong.returncode, 1, wrong)
+            self.assertEqual(wrong.stdout, "")
+            self.assertIn("grammar tests were built in", wrong.stderr)
 
 
 class CISpeedWorkflowTests(unittest.TestCase):

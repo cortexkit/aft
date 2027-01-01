@@ -82,6 +82,7 @@ fn bind(root: &Path, tool: bool, head: bool, epoch: u32, corr: u64) -> Frame {
 }
 
 async fn retracted_bind(tool: bool, trigger: &str, expected_code: &str) {
+    let _storage = crate::test_env::without_storage_override();
     use crate::semantic_admission::{admission, SemanticAdmission};
 
     let head = tool && trigger == "goodbye";

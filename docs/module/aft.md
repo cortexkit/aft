@@ -1544,7 +1544,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/documents/scans`
 
-**Read text in scans and photos.** Read text in scans and photos. Currently reads scanned PDF pages on macOS. Recognition runs on your device. A project can turn it off, but can't turn it on if you turned it off.
+**Read text in scans and photos.** Read text in scans and photos. Reads scanned PDF pages. Recognition runs on your device; on Windows and Linux, the first scan downloads about 38 MB of models for it. A project can turn it off, but can't turn it on if you turned it off.
 
 - **Values:** `true` or `false`
 - **Default:** `true`

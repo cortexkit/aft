@@ -2,13 +2,73 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use aft_base::native_stat::NativeStat;
 use aft_documents::{DocumentError, DocumentReader, DocumentText, Format, Limits, HEAD_BYTES};
 use aft_store::ContentKey;
 
 use super::DocumentIdentity;
+
+const SEARCH_SOURCE_BYTES: u64 = 64 << 20;
+
+/// Byte admission for the mail inputs in one foreground grep, after the file
+/// is opened but before it is read. An oversized file has the whole budget to
+/// itself while its header is checked and the file size limit is applied.
+pub struct SearchBatch {
+    bytes: parking_lot::Mutex<u64>,
+    room: parking_lot::Condvar,
+    cancellation: Option<crate::executor::JobCancellation>,
+}
+
+impl SearchBatch {
+    pub(crate) fn new(cancellation: Option<crate::executor::JobCancellation>) -> Self {
+        Self {
+            bytes: parking_lot::Mutex::new(0),
+            room: parking_lot::Condvar::new(),
+            cancellation,
+        }
+    }
+
+    fn stopped(&self, deadline: Instant) -> bool {
+        Instant::now() >= deadline
+            || crate::search_index::cancelled(self.cancellation.as_ref()).is_some()
+    }
+
+    pub fn reserve(&self, source: &OpenDocument, deadline: Instant) -> io::Result<SourceBytes<'_>> {
+        self.reserve_size(source.size, deadline)
+    }
+
+    fn reserve_size(&self, size: u64, deadline: Instant) -> io::Result<SourceBytes<'_>> {
+        let charge = size.clamp(HEAD_BYTES as u64, SEARCH_SOURCE_BYTES);
+        let mut bytes = self.bytes.lock();
+        while !self.stopped(deadline) {
+            if *bytes + charge <= SEARCH_SOURCE_BYTES {
+                *bytes += charge;
+                return Ok(SourceBytes {
+                    batch: self,
+                    charge,
+                });
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            self.room
+                .wait_for(&mut bytes, remaining.min(Duration::from_millis(20)));
+        }
+        Err(io::Error::from(io::ErrorKind::TimedOut))
+    }
+}
+
+pub struct SourceBytes<'a> {
+    batch: &'a SearchBatch,
+    charge: u64,
+}
+
+impl Drop for SourceBytes<'_> {
+    fn drop(&mut self) {
+        *self.batch.bytes.lock() -= self.charge;
+        self.batch.room.notify_all();
+    }
+}
 
 /// A checked source and the evidence of the file that was opened, not of a
 /// later lookup by name. No content is read by this stage.
@@ -43,8 +103,23 @@ impl OpenDocument {
         })
     }
 
-    pub fn prepare(mut self, path: &Path, cache: &Path, deadline: Instant) -> io::Result<Prepared> {
-        let cache = cache.to_path_buf();
+    pub fn prepare(self, path: &Path, cache: &Path, deadline: Instant) -> io::Result<Prepared> {
+        self.load(path, Some(cache), deadline)
+    }
+
+    /// Let the document supervisor own the one content-cache lookup for this
+    /// search. The checked source still has to be read and hashed first.
+    pub fn prepare_for_search(self, path: &Path, deadline: Instant) -> io::Result<Prepared> {
+        self.load(path, None, deadline)
+    }
+
+    fn load(
+        mut self,
+        path: &Path,
+        cache: Option<&Path>,
+        deadline: Instant,
+    ) -> io::Result<Prepared> {
+        let cache = cache.map(Path::to_path_buf);
         aft_base::bounded_io::run(path, Some(deadline), move |path| {
             let mut bytes = Vec::new();
             (&mut self.file)
@@ -71,7 +146,9 @@ impl OpenDocument {
                 return Err(io::Error::other("document changed while it was read"));
             }
             let content = ContentKey::of(&bytes);
-            let known = DocumentReader::global().known(&cache, format, &content);
+            let known = cache
+                .as_deref()
+                .and_then(|cache| DocumentReader::global().known(cache, format, &content));
             Ok(Prepared::Document {
                 format,
                 content,
@@ -94,7 +171,73 @@ pub enum Prepared {
 }
 
 impl Prepared {
-    pub(crate) fn scan_one(self, cache: &Path, deadline: Instant) -> IdleScan {
+    /// Give grep both the checked text and the identity to save for the next
+    /// search. Looking up the identity's text again would reopen the same cache
+    /// file and decompress the answer just returned by the reader.
+    pub fn search(
+        self,
+        cache: &Path,
+        deadline: Instant,
+        scans: bool,
+        batch: Option<&SearchBatch>,
+    ) -> (Outcome, Option<DocumentIdentity>) {
+        let (format, content, bytes, known) = match self {
+            Self::NotDocument => {
+                return (Outcome::NotDocument, Some(DocumentIdentity::NotDocument))
+            }
+            Self::Refused(format, error) => {
+                let identity = DocumentIdentity::refuse(format, error.clone());
+                return (Outcome::Failed(error), Some(identity));
+            }
+            Self::Document {
+                format,
+                content,
+                bytes,
+                known,
+            } => (format, content, bytes, known),
+        };
+        let answer = match known {
+            Some(answer) => Some(answer),
+            None if Instant::now() >= deadline
+                || batch.is_some_and(|batch| batch.stopped(deadline)) =>
+            {
+                None
+            }
+            None => DocumentReader::global()
+                .read_for_search(cache, format, content, bytes, deadline, batch.is_some())
+                .ok()
+                .flatten(),
+        };
+        let identity = DocumentIdentity::from_content(format, content, None);
+        match answer {
+            None => (Outcome::Pending, None),
+            Some(Ok(text)) => {
+                let identity = identity.with_text(&text);
+                let text = if scans {
+                    DocumentReader::global().with_saved_scans(cache, content, text)
+                } else {
+                    text
+                };
+                (Outcome::Text(text), Some(identity))
+            }
+            Some(Err(error @ DocumentError::ReaderEnded { .. })) => {
+                // Retry a reader exit when its cache entry expires, even if the
+                // original file still has the same stamp.
+                (Outcome::Failed(error), Some(identity))
+            }
+            Some(Err(error)) => {
+                let identity = DocumentIdentity::from_content(format, content, Some(error.clone()));
+                (Outcome::Failed(error), Some(identity))
+            }
+        }
+    }
+
+    pub(crate) fn scan_one(
+        self,
+        cache: &Path,
+        _model_storage: &Path,
+        deadline: Instant,
+    ) -> IdleScan {
         let Self::Document {
             format: Format::Pdf,
             content,
@@ -117,6 +260,10 @@ impl Prepared {
             page,
             idle: true,
             deadline,
+            #[cfg(any(target_os = "linux", windows))]
+            prepare: crate::scan_models::prepare,
+            #[cfg(any(target_os = "linux", windows))]
+            model_storage: _model_storage,
         }) {
             Some(_) => {
                 let saved = reader.with_saved_scans(cache, content, base);
@@ -260,6 +407,31 @@ pub fn known(cache: &Path, identity: &DocumentIdentity, scans: bool) -> Option<O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_search_byte_budget_admits_large_inputs_alone() {
+        let batch = SearchBatch::new(None);
+        let until = || Instant::now() + Duration::from_secs(2);
+        let short = || Instant::now() + Duration::from_millis(10);
+        let first = batch
+            .reserve_size(SEARCH_SOURCE_BYTES / 2, until())
+            .unwrap();
+        let second = batch
+            .reserve_size(SEARCH_SOURCE_BYTES / 2, until())
+            .unwrap();
+        assert!(batch.reserve_size(1, short()).is_err());
+        drop(first);
+        assert!(batch
+            .reserve_size(SEARCH_SOURCE_BYTES + 1, short())
+            .is_err());
+        drop(second);
+        let oversized = batch
+            .reserve_size(SEARCH_SOURCE_BYTES + 1, until())
+            .unwrap();
+        assert!(batch.reserve_size(1, short()).is_err());
+        drop(oversized);
+        assert!(batch.reserve_size(1, until()).is_ok());
+    }
 
     #[test]
     fn document_fill_does_not_save_unfinished_extraction_as_a_failure() {

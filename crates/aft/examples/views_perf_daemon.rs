@@ -213,7 +213,7 @@ async fn main() {
         &key,
         &daemon_id,
         "views-performance-broker-v1",
-        Duration::from_secs(5),
+        Duration::from_secs(30),
     )
     .await
     .unwrap();

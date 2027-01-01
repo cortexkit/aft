@@ -1032,6 +1032,7 @@ fn settings_startup_permanent_declare_refusal_waits_for_change_then_recovers() {
 }
 
 fn check_permanent_startup_refusal(op: &str, code: &str) {
+    let _storage = crate::test_env::without_storage_override();
     let (_, logs) = crate::logging::capture_log_lines(|| {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()

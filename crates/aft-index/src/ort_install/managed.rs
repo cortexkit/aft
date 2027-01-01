@@ -323,7 +323,7 @@ fn managed_ort_lib_in_version_dir(
     None
 }
 
-fn accepted_hash(path: &Path) -> bool {
+pub(super) fn accepted_hash(path: &Path) -> bool {
     let Ok(hash) = ort_pin::sha256_file(path) else {
         return false;
     };

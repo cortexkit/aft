@@ -41,6 +41,7 @@ struct PatchAdmission {
     locks: std::cell::RefCell<HashMap<PathBuf, edit::mutation::FileLock>>,
     installed: std::cell::RefCell<HashMap<PathBuf, Option<ContentKey>>>,
     case_aliases: std::cell::RefCell<HashMap<PathBuf, PathBuf>>,
+    document_authors: std::cell::RefCell<HashMap<PathBuf, super::document_author::PendingAuthor>>,
     last: HashMap<PathBuf, usize>,
     last_removal: HashMap<PathBuf, usize>,
     index: std::cell::Cell<usize>,
@@ -99,6 +100,7 @@ impl PatchAdmission {
             locks: std::cell::RefCell::new(paths.into_iter().zip(locks).collect()),
             installed: Default::default(),
             case_aliases: Default::default(),
+            document_authors: Default::default(),
             last,
             last_removal,
             index: std::cell::Cell::new(0),
@@ -1018,10 +1020,11 @@ fn build_preview_response(
                         return Response::from_error(&req.id, &error);
                     }
                     if before != after {
-                        let edited = match document.prepare(source, &after, &patched.line_changes) {
-                            Ok(edited) => edited,
-                            Err(error) => return Response::from_error(&req.id, &error),
-                        };
+                        let edited =
+                            match document.prepare(source, &after, &patched.line_changes, None) {
+                                Ok(edited) => edited,
+                                Err(error) => return Response::from_error(&req.id, &error),
+                            };
                         after.clone_from(&edited.text.text);
                         let mut details = json!({"path": path_string(source)});
                         edit_target::attach_report(&mut details, &document, &edited);
@@ -1318,7 +1321,18 @@ fn apply_update(
             original.clone()
         } else {
             let edited = document
-                .prepare(path, &patched.content, &patched.line_changes)
+                .prepare(
+                    path,
+                    &patched.content,
+                    &patched.line_changes,
+                    Some(
+                        admission
+                            .document_authors
+                            .borrow_mut()
+                            .entry(path.clone())
+                            .or_default(),
+                    ),
+                )
                 .map_err(|err| UpdateFailure::not_text(&err))?;
             let mut snapshot_taken = false;
             let written = edit_target::write_admitted(ctx, path, &observation, &edited, || {

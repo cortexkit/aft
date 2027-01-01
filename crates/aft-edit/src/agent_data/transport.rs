@@ -2,7 +2,7 @@
 //! output parsing or request-supplied principal claims.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cortexkit_project_identity::{
     EnumerateParams, EnumerateReply, Outcome, Request, ResolveParams, ResolveReply,
@@ -14,6 +14,9 @@ use subc_protocol::{BindIdentity, RouteTarget};
 
 use super::door::{DoorError, JsonDoorTransport};
 use super::ProjectRegistry;
+
+mod fleet_identity;
+pub use fleet_identity::fleet_display_name;
 
 #[derive(Debug, Clone)]
 pub struct ModuleTransport {
@@ -71,6 +74,44 @@ impl ModuleTransport {
 
     fn request(&self, body: Vec<u8>, timeout: Duration) -> Result<Value, DoorError> {
         self.request_sync(body, timeout, false)
+    }
+
+    fn before<T, F>(
+        deadline: Instant,
+        work: impl FnOnce(Duration) -> F + Send + 'static,
+    ) -> Option<T>
+    where
+        T: Send + 'static,
+        F: std::future::Future<Output = T>,
+    {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                runtime.block_on(async {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if !remaining.is_zero() {
+                        if let Ok(result) =
+                            tokio::time::timeout_at(deadline.into(), work(remaining)).await
+                        {
+                            let _ = send.send(result);
+                        }
+                    }
+                });
+            })
+            .ok()?;
+        // Even runtime startup and SDK teardown must not delay the edit.
+        receive
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .ok()
     }
 
     fn request_sync(

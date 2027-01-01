@@ -8,6 +8,10 @@ use crate::cache::Cached;
 
 use super::{child, ended, platform, wire, DocumentError};
 
+#[cfg(all(feature = "test-support", not(test)))]
+pub(super) static TEST_EXECUTABLE: std::sync::OnceLock<std::path::PathBuf> =
+    std::sync::OnceLock::new();
+
 struct Transfer {
     request: wire::Request,
     bytes: Vec<u8>,
@@ -17,7 +21,7 @@ struct Transfer {
 enum Operation {
     Read(mpsc::Sender<io::Result<wire::Answer>>),
     Edit(wire::EditText, mpsc::Sender<io::Result<wire::EditAnswer>>),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Scan(mpsc::Sender<io::Result<super::scan::pixels::Picture>>),
 }
 
@@ -26,7 +30,7 @@ impl Operation {
         match self {
             Self::Read(_) => None,
             Self::Edit(text, _) => Some(text),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Self::Scan(_) => None,
         }
     }
@@ -42,7 +46,12 @@ pub(super) struct Reader {
 
 impl Reader {
     pub(super) fn start(deadline: Instant) -> io::Result<Self> {
-        let mut command = Command::new(aft_base::pinned_executable::path()?);
+        #[cfg(all(feature = "test-support", not(test)))]
+        let executable = TEST_EXECUTABLE.get().cloned();
+        #[cfg(any(not(feature = "test-support"), test))]
+        let executable = None;
+        let mut command =
+            Command::new(executable.map_or_else(aft_base::pinned_executable::path, Ok)?);
         command
             .env_clear()
             // pdf_oxide caps each decoded stream, not the sum of its internal
@@ -170,7 +179,7 @@ impl Reader {
             .ok_or_else(|| ended("document reader work was cancelled"))
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(super) fn scan(
         &mut self,
         request: wire::Request,
@@ -283,7 +292,7 @@ fn transfer_frames(
                 tx,
                 written.and_then(|()| wire::read_edit_answer(&mut output)),
             ),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Operation::Scan(tx) => send_answer(
                 tx,
                 written.and_then(|()| super::scan::pixels::Picture::read(&mut output)),

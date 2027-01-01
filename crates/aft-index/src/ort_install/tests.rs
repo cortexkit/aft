@@ -13,6 +13,9 @@ use super::*;
 
 #[path = "tests/fixture.rs"]
 mod fixture;
+#[cfg(any(target_os = "linux", windows))]
+#[path = "tests/scan.rs"]
+mod scan;
 
 const LIBRARY: &[u8] = b"native runtime fixture, not an actual shared library";
 

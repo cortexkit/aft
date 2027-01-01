@@ -99,7 +99,7 @@ fn serve() -> io::Result<()> {
         edit,
     }) = wire::read_request(&mut input)?
     {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if let Some(scan) = request.scan {
             super::scan::draw_page(bytes, scan, request.limits)?.write(&mut output)?;
             continue;

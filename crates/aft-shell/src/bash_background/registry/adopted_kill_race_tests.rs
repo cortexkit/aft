@@ -95,7 +95,9 @@ fn saved_sign_in_fixture(storage: &Path) -> (SavedCommand, std::fs::File, PathBu
     use crate::bash_background::secret_handover::{prepare_root, Authority};
     use crate::bash_background::secret_restart::Helpers;
     use std::os::fd::AsRawFd;
-    let command = SavedCommand::start(storage, "bash-00000000000000d2");
+    // Different temporary storage roots do not isolate the process's task
+    // write fences, which identify a task by its session and task id.
+    let command = SavedCommand::start(storage, &random_slug());
     assert_eq!(
         unsafe { libc::getsid(command.pid as i32) },
         command.pid as i32

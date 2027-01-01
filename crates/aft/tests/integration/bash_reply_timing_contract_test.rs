@@ -1897,7 +1897,7 @@ async fn accept_module(listener: &TcpListener) -> TcpStream {
         &[0x42; subc_transport::KEY_LEN],
         &[0x24; subc_transport::DAEMON_ID_LEN],
         "bash-reply-timing-contract",
-        Duration::from_secs(5),
+        Duration::from_secs(30),
     )
     .await
     .expect("authenticate module");

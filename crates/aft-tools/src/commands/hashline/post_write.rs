@@ -22,6 +22,59 @@ pub(super) fn pending(file: &FileOutcome) -> bool {
         && file.tag_notice.is_none()
 }
 
+pub(super) fn append_syntax(
+    ctx: &AppContext,
+    root: &Path,
+    envelope: &TransactionEnvelope,
+    display: &[DisplayFileBytes],
+    payload: &mut Value,
+) {
+    let policy = crate::sandbox_spawn::ToolLaunchPolicy::for_request(ctx);
+    let mut outcomes = envelope.files.iter();
+    let mut all_valid = None;
+    let mut notices = String::new();
+    if let Some(rows) = payload["metadata"]["files"].as_array_mut() {
+        for (row, shown) in rows.iter_mut().zip(display) {
+            let file = outcomes
+                .next()
+                .expect("display file has a transaction outcome");
+            if shown.move_from.is_some() {
+                outcomes.next();
+            }
+            let Some(source) = shown
+                .after
+                .as_deref()
+                .and_then(|b| std::str::from_utf8(b).ok())
+            else {
+                continue;
+            };
+            let link = super::language_link_for_file(ctx, root, file);
+            let path = link.as_deref().unwrap_or(&file.canonical_path);
+            let syntax = edit::check_final_edit_syntax(&policy, path, source);
+            if let Some(valid) = syntax.valid {
+                row["syntax_valid"] = json!(valid);
+                all_valid = Some(all_valid.unwrap_or(true) && valid);
+                if !valid {
+                    notices.push_str(&format!(
+                        "\nWarning: the edit produced invalid syntax in {}. The change was kept.",
+                        shown.requested_path
+                    ));
+                }
+            }
+            if let Some(reason) = syntax.skipped_reason {
+                row["syntax_skipped_reason"] = json!(reason);
+            }
+        }
+    }
+    if let Some(valid) = all_valid {
+        payload["syntax_valid"] = json!(valid);
+    }
+    if !notices.is_empty() {
+        let output = payload["output"].as_str().unwrap_or_default();
+        payload["output"] = json!(format!("{output}{notices}"));
+    }
+}
+
 #[derive(Default)]
 struct FileDetails {
     language_link: Option<PathBuf>,

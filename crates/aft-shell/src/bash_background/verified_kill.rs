@@ -699,6 +699,9 @@ impl BgTaskRegistry {
                 #[cfg(target_os = "macos")]
                 {
                     metadata.timeout_cleanup = Some(kill::CLEANUP_UNCHECKED);
+                    crate::bash_background::process::macos_ancestry::report_unchecked(
+                        &metadata.task_id,
+                    );
                 }
                 if metadata.mode == BgMode::Pty && !group_gone {
                     let reason =

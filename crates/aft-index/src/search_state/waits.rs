@@ -531,6 +531,29 @@ pub fn record_code_references(update: impl FnOnce(&mut CodeReferenceCounts)) {
     });
 }
 
+/// Merge work done on code-reference workers into the request that joined
+/// them. The parse total sums worker time; the caller's Rayon slot measures
+/// elapsed time on the request path.
+#[doc(hidden)]
+pub fn record_parallel_code_references(worker: &SearchWaits) {
+    record_code_references(|counts| {
+        counts.hits += worker.code_references.hits;
+        counts.misses += worker.code_references.misses;
+        counts.names += worker.code_references.names;
+        counts.bytes += worker.code_references.bytes;
+    });
+    COLLECTOR.with(|collector| {
+        let mut collector = collector.borrow_mut();
+        if collector.active {
+            let slot = &mut collector.slots[SearchWait::Parse.index()];
+            let parse = worker.slot(SearchWait::Parse);
+            slot.total += parse.total;
+            slot.count = slot.count.saturating_add(parse.count);
+            slot.max = slot.max.max(parse.max);
+        }
+    });
+}
+
 /// Run `f` as one wait of `kind`.
 pub fn timed<R>(kind: SearchWait, f: impl FnOnce() -> R) -> R {
     let _timer = time(kind);

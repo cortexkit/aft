@@ -2430,6 +2430,8 @@ pub(super) fn new_call_key() -> String {
 /// on disk with the aft.db lock released; the ask's records are read and
 /// written under the lock.
 #[cfg(any(test, feature = "test-hooks"))]
+// This crate's own tests call it on Unix only.
+#[cfg_attr(windows, allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub fn prepare(
     db: &crate::db::DbMutex,

@@ -238,6 +238,7 @@ impl PreparedPathRead {
                 return document::read_with_capture(
                     req,
                     &crate::root_cache::cache_root(&config),
+                    &ctx.storage_dir(),
                     input,
                     config.documents_scans,
                     capture_source,

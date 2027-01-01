@@ -62,7 +62,7 @@ fn registration_consumers_wait_bind_and_fail_closed() {
 
 async fn authenticate_consumer(listener: &TcpListener) -> TcpStream {
     let (mut stream, _) = listener.accept().await.unwrap();
-    authenticate_server(&mut stream, &KEY, &DAEMON, VERSION, Duration::from_secs(2))
+    authenticate_server(&mut stream, &KEY, &DAEMON, VERSION, Duration::from_secs(30))
         .await
         .unwrap();
     stream

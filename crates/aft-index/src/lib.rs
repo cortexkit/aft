@@ -37,6 +37,8 @@ pub mod luau;
 pub mod memory_census;
 mod model_download;
 mod ort_install;
+#[cfg(any(target_os = "linux", windows))]
+pub mod scan_models;
 pub use ort_install::managed::{with_install_lock, MANAGED_RUNTIME_MARKER};
 pub mod ort_pin;
 pub mod query_shape;

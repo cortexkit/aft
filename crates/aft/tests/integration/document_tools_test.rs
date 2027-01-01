@@ -12,6 +12,8 @@ mod measure;
 #[path = "document_search_test.rs"]
 mod search;
 
+#[path = "document_author_test.rs"]
+mod author;
 #[path = "document_diagnostics_test.rs"]
 mod diagnostics;
 #[path = "document_edit_tools_test.rs"]

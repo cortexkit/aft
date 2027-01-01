@@ -13,6 +13,7 @@ use subc_protocol::Principal;
 use super::display::counters::{count, Counter::*};
 
 mod reads;
+pub(super) mod staging;
 pub(crate) use reads::ReadCache;
 
 const MAX_CALLS: usize = 64;
@@ -130,6 +131,7 @@ pub(crate) struct Outbox {
     entries: VecDeque<Entry>,
     bytes: usize,
     pub reads: ReadCache,
+    pub(super) staging: Option<staging::Staging>,
 }
 
 impl Outbox {
@@ -138,7 +140,14 @@ impl Outbox {
             entries: VecDeque::new(),
             bytes: 0,
             reads: ReadCache::default(),
+            staging: None,
         }
+    }
+
+    pub(crate) fn read(&self, id: &str, now: Instant) -> Option<Vec<u8>> {
+        self.reads
+            .read(id, now)
+            .or_else(|| self.staging.as_ref()?.read(id, now))
     }
 
     #[cfg(test)]
@@ -219,8 +228,12 @@ impl Outbox {
         self.bytes += weight;
         // Queue admission is the process-local commit point. Only committed
         // snapshots become readable or eligible for a bus wake.
-        self.reads
-            .insert(write.record_id.clone(), write.arguments, weight, now);
+        if let Some(staging) = &mut self.staging {
+            staging.insert(write.record_id.clone(), write.arguments, now);
+        } else {
+            self.reads
+                .insert(write.record_id.clone(), write.arguments, weight, now);
+        }
         self.entries.push_back(Entry {
             record_id: write.record_id,
             identity: identity.clone(),

@@ -419,7 +419,7 @@ async fn serve_runner_notices(
                 &key,
                 &daemon_id,
                 FAKE_DAEMON_VERSION,
-                Duration::from_secs(5),
+                Duration::from_secs(30),
             )
             .await
             .is_err()

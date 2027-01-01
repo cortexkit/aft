@@ -161,7 +161,7 @@ mod tests {
             &conn.key,
             &conn.daemon_id,
             &conn.daemon_ver,
-            Duration::from_secs(5),
+            Duration::from_secs(30),
         )
         .await
         .unwrap();

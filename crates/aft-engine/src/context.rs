@@ -3331,21 +3331,6 @@ impl AppContext {
         generation
     }
 
-    pub fn mark_subc_bound(&self) {
-        self.lsp().resume_for_composition();
-        self.subc_lifecycle.mark_bound();
-        // Idle release holds the lifecycle gate while clearing the pools. Once
-        // mark_bound returns, an earlier release has finished and later releases
-        // skip this root. Repair even if configure committed before the release.
-        if self.database_runtime_state.load(Ordering::Acquire) == 2 {
-            // A ready daemon bind can wait for the App slot, but never while
-            // holding the epoch mutex needed by the opener.
-            let app_slot = self.app.db.lock();
-            self.attach_ready_database_pools(&self.database_open.lock(), app_slot);
-        }
-        self.inspect_manager.resume_root_work();
-    }
-
     #[doc(hidden)]
     pub fn subc_unbound_quiesced(&self) -> bool {
         self.subc_lifecycle.is_unbound()
@@ -6452,7 +6437,7 @@ impl AppContext {
                     app.watcher_stopped();
                     crate::slog_info!("watcher stopped: {}", root.display());
                 }
-                WatcherJoinOutcome::TimedOut(join) => {
+                WatcherJoinOutcome::TimedOut(runtime) => {
                     crate::slog_warn!(
                         "watcher stop timed out after {} ms: {}",
                         JOIN_TIMEOUT.as_millis(),
@@ -6461,7 +6446,7 @@ impl AppContext {
                     std::thread::spawn(move || {
                         #[cfg(all(test, windows))]
                         Self::describe_teardown_thread_for_test("aft-watcher-final-join");
-                        let _ = join.join();
+                        runtime.shutdown_and_join();
                         app.watcher_stopped();
                         crate::slog_info!("watcher stopped: {}", root.display());
                     });

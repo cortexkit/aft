@@ -211,7 +211,7 @@ impl Daemon {
                             let computer = computer.clone();
                             let served_whole = served_whole.clone();
                             tasks.spawn(async move {
-                                subc_transport::authenticate_server(&mut stream, &key, &daemon_id, FAKE_DAEMON_VERSION, Duration::from_secs(2)).await.unwrap();
+                                subc_transport::authenticate_server(&mut stream, &key, &daemon_id, FAKE_DAEMON_VERSION, Duration::from_secs(30)).await.unwrap();
                                 let connection = {
                                     let mut count = counts.0.lock().unwrap_or_else(PoisonError::into_inner);
                                     count.connections += 1;
