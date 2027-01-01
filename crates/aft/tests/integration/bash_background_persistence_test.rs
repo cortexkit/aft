@@ -4375,7 +4375,9 @@ fn redaction_replay_withholds_new_secret_output() {
         preview.contains("secret values aren't available after the daemon restarted"),
         "{completion}"
     );
-    assert!(preview.contains("bash_status"), "{completion}");
+    // bash_status withholds the same output, so the notice sends nobody there.
+    assert!(!preview.contains("bash_status"), "{completion}");
+    assert!(preview.contains("Read the output file"), "{completion}");
     assert!(preview.contains("Output file:"), "{completion}");
     assert!(!preview.contains(SECRET));
     assert_eq!(
@@ -4423,7 +4425,9 @@ fn redaction_replay_withholds_output_from_inherited_secret_environment() {
         preview.contains("secret values aren't available after the daemon restarted"),
         "{completion}"
     );
-    assert!(preview.contains("bash_status"), "{completion}");
+    // bash_status withholds the same output, so the notice sends nobody there.
+    assert!(!preview.contains("bash_status"), "{completion}");
+    assert!(preview.contains("Read the output file"), "{completion}");
     assert!(!preview.contains(SECRET));
     assert!(restored.shutdown().success());
 }

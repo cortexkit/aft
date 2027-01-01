@@ -76,6 +76,8 @@ mod bind_log;
 mod bind_reply;
 use bind_reply::*;
 mod call_policy;
+#[cfg(feature = "test-hooks")]
+pub use call_policy::with_document_author_for_test;
 pub(crate) mod call_yield;
 mod carrier_read_only;
 mod held_release;

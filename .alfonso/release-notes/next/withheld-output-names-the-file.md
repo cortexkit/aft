@@ -1,1 +1,0 @@
-- **A command that ended while AFT restarted** now names the file with its output when AFT can't show it. Until now, the Fonso was sent to `bash_status`, which said the same again.

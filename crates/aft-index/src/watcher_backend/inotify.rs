@@ -4,14 +4,20 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use notify::event::{CreateKind, Flag, MetadataKind, ModifyKind, RenameMode};
-use notify::{ErrorKind, Event, EventKind, RecursiveMode, Watcher};
+use notify::{ErrorKind, Event, EventKind, RecursiveMode};
+
+#[cfg(test)]
+mod isolation_tests;
+mod native;
+use native::NativeWatcher;
 
 use super::mailbox::{self, Message, Wake};
 use super::watch_repair::{BackendWatchRepair, WatchRepairSlot};
+use super::workers::{self, Turn};
 use crate::watcher_filter::{
     derive_watcher_exclusion_plan, start_watcher_rebuild, watch_error,
     watcher_directory_is_ignored_by_matcher, watcher_exclusion_paths,
@@ -37,7 +43,7 @@ pub struct ProjectWatcher {
     shutdown: Arc<AtomicBool>,
     wake: Arc<Wake>,
     repair: Arc<BackendWatchRepair>,
-    join: Option<JoinHandle<()>>,
+    worker: workers::Signal,
     watched_directory_count: Arc<AtomicUsize>,
     #[cfg(test)]
     native_sender: mailbox::NativeSender,
@@ -70,7 +76,7 @@ impl ProjectWatcher {
         watch: F,
     ) -> notify::Result<Self>
     where
-        F: FnMut(&mut notify::RecommendedWatcher, &Path) -> notify::Result<()> + Send + 'static,
+        F: FnMut(&mut NativeWatcher, &Path) -> notify::Result<()> + Send + 'static,
     {
         Self::create_with_plan(
             root,
@@ -95,7 +101,7 @@ impl ProjectWatcher {
         mut derive: P,
     ) -> notify::Result<Self>
     where
-        F: FnMut(&mut notify::RecommendedWatcher, &Path) -> notify::Result<()> + Send + 'static,
+        F: FnMut(&mut NativeWatcher, &Path) -> notify::Result<()> + Send + 'static,
         P: FnMut(
                 &Path,
                 &SharedGitignore,
@@ -136,25 +142,21 @@ impl ProjectWatcher {
         let native_sender = backend_tx.clone();
         #[cfg(test)]
         let repair_started = tests::REPAIR_STARTED.take();
-        let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
-            // Listing a watched directory generates opens of our own. The
-            // filter ignores access events, so they must not fill this queue.
-            if event.as_ref().is_ok_and(|event| {
-                matches!(event.kind, EventKind::Access(_)) && !event.need_rescan()
-            }) {
-                return;
-            }
-            #[cfg(test)]
-            if allow_native_path
-                .as_ref()
-                .is_some_and(|path| !event.as_ref().is_ok_and(|event| event.paths.contains(path)))
-            {
-                return;
-            }
-            #[cfg(test)]
-            let event = tests::replace_create_with_overflow(event, drop_create.as_deref());
-            let _ = backend_tx.send(event);
-        })?;
+        let failure = backend_tx.clone();
+        let mut watcher = NativeWatcher::new(
+            move |event: notify::Result<Event>| {
+                #[cfg(test)]
+                if allow_native_path.as_ref().is_some_and(|path| {
+                    !event.as_ref().is_ok_and(|event| event.paths.contains(path))
+                }) {
+                    return;
+                }
+                #[cfg(test)]
+                let event = tests::replace_create_with_overflow(event, drop_create.as_deref());
+                let _ = backend_tx.send(event);
+            },
+            move |error| failure.fail(error),
+        )?;
         counters.set_backend_exclusions(
             observed_generation.unwrap_or(0),
             exclusion_paths.clone(),
@@ -258,36 +260,39 @@ impl ProjectWatcher {
         let thread_count = Arc::clone(&watched_directory_count);
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown);
-        let join = thread::Builder::new()
-            .name("aft-inotify-backend".to_string())
-            .spawn(move || {
-                let repair = thread_repair;
-                let _lifetime = repair.lifetime();
-                let mut exclusions = exclusions;
-                let mut exclusion_paths = exclusion_paths;
-                let mut exclusion_state = exclusion_state;
-                let mut dropped_paths = watcher_exclusion_paths(&plan.dropped);
-                let mut observed_generation = observed_generation;
-                // Files found in directories that appeared after the watch was
-                // set up, waiting to be reported. inotify watches each
-                // directory on its own, and a new directory's watch is added
-                // only after its create event arrives, so anything written
-                // into it before then produces no event at all (a checkout or
-                // a generator that creates a directory and fills it straight
-                // away). Enumerating the directory once recovers those files.
-                let mut new_directory_files = PendingNewDirectoryFiles::default();
-                let uncovered = Uncovered::new(uncovered);
-                let mut retry_uncovered = None;
-                let mut pending_rebuild: Option<PendingWatchRebuild> = None;
-                let mut rebuild_needed = false;
-                let mut repair_retry = RepairRetry::default();
-                let mut retained_before_loss = 0usize;
-                let mut native_loss_after_request = None;
+        let lifetime = thread_repair.lifetime();
+        let mut exclusions = exclusions;
+        let mut exclusion_paths = exclusion_paths;
+        let mut exclusion_state = exclusion_state;
+        let mut dropped_paths = watcher_exclusion_paths(&plan.dropped);
+        let mut observed_generation = observed_generation;
+        // Files found in directories that appeared after the watch was
+        // set up, waiting to be reported. inotify watches each
+        // directory on its own, and a new directory's watch is added
+        // only after its create event arrives, so anything written
+        // into it before then produces no event at all (a checkout or
+        // a generator that creates a directory and fills it straight
+        // away). Enumerating the directory once recovers those files.
+        let mut new_directory_files = PendingNewDirectoryFiles::default();
+        let uncovered = Uncovered::new(uncovered);
+        let mut retry_uncovered = None;
+        let mut pending_rebuild: Option<PendingWatchRebuild> = None;
+        let mut rebuild_needed = false;
+        let mut repair_retry = RepairRetry::default();
+        let mut retained_before_loss = 0usize;
+        let mut native_loss_after_request = None;
 
-                while !thread_shutdown.load(Ordering::Acquire) {
+        let worker = workers::backend().map_err(notify::Error::io)?.submit(
+            move || {
+                let _keep_repair_alive = &lifetime;
+                let repair = &thread_repair;
+                for _ in 0..workers::EVENTS_PER_TURN {
+                    if thread_shutdown.load(Ordering::Acquire) {
+                        return Turn::Done;
+                    }
                     if new_directory_files.due() {
                         if tx.send(Ok(new_directory_files.take_event())).is_err() {
-                            return;
+                            return Turn::Done;
                         }
                     }
                     let generation = matcher_generation.load(Ordering::Acquire);
@@ -386,7 +391,7 @@ impl ProjectWatcher {
                                     },
                                 ) {
                                     let _ = tx.send(Err(error));
-                                    return;
+                                    return Turn::Done;
                                 }
                                 thread_count.store(watched_directories.len(), Ordering::Release);
                                 rebuild_needed = false;
@@ -570,9 +575,9 @@ impl ProjectWatcher {
                         Ok(Message::Events(Ok(event)))
                     } else {
                         let message = if retained_before_loss == 0 {
-                            backend_rx.receive(deadline)
+                            backend_rx.receive(Some(Instant::now()))
                         } else {
-                            backend_rx.receive_retained(deadline)
+                            backend_rx.receive_retained(Some(Instant::now()))
                         };
                         if matches!(message, Ok(Message::Events(_))) {
                             retained_before_loss = retained_before_loss.saturating_sub(1);
@@ -610,7 +615,7 @@ impl ProjectWatcher {
                                 if !new_directory_files.files.is_empty()
                                     && tx.send(Ok(new_directory_files.take_event())).is_err()
                                 {
-                                    return;
+                                    return Turn::Done;
                                 }
                             }
                             let changed_paths = exclusion_state.refresh_event(&event);
@@ -704,7 +709,7 @@ impl ProjectWatcher {
                                         }
                                         Err(error) => {
                                             let _ = tx.send(Err(error));
-                                            return;
+                                            return Turn::Done;
                                         }
                                     }
                                 }
@@ -725,7 +730,7 @@ impl ProjectWatcher {
                                 // rescan rather than report part of them.
                                 let rescan = Event::new(EventKind::Other).set_flag(Flag::Rescan);
                                 if tx.send(Ok(rescan)).is_err() {
-                                    return;
+                                    return Turn::Done;
                                 }
                             }
                             // A rebuild that is still needed completes the reports itself.
@@ -740,7 +745,7 @@ impl ProjectWatcher {
                                     .set_info(crate::watcher_filter::DIRECTORY_ARRIVAL_INFO);
                                 arrival.paths = recovered;
                                 if tx.send(Ok(arrival)).is_err() {
-                                    return;
+                                    return Turn::Done;
                                 }
                             }
                             if after_rebuild {
@@ -758,13 +763,18 @@ impl ProjectWatcher {
                                 event
                             };
                             if tx.send(Ok(event)).is_err() {
-                                return;
+                                return Turn::Done;
                             }
                         }
                         Ok(Message::Events(Err(error))) => {
                             if tx.send(Err(error)).is_err() {
-                                return;
+                                return Turn::Done;
                             }
+                        }
+                        Ok(Message::Failed(error)) => {
+                            repair.note_loss(crate::watcher_filter::RescanReason::Unknown);
+                            tx.send_terminal_error(error);
+                            return Turn::Done;
                         }
                         Ok(Message::Loss) => {
                             // Report loss immediately, but apply the finite queue
@@ -775,21 +785,24 @@ impl ProjectWatcher {
                             repair
                                 .note_loss(crate::watcher_filter::RescanReason::NativeMailboxFull);
                             if tx.send(Ok(mailbox::loss_event())).is_err() {
-                                return;
+                                return Turn::Done;
                             }
                         }
-                        Ok(Message::Wake) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        Ok(Message::Wake) => {}
+                        Err(mpsc::RecvTimeoutError::Timeout) => return Turn::Park(deadline),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return Turn::Done,
                     }
                 }
-            })
-            .map_err(notify::Error::io)?;
+                Turn::Ready
+            },
+            |worker| wake.connect(worker),
+        );
 
         Ok(Self {
             shutdown,
             wake,
             repair,
-            join: Some(join),
+            worker,
             watched_directory_count,
             #[cfg(test)]
             native_sender,
@@ -879,9 +892,7 @@ impl Drop for ProjectWatcher {
         self.shutdown.store(true, Ordering::Release);
         self.wake.signal();
         self.watched_directory_count.store(0, Ordering::Release);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
+        self.worker.wait();
     }
 }
 
@@ -894,13 +905,13 @@ fn fatal_watch_error(error: &notify::Error) -> bool {
 }
 
 fn watch_directory<F>(
-    watcher: &mut notify::RecommendedWatcher,
+    watcher: &mut NativeWatcher,
     path: &Path,
     watch: &mut F,
     counters: &crate::watcher_backend::counters::WatcherCounters,
 ) -> notify::Result<bool>
 where
-    F: FnMut(&mut notify::RecommendedWatcher, &Path) -> notify::Result<()>,
+    F: FnMut(&mut NativeWatcher, &Path) -> notify::Result<()>,
 {
     match watch(watcher, path) {
         Ok(()) => Ok(true),

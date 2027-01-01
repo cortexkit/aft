@@ -239,9 +239,18 @@ where
     let sync_start = await_backend || file_watcher_sync_start_for_test();
     let (start_tx, start_rx) = mpsc::channel::<Result<(), String>>();
     let start_tx = sync_start.then_some(start_tx);
+    #[cfg(target_os = "linux")]
+    let shared_filter = Arc::new(watcher_filter::SharedFilterWorker::default());
+    #[cfg(target_os = "linux")]
+    let attachment_filter = Arc::clone(&shared_filter);
+    let thread_name = if cfg!(target_os = "linux") {
+        "aft-watcher-attach"
+    } else {
+        "aft-watcher-filter"
+    };
 
     let join = spawn(
-        thread::Builder::new().name("aft-watcher-filter".to_string()),
+        thread::Builder::new().name(thread_name.to_string()),
         Box::new(move || {
             log_ctx::with_context(session_for_bg, || {
                 let attach_with_start =
@@ -281,6 +290,7 @@ where
                         }
                         result
                     };
+                #[cfg(not(target_os = "linux"))]
                 watcher_filter::run_watcher_thread(
                     filter_config,
                     extra_watch_paths,
@@ -289,6 +299,17 @@ where
                     dispatch_tx,
                     thread_shutdown,
                     attach_with_start,
+                );
+                #[cfg(target_os = "linux")]
+                watcher_filter::run_shared_watcher(
+                    filter_config,
+                    extra_watch_paths,
+                    shared_gitignore,
+                    gitignore_generation,
+                    dispatch_tx,
+                    thread_shutdown,
+                    attach_with_start,
+                    &attachment_filter,
                 );
             });
         }),
@@ -305,6 +326,8 @@ where
 
     let thread_id = join.thread().id();
     let mut runtime = WatcherThreadHandle::new(shutdown, join);
+    #[cfg(target_os = "linux")]
+    runtime.set_shared_worker(shared_filter);
     runtime.set_attached_flag(Arc::clone(&attached));
     let prepared = PreparedWatcher {
         dispatch: dispatch_rx,

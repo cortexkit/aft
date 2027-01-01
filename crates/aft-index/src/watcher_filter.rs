@@ -260,6 +260,8 @@ pub fn file_watcher_disabled_for_test() -> bool {
 pub struct WatcherThreadHandle {
     shutdown: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
+    #[cfg(target_os = "linux")]
+    shared: Option<Arc<SharedFilterWorker>>,
     repair: crate::watcher_backend::watch_repair::WatchRepairSlot,
     attachment_reconcile: Option<Arc<AtomicBool>>,
     /// Set by the thread once its backend reports the root's events.
@@ -272,19 +274,32 @@ pub struct WatcherThreadHandle {
 /// Result of a bounded watcher-thread join.
 pub enum WatcherJoinOutcome {
     Joined,
-    TimedOut(JoinHandle<()>),
+    TimedOut(WatcherThreadHandle),
 }
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+#[derive(Default)]
+pub struct SharedFilterWorker(OnceLock<crate::watcher_backend::workers::Signal>);
 
 impl WatcherThreadHandle {
     pub fn new(shutdown: Arc<AtomicBool>, join: JoinHandle<()>) -> Self {
         Self {
             shutdown,
             join: Some(join),
+            #[cfg(target_os = "linux")]
+            shared: None,
             repair: Default::default(),
             attachment_reconcile: None,
             attached: None,
             attached_at: None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub fn set_shared_worker(&mut self, shared: Arc<SharedFilterWorker>) {
+        self.shared = Some(shared);
     }
 
     #[doc(hidden)]
@@ -363,7 +378,14 @@ impl WatcherThreadHandle {
     }
 
     pub fn is_finished(&self) -> bool {
-        self.join.as_ref().is_none_or(|join| join.is_finished())
+        if self.join.as_ref().is_some_and(|join| !join.is_finished()) {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(worker) = self.shared.as_ref().and_then(|shared| shared.0.get()) {
+            return worker.is_finished();
+        }
+        true
     }
 
     /// Bytes reserved for raw event slots, not the events' heap or kernel watches.
@@ -382,25 +404,36 @@ impl WatcherThreadHandle {
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
+        #[cfg(target_os = "linux")]
+        if let Some(worker) = self.shared.as_ref().and_then(|shared| shared.0.get()) {
+            worker.wait();
+        }
     }
 
     /// Request shutdown and wait only up to `timeout` for the watcher thread.
-    /// The caller owns the still-live join handle on timeout and can monitor it
+    /// The caller owns the still-live watcher on timeout and can monitor it
     /// without blocking an executor or transport loop.
-    pub fn shutdown_and_join_timeout(mut self, timeout: Duration) -> WatcherJoinOutcome {
+    pub fn shutdown_and_join_timeout(self, timeout: Duration) -> WatcherJoinOutcome {
         self.request_shutdown();
-        let Some(join) = self.join.take() else {
-            return WatcherJoinOutcome::Joined;
-        };
         let deadline = Instant::now() + timeout;
-        while !join.is_finished() && Instant::now() < deadline {
+        while self.join.as_ref().is_some_and(|join| !join.is_finished())
+            && Instant::now() < deadline
+        {
             thread::sleep(Duration::from_millis(10));
         }
-        if join.is_finished() {
-            let _ = join.join();
+        #[cfg(target_os = "linux")]
+        if self.join.as_ref().is_none_or(|join| join.is_finished()) {
+            if let Some(worker) = self.shared.as_ref().and_then(|shared| shared.0.get()) {
+                if !worker.wait_until(deadline) {
+                    return WatcherJoinOutcome::TimedOut(self);
+                }
+            }
+        }
+        if self.is_finished() {
+            self.shutdown_and_join();
             WatcherJoinOutcome::Joined
         } else {
-            WatcherJoinOutcome::TimedOut(join)
+            WatcherJoinOutcome::TimedOut(self)
         }
     }
 }
@@ -2793,6 +2826,61 @@ pub fn run_watcher_thread<W, E, F>(
     E: std::fmt::Display,
     F: FnOnce(PathBuf, Vec<PathBuf>, RawEventSender) -> Result<W, E>,
 {
+    run_watcher(
+        config,
+        extra_watch_paths,
+        matcher,
+        matcher_generation,
+        dispatch_tx,
+        shutdown,
+        attach,
+        #[cfg(target_os = "linux")]
+        None,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn run_shared_watcher<W, E, F>(
+    config: WatcherFilterConfig,
+    extra_watch_paths: Vec<PathBuf>,
+    matcher: SharedGitignore,
+    matcher_generation: Arc<AtomicU64>,
+    dispatch_tx: Sender<WatcherDispatchEvent>,
+    shutdown: Arc<AtomicBool>,
+    attach: F,
+    worker: &SharedFilterWorker,
+) where
+    W: Send + 'static,
+    E: std::fmt::Display,
+    F: FnOnce(PathBuf, Vec<PathBuf>, RawEventSender) -> Result<W, E>,
+{
+    run_watcher(
+        config,
+        extra_watch_paths,
+        matcher,
+        matcher_generation,
+        dispatch_tx,
+        shutdown,
+        attach,
+        Some(worker),
+    );
+}
+
+fn run_watcher<W, E, F>(
+    config: WatcherFilterConfig,
+    extra_watch_paths: Vec<PathBuf>,
+    matcher: SharedGitignore,
+    matcher_generation: Arc<AtomicU64>,
+    dispatch_tx: Sender<WatcherDispatchEvent>,
+    shutdown: Arc<AtomicBool>,
+    attach: F,
+    #[cfg(target_os = "linux")] worker: Option<&SharedFilterWorker>,
+) where
+    W: Send + 'static,
+    E: std::fmt::Display,
+    F: FnOnce(PathBuf, Vec<PathBuf>, RawEventSender) -> Result<W, E>,
+{
     let (raw_tx, raw_rx) = raw_event_channel();
     let _waker = register_shutdown_waker(&shutdown, raw_rx.waker());
     let root_path = config.project_root.clone();
@@ -2820,6 +2908,50 @@ pub fn run_watcher_thread<W, E, F>(
                     raw_rx.waker(),
                 )
             });
+            #[cfg(target_os = "linux")]
+            if let Some(worker) = worker {
+                use crate::watcher_backend::workers::{self, Turn};
+                let resources = (_watcher, _waker, _root_checks);
+                let pool = match workers::filter() {
+                    Ok(pool) => pool,
+                    Err(error) => {
+                        filter.queue_final_dispatch(WatcherDispatchEvent::Error(error.to_string()));
+                        while matches!(
+                            filter.finish_dispatch(&FilterDrive::Thread),
+                            FilterTurn::Ready
+                        ) {}
+                        return;
+                    }
+                };
+                let session = aft_base::log_ctx::current_context();
+                let waker = raw_rx.waker();
+                let mut drive = FilterDrive::Shared(None);
+                filter.begin(&raw_rx);
+                let signal = pool.submit(
+                    move || {
+                        let _keep_resources_live = &resources;
+                        aft_base::log_ctx::with_context(session.clone(), || {
+                            for _ in 0..workers::EVENTS_PER_TURN {
+                                match filter.step(&raw_rx, &mut drive) {
+                                    FilterTurn::Ready => {}
+                                    FilterTurn::Idle(at) => {
+                                        drive = FilterDrive::Shared(Some(at));
+                                        return Turn::Park(Some(at));
+                                    }
+                                    FilterTurn::Stopped => {
+                                        filter.finish();
+                                        return Turn::Done;
+                                    }
+                                }
+                            }
+                            Turn::Ready
+                        })
+                    },
+                    |signal| waker.connect(signal),
+                );
+                let _ = worker.0.set(signal);
+                return;
+            }
             filter.run(raw_rx);
         }
         Err(error) => {
@@ -2869,6 +3001,7 @@ struct WatcherFilterThread {
     /// Events the dispatch channel had no room for, oldest first. Changed
     /// paths are merged into one event while they wait; see `hold_event`.
     backlog: VecDeque<WatcherDispatchEvent>,
+    finishing_dispatch: bool,
     overflow_burst: Option<OverflowSummary>,
     loss_burst: loss_burst::LossBurst,
     #[cfg(test)]
@@ -2876,6 +3009,19 @@ struct WatcherFilterThread {
     /// Waits that ended without an event (timeouts and wakes).
     #[cfg(test)]
     idle_wakeups_for_test: Arc<AtomicU64>,
+}
+
+enum FilterTurn {
+    Ready,
+    #[cfg(target_os = "linux")]
+    Idle(Instant),
+    Stopped,
+}
+
+enum FilterDrive {
+    Thread,
+    #[cfg(target_os = "linux")]
+    Shared(Option<Instant>),
 }
 
 /// What happened to an event handed to the dispatch channel.
@@ -2914,6 +3060,7 @@ impl WatcherFilterThread {
             next_root_check: Instant::now(),
             root_check_requested: Arc::new(AtomicBool::new(false)),
             backlog: VecDeque::new(),
+            finishing_dispatch: false,
             overflow_burst: None,
             loss_burst: loss_burst::LossBurst::default(),
             #[cfg(test)]
@@ -2924,242 +3071,277 @@ impl WatcherFilterThread {
     }
 
     fn run(&mut self, raw_rx: RawEventReceiver) {
+        self.begin(&raw_rx);
+        self.run_until_stopped(raw_rx);
+        self.finish();
+    }
+
+    fn begin(&mut self, raw_rx: &RawEventReceiver) {
         // Nobody reported what changed before this watcher started.
         self.config.counters.note_reporting_break();
         self.intake.attachment_root = raw_rx.attachment_root().map(Path::to_path_buf);
-        self.run_until_stopped(raw_rx);
+    }
+
+    fn finish(&mut self) {
         self.finish_intake_batch("stopped", None);
         self.flush_overflow_summary();
     }
 
     fn run_until_stopped(&mut self, raw_rx: RawEventReceiver) {
         loop {
-            if self
-                .overflow_burst
-                .as_ref()
-                .is_some_and(|burst| Instant::now() >= burst.deadline())
-            {
-                self.flush_overflow_summary();
-            }
-            if self.shutdown.load(Ordering::SeqCst) {
-                self.flush_pending();
-                return;
-            }
-            if !self.retry_backlog() || !self.finish_ended_loss_burst() {
-                return;
-            }
-            let root_missing = self.root_check_requested.swap(false, Ordering::AcqRel);
-            if self.stop_for_deleted_root(root_missing) {
-                return;
-            }
-            if self.flush_deadline_reached() {
-                if !self.flush_pending() {
-                    return;
-                }
-                continue;
-            }
-
-            // A full inbox dropped events. Like an operating-system queue
-            // overflow, that is handled as a rescan request.
-            let received = if raw_rx.take_overflow() {
-                Ok(Ok(notify::Event::new(notify::EventKind::Other)
-                    .set_flag(notify::event::Flag::Rescan)
-                    .set_info(raw_inbox::RAW_INBOX_OVERFLOW_INFO)))
-            } else {
-                raw_rx.recv_timeout(self.next_recv_timeout())
-            };
-            #[cfg(test)]
-            if matches!(received, Err(mpsc::RecvTimeoutError::Timeout)) {
-                self.idle_wakeups_for_test
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            match received {
-                Ok(Ok(mut event)) => {
-                    #[cfg(feature = "test-timing-hooks")]
-                    hold_watcher_intake_for_test(&self.shutdown);
-                    self.config.counters.note_raw_event();
-                    // inotify reports self-removal/rename; FSEvents can report
-                    // removal/rename too. Check before arrival expansion or
-                    // filtering can discard the root path. Rescans may have
-                    // lost the root event altogether.
-                    let root_deletion_hint = event.need_rescan()
-                        || (matches!(
-                            event.kind,
-                            notify::EventKind::Remove(_)
-                                | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
-                        ) && event
-                            .paths
-                            .iter()
-                            .any(|path| self.config.project_root.starts_with(path)));
-                    if root_deletion_hint && self.stop_for_deleted_root(true) {
-                        return;
-                    }
-                    let cookies = self.take_cookie_paths(&mut event);
-                    if self.config.counters.bash_changes().get().is_some()
-                        && self.config.counters.bash_flush.observe(&event)
-                    {
-                        continue;
-                    }
-                    if self.loss_burst.is_open() && !event.need_rescan() {
-                        self.note_event_in_loss_burst(&event);
-                        // Whoever waits for a cookie hears that reporting broke
-                        // off. For the others it proves nothing, as in
-                        // `hold_event`.
-                        for cookie in cookies {
-                            self.config.counters.cookie_arrived(&cookie);
-                        }
-                        continue;
-                    }
-                    self.intake
-                        .note_event(&event.kind, !self.raw_paths.is_empty());
-                    let arrival_counters = (event.info() == Some(DIRECTORY_ARRIVAL_INFO))
-                        .then(|| Arc::clone(&self.config.counters));
-                    // A query must see discovery as pending until its files enter
-                    // the normal flush window, or a rescan takes over on failure.
-                    let _arrival_pending = arrival_counters
-                        .as_ref()
-                        .map(|counters| counters.directory_arrival_guard());
-                    if arrival_counters.is_some() {
-                        match directory_arrival::expand(
-                            &self.config,
-                            &self.matcher,
-                            &event,
-                            &mut self.intake,
-                        ) {
-                            Ok(paths) => {
-                                if !paths.is_empty() {
-                                    self.config.counters.note_directory_files_queued();
-                                }
-                                event = notify::Event::new(notify::EventKind::Create(
-                                    notify::event::CreateKind::File,
-                                ));
-                                event.paths = paths;
-                            }
-                            Err(failure) => {
-                                failure.report(&self.config);
-                                event = notify::Event::new(notify::EventKind::Other)
-                                    .set_flag(notify::event::Flag::Rescan);
-                            }
-                        }
-                    }
-                    let empty_arrival = arrival_counters.is_some()
-                        && event.paths.is_empty()
-                        && !event.need_rescan();
-                    if !empty_arrival {
-                        if let Some(journal) = self.config.counters.bash_changes().get() {
-                            journal.event_for_root(
-                                &event,
-                                &self.config.project_root,
-                                &self.matcher,
-                            );
-                        }
-                    }
-                    if event.need_rescan() {
-                        // Delay only this test's overflow notification so its
-                        // timeout is exercised against worker scheduling.
-                        #[cfg(test)]
-                        if !self.delay_before_rescan_for_test.is_zero() {
-                            thread::sleep(self.delay_before_rescan_for_test);
-                        }
-
-                        let reason = RescanReason::from_event_info(event.info());
-                        // Backend rescan paths do not bound the lost events:
-                        // FSEvents can attach an objects path to a stream-wide
-                        // drop. The discarded raw buffer can also contain an
-                        // ignore-file edit. Neither set of paths proves that
-                        // the ignore-rule scan can be skipped.
-                        self.config.counters.note_overflow_ignore_relevance(true);
-                        self.note_loss(reason);
-                        continue;
-                    }
-                    // Config file edits are recognised on the raw event, before
-                    // the corpus filters below: those drop paths under any
-                    // `target`/`node_modules`/... component (which may be an
-                    // ancestor of the root) and resolve symlinked file names.
-                    self.config.note_config_file_events(&event.paths);
-                    self.record_recent_paths(&event.paths);
-                    if !empty_arrival && watcher_event_invalidates(&event.kind) {
-                        self.config.counters.note_invalidating_event();
-                        let content_only = watcher_event_is_content_only(&event.kind);
-                        let removed = observed_removal_count(&event.kind, event.paths.len());
-                        if !self.push_raw_paths_with_removals(event.paths, content_only, removed) {
-                            return;
-                        }
-                    } else {
-                        self.config.note_permission_event(&self.matcher, &event);
-                    }
-                    // A skip-only burst does not arm a dispatch flush. Publish
-                    // its counts periodically without adding a receive wakeup.
-                    if self.raw_paths.is_empty()
-                        && self.intake.batch.occurrences() >= WATCHER_MAX_BATCH_PATHS as u64
-                    {
-                        self.finish_intake_batch("no_paths", Some(0));
-                    }
-                    for cookie in cookies {
-                        if !self.flush_pending() {
-                            return;
-                        }
-                        if self.config.counters.cookie_arrived(&cookie) {
-                            continue;
-                        }
-                        if self.send_dispatch(WatcherDispatchEvent::CookieObserved(cookie))
-                            == Dispatch::Closed
-                        {
-                            return;
-                        }
-                    }
-                }
-                Ok(Err(error)) => {
-                    // Windows may report root loss as a terminal I/O error
-                    // instead of a remove event. Do not exit before checking.
-                    if self.stop_for_deleted_root(true) {
-                        return;
-                    }
-                    if let Some(journal) = self.config.counters.bash_changes().get() {
-                        journal.gap();
-                    }
-                    // The root as the backend names it in its paths.
-                    let root = self.intake.attachment_root.as_deref();
-                    let root = root.unwrap_or(&self.config.project_root);
-                    if watch_error::is_local(&error, root) {
-                        self.folder_warnings.report(root, &error);
-                        self.intake.forget_window();
-                        self.config.counters.note_reporting_break();
-                        // The index reads the named folders again and drops
-                        // the records of files it can no longer reach. The
-                        // recovery after a loss does the same.
-                        if !self.loss_burst.is_open()
-                            && !self.push_raw_paths_with_removals(error.paths, false, 0)
-                        {
-                            return;
-                        }
-                        continue;
-                    }
-                    let _ =
-                        self.send_dispatch_final(WatcherDispatchEvent::Error(error.to_string()));
-                    return;
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if !self.flush_pending() {
-                        return;
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    if !self.shutdown.load(Ordering::SeqCst) {
-                        if self.stop_for_deleted_root(true) {
-                            return;
-                        }
-                        if !self.finish_loss_burst() {
-                            return;
-                        }
-                        let _ = self.send_dispatch_final(WatcherDispatchEvent::Error(
-                            "watcher channel disconnected".to_string(),
-                        ));
-                    }
-                    return;
-                }
+            match self.step(&raw_rx, &mut FilterDrive::Thread) {
+                FilterTurn::Ready => {}
+                FilterTurn::Stopped => return,
+                #[cfg(target_os = "linux")]
+                FilterTurn::Idle(_) => unreachable!("a dedicated filter waits on its inbox"),
             }
         }
+    }
+
+    fn step(&mut self, raw_rx: &RawEventReceiver, drive: &mut FilterDrive) -> FilterTurn {
+        if !self.finishing_dispatch {
+            let turn = self.step_live(raw_rx, drive);
+            if !self.finishing_dispatch {
+                return turn;
+            }
+        }
+        self.finish_dispatch(drive)
+    }
+
+    fn step_live(&mut self, raw_rx: &RawEventReceiver, drive: &mut FilterDrive) -> FilterTurn {
+        if self
+            .overflow_burst
+            .as_ref()
+            .is_some_and(|burst| Instant::now() >= burst.deadline())
+        {
+            self.flush_overflow_summary();
+        }
+        if self.shutdown.load(Ordering::SeqCst) {
+            self.flush_pending();
+            return FilterTurn::Stopped;
+        }
+        if !self.retry_backlog() || !self.finish_ended_loss_burst() {
+            return FilterTurn::Stopped;
+        }
+        let root_missing = self.root_check_requested.swap(false, Ordering::AcqRel);
+        if self.stop_for_deleted_root(root_missing) {
+            return FilterTurn::Stopped;
+        }
+        if self.flush_deadline_reached() {
+            if !self.flush_pending() {
+                return FilterTurn::Stopped;
+            }
+            return FilterTurn::Ready;
+        }
+
+        // A full inbox dropped events. Like an operating-system queue
+        // overflow, that is handled as a rescan request.
+        let received = if raw_rx.take_overflow() {
+            Ok(Ok(notify::Event::new(notify::EventKind::Other)
+                .set_flag(notify::event::Flag::Rescan)
+                .set_info(raw_inbox::RAW_INBOX_OVERFLOW_INFO)))
+        } else {
+            match drive {
+                FilterDrive::Thread => raw_rx.recv_timeout(self.next_recv_timeout()),
+                #[cfg(target_os = "linux")]
+                FilterDrive::Shared(wake_at) => {
+                    if let Some(event) = raw_rx.poll() {
+                        *wake_at = None;
+                        event
+                    } else if wake_at.take().is_some_and(|at| Instant::now() >= at) {
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    } else {
+                        return FilterTurn::Idle(Instant::now() + self.next_recv_timeout());
+                    }
+                }
+            }
+        };
+        #[cfg(test)]
+        if matches!(received, Err(mpsc::RecvTimeoutError::Timeout)) {
+            self.idle_wakeups_for_test
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        match received {
+            Ok(Ok(mut event)) => {
+                #[cfg(feature = "test-timing-hooks")]
+                hold_watcher_intake_for_test(&self.shutdown);
+                self.config.counters.note_raw_event();
+                // inotify reports self-removal/rename; FSEvents can report
+                // removal/rename too. Check before arrival expansion or
+                // filtering can discard the root path. Rescans may have
+                // lost the root event altogether.
+                let root_deletion_hint = event.need_rescan()
+                    || (matches!(
+                        event.kind,
+                        notify::EventKind::Remove(_)
+                            | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+                    ) && event
+                        .paths
+                        .iter()
+                        .any(|path| self.config.project_root.starts_with(path)));
+                if root_deletion_hint && self.stop_for_deleted_root(true) {
+                    return FilterTurn::Stopped;
+                }
+                let cookies = self.take_cookie_paths(&mut event);
+                if self.config.counters.bash_changes().get().is_some()
+                    && self.config.counters.bash_flush.observe(&event)
+                {
+                    return FilterTurn::Ready;
+                }
+                if self.loss_burst.is_open() && !event.need_rescan() {
+                    self.note_event_in_loss_burst(&event);
+                    // Whoever waits for a cookie hears that reporting broke
+                    // off. For the others it proves nothing, as in
+                    // `hold_event`.
+                    for cookie in cookies {
+                        self.config.counters.cookie_arrived(&cookie);
+                    }
+                    return FilterTurn::Ready;
+                }
+                self.intake
+                    .note_event(&event.kind, !self.raw_paths.is_empty());
+                let arrival_counters = (event.info() == Some(DIRECTORY_ARRIVAL_INFO))
+                    .then(|| Arc::clone(&self.config.counters));
+                // A query must see discovery as pending until its files enter
+                // the normal flush window, or a rescan takes over on failure.
+                let _arrival_pending = arrival_counters
+                    .as_ref()
+                    .map(|counters| counters.directory_arrival_guard());
+                if arrival_counters.is_some() {
+                    match directory_arrival::expand(
+                        &self.config,
+                        &self.matcher,
+                        &event,
+                        &mut self.intake,
+                    ) {
+                        Ok(paths) => {
+                            if !paths.is_empty() {
+                                self.config.counters.note_directory_files_queued();
+                            }
+                            event = notify::Event::new(notify::EventKind::Create(
+                                notify::event::CreateKind::File,
+                            ));
+                            event.paths = paths;
+                        }
+                        Err(failure) => {
+                            failure.report(&self.config);
+                            event = notify::Event::new(notify::EventKind::Other)
+                                .set_flag(notify::event::Flag::Rescan);
+                        }
+                    }
+                }
+                let empty_arrival =
+                    arrival_counters.is_some() && event.paths.is_empty() && !event.need_rescan();
+                if !empty_arrival {
+                    if let Some(journal) = self.config.counters.bash_changes().get() {
+                        journal.event_for_root(&event, &self.config.project_root, &self.matcher);
+                    }
+                }
+                if event.need_rescan() {
+                    // Delay only this test's overflow notification so its
+                    // timeout is exercised against worker scheduling.
+                    #[cfg(test)]
+                    if !self.delay_before_rescan_for_test.is_zero() {
+                        thread::sleep(self.delay_before_rescan_for_test);
+                    }
+
+                    let reason = RescanReason::from_event_info(event.info());
+                    // Backend rescan paths do not bound the lost events:
+                    // FSEvents can attach an objects path to a stream-wide
+                    // drop. The discarded raw buffer can also contain an
+                    // ignore-file edit. Neither set of paths proves that
+                    // the ignore-rule scan can be skipped.
+                    self.config.counters.note_overflow_ignore_relevance(true);
+                    self.note_loss(reason);
+                    return FilterTurn::Ready;
+                }
+                // Config file edits are recognised on the raw event, before
+                // the corpus filters below: those drop paths under any
+                // `target`/`node_modules`/... component (which may be an
+                // ancestor of the root) and resolve symlinked file names.
+                self.config.note_config_file_events(&event.paths);
+                self.record_recent_paths(&event.paths);
+                if !empty_arrival && watcher_event_invalidates(&event.kind) {
+                    self.config.counters.note_invalidating_event();
+                    let content_only = watcher_event_is_content_only(&event.kind);
+                    let removed = observed_removal_count(&event.kind, event.paths.len());
+                    if !self.push_raw_paths_with_removals(event.paths, content_only, removed) {
+                        return FilterTurn::Stopped;
+                    }
+                } else {
+                    self.config.note_permission_event(&self.matcher, &event);
+                }
+                // A skip-only burst does not arm a dispatch flush. Publish
+                // its counts periodically without adding a receive wakeup.
+                if self.raw_paths.is_empty()
+                    && self.intake.batch.occurrences() >= WATCHER_MAX_BATCH_PATHS as u64
+                {
+                    self.finish_intake_batch("no_paths", Some(0));
+                }
+                for cookie in cookies {
+                    if !self.flush_pending() {
+                        return FilterTurn::Stopped;
+                    }
+                    if self.config.counters.cookie_arrived(&cookie) {
+                        continue;
+                    }
+                    if self.send_dispatch(WatcherDispatchEvent::CookieObserved(cookie))
+                        == Dispatch::Closed
+                    {
+                        return FilterTurn::Stopped;
+                    }
+                }
+            }
+            Ok(Err(error)) => {
+                // Windows may report root loss as a terminal I/O error
+                // instead of a remove event. Do not exit before checking.
+                if self.stop_for_deleted_root(true) {
+                    return FilterTurn::Stopped;
+                }
+                if let Some(journal) = self.config.counters.bash_changes().get() {
+                    journal.gap();
+                }
+                // The root as the backend names it in its paths.
+                let root = self.intake.attachment_root.as_deref();
+                let root = root.unwrap_or(&self.config.project_root);
+                if watch_error::is_local(&error, root) {
+                    self.folder_warnings.report(root, &error);
+                    self.intake.forget_window();
+                    self.config.counters.note_reporting_break();
+                    // The index reads the named folders again and drops
+                    // the records of files it can no longer reach. The
+                    // recovery after a loss does the same.
+                    if !self.loss_burst.is_open()
+                        && !self.push_raw_paths_with_removals(error.paths, false, 0)
+                    {
+                        return FilterTurn::Stopped;
+                    }
+                    return FilterTurn::Ready;
+                }
+                self.queue_final_dispatch(WatcherDispatchEvent::Error(error.to_string()));
+                return FilterTurn::Stopped;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if !self.flush_pending() {
+                    return FilterTurn::Stopped;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if !self.shutdown.load(Ordering::SeqCst) {
+                    if self.stop_for_deleted_root(true) {
+                        return FilterTurn::Stopped;
+                    }
+                    if !self.finish_loss_burst() {
+                        return FilterTurn::Stopped;
+                    }
+                    self.queue_final_dispatch(WatcherDispatchEvent::Error(
+                        "watcher channel disconnected".to_string(),
+                    ));
+                }
+                return FilterTurn::Stopped;
+            }
+        }
+        FilterTurn::Ready
     }
 
     fn take_cookie_paths(&self, event: &mut notify::Event) -> Vec<PathBuf> {
@@ -3221,7 +3403,7 @@ impl WatcherFilterThread {
         self.raw_paths.clear();
         self.content_only_paths.clear();
         self.removed_paths.clear();
-        let _ = self.send_dispatch_final(WatcherDispatchEvent::RootDeleted);
+        self.queue_final_dispatch(WatcherDispatchEvent::RootDeleted);
         true
     }
 
@@ -3741,24 +3923,27 @@ impl WatcherFilterThread {
         Dispatch::Held
     }
 
-    /// Delivers the backlog and then `event`, waiting for room. Used for the
-    /// last event before the thread stops (root deleted, watcher failure),
-    /// which must not be left in a backlog nobody will retry. Waits by
-    /// sleeping, never in the channel's spinning send. Returns false if
-    /// shutdown was requested or the consumer is gone first.
-    fn send_dispatch_final(&mut self, event: WatcherDispatchEvent) -> bool {
+    /// Once the terminal event is queued, do not consume later native events.
+    /// Finish dispatching the existing ordered backlog before exiting.
+    fn queue_final_dispatch(&mut self, event: WatcherDispatchEvent) {
+        self.finishing_dispatch = true;
         self.backlog.push_back(event);
-        loop {
-            if !self.retry_backlog() {
-                return false;
+    }
+
+    fn finish_dispatch(&mut self, drive: &FilterDrive) -> FilterTurn {
+        if !self.retry_backlog() || self.backlog.is_empty() || self.shutdown.load(Ordering::SeqCst)
+        {
+            return FilterTurn::Stopped;
+        }
+        match drive {
+            FilterDrive::Thread => {
+                thread::sleep(DISPATCH_SEND_POLL_INTERVAL);
+                FilterTurn::Ready
             }
-            if self.backlog.is_empty() {
-                return true;
+            #[cfg(target_os = "linux")]
+            FilterDrive::Shared(_) => {
+                FilterTurn::Idle(Instant::now() + DISPATCH_SEND_POLL_INTERVAL)
             }
-            if self.shutdown.load(Ordering::SeqCst) {
-                return false;
-            }
-            thread::sleep(DISPATCH_SEND_POLL_INTERVAL);
         }
     }
 
@@ -4031,6 +4216,52 @@ pub fn take_watcher_overflow_logs_for_test() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::test_helpers::filter_with_full_dispatch_channel;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shared_filter_parks_a_full_final_dispatch_and_preserves_its_order() {
+        use super::*;
+
+        let root = tempfile::tempdir().unwrap();
+        let (dispatch, events) = crossbeam_channel::bounded(1);
+        let (raw, inbox) = raw_event_channel();
+        let first = WatcherDispatchEvent::Paths(vec![root.path().join("first")]);
+        let second = WatcherDispatchEvent::Paths(vec![root.path().join("second")]);
+        let terminal = WatcherDispatchEvent::Error("stopped".into());
+        dispatch.send(first.clone()).unwrap();
+        let mut filter = WatcherFilterThread::new(
+            WatcherFilterConfig::new(root.path().to_path_buf(), None),
+            Arc::default(),
+            Arc::default(),
+            dispatch,
+            Arc::default(),
+        );
+        filter.backlog.push_back(second.clone());
+        filter.queue_final_dispatch(terminal.clone());
+        raw.send(Ok(notify::Event::new(notify::EventKind::Other)))
+            .unwrap();
+
+        let mut drive = FilterDrive::Shared(None);
+        assert!(matches!(
+            filter.step(&inbox, &mut drive),
+            FilterTurn::Idle(_)
+        ));
+        assert_eq!(events.try_recv().unwrap(), first);
+        assert!(matches!(
+            filter.step(&inbox, &mut drive),
+            FilterTurn::Idle(_)
+        ));
+        assert_eq!(events.try_recv().unwrap(), second);
+        assert!(matches!(
+            filter.step(&inbox, &mut drive),
+            FilterTurn::Stopped
+        ));
+        assert_eq!(events.try_recv().unwrap(), terminal);
+        assert!(
+            inbox.try_recv().is_ok(),
+            "a final dispatch must not consume later events"
+        );
+    }
 
     fn take_overflow_logs_for_root(root: &std::path::Path) -> Vec<String> {
         let label = format!(" root={} exclusions=[", root.display());

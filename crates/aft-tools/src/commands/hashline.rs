@@ -272,6 +272,7 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
         let (snapshots, registers) = binding.stores_mut();
         let mut plan = plan_transaction(&inputs, &register_snapshot)?;
         let mut replacements = BTreeMap::new();
+        let mut authors = BTreeMap::new();
         for step in &mut plan.steps {
             if let PlannedStep::Mutate(file) = step {
                 if let Some((document, _)) = documents.get(&file.canonical_path) {
@@ -279,7 +280,12 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
                         let error = edit_target::refused("Document text must be valid UTF-8.");
                         EditFailure::Access(Response::from_error(&req.id, &error))
                     })?;
-                    let edited = document.prepare(&file.canonical_path, wanted, &file.line_changes)
+                    let edited = document.prepare(
+                        &file.canonical_path,
+                        wanted,
+                        &file.line_changes,
+                        (!preview).then(|| authors.entry(file.canonical_path.clone()).or_default()),
+                    )
                         .map_err(|error| EditFailure::Access(Response::from_error(&req.id, &error)))?;
                     if preview {
                         file.final_bytes = edited.text.text.as_bytes().to_vec();

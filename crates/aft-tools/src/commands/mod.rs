@@ -256,6 +256,7 @@ mod parent_query_tests;
 mod unscanned_task;
 
 pub(crate) mod document;
+pub mod document_author;
 mod edit_target;
 #[cfg(all(test, target_os = "linux"))]
 mod main_parity_capture;

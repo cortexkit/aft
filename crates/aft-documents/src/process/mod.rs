@@ -120,6 +120,14 @@ impl DocumentReader {
         self.keep(root, content, text);
     }
 
+    /// Let a harness invoking tool handlers in-process use the actual reader
+    /// binary rather than trying to re-execute the test harness as a reader.
+    #[cfg(all(feature = "test-support", not(test)))]
+    pub fn set_executable_for_test(path: std::path::PathBuf) {
+        let installed = transport::TEST_EXECUTABLE.get_or_init(|| path.clone());
+        assert_eq!(installed, &path);
+    }
+
     /// Read bytes already opened and hashed by the caller. `None` means that
     /// the document isn't read yet: it's still in the queue or in the reader, or
     /// the queue had no room for it until the deadline.

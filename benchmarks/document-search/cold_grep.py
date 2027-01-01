@@ -82,11 +82,11 @@ def generate(root, case, count):
                 pdf(name.with_suffix(".pdf"), index)
 
 
-def call(proc, replies, command, *, allow_timeout=False, **params):
+def call(proc, replies, command, *, allow_timeout=False, reply_seconds=120, **params):
     assert proc.stdin is not None
     proc.stdin.write(json.dumps({"id": command, "command": command, **params}) + "\n")
     proc.stdin.flush()
-    deadline = time.monotonic() + 120
+    deadline = time.monotonic() + reply_seconds
     while True:
         line = replies.get(timeout=max(0, deadline - time.monotonic()))
         if line is None:
@@ -125,7 +125,7 @@ def pin(cpus):
             raise c.WinError()
 
 
-def run(binary, project, storage, cpus, allow_incomplete):
+def run(binary, project, storage, cpus, allow_incomplete, reply_seconds):
     storage.mkdir()
     # The generated folders aren't Git checkouts even when our scratch directory
     # is under a checkout. An ordinary Git-wide grep omits Word and PDF files.
@@ -152,7 +152,8 @@ def run(binary, project, storage, cpus, allow_incomplete):
                 "doc": json.dumps({"indexes": {"trigram": False, "semantic": False, "callgraph": False}}),
             }])
             started = time.monotonic()
-            reply = call(proc, replies, "grep", allow_timeout=allow_incomplete, pattern=NEEDLE, max_results=3)
+            reply = call(proc, replies, "grep", allow_timeout=allow_incomplete, reply_seconds=reply_seconds,
+                         pattern=NEEDLE, max_results=3)
             wall = time.monotonic() - started
         finally:
             proc.stdin.close()
@@ -178,11 +179,12 @@ def main():
     parser.add_argument("--case", action="append", choices=CASES)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--cpus", type=int, default=8)
+    parser.add_argument("--reply-seconds", type=int, default=120, help="how long the harness waits for a grep reply")
     parser.add_argument("--smoke", action="store_true", help="exercise the harness with four items per case")
     parser.add_argument("--allow-incomplete", action="store_true", help="record times when the grep deadline leaves work pending")
     args = parser.parse_args()
-    if args.runs < 1 or args.cpus < 1:
-        parser.error("--runs and --cpus must be positive")
+    if min(args.runs, args.cpus, args.reply_seconds) < 1:
+        parser.error("--runs, --cpus and --reply-seconds must be positive")
     pin(args.cpus)
     args.work_dir.mkdir(exist_ok=True, parents=True)
     print(json.dumps({"platform": platform.platform(), "host_cpus": os.cpu_count(), "requested_cpus": args.cpus}), flush=True)
@@ -194,7 +196,8 @@ def main():
             generate(project, case, count)
             results = []
             for i in range(args.runs):
-                row = run(args.binary.resolve(strict=True), project, root / f"{case}-cache-{i}", args.cpus, args.allow_incomplete)
+                row = run(args.binary.resolve(strict=True), project, root / f"{case}-cache-{i}", args.cpus,
+                          args.allow_incomplete, args.reply_seconds)
                 print(json.dumps({"case": case, "run": i + 1, **row}), flush=True)
                 if (row.get("files_searched") != (1 if case == "mailbox" else count)
                         or row.get("total_matches") != (count + 99) // 100

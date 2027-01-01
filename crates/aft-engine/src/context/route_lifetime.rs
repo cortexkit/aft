@@ -25,9 +25,28 @@ impl Drop for MeaningOpenerGuard {
 }
 
 impl AppContext {
+    pub fn mark_subc_bound(&self) {
+        self.lsp().resume_for_composition();
+        self.subc_lifecycle.mark_bound();
+        // Idle release holds the lifecycle gate while clearing the pools. Once
+        // mark_bound returns, an earlier release has finished and later releases
+        // skip this root. Repair even if configure committed before the release.
+        if self.database_runtime_state.load(Ordering::Acquire) == 2 {
+            // A ready daemon bind can wait for the App slot, but never while
+            // holding the epoch mutex needed by the opener.
+            let app_slot = self.app.db.lock();
+            self.attach_ready_database_pools(&self.database_open.lock(), app_slot);
+        }
+        self.inspect_manager.resume_root_work();
+        if self.rerank_slot.resume() {
+            self.reconcile_rerank_backend(&self.config_unpinned());
+        }
+    }
+
     pub fn mark_subc_unbound(&self) {
         self.subc_lifecycle
             .mark_unbound(self.configure_generation.as_ref());
+        self.rerank_slot.suspend();
         crate::lsp_install::unbind_context(&self.app, self);
         self.repeat_breaker.clear();
         self.symbol_prewarm.forget_calls();
