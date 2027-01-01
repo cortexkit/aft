@@ -143,6 +143,19 @@ impl Session {
         }
     }
 
+    /// The last lines that AFT logged, for a failure that only says what is missing.
+    fn log_tail(&self) -> String {
+        let logs = fs::read_dir(self._home.path().join("storage/logs"));
+        let text: String = logs
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|file| fs::read_to_string(file.path()).ok())
+            .collect();
+        let lines: Vec<_> = text.lines().collect();
+        lines[lines.len().saturating_sub(80)..].join("\n")
+    }
+
     async fn send(&mut self, tool: &str, args: Value) -> u64 {
         self.corr += 2;
         send(&mut self.stream, self.corr, tool, args, None).await;
@@ -916,7 +929,8 @@ async fn personal_document_read_rules_hide_meaning_results() {
         }
         assert!(
             Instant::now() < deadline,
-            "document meaning search never returned both documents: {baseline}"
+            "document meaning search never returned both documents: {baseline}\n{}",
+            session.log_tail()
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
