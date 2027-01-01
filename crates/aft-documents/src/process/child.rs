@@ -4,7 +4,7 @@ use std::io::{self, BufReader, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::process::ExitCode;
 
-use super::{platform, wire};
+use super::{media, platform, wire};
 
 pub const ENTRY_ARG: &str = "--aft-document-reader";
 pub(super) const READY: [u8; 4] = *b"AFTD";
@@ -23,11 +23,14 @@ pub(crate) fn recover_pdf<T>(read: impl FnOnce() -> T) -> Option<T> {
 }
 
 /// Dispatch from AFT's executable before any configuration, logging or worker
-/// threads are started. Only the parent PID travels on the command line.
+/// threads are started. The command line can select the reader mode, but never
+/// carries anything from the file being decoded.
 #[doc(hidden)]
 pub fn run_entry(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    let [parent] = args else {
-        return ExitCode::FAILURE;
+    let (parent, media) = match args {
+        [parent] => (parent, false),
+        [parent, mode] if mode.as_ref() == media::MODE => (parent, true),
+        _ => return ExitCode::FAILURE,
     };
     let Some(parent) = parent.as_ref().to_str().and_then(|s| s.parse::<u32>().ok()) else {
         return ExitCode::FAILURE;
@@ -48,7 +51,7 @@ pub fn run_entry(args: &[impl AsRef<OsStr>]) -> ExitCode {
     if let Err(code) = enter(parent) {
         return code;
     }
-    if serve().is_ok() {
+    if serve(media).is_ok() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -88,11 +91,14 @@ pub fn probe_confinement(parent: u32) -> ExitCode {
     }
 }
 
-fn serve() -> io::Result<()> {
+fn serve(media: bool) -> io::Result<()> {
     let mut input = BufReader::new(io::stdin().lock());
     let mut output = io::stdout().lock();
     output.write_all(&READY)?;
     output.flush()?;
+    if media {
+        return media::serve(&mut input, &mut output);
+    }
     while let Some(wire::Incoming {
         request,
         bytes,
