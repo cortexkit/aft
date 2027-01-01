@@ -170,10 +170,10 @@ use exact_lane::lexical_candidate_exactness;
 #[cfg(test)]
 use exact_lane::normalize_exact_phrase;
 use extensions::try_read_with_budget;
-use first_text_wait::wait_for_first_text_index;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use first_text_wait::deferred_search_started_for_test;
+use first_text_wait::wait_for_first_text_index;
 pub use first_text_wait::{first_text_index_wait_needed, handle_first_index_search_deferred};
 use lane_gap::{
     semantic_artifacts_busy_gap, semantic_embed_gap, semantic_not_loaded_gap, semantic_status_gap,
