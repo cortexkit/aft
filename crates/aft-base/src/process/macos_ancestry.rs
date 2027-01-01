@@ -9,7 +9,9 @@ use aft_base::process_identity::{probe_process, ProcessLiveness};
 use std::collections::{BTreeSet, HashSet};
 use std::time::{Duration, Instant, SystemTime};
 
-const WALK_BUDGET: Duration = Duration::from_millis(100);
+// A limit for stalls, not a wait: typical walks took under 1 ms on the Mac
+// builder, but a simulated 120 ms scheduling pause stretched to about 195 ms.
+const WALK_BUDGET: Duration = Duration::from_millis(250);
 const MAX_DEPTH: usize = 32;
 const MAX_RECORDS: usize = 512;
 const EXIT_BUDGET: Duration = Duration::from_millis(150);
@@ -186,7 +188,7 @@ impl Ledger {
         let mut pids = [0; MAX_RECORDS + 1];
         let mut cursor = 0;
         while cursor < ledger.records.len() {
-            if let Some(reason) = walk_limit(deadline, ledger.records.len()) {
+            if let Some(reason) = walk_limit(Instant::now(), deadline, ledger.records.len()) {
                 ledger.reasons.insert(reason);
                 break;
             }
@@ -219,7 +221,11 @@ impl Ledger {
             let mut verified = Vec::new();
             let mut mismatched = Vec::new();
             for &pid in children {
-                if let Some(reason) = walk_limit(deadline, ledger.records.len() + verified.len()) {
+                if let Some(reason) = walk_limit(
+                    Instant::now(),
+                    deadline,
+                    ledger.records.len() + verified.len(),
+                ) {
                     ledger.reasons.insert(reason);
                     break;
                 }
@@ -422,8 +428,8 @@ fn read_root(launch: Option<ProcessIdentity>, child: Option<u32>) -> Result<Samp
     Ok(sample)
 }
 
-fn walk_limit(deadline: Instant, records: usize) -> Option<Unconfirmed> {
-    if Instant::now() >= deadline {
+fn walk_limit(now: Instant, deadline: Instant, records: usize) -> Option<Unconfirmed> {
+    if now >= deadline {
         Some(Unconfirmed::WalkBudget)
     } else if records == MAX_RECORDS {
         Some(Unconfirmed::RecordLimit)
@@ -489,6 +495,20 @@ mod tests {
     const ROOT: i32 = 10;
     const CHILD: i32 = 50;
     const LISTED_BY_US: u128 = 2_000;
+
+    #[test]
+    fn macos_timeout_ancestry_allows_a_scheduling_pause_but_still_bounds_stalls() {
+        let start = Instant::now();
+        let deadline = start + WALK_BUDGET;
+        assert_eq!(
+            walk_limit(start + Duration::from_millis(195), deadline, 1),
+            None
+        );
+        assert_eq!(
+            walk_limit(start + Duration::from_millis(250), deadline, 1),
+            Some(Unconfirmed::WalkBudget)
+        );
+    }
 
     #[test]
     fn macos_timeout_ancestry_logs_one_reportable_reason_and_all_local_reasons() {
