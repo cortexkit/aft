@@ -104,6 +104,15 @@ printf '%s\n' '[dev-dependencies]' 'base = { workspace = true }' \
   >>"$dev_only/candidate/Cargo.toml"
 expect_ok 'a test-only feature for a dev-only dependency' "$dev_only"
 
+same_crate="$work/same-crate"
+make_workspace "$same_crate"
+printf 'stdin-loop = []\n' >>"$same_crate/aft/Cargo.toml"
+sed -i.bak 's/^test-hooks = \[\]$/test-hooks = ["stdin-loop"]/' "$same_crate/aft/Cargo.toml"
+expect_ok 'a test-only feature that switches on another one of its own crate' "$same_crate"
+sed -i.bak 's/^stdin-loop = \[\]$/stdin-loop = []\nnightly = ["stdin-loop"]/' "$same_crate/aft/Cargo.toml"
+expect_fail 'an ordinary feature for a test-only one of its own crate' "$same_crate" \
+  'ordinary feature nightly enables a protected feature: stdin-loop'
+
 ordinary="$work/dev-only-ordinary"
 make_workspace "$ordinary"
 printf '%s\n' '[dev-dependencies]' 'base = { workspace = true }' \

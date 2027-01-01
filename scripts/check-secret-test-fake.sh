@@ -25,7 +25,7 @@ import sys
 import tomllib
 
 PROTECTED = {"secret-test-fake", "test-hooks", "test-support", "test-scope-owner", "test-runner-notice-fixtures",
-             "test-settings-protection"}
+             "test-settings-protection", "stdin-loop"}
 STRICT = PROTECTED - {"test-support"}
 ROOT = Path.cwd()
 errors = []
@@ -63,6 +63,8 @@ def inspect_features(manifest, features, siblings, dev_only=frozenset()):
                 fail(manifest, f"default enables a protected feature: {entry}")
             elif source not in PROTECTED:
                 fail(manifest, f"ordinary feature {source} enables a protected feature: {entry}")
+            elif not slash and entry in features:
+                continue  # A protected feature may switch on another one of its own crate.
             elif slash != "/" or target not in (siblings or {}).get(dependency.removesuffix("?"), ()):
                 fail(manifest, f"{source} must forward {entry} to a declared protected feature of a workspace sibling")
 
