@@ -108,10 +108,9 @@ impl Unconfirmed {
 }
 
 /// A listed child we could not tie to the tree. It can only be observed, never
-/// signalled individually. Keep the birth if we could read it to detect reuse.
+/// signalled individually. Its recorded birth lets observation detect reuse.
 struct Unattributed {
-    pid: i32,
-    birth: Option<Birth>,
+    birth: Birth,
     reason: Unconfirmed,
 }
 
@@ -237,11 +236,9 @@ impl Ledger {
                         mismatched.push(sample.birth);
                     }
                     None if probe(pid) != ProcessLiveness::Gone => {
-                        ledger.unattributed.push(Unattributed {
-                            pid,
-                            birth: None,
-                            reason: Unconfirmed::ChildUnreadable,
-                        });
+                        // The walk could not see through this process. Its later
+                        // exit would not tell us what it had already started.
+                        ledger.reasons.insert(Unconfirmed::ChildUnreadable);
                     }
                     _ => {}
                 }
@@ -260,8 +257,7 @@ impl Ledger {
                     continue;
                 }
                 ledger.unattributed.push(Unattributed {
-                    pid: birth.pid,
-                    birth: Some(birth),
+                    birth,
                     reason: Unconfirmed::ChildParentMismatch,
                 });
             }
@@ -282,8 +278,7 @@ impl Ledger {
                     .unattributed
                     .extend(verified.into_iter().filter_map(|sample| {
                         (!sample.exited).then_some(Unattributed {
-                            pid: sample.birth.pid,
-                            birth: Some(sample.birth),
+                            birth: sample.birth,
                             reason: Unconfirmed::ParentLostAfterList,
                         })
                     }));
@@ -365,14 +360,7 @@ impl Ledger {
                 // The caller has settled the group. Recheck even candidates
                 // that were in it in case one escaped before the signal.
                 for child in &self.unattributed {
-                    let state = match child.birth {
-                        Some(birth) => liveness_with(birth, &read, &probe),
-                        None => match read(child.pid) {
-                            Some(sample) if sample.exited => ProcessLiveness::Gone,
-                            _ => probe(child.pid),
-                        },
-                    };
-                    if state != ProcessLiveness::Gone {
+                    if liveness_with(child.birth, &read, &probe) != ProcessLiveness::Gone {
                         reasons.insert(child.reason);
                     }
                 }
@@ -599,7 +587,11 @@ mod tests {
             ),
             BTreeSet::from([Unconfirmed::ChildUnreadable])
         );
-        assert!(reasons(&ledger, |_| None, |_| ProcessLiveness::Gone).is_empty());
+        assert_eq!(
+            reasons(&ledger, |_| None, |_| ProcessLiveness::Gone),
+            BTreeSet::from([Unconfirmed::ChildUnreadable]),
+            "its death after the stop cannot account for the unreadable branch"
+        );
     }
 
     #[test]
