@@ -536,6 +536,18 @@ impl AppContext {
         }
     }
 
+    /// An ignore rule outside a checkout cannot be recorded as one of its
+    /// paths. As with lost events, queries must disclose the gap while the
+    /// checkout finds the files that changed scope without being edited.
+    pub(crate) fn data_note_external_ignore_paths(&self, paths: &[PathBuf]) {
+        let checkout = self.data_checkout.lock().clone();
+        for checkout in checkout.into_iter().chain(self.data_children.bound()) {
+            if paths.iter().any(|path| !path.starts_with(checkout.root())) {
+                checkout.rescan_after_loss();
+            }
+        }
+    }
+
     /// Tells the data layer the watcher lost events: as [`Self::data_rescan`],
     /// and queries count as incomplete until that comparison has recorded
     /// what the watcher did not report.

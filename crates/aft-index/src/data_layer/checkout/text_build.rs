@@ -21,11 +21,7 @@ impl Checkout {
         report: &mut BuildReport,
         attempt: &mut DiskWrite<'_>,
     ) -> Result<bool, DataError> {
-        let covered = self
-            .live
-            .read()
-            .expect("no panics while holding it")
-            .sequence;
+        let (_reports, covered) = self.track_build_reports();
         // Scratch creation waits for the writer. Use the state before that
         // wait so a publication made by the other writer supersedes this scan.
         let started_from = self

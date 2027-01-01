@@ -78,7 +78,7 @@ mod other_version;
 use other_version::Turn;
 mod published;
 mod recording;
-use recording::{changed_members, differing_members, same_member, with_changes};
+use recording::{changed_members, differing_members, same_member};
 mod refresh;
 #[cfg(any(test, feature = "test-support"))]
 mod refresh_test_access;
@@ -102,6 +102,8 @@ mod text_query;
 mod unread_graph;
 mod whole_builds;
 use text_build::TextBuild;
+#[cfg(test)]
+mod build_recording_tests;
 #[cfg(test)]
 mod grammar_parity_tests;
 #[cfg(test)]
@@ -500,6 +502,7 @@ pub struct Checkout {
     /// that precedes the rest of a checkout's first build.
     readiness: (Mutex<u64>, std::sync::Condvar),
     document_fill: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    build_comparison: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub(super) resolver_waiters: Arc<super::callgraph::resolver_pool::Waiters>,
     todo_counts: Mutex<TodoCountMemo>,
     used: storage_upkeep::UseMark,
@@ -650,10 +653,10 @@ struct Live {
     state: Option<Arc<CheckoutState>>,
     /// Each path changed since the publication.
     changes: BTreeMap<Vec<u8>, Change>,
-    /// Paths reported while nothing was published, with their change
-    /// counts: a build's scan covers those reported before it started, and
-    /// the rest are recorded once it publishes.
-    early: BTreeMap<Vec<u8>, u64>,
+    /// Reports received during a build scan, even if they did not change
+    /// the view being served while the scan ran.
+    build_reports: Option<recording::BuildReports>,
+    build_comparisons: usize,
     /// The call graph with the files resolved since the publication laid
     /// over it; `None` until the first refresh.
     graph: Option<Arc<OverlaySlices<Arc<StoredSlices>>>>,
@@ -1071,6 +1074,7 @@ impl Checkout {
             refresh_counts: refresh::RefreshCounters::default(),
             readiness: (Mutex::new(0), std::sync::Condvar::new()),
             document_fill: Mutex::new(None),
+            build_comparison: Mutex::new(None),
             resolver_waiters: Default::default(),
             todo_counts: Mutex::new(TodoCountMemo::default()),
             used: storage_upkeep::UseMark::default(),
@@ -1173,40 +1177,17 @@ impl Checkout {
         }
         self.layer.engines.touch(&self.engine);
         let _order = self.recording.lock().expect("no panics while holding it");
-        // An ignore file changes which files under its folder are members,
-        // so that folder is scanned again whole; one at the root (or Git's
-        // own exclude file) means the whole checkout.
-        let mut whole = false;
-        let mut scoped = Vec::with_capacity(paths.len());
-        for path in paths {
-            match self.ignore_scope(path) {
-                IgnoreScope::None => scoped.push(path.clone()),
-                IgnoreScope::Folder(folder) => {
-                    scoped.push(path.clone());
-                    scoped.push(folder);
-                }
-                IgnoreScope::Whole => whole = true,
-            }
-        }
+        let scopes = self.recording_scopes(paths);
         // A build may publish while this scan runs. The scan's state is
         // built from the publication it started from, so it is applied only
         // if that publication is still served, and scanned again otherwise.
+        let mut reports = Some(paths);
         loop {
-            let Some((base, generation)) = self.recording_base(paths) else {
+            let Some((base, generation)) = self.recording_base(reports.take()) else {
                 return Ok(());
             };
-            let sink = ChangeSink::default();
-            let (state, mut changed, updated) = if whole {
-                let scanned = scan(&self.root, &self.layer.policy, Some(&base), &sink)
-                    .map_err(|error| DataError::Scan(error.to_string()))?;
-                let changed = changed_members(&base, &scanned.state);
-                (scanned.state, changed, None)
-            } else {
-                let scanned = scan_paths(&self.root, &self.layer.policy, &base, &scoped, &sink)
-                    .map_err(|error| DataError::Scan(error.to_string()))?;
-                (scanned.state, scanned.changed, Some(scanned.updated))
-            };
-            let mut read = sink.finish();
+            let (state, mut changed, updated, mut read) =
+                self.scan_recording(&base, scopes.as_deref())?;
             if retry_grammar {
                 for path in paths {
                     let Some(record) = state.get(path) else {
@@ -1417,11 +1398,7 @@ impl Checkout {
         // A change recorded before the scan starts is in what the scan
         // reads; one recorded later may not be.
         note_source_work(&self.root, |work| work.cold_builds += 1);
-        let covered = self
-            .live
-            .read()
-            .expect("no panics while holding it")
-            .sequence;
+        let (_reports, covered) = self.track_build_reports();
         // What this checkout's published state was when the scan started:
         // if another process publishes a newer one before this build does,
         // this build's scan may be the older one.
@@ -1807,7 +1784,7 @@ impl Checkout {
             .iter()
             .map(|entry| entry.len)
             .sum();
-        self.serve_new(snapshot, covered)?;
+        self.serve_scanned(snapshot, covered)?;
         if let Some(earlier) = earlier {
             self.keep_after_publication(earlier, written);
         }
@@ -1968,16 +1945,14 @@ impl Checkout {
             .iter()
             .map(|entry| entry.len)
             .sum();
-        self.serve_new(snapshot, covered)?;
+        self.serve_scanned(snapshot, covered)?;
         Ok(true)
     }
 
-    /// Serves this checkout's publication in `snapshot`, which a build
-    /// whose scan started at change `covered` just made. The scan read every
-    /// file as it was once the scan started, so the build covers every
-    /// change recorded before then. A change recorded while it ran may be
-    /// newer than what it read, so it stays laid over the new publication.
-    /// Returns the publication it serves.
+    /// Serves a publication made from recorded changes through `covered`.
+    /// A later change remains laid over it. Unlike an independent build
+    /// scan, a delta starts from the same recorded state that queries saw,
+    /// so a report comparing equal to that state cannot hide a change.
     fn serve_new(&self, snapshot: Snapshot, covered: u64) -> Result<Arc<Published>, DataError> {
         self.touch_memory();
         self.forget_other_version();
@@ -1985,51 +1960,8 @@ impl Checkout {
             self.open_published(snapshot)?
                 .ok_or_else(|| DataError::Store("the published state is missing".to_string()))?,
         );
-        let late = {
-            let mut live = self.write_live();
-            live.changes.retain(|_, change| change.sequence > covered);
-            let kept = live.changes.keys().cloned().collect::<BTreeSet<_>>();
-            // The changes the scan may have missed stay laid over the new
-            // publication, and so does the state they describe.
-            live.state = if kept.is_empty() {
-                None
-            } else {
-                Some(Arc::new(with_changes(&published.state, &live.changes)))
-            };
-            let mut unparsed = published.unparsed.clone();
-            for (path, change) in &live.changes {
-                if change.failed() {
-                    unparsed.insert(path.clone());
-                } else {
-                    unparsed.remove(path);
-                }
-            }
-            live.unparsed = Arc::new(unparsed);
-            live.published = Some(Arc::clone(&published));
-            live.generation += 1;
-            // The new publication's graph replaces the old one and whatever
-            // was laid over it; the next refresh starts from it. So every
-            // change kept laid over it is pending in the call graph again,
-            // even one a refresh resolved while the build ran: that refresh
-            // laid its answer over the old publication's graph.
-            live.graph = None;
-            live.refreshed = None;
-            let mut text = (*live.text).clone();
-            text.retain(|path| kept.contains(path));
-            live.text = Arc::new(text);
-            live.text_members = Arc::default();
-            live.callgraph_pending = Arc::new(kept);
-            let early = std::mem::take(&mut live.early);
-            early
-                .into_iter()
-                .filter(|(_, sequence)| *sequence > covered)
-                .map(|(path, _)| path)
-                .collect::<Vec<_>>()
-        };
+        self.write_live().install_publication(&published, covered);
         self.notify_readiness_change();
-        // Paths reported before anything was published, after the scan
-        // started: the scan may have read them before they changed.
-        self.record_paths(&late)?;
         if let Some(fill) = self.document_fill.lock().unwrap().clone() {
             fill();
         }
@@ -4312,7 +4244,10 @@ impl Checkout {
             let text_overlay = live.text.heap_bytes(seen);
             parts.text += text_overlay + live.text_members.heap_bytes(seen);
             parts.shared += live.state.heap_bytes(seen)
-                + live.early.heap_bytes(seen)
+                + live
+                    .build_reports
+                    .as_ref()
+                    .map_or(0, |reports| reports.heap_bytes(seen))
                 + [&live.failure, &live.comparison.failure]
                     .into_iter()
                     .flatten()

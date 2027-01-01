@@ -217,7 +217,7 @@ pub fn scan(
     previous: Option<&CheckoutState>,
     sink: &dyn ContentSink,
 ) -> Result<Scan, ScanError> {
-    let (records, skipped, mut counters) = walk_records(root, policy, previous, None, sink)?;
+    let (records, skipped, mut counters, _) = walk_records(root, policy, previous, None, sink)?;
     counters.files = records.len();
     let state = CheckoutState::new(Vec::new(), Digest128::of(b""), records)?
         .with_root(root)
@@ -257,14 +257,40 @@ pub fn scan_paths(
     paths: &[Vec<u8>],
     sink: &dyn ContentSink,
 ) -> Result<PathScan, ScanError> {
-    let restrict = Arc::new(Restrict::new(paths));
-    let (walked, mut skipped, mut counters) = walk_records(
+    let mut restrict = Arc::new(Restrict::new(paths));
+    let (mut walked, mut skipped, mut counters, linked) = walk_records(
         root,
         policy,
         Some(previous),
         Some(Arc::clone(&restrict)),
         sink,
     )?;
+    // An in-place write changes the other names of the same inode, though
+    // the watcher may report only the name opened for writing. The initial
+    // walk already obtained the link count; a normal save doesn't search
+    // the checkout's state for aliases or take more filesystem metadata.
+    if !linked.is_empty() {
+        let aliases = previous
+            .paths()
+            .iter()
+            .filter_map(|record| {
+                (!restrict.covers(&record.path)
+                    && linked.contains(&(record.stat.device, record.stat.file_id)))
+                .then(|| record.path.to_vec())
+            })
+            .collect::<Vec<_>>();
+        if !aliases.is_empty() {
+            let scopes = paths.iter().cloned().chain(aliases).collect::<Vec<_>>();
+            restrict = Arc::new(Restrict::new(&scopes));
+            (walked, skipped, counters, _) = walk_records(
+                root,
+                policy,
+                Some(previous),
+                Some(Arc::clone(&restrict)),
+                sink,
+            )?;
+        }
+    }
     for (path, reason) in previous.skipped_directories() {
         if !restrict.covers(path) {
             skipped.insert(path.clone(), reason.clone());
@@ -385,6 +411,7 @@ type WalkRecords = (
     Vec<PathRecord>,
     std::collections::BTreeMap<Vec<u8>, String>,
     ScanCounters,
+    BTreeSet<(u64, u64)>,
 );
 
 /// Walks `root` under the scan's rules, limited to `restrict` when given,
@@ -402,6 +429,7 @@ fn walk_records(
                 Vec::new(),
                 [(Vec::new(), source.to_string().to_lowercase())].into(),
                 ScanCounters::default(),
+                BTreeSet::new(),
             ));
         }
         return Err(ScanError::Walk {
@@ -442,6 +470,7 @@ fn walk_records(
     let skip_file = policy.skip_file;
     let skip_dir = policy.skip_dir;
     let nested_root = root.to_path_buf();
+    let restrict_entry = restrict.clone();
     builder.filter_entry(move |entry| {
         let name = entry.file_name();
         let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
@@ -475,9 +504,12 @@ fn walk_records(
         {
             return false;
         }
-        match (&restrict, entry.path().strip_prefix(&nested_root)) {
+        match (&restrict_entry, entry.path().strip_prefix(&nested_root)) {
             (Some(restrict), Ok(relative)) if entry.depth() > 0 => {
-                let path = os_bytes(relative.as_os_str());
+                let Ok(path) = path_bytes(relative) else {
+                    // The scanner reports an unrepresentable path below.
+                    return true;
+                };
                 if is_dir {
                     restrict.admits(&path)
                 } else {
@@ -491,7 +523,10 @@ fn walk_records(
     let records = Mutex::new(Vec::new());
     let skipped = Mutex::new(std::collections::BTreeMap::new());
     let walk_error = Mutex::new(None);
-    let counters = Counters::default();
+    let counters = Counters {
+        track_links: restrict.is_some(),
+        ..Counters::default()
+    };
     builder.build_parallel().run(|| {
         Box::new(|entry| {
             let entry = match entry {
@@ -579,15 +614,19 @@ fn walk_records(
         return Err(error);
     }
     let records = records.into_inner().expect("no panics while holding it");
+    let linked = std::mem::take(&mut *counters.linked.lock().expect("no panics while holding it"));
     Ok((
         records,
         skipped.into_inner().expect("no panics while holding it"),
         counters.finish(),
+        linked,
     ))
 }
 
 #[derive(Default)]
 struct Counters {
+    track_links: bool,
+    linked: Mutex<BTreeSet<(u64, u64)>>,
     reused: AtomicUsize,
     read: AtomicUsize,
     bytes_read: AtomicU64,
@@ -622,16 +661,23 @@ fn record_file(
     listed_cloud: Option<std::fs::Metadata>,
 ) -> Option<PathRecord> {
     let observation = match listed_cloud {
-        Some(metadata) => Ok(Some((cloud_evidence(&metadata), metadata, false))),
+        Some(metadata) => Ok(Some((cloud_evidence(&metadata), metadata, false, 0))),
         None => observe_with_metadata(path),
     };
-    let (stat, metadata, local) = match observation {
+    let (stat, metadata, local, links) = match observation {
         Ok(Some(observation)) => observation,
         // Replaced by something that is not a file, or gone.
         Ok(None) => return None,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
         Err(_) => return Some(unreadable(relative, StatEvidence::default(), counters)),
     };
+    if links > 1 && counters.track_links {
+        counters
+            .linked
+            .lock()
+            .expect("no panics while holding it")
+            .insert((stat.device, stat.file_id));
+    }
     let mode = file_mode(&metadata);
     if !local {
         // Eviction does not invalidate bytes we already indexed. Keep their
@@ -839,7 +885,16 @@ fn file_mode(metadata: &std::fs::Metadata) -> u32 {
 }
 
 fn relative_bytes(root: &Path, path: &Path) -> Result<Vec<u8>, ScanError> {
-    let relative = path.strip_prefix(root).unwrap_or(path);
+    path_bytes(path.strip_prefix(root).unwrap_or(path))
+}
+
+/// Encodes path components as index bytes: `/` separates components, but
+/// a backslash or non-UTF-8 byte in a Unix component is part of the name.
+///
+/// # Errors
+///
+/// When a component on a non-Unix platform is not representable in UTF-8.
+pub fn path_bytes(relative: &Path) -> Result<Vec<u8>, ScanError> {
     let mut out = Vec::new();
     for (index, component) in relative.components().enumerate() {
         if index > 0 {
@@ -851,7 +906,7 @@ fn relative_bytes(root: &Path, path: &Path) -> Result<Vec<u8>, ScanError> {
         #[cfg(not(unix))]
         out.extend_from_slice(
             os.to_str()
-                .ok_or_else(|| ScanError::NotUtf8(path.to_path_buf()))?
+                .ok_or_else(|| ScanError::NotUtf8(relative.to_path_buf()))?
                 .as_bytes(),
         );
     }
@@ -1383,7 +1438,7 @@ mod tests {
         // sorted state. Include the same scoped walk in both timings.
         let start = std::time::Instant::now();
         let restrict = Arc::new(Restrict::new(&edit_path));
-        let (walked, _, _) = walk_records(
+        let (walked, _, _, _) = walk_records(
             root,
             &policy,
             Some(&base),

@@ -544,11 +544,7 @@ fn relative_to(root: &Path, path: &Path) -> Option<Option<Vec<u8>>> {
     if relative.as_os_str().is_empty() {
         return None;
     }
-    Some(
-        relative
-            .to_str()
-            .map(|text| text.replace('\\', "/").into_bytes()),
-    )
+    Some(aft_store::scan::path_bytes(relative).ok())
 }
 
 /// What kinds of path `changed` holds beyond those `reported`, themselves or

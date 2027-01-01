@@ -1021,14 +1021,9 @@ impl MeaningSnapshot {
         if query.len() != self.dimensions || query.iter().any(|value| !value.is_finite()) {
             return Ok(None);
         }
-        // The checkout stores relative path bytes, with `/` on every platform.
-        let mut key = Vec::new();
-        for component in relative.components() {
-            if !key.is_empty() {
-                key.push(b'/');
-            }
-            key.extend_from_slice(component.as_os_str().as_encoded_bytes());
-        }
+        let Ok(key) = aft_store::scan::path_bytes(relative) else {
+            return Ok(None);
+        };
         let Some(file) = members.files.find(&key) else {
             return Ok(None);
         };
