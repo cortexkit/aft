@@ -152,7 +152,7 @@ fn match_document(
     let mut lines = WholeLines::fallback(text.as_bytes());
     let mut count = 0;
     let mut next = 0;
-    let mut visit = |start, end, authored_marker| {
+    let mut visit = |start, end, authored_marker: bool| {
         if !authored_marker && start < next {
             return true;
         }
