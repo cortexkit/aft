@@ -281,8 +281,11 @@ async fn tool_provider_awaited_finish_announces_its_record_once_across_restart()
     // The pending announcement survives losing AFT's in-memory queues.
     drop(writer);
     let writer = test_writer(path.clone());
-    assert_eq!(writer.store.restore_awaited_count().await.unwrap(), 1);
-    let first = publish_awaited_with(&writer, |published| {
+    assert_eq!(
+        writer.store.restore_pending_notice_count().await.unwrap(),
+        1
+    );
+    let first = publish_pending_with(&writer, |published| {
         assert_eq!(published, id);
         std::future::ready(Ok(()))
     })
@@ -293,10 +296,13 @@ async fn tool_provider_awaited_finish_announces_its_record_once_across_restart()
     // Rebuilding the record for a replay must not clear the published receipt.
     drop(writer);
     let writer = test_writer(path);
-    assert_eq!(writer.store.restore_awaited_count().await.unwrap(), 0);
+    assert_eq!(
+        writer.store.restore_pending_notice_count().await.unwrap(),
+        0
+    );
     stage_for_display(&writer, record()).await;
     assert_eq!(
-        publish_awaited_with(&writer, |_| async {
+        publish_pending_with(&writer, |_| async {
             panic!("duplicate display_record_ready.v1")
         })
         .await
@@ -304,6 +310,71 @@ async fn tool_provider_awaited_finish_announces_its_record_once_across_restart()
         None
     );
     assert!(writer.outbox.lock().reads.due(Instant::now()).is_none());
+}
+
+#[tokio::test]
+async fn unconfirmed_notice_is_announced_once_with_its_original_bytes_after_restart() {
+    use crate::db::display_records;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let writer = test_writer(path.clone());
+    let PullRecord { id, bytes } = startup_record();
+    assert!(writer
+        .store
+        .persist(id.clone(), bytes.clone())
+        .await
+        .unwrap());
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let stored_at = display_records::now_ms() - 1_000;
+    // Keep storage and restart in distinct milliseconds even on a fast run.
+    conn.execute(
+        "UPDATE display_records SET announced_at_ms=?2 WHERE record_id=?1",
+        rusqlite::params![id, stored_at],
+    )
+    .unwrap();
+    let receipt = || {
+        conn.query_row(
+            "SELECT wake_acked_at_ms FROM display_records WHERE record_id=?1",
+            [&id],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(receipt(), None);
+    let already_read = display_records::read(&conn, &id, display_records::now_ms()).unwrap();
+    assert_eq!(already_read.as_deref(), Some(bytes.as_slice()));
+    drop(writer);
+
+    let writer = test_writer(path);
+    assert_eq!(
+        writer.store.restore_pending_notice_count().await.unwrap(),
+        1
+    );
+    let published = publish_pending_with(&writer, |published| {
+        assert_eq!(published, id);
+        assert_eq!(
+            display_records::read(&conn, &published, display_records::now_ms()).unwrap(),
+            already_read
+        );
+        assert_eq!(receipt(), None);
+        std::future::ready(Ok(()))
+    })
+    .await
+    .unwrap();
+    assert_eq!(published.as_deref(), Some(id.as_str()));
+    assert!(receipt().is_some_and(|at| at > stored_at));
+    assert_eq!(
+        writer.store.restore_pending_notice_count().await.unwrap(),
+        0
+    );
+    assert_eq!(
+        publish_pending_with(&writer, |_| async { panic!("duplicate announcement") })
+            .await
+            .unwrap(),
+        None
+    );
 }
 
 #[tokio::test]
@@ -325,9 +396,12 @@ async fn a_late_awaited_notice_record_without_a_pointer_is_not_announced_on_rest
     assert_eq!(prepared.as_deref(), Some(id));
     drop(writer);
     let writer = test_writer(path);
-    assert_eq!(writer.store.restore_awaited_count().await.unwrap(), 0);
     assert_eq!(
-        publish_awaited_with(&writer, |_| async { panic!("late draft was announced") })
+        writer.store.restore_pending_notice_count().await.unwrap(),
+        0
+    );
+    assert_eq!(
+        publish_pending_with(&writer, |_| async { panic!("late draft was announced") })
             .await
             .unwrap(),
         None
@@ -348,7 +422,7 @@ async fn a_failed_awaited_record_announcement_does_not_block_the_next_record() {
         stage_for_display(&writer, record(id)).await;
     }
     assert_eq!(
-        publish_awaited_with(&writer, |id| async move {
+        publish_pending_with(&writer, |id| async move {
             assert_eq!(id, first);
             Err("injected")
         })
@@ -356,7 +430,7 @@ async fn a_failed_awaited_record_announcement_does_not_block_the_next_record() {
         Err("injected")
     );
     assert_eq!(
-        publish_awaited_with(&writer, |id| async move {
+        publish_pending_with(&writer, |id| async move {
             assert_eq!(id, second);
             Ok(())
         })
@@ -366,7 +440,7 @@ async fn a_failed_awaited_record_announcement_does_not_block_the_next_record() {
         Some(second)
     );
     assert_eq!(
-        publish_awaited_with(&writer, |_| async {
+        publish_pending_with(&writer, |_| async {
             panic!("record must wait for its backoff")
         })
         .await
@@ -375,7 +449,7 @@ async fn a_failed_awaited_record_announcement_does_not_block_the_next_record() {
     );
     tokio::time::advance(Duration::from_millis(100)).await;
     assert_eq!(
-        publish_awaited_with(&writer, |id| async move {
+        publish_pending_with(&writer, |id| async move {
             assert_eq!(id, first);
             Ok(())
         })
@@ -392,7 +466,7 @@ async fn no_awaited_announcement_needs_no_idle_sqlite_query() {
     let path = dir.path().join("still-unopened.db");
     let writer = test_writer(path.clone());
     assert_eq!(
-        publish_awaited_with(&writer, |_| async { panic!("no record") })
+        publish_pending_with(&writer, |_| async { panic!("no record") })
             .await
             .unwrap(),
         None

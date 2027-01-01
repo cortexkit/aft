@@ -177,16 +177,16 @@ async fn prepare_for_display(writer: &Writer, record: PullRecord) -> Option<Stri
     stored.then_some(id)
 }
 
-pub(super) async fn restore_awaited() {
+pub(super) async fn restore_pending_notices() {
     let writer = SENDER.get().expect("display writer started");
-    match writer.store.restore_awaited_count().await {
+    match writer.store.restore_pending_notice_count().await {
         Ok(count) if count > 0 => crate::late_result_bus::display_committed(),
         Ok(_) => {}
         Err(error) => log::warn!("could not restore pending awaited display records: {error}"),
     }
 }
 
-pub(crate) async fn publish_awaited_notice<F>(
+pub(crate) async fn publish_pending_notice<F>(
     publish: impl FnOnce(String) -> F,
 ) -> Result<Option<String>, &'static str>
 where
@@ -195,25 +195,25 @@ where
     let Some(writer) = SENDER.get() else {
         return Ok(None);
     };
-    publish_awaited_with(writer, publish).await
+    publish_pending_with(writer, publish).await
 }
 
-async fn publish_awaited_with<F>(
+async fn publish_pending_with<F>(
     writer: &Writer,
     publish: impl FnOnce(String) -> F,
 ) -> Result<Option<String>, &'static str>
 where
     F: std::future::Future<Output = Result<(), &'static str>>,
 {
-    let Some(id) = writer.store.pending_awaited_notice().await? else {
+    let Some(id) = writer.store.pending_notice().await? else {
         return Ok(None);
     };
     if let Err(error) = publish(id.clone()).await {
-        writer.store.defer_awaited_notice(id);
+        writer.store.defer_notice(id);
         return Err(error);
     }
-    if let Err(error) = writer.store.acknowledged_awaited_notice(id.clone()).await {
-        writer.store.defer_awaited_notice(id);
+    if let Err(error) = writer.store.acknowledge_pending_notice(id.clone()).await {
+        writer.store.defer_notice(id);
         return Err(error);
     }
     Ok(Some(id))
@@ -281,8 +281,8 @@ async fn stage_with_contention(
     .flatten()
     .unwrap_or(bytes);
     let mut outbox = writer.outbox.try_lock().unwrap_or_else(|| {
-        // The bus publisher only sees in-memory wakes. A stored notice
-        // cannot be announced unless it enters the bounded pull cache.
+        // The writer's ordinary notice wakes go through the bounded pull
+        // cache. The durable queue only recovers those wakes after restart.
         on_contended();
         writer.outbox.lock()
     });

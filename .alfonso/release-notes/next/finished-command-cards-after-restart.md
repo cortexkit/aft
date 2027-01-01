@@ -1,0 +1,1 @@
+- **A finished command's card also comes when AFT was restarted before the card reached the chat.** Until now it stayed a plain line.

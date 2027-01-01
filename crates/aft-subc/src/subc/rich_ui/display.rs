@@ -32,7 +32,7 @@ pub(in crate::subc) use capture::with_detail_byte_limit_for_test;
 #[cfg(any(test, all(unix, feature = "test-hooks")))]
 pub use capture::{test_record_pin, with_test_resolver};
 use counters::{count, Counter::*};
-pub(crate) use notice_pull::publish_awaited_notice;
+pub(crate) use notice_pull::publish_pending_notice;
 #[cfg(all(test, unix))]
 pub(in crate::subc) use notice_pull::TestAwaitedCards;
 pub(in crate::subc) use notice_pull::{stage_notice, AwaitedCards};
@@ -1158,7 +1158,7 @@ pub(crate) fn start(connection_file: &Path, app: &Arc<crate::context::App>, stor
     tokio::spawn(stage_records(SENDER.get().expect("display writer started")));
     tokio::spawn(send_loop(connection_file.to_path_buf(), receiver));
     tokio::spawn(notice_pull::flush_pending());
-    tokio::spawn(notice_pull::restore_awaited());
+    tokio::spawn(notice_pull::restore_pending_notices());
     count(Started);
 }
 
