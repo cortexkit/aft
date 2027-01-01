@@ -186,8 +186,25 @@ impl Request {
             started,
         );
         reply.confidence(semantic_top, !exact.is_empty());
-        (exact.into_iter().chain(ranked).collect(), reply)
+        let hits = exact
+            .into_iter()
+            .chain(then_the_other_words(ranked, words))
+            .collect();
+        (hits, reply)
     }
+}
+
+/// The ranked head, then every other word match in its own order. Only the head
+/// is compared by meaning; later pages still show what the words found.
+fn then_the_other_words(
+    ranked: Vec<rank::Hit>,
+    words: Vec<rank::Hit>,
+) -> impl Iterator<Item = rank::Hit> {
+    let shown: HashSet<_> = ranked.iter().map(Address::from).collect();
+    let others = words
+        .into_iter()
+        .filter(move |hit| !shown.contains(&Address::from(hit)));
+    ranked.into_iter().chain(others)
 }
 
 fn embed(
@@ -328,5 +345,43 @@ impl Materialize {
             };
             Some((Some(text), None))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_word_match_stays_reachable_behind_the_ranked_head() {
+        let hit = |file: &str, byte_offset| rank::Hit {
+            file: file.into(),
+            first_line: 1,
+            last_line: 1,
+            place: "notes".into(),
+            lines: vec![(1, "text".into())],
+            exact: None,
+            score: 0.0,
+            byte_offset,
+        };
+        let words: Vec<_> = (0..25).map(|offset| hit("words.md", offset)).collect();
+        // Passage 7 was found both ways, and the same place in another file is
+        // another passage.
+        let ranked = vec![hit("meaning.md", 3), hit("words.md", 7), hit("words.md", 0)];
+
+        let all: Vec<_> = then_the_other_words(ranked, words)
+            .map(|hit| (hit.file.display().to_string(), hit.byte_offset))
+            .collect();
+
+        let expected: Vec<_> = [("meaning.md", 3), ("words.md", 7), ("words.md", 0)]
+            .into_iter()
+            .chain(
+                (1..25)
+                    .filter(|offset| *offset != 7)
+                    .map(|offset| ("words.md", offset)),
+            )
+            .map(|(file, offset)| (file.to_string(), offset))
+            .collect();
+        assert_eq!(all, expected);
     }
 }
