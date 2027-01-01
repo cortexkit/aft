@@ -258,7 +258,7 @@ fn cell_text(value: &str, formula: &str, link: Option<&str>, comment: Option<&st
     cell
 }
 
-fn escape_cell(value: &str, cell: &mut String) {
+pub(crate) fn escape_cell(value: &str, cell: &mut String) {
     for ch in value.chars() {
         if matches!(ch, '|' | '\\') {
             cell.push('\\');

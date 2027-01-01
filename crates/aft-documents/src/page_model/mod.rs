@@ -44,7 +44,7 @@ pub trait Layout {
     fn blocks(&mut self, image: &Png, deadline: Instant) -> Result<Vec<Block>, Self::Error>;
 }
 
-pub const BLOCKS_VERSION: u32 = 1;
+pub const BLOCKS_VERSION: u32 = 2;
 const MAX_BLOCKS: usize = 20;
 
 pub fn select_blocks(

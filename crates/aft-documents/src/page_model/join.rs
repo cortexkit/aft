@@ -64,7 +64,7 @@ pub fn join(page: &SimplePage, size: (u32, u32), readings: &[Reading]) -> Option
             Kind::Text if page.unknown_letters => {
                 let mut rendered = String::from("[text, read by a model]\n");
                 for line in text.lines() {
-                    rendered.push_str(&table::inline_text(line));
+                    rendered.extend(line.chars().filter(|ch| !ch.is_control()));
                     rendered.push('\n');
                 }
                 (rendered, true)
@@ -219,5 +219,32 @@ mod tests {
         assert!(looks_like_table(&page));
         page.lines.pop();
         assert!(!looks_like_table(&page));
+    }
+
+    #[test]
+    fn page_model_text_keeps_literal_punctuation_and_drops_controls() {
+        let page = SimplePage {
+            turns: 0,
+            unknown_letters: true,
+            lines: Vec::new(),
+        };
+        let block = Block {
+            kind: Kind::Text,
+            rect: Rect([0, 0, 10, 10]),
+            order: 0,
+            score: 1.0,
+        };
+        let joined = join(
+            &page,
+            (10, 10),
+            &[Reading {
+                block,
+                text: "λέξη_&[<\u{7}|\\]\nтекст".into(),
+            }],
+        );
+        assert_eq!(
+            joined.as_deref(),
+            Some("[text, read by a model]\nλέξη_&[<|\\]\nтекст")
+        );
     }
 }

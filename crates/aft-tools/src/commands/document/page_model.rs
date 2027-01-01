@@ -33,6 +33,7 @@ pub(super) fn deadline(document: Instant) -> Instant {
 #[derive(Default)]
 pub(super) struct Notice {
     pending: usize,
+    checking_pages: usize,
     offer: Option<String>,
     changes: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>,
 }
@@ -40,6 +41,7 @@ pub(super) struct Notice {
 impl Notice {
     pub(super) fn add(&mut self, result: Outcome) {
         self.pending += result.pending_tables;
+        self.checking_pages += usize::from(result.checking);
         if self.offer.is_none() {
             self.offer = result.offer;
         }
@@ -50,12 +52,23 @@ impl Notice {
             super::append(value, field, offer);
         }
         let pending = self.pending;
-        if pending > 0 {
-            let note = if pending == 1 {
-                "1 table on this page is still being read. Read the page again for it.".to_owned()
-            } else {
-                format!("{pending} tables are still being read. Read the page again for them.")
-            };
+        let note = match (pending, self.checking_pages) {
+            (0, 0) => None,
+            (0, 1) => Some(
+                "This page is still being checked for tables. Read it again for them.".to_owned(),
+            ),
+            (0, _) => Some(
+                "These pages are still being checked for tables. Read them again for them."
+                    .to_owned(),
+            ),
+            (1, _) => Some(
+                "1 table on this page is still being read. Read the page again for it.".to_owned(),
+            ),
+            _ => Some(format!(
+                "{pending} tables are still being read. Read the page again for them."
+            )),
+        };
+        if let Some(note) = note {
             super::append(value, field, &note);
             value["complete"] = json!(false);
         }
@@ -137,5 +150,23 @@ mod tests {
                 before - Duration::from_secs(1)
             );
         });
+    }
+
+    #[test]
+    fn page_model_uses_a_generic_note_until_the_table_count_is_known() {
+        let mut notice = Notice::default();
+        for expected in [
+            "This page is still being checked for tables. Read it again for them.",
+            "These pages are still being checked for tables. Read them again for them.",
+        ] {
+            notice.add(Outcome {
+                checking: true,
+                ..Default::default()
+            });
+            let mut value = json!({"content":"original OCR", "complete":true});
+            notice.append(&mut value, "content");
+            assert_eq!(value["content"], format!("original OCR\n{expected}"));
+            assert_eq!(value["complete"], false);
+        }
     }
 }

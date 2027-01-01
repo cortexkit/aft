@@ -7,6 +7,30 @@ use crate::{
 };
 
 impl DocumentReader {
+    #[cfg(all(
+        feature = "test-support",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
+    #[doc(hidden)]
+    pub fn keep_simple_page_for_test(
+        &self,
+        cache: &Path,
+        content: ContentKey,
+        page: u32,
+        text: String,
+        base: &DocumentText,
+    ) {
+        let scan = crate::scans::ScanPage::Text {
+            text,
+            partial: false,
+            metrics: Default::default(),
+            geometry: None,
+        };
+        Key::new(cache, Format::Pdf, content)
+            .keep_scan(version(), page, scan, base, &mut Default::default())
+            .unwrap();
+    }
+
     pub fn simple_page(&self, cache: &Path, content: ContentKey, page: u32) -> Option<SimplePage> {
         use crate::scans::ScanPage;
         let mut layer = Key::new(cache, Format::Pdf, content).scans(version())?;

@@ -1,4 +1,4 @@
-use std::fmt::Write as _;
+use crate::readers::sheets::escape_cell;
 
 const MAX_HTML: usize = 64 * 1024;
 const MAX_ROWS: usize = 128;
@@ -19,7 +19,9 @@ impl Table {
             out.push('|');
             for col in 0..width {
                 let cell = row.get(col).map_or("", String::as_str);
-                let _ = write!(out, " {} |", inline_text(cell.trim()));
+                out.push(' ');
+                escape_cell(cell.trim(), &mut out);
+                out.push_str(" |");
             }
             out.push('\n');
             if index == 0 {
@@ -34,36 +36,11 @@ impl Table {
     }
 }
 
-pub(super) fn inline_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\r' | '\n' => {
-                if ch == '\r' && chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                out.push_str("\\n");
-            }
-            '\t' => out.push(' '),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '&' => out.push_str("&amp;"),
-            '\\' | '|' | '[' | ']' | '*' | '_' | '`' | '~' | '!' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ if !ch.is_control() => out.push(ch),
-            _ => {}
-        }
-    }
-    out
-}
-
 enum Token<'a> {
     Text(&'a str),
     Open(&'a str, &'a str),
     Close(&'a str),
+    Break,
 }
 
 fn token(input: &str) -> (Token<'_>, &str) {
@@ -77,6 +54,12 @@ fn token(input: &str) -> (Token<'_>, &str) {
                 .find(|ch: char| ch.is_whitespace() || ch == '/')
                 .unwrap_or(name.len());
             let (kind, attrs) = name.split_at(split);
+            if kind.eq_ignore_ascii_case("br")
+                && !end.starts_with('/')
+                && matches!(attrs.trim(), "" | "/")
+            {
+                return (Token::Break, tail);
+            }
             if ["table", "tr", "td", "th"]
                 .iter()
                 .any(|tag| kind.eq_ignore_ascii_case(tag))
@@ -225,8 +208,8 @@ enum Position<'a> {
     After,
 }
 
-/// Accept one explicitly closed table. Do not repair malformed structure or
-/// interpret foreign tags: inside a cell they are just the model's text.
+/// Accept one explicitly closed table. Apart from line breaks, unfamiliar
+/// tags inside a cell are literal text, not additional table structure.
 pub(super) fn parse(mut input: &str) -> Option<Table> {
     if input.len() > MAX_HTML {
         return None;
@@ -277,6 +260,10 @@ pub(super) fn parse(mut input: &str) -> Option<Table> {
                 entities(text, grid.rows[row][col].as_mut()?);
                 Position::Cell(tag, row, col)
             }
+            (Position::Cell(tag, row, col), Token::Break) => {
+                grid.rows[row][col].as_mut()?.push('\n');
+                Position::Cell(tag, row, col)
+            }
             (old, Token::Text(text)) if text.trim().is_empty() => old,
             _ => return None,
         };
@@ -299,22 +286,33 @@ mod tests {
     #[test]
     fn page_model_table_spans_and_markdown_escaping() {
         let table = parse(
-            "<TABLE><TR><TH rowspan='2'>A|B</TH><TH colspan=2>Price &amp; tax</TH></TR>\n\
+            "<TABLE><TR><TH rowspan='2'>A|B\\C</TH><TH colspan=2>Price &amp; tax</TH></TR>\n\
              <TR><TD>10\r\n20</TD><TD>&lt;x&gt;</TD></TR></TABLE>",
         )
         .unwrap();
         assert_eq!(
             table.markdown(),
-            "| A\\|B | Price &amp; tax |  |\n| --- | --- | --- |\n|  | 10\\n20 | &lt;x&gt; |\n"
+            "| A\\|B\\\\C | Price & tax |  |\n| --- | --- | --- |\n|  | 10  20 | <x> |\n"
         );
     }
 
     #[test]
     fn page_model_table_keeps_foreign_markup_as_text() {
-        let table = parse("<table><tr><td><img src=x onerror=alert(1)>[x](file:///etc/hosts)&#x3c;script&gt;</td></tr></table>").unwrap();
-        assert!(table.markdown().contains(
-            "&lt;img src=x onerror=alert(1)&gt;\\[x\\](file:///etc/hosts)&lt;script&gt;"
-        ));
+        let table = parse(
+            "<table><tr><td>INV_2026&amp;[&lt;note&gt;]<small>extra</small></td></tr></table>",
+        )
+        .unwrap();
+        assert!(table
+            .markdown()
+            .contains("INV_2026&[<note>]<small>extra</small>"));
+    }
+
+    #[test]
+    fn page_model_table_break_tags_are_spaces_only_inside_cells() {
+        let table =
+            parse("<table><tr><td>One<br>Two<br/>Three<BR />Four</td></tr></table>").unwrap();
+        assert_eq!(table.markdown(), "| One Two Three Four |\n| --- |\n");
+        assert!(parse("<table><br><tr><td>One</td></tr></table>").is_none());
     }
 
     #[test]
@@ -349,6 +347,7 @@ mod tests {
             ">",
             "&",
             "&#x202f;",
+            "<br/>",
             "'",
             "ą𝕏",
             "\r\n",
@@ -371,7 +370,7 @@ mod tests {
             if let Some(table) = parse(&input) {
                 let md = table.markdown();
                 assert!(md.len() <= 6 * MAX_HTML + 4 * MAX_ROWS * MAX_COLS);
-                assert!(!md.contains(['<', '>']));
+                assert_eq!(md.lines().count(), table.0.len() + 1);
             }
         }
     }
