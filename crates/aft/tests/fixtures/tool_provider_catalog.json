@@ -1,6 +1,7 @@
 [
   {
     "name": "all_tools_worker_false_no_pwsh",
+    "scoped": true,
     "request": {
       "system_text": {
         "preset": "broca",
@@ -1178,7 +1179,8 @@
       },
       "capabilities": {
         "late_results": true,
-        "call_key": true
+        "call_key": true,
+        "reply_custody": true
       },
       "presets": [
         "head",
@@ -4629,6 +4631,7 @@
   },
   {
     "name": "p1_opencode_no_pwsh",
+    "scoped": true,
     "request": {
       "system_text": {
         "preset": "broca",
@@ -5755,7 +5758,8 @@
       },
       "capabilities": {
         "late_results": true,
-        "call_key": true
+        "call_key": true,
+        "reply_custody": true
       },
       "presets": [
         "head",
@@ -6845,6 +6849,7 @@
   },
   {
     "name": "p2_opencode_no_pwsh",
+    "scoped": true,
     "request": {
       "system_text": {
         "preset": "broca",
@@ -7910,7 +7915,8 @@
       },
       "capabilities": {
         "late_results": true,
-        "call_key": true
+        "call_key": true,
+        "reply_custody": true
       },
       "presets": [
         "head",
@@ -8992,6 +8998,7 @@
   },
   {
     "name": "p1_opencode_rebound_no_pwsh",
+    "scoped": true,
     "request": {
       "system_text": {
         "preset": "broca",
@@ -10049,7 +10056,8 @@
       },
       "capabilities": {
         "late_results": true,
-        "call_key": true
+        "call_key": true,
+        "reply_custody": true
       },
       "presets": [
         "head",
@@ -10060,6 +10068,7 @@
   },
   {
     "name": "all_tools_worker_false_pwsh",
+    "scoped": true,
     "request": {
       "system_text": {
         "preset": "broca",
@@ -11308,7 +11317,8 @@
       },
       "capabilities": {
         "late_results": true,
-        "call_key": true
+        "call_key": true,
+        "reply_custody": true
       },
       "presets": [
         "head",
@@ -14972,6 +14982,7 @@
   },
   {
     "name": "p1_opencode_pwsh",
+    "scoped": true,
     "request": {
       "system_text": {
         "preset": "broca",
@@ -16169,7 +16180,8 @@
       },
       "capabilities": {
         "late_results": true,
-        "call_key": true
+        "call_key": true,
+        "reply_custody": true
       },
       "presets": [
         "head",
@@ -17330,6 +17342,7 @@
   },
   {
     "name": "p2_opencode_pwsh",
+    "scoped": true,
     "request": {
       "system_text": {
         "preset": "broca",
@@ -18466,7 +18479,8 @@
       },
       "capabilities": {
         "late_results": true,
-        "call_key": true
+        "call_key": true,
+        "reply_custody": true
       },
       "presets": [
         "head",
@@ -19619,6 +19633,7 @@
   },
   {
     "name": "p1_opencode_rebound_pwsh",
+    "scoped": true,
     "request": {
       "system_text": {
         "preset": "broca",
@@ -20747,7 +20762,8 @@
       },
       "capabilities": {
         "late_results": true,
-        "call_key": true
+        "call_key": true,
+        "reply_custody": true
       },
       "presets": [
         "head",
