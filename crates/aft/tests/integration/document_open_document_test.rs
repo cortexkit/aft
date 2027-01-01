@@ -26,6 +26,13 @@ fn send(aft: &mut AftProcess, request: Value) -> Value {
     aft.send(&request.to_string())
 }
 
+fn listed<'a>(folder: &'a Value, name: &str) -> &'a Value {
+    folder["files"]
+        .as_array()
+        .and_then(|files| files.iter().find(|file| file["path"] == name))
+        .unwrap_or_else(|| panic!("missing {name}: {folder}"))
+}
+
 #[test]
 fn odf_tools_read_outline_zoom_grep_search_and_keep_text() {
     let root = tempfile::tempdir().unwrap();
@@ -68,13 +75,10 @@ fn odf_tools_read_outline_zoom_grep_search_and_keep_text() {
             &mut aft,
             json!({"id":"odf-folder", "command":"outline", "directory":directory, "files":true}),
         );
-        assert!(
-            folder["text"]
-                .as_str()
-                .unwrap()
-                .contains(&format!("{name}  {label}")),
-            "{folder}"
-        );
+        let cold = listed(&folder, name);
+        assert_eq!(cold["language"], label, "{folder}");
+        assert_eq!(cold["document"]["format"], wire_format, "{folder}");
+        assert!(cold["document"]["parts"].is_null(), "{folder}");
         let read = send(
             &mut aft,
             json!({"id":"odf-read", "command":"read", "file":path}),
@@ -136,13 +140,13 @@ fn odf_tools_read_outline_zoom_grep_search_and_keep_text() {
             } else {
                 "1 slide"
             };
-            assert!(
-                folder["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains(&format!("{name}  {label}, {expected}")),
+            let saved = listed(&folder, name);
+            assert_eq!(
+                saved["language"],
+                format!("{label}, {expected}"),
                 "{folder}"
             );
+            assert_eq!(saved["document"]["parts"], 1, "{folder}");
         }
 
         let renamed = directory.join("no-document-extension");
