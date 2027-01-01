@@ -974,8 +974,8 @@ pub struct DeltaReport {
     /// Every segment this checkout's text, content and call graph read from
     /// afterwards, those other checkouts read too included.
     pub read_segments: usize,
-    /// What the new segment left out because another checkout already reads
-    /// it.
+    /// What the new segment left out because a segment of the family already
+    /// holds it.
     pub shared: SharedUnits,
     /// Segments no checkout read any more, and other checkouts whose folder
     /// is gone, left out of the new generation as a build leaves them out.
@@ -3539,8 +3539,8 @@ impl ContentSink for ChangeSink {
     }
 }
 
-/// What a build left out of its new segment, or a publication of changes
-/// out of its own, because another checkout already reads it.
+/// What a build left out of its new segment because another checkout already
+/// reads it, or a publication of changes because a segment already holds it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct SharedUnits {
     pub text_units: usize,

@@ -360,3 +360,57 @@ fn a_pass_gives_back_vectors_only_when_no_state_and_no_change_needs_them() {
     let settled = store.pass(SystemTime::now(), &roots);
     assert_eq!((settled.changed(), settled.states_read), (false, 0));
 }
+
+/// A segment whose list of units is damaged opens like any other. Nobody can
+/// say then what the checkouts read, so a pass takes nothing away, and the
+/// next one does not read every state again only to find out the same.
+#[test]
+fn a_family_with_a_damaged_list_of_units_keeps_everything_and_is_left_alone() {
+    let mut store = Store::new();
+    let roots = ["one", "two"].map(|name| store.indexed(name));
+    edit(&store, &roots[0], "src/other.rs", "pub fn other_now() {}\n");
+    store.layer = Arc::new(DataLayer::new(8 << 20, 2));
+    let snapshot = store.family().snapshot().unwrap();
+    let first = snapshot.manifest().segments()[0].id;
+    let path = snapshot.segment_path(first).unwrap();
+    let (list, bytes) = {
+        let cache = Arc::new(BlockCache::new(1 << 20));
+        let segment = snapshot
+            .open_segment(first, &known_sections(), cache)
+            .unwrap();
+        let section = segment
+            .section(aft_store::segment::SectionId::new(
+                aft_store::text::KNOWN[0].kind,
+                aft_store::segment::KeySpace::new(0),
+            ))
+            .unwrap();
+        let len = segment.info(section).len;
+        (
+            segment.read_range(section, 0..len).unwrap(),
+            std::fs::read(&path).unwrap(),
+        )
+    };
+    drop(snapshot);
+    let at = bytes
+        .windows(list.len())
+        .position(|window| window == list.as_slice())
+        .expect("the list is stored as it is");
+    let mut damaged = bytes.clone();
+    damaged[at + list.len() / 2] ^= 0x40;
+    std::fs::write(&path, &damaged).unwrap();
+
+    let before = store.segments();
+    let generation = store.family().newest_generation().unwrap();
+    let report = store.pass(SystemTime::now(), &roots);
+    assert!(!report.changed(), "{report:?}");
+    let report = store.pass(SystemTime::now(), &roots);
+    assert_eq!((report.changed(), report.states_read), (false, 0));
+    assert_eq!(store.segments(), before);
+    assert_eq!(store.family().newest_generation().unwrap(), generation);
+
+    // Repaired, and a day later, it is looked after again.
+    std::fs::write(&path, &bytes).unwrap();
+    store.layer = Arc::new(DataLayer::new(8 << 20, 2));
+    let report = store.pass(SystemTime::now() + DAY + Duration::from_secs(1), &roots);
+    assert_eq!(report.states_read, 2, "{report:?}");
+}

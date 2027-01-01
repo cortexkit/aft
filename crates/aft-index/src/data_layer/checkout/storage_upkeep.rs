@@ -260,6 +260,10 @@ const PASS_TIME: Duration = Duration::from_secs(30);
 /// about.
 const PASS_CACHE: usize = 16 << 20;
 
+/// When a family is looked at again whose segments could not be read, if
+/// nothing is published there before. The failure may have been the disk's.
+const DAMAGED_AGAIN: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Give a first build time to publish and a leftover kept slot time to settle.
 const LEFTOVER_AGE: Duration = Duration::from_secs(60 * 60);
 
@@ -324,9 +328,9 @@ pub struct StorageUpkeep {
     no_cleaning: HashMap<PathBuf, clean::NoCleaning>,
     /// Families in which a generation holds nothing that nobody reads.
     all_read: HashMap<PathBuf, clean::NoCleaning>,
-    /// Families in which a segment of a generation is damaged, so that
+    /// Families in which a segment of a generation could not be read, so that
     /// nothing says what anybody reads from it.
-    damaged: HashMap<PathBuf, aft_store::ids::Generation>,
+    damaged: HashMap<PathBuf, clean::NoCleaning>,
     /// How many victims a family's next attempt may take, after a larger one
     /// used up a whole pass. Otherwise each pass would repeat that attempt.
     most_victims: HashMap<PathBuf, usize>,
@@ -701,22 +705,19 @@ fn visit(
         snapshot: &snapshot,
         stop,
     };
-    if upkeep.damaged.get(dir) == Some(&snapshot.generation()) {
+    let now = request.now;
+    if upkeep
+        .damaged
+        .get(dir)
+        .is_some_and(|memo| memo.holds(snapshot.generation(), now))
+    {
         return Ok(Visit::Done);
     }
     match looked_at.learn(&cache) {
         Ok(true) => {}
         Ok(false) => return Ok(Visit::Stopped),
         Err(error) => {
-            if matches!(error, DataError::Store(_) | DataError::Damaged(_)) {
-                log_cleaning_skipped(
-                    id,
-                    "source segments or checkout states could not be verified",
-                );
-                upkeep
-                    .damaged
-                    .insert(dir.to_path_buf(), snapshot.generation());
-            }
+            upkeep.remember_damaged(&looked_at, id, now, &error);
             return Err(error);
         }
     }
@@ -725,7 +726,6 @@ fn visit(
     };
     family.forget_unnamed_used(newest, request.keep_for, request.now);
     let empty = newest.checkouts().is_empty();
-    let now = request.now;
     let all_read = upkeep
         .all_read
         .get(dir)
@@ -735,13 +735,17 @@ fn visit(
     let remove_segments = if newest.segments().is_empty() || (all_read && retiring.is_empty()) {
         Vec::new()
     } else {
-        match looked_at.unread(&retiring, upkeep.limits, &cache)? {
-            unread::Unread::Stopped => return Ok(Visit::Stopped),
-            unread::Unread::Found {
+        match looked_at.unread(&retiring, upkeep.limits, &cache) {
+            Err(error) => {
+                upkeep.remember_damaged(&looked_at, id, now, &error);
+                return Err(error);
+            }
+            Ok(unread::Unread::Stopped) => return Ok(Visit::Stopped),
+            Ok(unread::Unread::Found {
                 segments,
                 look_again_at,
                 settled,
-            } => {
+            }) => {
                 if settled && segments.is_empty() && retiring.is_empty() {
                     upkeep.all_read.insert(
                         dir.to_path_buf(),
@@ -994,6 +998,31 @@ impl StorageUpkeep {
                 }
             }
         }
+    }
+
+    /// After `error` kept a pass from learning what the checkouts of a
+    /// family read: the next ones leave it alone for a while.
+    fn remember_damaged(
+        &mut self,
+        family: &unread::Family<'_>,
+        id: FamilyId,
+        now: SystemTime,
+        error: &DataError,
+    ) {
+        if !matches!(error, DataError::Store(_) | DataError::Damaged(_)) {
+            return;
+        }
+        log_cleaning_skipped(
+            id,
+            "source segments or checkout states could not be verified",
+        );
+        self.damaged.insert(
+            family.dir.to_path_buf(),
+            clean::NoCleaning {
+                generation: family.snapshot.generation(),
+                retry_at: Some(clean::unix_ms(now + DAMAGED_AGAIN)),
+            },
+        );
     }
 
     fn remember_cleaning(
