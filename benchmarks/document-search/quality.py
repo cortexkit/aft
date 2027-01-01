@@ -40,7 +40,7 @@ def rows(dataset, language):
     else:
         for line in download(BELEBELE.format(LANGUAGES[language])).splitlines():
             entry = json.loads(line)
-            ident = json.dumps((entry["link"], entry["split"], entry["question_number"]), separators=(",", ":"))
+            ident = json.dumps((entry["link"], entry["question_number"]), separators=(",", ":"))
             yield ident, entry["flores_passage"], entry["question"]
 
 
