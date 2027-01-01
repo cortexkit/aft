@@ -1,4 +1,0 @@
-- When a folder search finds nothing, `grep` and `search` say which kinds of documents they left out and how to search them.
-- Email and mailbox searches show the same decoded text and line numbers as `read`, including in Git projects.
-- `read` identifies a damaged PDF without telling you to render it; chats that can receive PDFs still get the attachment.
-- `read`, `outline`, and `zoom` explain how to convert old Word and PowerPoint files, RTF, and Apple iWork documents to formats AFT can read.

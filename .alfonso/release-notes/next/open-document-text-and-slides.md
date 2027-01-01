@@ -1,2 +1,0 @@
-- Read and search LibreOffice Writer documents and templates (.odt and .ott), including headings, tables, notes, and hidden text.
-- Read and search LibreOffice Impress presentations and templates (.odp and .otp), including hidden slides and speaker notes.

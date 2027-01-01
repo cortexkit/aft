@@ -1,1 +1,0 @@
-- **Agents can change Word files.** They edit the text that `read` shows, a paragraph or a table cell, and the rest of the file stays as it is. A change that AFT can't carry over safely is refused with the reason.
