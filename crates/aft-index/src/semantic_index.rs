@@ -972,15 +972,10 @@ fn finish_semantic_index_build(
 /// [`crate::data_layer::status::SemanticIndexStatus::mass_refresh_pending`] decides when a
 /// refresh is large enough to report.
 ///
-/// A reader that does not recognise a word has nothing to render but the raw
-/// word itself, which is how `backend_unavailable` reached users as grey
-/// unexplained text. packages/aft-bridge/src/semantic-status.ts checks its own
-/// mapping against this list, so adding a word here without teaching the
-/// readers about it fails that test instead of shipping.
+/// A bridge test checks that `packages/aft-bridge/src/semantic-status.ts`
+/// gives every wire word a label instead of showing the raw word.
 ///
-/// `empty` is absent on purpose: it was the loaded index object's entry count
-/// wearing a status word, and it is no longer emitted. Readers still recognise
-/// it, because a daemon older than that change can still send it.
+/// Older daemons emitted `empty` for a loaded index with no entries.
 pub const SEMANTIC_INDEX_STATUS_WORDS: &[&str] = &[
     "backend_unavailable",
     "building",
@@ -990,6 +985,7 @@ pub const SEMANTIC_INDEX_STATUS_WORDS: &[&str] = &[
     "failed",
     "loading",
     "off",
+    "paused_on_battery",
     "ready",
     "refreshing",
     "unavailable",
@@ -1339,6 +1335,7 @@ pub fn with_query_budget_for_test<R>(timeout_ms: u64, action: impl FnOnce() -> R
 struct BuildRequestBudget {
     batch_size: usize,
     deadline_ms: u64,
+    can_wait: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2958,6 +2955,7 @@ impl SemanticEmbeddingModel {
         BuildRequestBudget {
             batch_size,
             deadline_ms: self.build_request_deadline_ms(batch_size),
+            can_wait: false,
         }
     }
 
@@ -11383,6 +11381,7 @@ Connection: close
             EmbeddingRequestPolicy::Build(BuildRequestBudget {
                 batch_size: 1,
                 deadline_ms: 5_000,
+                can_wait: false,
             }),
             None,
             None,

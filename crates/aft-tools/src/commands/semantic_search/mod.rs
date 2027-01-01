@@ -55,7 +55,7 @@ pub use crate::search_state::waits;
 #[cfg(test)]
 use reply_hints::RANK0_FULL_SYMBOL_NOTICE;
 use reply_hints::{append_rank0_full_symbol_notice, unindexed_scan_text};
-use trailer::fallback_search_envelope;
+use trailer::{fallback_search_envelope, semantic_status_label};
 
 pub use comparator::{r3_cmp, score_free_r3_cmp, CandidateResult, RankedTuple, SymbolOffsetRange};
 pub use evidence_descriptor::{
@@ -7615,6 +7615,9 @@ fn semantic_lane_state(
     snapshot: &SemanticIndexStatus,
     exact_match_files: usize,
 ) -> SemanticLaneState {
+    if semantic_status == aft_base::semantic_status::BATTERY_PAUSE_STATE {
+        return trailer::battery_paused_lane();
+    }
     if matches!(semantic_status, "ready" | meaning_off::STATUS) {
         return SemanticLaneState {
             semantic_status,
@@ -8901,19 +8904,6 @@ fn grep_match_to_json(grep_match: &GrepMatch, source: &'static str) -> serde_jso
 
 fn display_line_number(line: u32) -> u32 {
     line.saturating_add(1)
-}
-
-fn semantic_status_label(status: &SemanticIndexStatus) -> &'static str {
-    match status {
-        SemanticIndexStatus::Ready { .. } => "ready",
-        SemanticIndexStatus::Building { .. } => "building",
-        SemanticIndexStatus::Disabled => "disabled",
-        SemanticIndexStatus::Off(_) => meaning_off::STATUS,
-        // A failed index needs an install, a reconfigure, or a restart; no word
-        // here should suggest an attempt is under way. `unavailable` is the
-        // existing search-reply word for "this lane will not serve your query".
-        SemanticIndexStatus::Failed(_) => "unavailable",
-    }
 }
 
 fn interpreted_as_label(mode: SearchMode) -> &'static str {

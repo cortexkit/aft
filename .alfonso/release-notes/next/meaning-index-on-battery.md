@@ -1,0 +1,1 @@
+- **Search by meaning** pauses background indexing on battery when using the processor. Questions and recent edits keep their priority. This needs Local AI Engine 0.1.0-alpha.13.

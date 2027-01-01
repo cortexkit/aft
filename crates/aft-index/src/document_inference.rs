@@ -39,6 +39,7 @@ impl Destination {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unavailable {
+    OnBattery { retry_after_ms: u64 },
     Off,
     EngineMissing,
     ModelMissing { download_bytes: Option<u64> },
@@ -169,10 +170,30 @@ impl DocumentEmbedding {
         mode: DocumentMeaning,
         passages: Vec<String>,
     ) -> Result<Vec<Option<Vec<f32>>>, Unavailable> {
+        self.batch_with_priority(mode, passages, false)
+    }
+
+    pub(crate) fn batch_with_priority(
+        &mut self,
+        mode: DocumentMeaning,
+        passages: Vec<String>,
+        can_wait: bool,
+    ) -> Result<Vec<Option<Vec<f32>>>, Unavailable> {
         send(mode, self.destination(), || match &mut self.model {
-            Embedder::Local(client) => client
-                .embed_batch_rows(&passages)
-                .map_err(|_| Unavailable::Backend),
+            Embedder::Local(client) => {
+                client
+                    .embed_batch_rows(&passages, can_wait)
+                    .map_err(|error| match error {
+                        SynapseEmbeddingError::LanePaused(pause)
+                            if pause.cause == crate::synapse_embed::PauseCause::OnBattery =>
+                        {
+                            Unavailable::OnBattery {
+                                retry_after_ms: pause.retry_after_ms.unwrap_or(900_000),
+                            }
+                        }
+                        _ => Unavailable::Backend,
+                    })
+            }
             Embedder::Provider(model) => model
                 .embed_document_passages(passages)
                 .map(|vectors| vectors.into_iter().map(Some).collect())

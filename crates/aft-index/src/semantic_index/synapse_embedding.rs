@@ -1,9 +1,25 @@
 use super::{
     set_http_build_metadata, BuildEmbeddingRowMetadata, EmbeddingRequestPolicy,
-    SynapseEmbeddingClient,
+    SemanticEmbeddingEngine, SemanticEmbeddingModel, SynapseEmbeddingClient,
 };
 use std::sync::Mutex;
 use std::time::Duration;
+
+impl SemanticEmbeddingModel {
+    pub(crate) fn embed_fill(
+        &mut self,
+        texts: Vec<String>,
+        can_wait: bool,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        if can_wait && matches!(&self.engine, SemanticEmbeddingEngine::Synapse(_)) {
+            let mut budget = self.build_request_budget(texts.len());
+            budget.can_wait = true;
+            self.embed_texts(texts, EmbeddingRequestPolicy::Build(budget))
+        } else {
+            self.embed(texts)
+        }
+    }
+}
 
 pub(super) fn embed(
     client: &Mutex<SynapseEmbeddingClient>,
@@ -15,7 +31,7 @@ pub(super) fn embed(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let vectors = match policy {
-        EmbeddingRequestPolicy::Build(_) => embed_build(&mut client, texts)?,
+        EmbeddingRequestPolicy::Build(budget) => embed_build(&mut client, texts, budget.can_wait)?,
         EmbeddingRequestPolicy::Query(budget) => {
             let timeout = Duration::from_millis(budget.timeout_ms);
             texts
@@ -25,20 +41,25 @@ pub(super) fn embed(
                 .map_err(|error| error.to_string())?
         }
     };
+    note_dimension(&vectors, dimensions);
+    Ok(vectors)
+}
+
+fn note_dimension(vectors: &[Vec<f32>], dimensions: &mut Option<usize>) {
     *dimensions = vectors
         .iter()
         .find(|vector| !vector.is_empty())
         .map(Vec::len)
         .or(*dimensions);
-    Ok(vectors)
 }
 
 fn embed_build(
     client: &mut SynapseEmbeddingClient,
     texts: Vec<String>,
+    can_wait: bool,
 ) -> Result<Vec<Vec<f32>>, String> {
     let rows = client
-        .embed_batch_rows(&texts)
+        .embed_batch_rows(&texts, can_wait)
         .map_err(|error| error.to_string())?;
     // The fill already understands skipped rows from HTTP: keep the original
     // row positions and use the same metadata to publish each refusal.
@@ -116,7 +137,7 @@ mod tests {
         let attempt = || {
             let mut client = SynapseEmbeddingClient::from_config(&config).unwrap();
             execute_build_embedding_batch(texts.clone(), &mut |texts| {
-                embed_build(&mut client, texts)
+                embed_build(&mut client, texts, false)
             })
         };
         let rows = (0..5)

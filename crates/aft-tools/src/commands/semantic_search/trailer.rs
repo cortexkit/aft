@@ -3,6 +3,62 @@ use std::fmt;
 use crate::list_envelope::{ListEnvelope, Reason, Total, Unit};
 
 use super::paging::{SearchPage, StopState};
+use super::{SemanticIndexStatus, SemanticLaneDisclosure, SemanticLaneState};
+use aft_base::semantic_status::{BATTERY_PAUSE_LINE, BATTERY_PAUSE_STATE};
+
+pub(super) fn semantic_status_label(status: &SemanticIndexStatus) -> &'static str {
+    match status {
+        SemanticIndexStatus::Ready { .. } => "ready",
+        SemanticIndexStatus::Building { stage, .. } if stage == BATTERY_PAUSE_STATE => {
+            BATTERY_PAUSE_STATE
+        }
+        SemanticIndexStatus::Building { .. } => "building",
+        SemanticIndexStatus::Disabled => "disabled",
+        SemanticIndexStatus::Off(_) => super::meaning_off::STATUS,
+        // A failed index needs a repair; no word should imply an attempt is under way.
+        SemanticIndexStatus::Failed(_) => "unavailable",
+    }
+}
+
+pub(super) fn battery_paused_lane() -> SemanticLaneState {
+    SemanticLaneState {
+        semantic_status: BATTERY_PAUSE_STATE,
+        backend_unavailable: None,
+        disclosure: Some(SemanticLaneDisclosure {
+            text: BATTERY_PAUSE_LINE.into(),
+            note: BATTERY_PAUSE_LINE.into(),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod battery_tests {
+    use super::*;
+
+    #[test]
+    fn on_battery_search_discloses_the_pause_without_calling_the_backend_unavailable() {
+        let snapshot = SemanticIndexStatus::Building {
+            stage: BATTERY_PAUSE_STATE.into(),
+            files: None,
+            entries_done: None,
+            entries_total: None,
+        };
+        assert_eq!(semantic_status_label(&snapshot), BATTERY_PAUSE_STATE);
+        let lane = battery_paused_lane();
+        assert_eq!(
+            lane.opening_line().as_deref(),
+            Some("The semantic index will continue when the computer is plugged in.")
+        );
+        assert!(lane.backend_unavailable.is_none());
+        let normal = SemanticIndexStatus::Building {
+            stage: "filling".into(),
+            files: None,
+            entries_done: None,
+            entries_total: None,
+        };
+        assert_eq!(semantic_status_label(&normal), "building");
+    }
+}
 
 pub(super) fn observe_trigram(
     ctx: &crate::context::AppContext,

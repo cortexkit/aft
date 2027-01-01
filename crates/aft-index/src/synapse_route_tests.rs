@@ -428,6 +428,7 @@ fn synapse_stale_handle_before_send_retries_fresh_route_without_timeout() {
         ))
         .unwrap();
     let stale = Arc::new(ActiveConnection {
+        supports_battery_pause: false,
         consumer,
         route: original.route.clone(),
     });

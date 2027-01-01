@@ -76,7 +76,7 @@ const SEMANTIC_PROGRESS_STATUSES = new Set(["building", "loading", "refreshing"]
 const SEMANTIC_READY_STATUSES = new Set(["ready", "empty"]);
 // `off` means this computer has no model that search by meaning can use. AFT
 // is healthy and keeps looking for one, so it is neither progress nor failure.
-const SEMANTIC_INACTIVE_STATUSES = new Set(["disabled", "busy", "off"]);
+const SEMANTIC_INACTIVE_STATUSES = new Set(["disabled", "busy", "off", "paused_on_battery"]);
 
 /**
  * Failure words and what a reader shows for each. The labels stay close to the
@@ -199,6 +199,7 @@ export function formatSemanticIndexStatus(
     const reason = backend?.reason?.trim();
     return reason ? `off. ${reason}` : "off";
   }
+  if (status === "paused_on_battery") return "paused until plugged in";
   const failure = semanticFailureLabel(status, stage, error);
   if (failure) return failure;
 
