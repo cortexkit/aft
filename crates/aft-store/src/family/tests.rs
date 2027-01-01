@@ -25,13 +25,14 @@ fn a_snapshot_retries_when_a_recreated_family_reuses_its_generation() {
     let generation = publish(&family, b"old", b"old state");
     BEFORE_SNAPSHOT_LEASE.set(Some(Box::new(move || {
         let mut writer = family.try_write().unwrap().unwrap();
-        writer
+        let retired = writer
             .publish(&Publication {
                 remove_segments: vec![writer.base().segments()[0].id],
                 retire_checkouts: vec![checkout("main")],
                 ..Publication::default()
             })
             .unwrap();
+        assert_eq!(retired.sync, PublishSync::Synced);
         writer.reclaim().unwrap();
         assert!(writer.remove_family(&[]).unwrap().is_some());
         let reopened = open(family.dir());
