@@ -469,7 +469,9 @@ pub(super) fn configure_project_watcher(
     let published = ctx.run_if_subc_bound_generation(generation, || {
         prepared.publish(ctx, Some(gap_epoch), reconcile_on_attach)
     });
-    if published == Some(true) && gap_pending {
+    if published != Some(true) {
+        startup.not_installed(ctx.watcher_runtime_active());
+    } else if gap_pending {
         ctx.rescan_after_watcher_gap(generation, gap_epoch);
     }
     published
@@ -524,6 +526,8 @@ fn restore_watcher(
         // now; the reload compares file contents, so it is a no-op otherwise.
         crate::config_live::sync_config_watches(ctx);
         ctx.config_live().signal().request_now();
+    } else {
+        startup.not_installed(ctx.watcher_runtime_active());
     }
 }
 
@@ -648,4 +652,53 @@ fn watcher_restore_grace_starts_at_the_fence_not_publication() {
             !attach_succeeds,
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_watcher_that_could_not_be_installed_leaves_the_next_start_free() {
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().canonicalize().unwrap().join("project");
+    std::fs::create_dir(&path).unwrap();
+    let ctx = crate::test_context(
+        Box::new(crate::parser::TreeSitterProvider::new()),
+        Config {
+            project_root: Some(path.clone()),
+            storage_dir: Some(parent.path().join("state")),
+            ..Config::default()
+        },
+    );
+    ctx.set_canonical_cache_root(path.clone());
+    ctx.mark_subc_bound();
+    let restore = |folder_goes_away: bool| {
+        let (generation, epoch, startup) = begin_watcher_restore(&ctx).unwrap();
+        assert!(startup.claim(), "an earlier start still holds the claim");
+        restore_watcher(
+            &ctx,
+            generation,
+            epoch,
+            startup,
+            |ctx, startup, root, await_backend| {
+                let prepared = prepare_project_watcher_runtime(
+                    ctx,
+                    startup,
+                    root,
+                    Vec::new(),
+                    |_, _, tx| Ok::<_, &'static str>(tx),
+                    |builder, job| builder.spawn(job),
+                    await_backend,
+                );
+                if folder_goes_away {
+                    std::fs::remove_dir(root).unwrap();
+                }
+                prepared
+            },
+        );
+    };
+    restore(true);
+    assert!(!ctx.watcher_runtime_active());
+    std::fs::create_dir(&path).unwrap();
+    restore(false);
+    assert!(ctx.watcher_runtime_active());
+    assert!(!ctx.watcher_unavailable_for_query());
 }

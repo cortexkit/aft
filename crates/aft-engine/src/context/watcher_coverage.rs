@@ -74,6 +74,21 @@ impl WatcherStartup {
         *self.phase.lock() = StartupPhase::Failed;
     }
 
+    /// The prepared watcher wasn't installed, for example because the project's
+    /// folder was gone at that moment. Without this the claim would stay taken,
+    /// and no later start for the same configuration could go ahead.
+    #[doc(hidden)]
+    pub fn not_installed(&self, another_is_running: bool) {
+        let mut phase = self.phase.lock();
+        if *phase == StartupPhase::Preparing {
+            *phase = if another_is_running {
+                StartupPhase::Running
+            } else {
+                StartupPhase::Failed
+            };
+        }
+    }
+
     fn is_current(&self, generation: u64, epoch: u64) -> bool {
         self.generation == generation && self.epoch == epoch
     }
