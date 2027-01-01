@@ -87,8 +87,8 @@ def parity(options, sample, work):
             left = before.search(line, query, options.top_k)["rows"]
             right = after.search(line, query, options.top_k)["rows"]
             if options.order_only:
-                left = [{"path": row["path"]} for row in left]
-                right = [{"path": row["path"]} for row in right]
+                left = [{"file": row["file"]} for row in left]
+                right = [{"file": row["file"]} for row in right]
             if difference := row_difference(left, right):
                 differences.append({"line": line, **difference})
             progress("strict row parity", count, len(sample))

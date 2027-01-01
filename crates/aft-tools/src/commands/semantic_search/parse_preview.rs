@@ -175,6 +175,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn search_reads_once_preview_does_not_parse_a_source_above_the_limit() {
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().join("oversized.rs");
+        let source = format!(
+            "fn found() {{}}\n/*{}*/",
+            " ".repeat(MAX_SOURCE_BYTES as usize)
+        );
+        std::fs::write(&path, source).unwrap();
+        let timings = waits::begin();
+        assert!(PreviewParses::default().symbols(&path).is_none());
+        assert_eq!(
+            timings
+                .finish()
+                .unwrap()
+                .slot(waits::SearchWait::Parse)
+                .count,
+            0
+        );
+    }
+
+    #[test]
     fn search_reads_once_preview_budget_stops_cold_parses_but_keeps_warm_symbols() {
         let project = tempfile::tempdir().unwrap();
         let first = project.path().join("first.rs");

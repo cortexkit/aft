@@ -15791,8 +15791,12 @@ mod split_request_tests {
 
     #[test]
     fn search_reads_once_large_pattern_source_keeps_its_row_without_a_parse() {
-        let (_dir, root) = project();
-        let loader = root.join("src").join("loader.rs");
+        let session = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        git_init(&root);
+        let loader = root.join("loader.rs");
         std::fs::write(
             &loader,
             format!(
@@ -15801,20 +15805,15 @@ mod split_request_tests {
             ),
         )
         .unwrap();
-        let ctx = context(&root);
+        // The target checkout is not the session's open, indexed root, so a
+        // cached outline cannot hide an accidental parse of the large file.
+        let ctx = external_context(session.path(), storage.path(), false);
         let before = crate::parser::work_counters::tree_parses();
         let reply = search(
             &ctx,
-            serde_json::json!({"query": "scheduler drains the work queue", "pattern": "load_config"}),
+            serde_json::json!({"query": "scheduler drains the work queue", "pattern": "load_config", "path": root, "topK": 20}),
         );
-        let row = file_names(&reply)
-            .iter()
-            .position(|name| name == "loader.rs")
-            .unwrap_or_else(|| panic!("the definition file is still shown: {reply}"));
-        assert_ne!(
-            reply["results"][row]["name"], "load_config",
-            "the row was not promoted to a symbol preview"
-        );
+        assert_eq!(file_names(&reply), ["loader.rs"], "{reply}");
         assert_eq!(crate::parser::work_counters::tree_parses(), before);
     }
 
