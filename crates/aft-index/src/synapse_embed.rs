@@ -68,6 +68,8 @@ pub enum PauseCause {
     /// `lane_paused`: an announced, scheduled pause of the model lane.
     #[default]
     LanePaused,
+    /// Only deferrable batch work is paused; interactive requests can run.
+    OnBattery,
     /// `shape_compiling` or `model_loading`: the model is still warming up and
     /// will serve the same request once it is ready.
     WarmingUp,
@@ -161,10 +163,10 @@ struct BatchRecovery {
     pages: HashMap<String, PageRecovery>,
 }
 
-type BatchRecoveries = HashMap<(PathBuf, String), BatchRecovery>;
+type BatchRecoveries = HashMap<(PathBuf, String, bool), BatchRecovery>;
 
 // A failed fill drops its client before the next retry. Keep only the current
-// batch's interrupted pages per root and model, not the text or its vectors.
+// batch's interrupted pages per root, model and priority, not the text or its vectors.
 fn batch_recoveries() -> &'static Mutex<BatchRecoveries> {
     static RECOVERY: OnceLock<Mutex<BatchRecoveries>> = OnceLock::new();
     RECOVERY.get_or_init(Mutex::default)
@@ -181,7 +183,7 @@ pub(crate) fn try_retire_root_state(root: &Path) -> bool {
     };
     pauses.remove(root);
     caps.retain(|(owner, _), _| owner != root);
-    recovery.retain(|(owner, _), _| owner != root);
+    recovery.retain(|(owner, _, _), _| owner != root);
     true
 }
 
@@ -922,6 +924,7 @@ struct SynapseState {
 struct ActiveConnection {
     consumer: SubcConsumer,
     route: RouteHandle,
+    supports_battery_pause: bool,
 }
 
 fn connection_is_gone(error: &CallError) -> bool {
@@ -1228,7 +1231,7 @@ impl SynapseEmbeddingClient {
         &mut self,
         texts: &[String],
     ) -> Result<Vec<Vec<f32>>, SynapseEmbeddingError> {
-        self.embed_batch_rows(texts)?
+        self.embed_batch_rows(texts, false)?
             .into_iter()
             .map(|row| {
                 row.ok_or_else(|| {
@@ -1243,6 +1246,7 @@ impl SynapseEmbeddingClient {
     pub(crate) fn embed_batch_rows(
         &mut self,
         texts: &[String],
+        can_wait: bool,
     ) -> Result<Vec<Option<Vec<f32>>>, SynapseEmbeddingError> {
         let items = texts
             .iter()
@@ -1256,8 +1260,10 @@ impl SynapseEmbeddingClient {
         let key = (
             self.state.route_project_root.clone(),
             self.metadata.model.clone(),
+            can_wait,
         );
-        let batch_key = batch_request_key(&self.state.model, &self.metadata.identity, &items);
+        let batch_key =
+            batch_request_key(&self.state.model, &self.metadata.identity, &items, can_wait);
         let mut recovery = batch_recoveries()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1267,7 +1273,7 @@ impl SynapseEmbeddingClient {
                 batch_key,
                 ..BatchRecovery::default()
             });
-        let result = self.embed_batch_items(&items, &mut recovery.pages);
+        let result = self.embed_batch_items(&items, can_wait, &mut recovery.pages);
         if result.is_err() && !recovery.pages.is_empty() {
             batch_recoveries()
                 .lock()
@@ -1280,6 +1286,7 @@ impl SynapseEmbeddingClient {
     fn embed_batch_items(
         &mut self,
         items: &[BatchItem],
+        can_wait: bool,
         recovery: &mut HashMap<String, PageRecovery>,
     ) -> Result<Vec<Option<Vec<f32>>>, SynapseEmbeddingError> {
         let max_rows = self
@@ -1307,7 +1314,7 @@ impl SynapseEmbeddingClient {
                     aft_base::read_deny::NOT_SENT.to_string(),
                 ));
             }
-            let key = batch_request_key(&self.state.model, &self.metadata.identity, page);
+            let key = batch_request_key(&self.state.model, &self.metadata.identity, page, can_wait);
             let previous = recovery.get(&key).copied();
             match previous {
                 Some(PageRecovery::Divide) => {
@@ -1321,7 +1328,7 @@ impl SynapseEmbeddingClient {
                 }
                 _ => {}
             }
-            match self.embed_batch_page(page, &key) {
+            match self.embed_batch_page(page, &key, can_wait) {
                 Ok(page_vectors) => {
                     recovery.remove(&key);
                     vectors.extend(page_vectors);
@@ -1380,8 +1387,9 @@ impl SynapseEmbeddingClient {
         &mut self,
         items: &[BatchItem],
         stable_key: &str,
+        can_wait: bool,
     ) -> Result<HashMap<String, Vec<f32>>, SynapseEmbeddingError> {
-        let result = self.embed_batch_page_as(items, request_key_to_send(stable_key));
+        let result = self.embed_batch_page_as(items, request_key_to_send(stable_key), can_wait);
         match &result {
             Ok(_) => forget_refused_request_key(stable_key),
             Err(SynapseEmbeddingError::RequestKeyConflict(_)) => {
@@ -1404,6 +1412,7 @@ impl SynapseEmbeddingClient {
         &mut self,
         items: &[BatchItem],
         request_key: String,
+        can_wait: bool,
     ) -> Result<HashMap<String, Vec<f32>>, SynapseEmbeddingError> {
         let wire_items = items
             .iter()
@@ -1415,11 +1424,11 @@ impl SynapseEmbeddingClient {
                 })
             })
             .collect::<Vec<_>>();
-        let submit = constrained_params(
-            &self.state.model,
-            &self.metadata.identity,
-            json!({ "items": wire_items, "request_key": request_key }),
-        );
+        let mut payload = json!({ "items": wire_items, "request_key": request_key });
+        if can_wait {
+            payload["can_wait"] = json!(true);
+        }
+        let submit = constrained_params(&self.state.model, &self.metadata.identity, payload);
         let timeout = self.state.call_timeout;
         let deadline = Instant::now() + timeout;
         let reply =
@@ -1708,9 +1717,14 @@ impl SynapseState {
         // The global default may be for code, so every request must name the selected row.
         self.model = id;
         let envelope = reply.get("result").unwrap_or(&reply);
+        // Before alpha.13, the engine ignores can_wait. Keep the CPU battery
+        // check for those engines and for a missing or unrecognizable version.
+        let supports_battery_pause = self.ensure_route().await?.supports_battery_pause;
         let document = DocumentEmbedder {
             query_template: row["query_template"].as_str().map(str::to_owned),
-            wait_on_battery: envelope["on_battery"] == true && row["device_class"] == "cpu",
+            wait_on_battery: !supports_battery_pause
+                && envelope["on_battery"] == true
+                && row["device_class"] == "cpu",
         };
         Ok((metadata, raw, document))
     }
@@ -2045,7 +2059,11 @@ impl SynapseState {
         mut result: Result<Value, SynapseEmbeddingError>,
     ) -> Result<Value, SynapseEmbeddingError> {
         match &mut result {
-            Err(SynapseEmbeddingError::LanePaused(pause)) => {
+            // A battery refusal is not a lane outage. The background work
+            // records its own deadline without blocking queries on this route.
+            Err(SynapseEmbeddingError::LanePaused(pause))
+                if pause.cause != PauseCause::OnBattery =>
+            {
                 pause.record_id = next_pause_record_id();
                 lane_pauses()
                     .lock()
@@ -2066,6 +2084,13 @@ impl SynapseState {
     }
 
     async fn ensure_route(&self) -> Result<Arc<ActiveConnection>, SynapseEmbeddingError> {
+        self.ensure_route_with_socket(false).await
+    }
+
+    async fn ensure_route_with_socket(
+        &self,
+        local_socket_only: bool,
+    ) -> Result<Arc<ActiveConnection>, SynapseEmbeddingError> {
         let mut active = self.connection.active.lock().await;
         if let Some(connection) = active.as_ref() {
             return Ok(Arc::clone(connection));
@@ -2086,10 +2111,19 @@ impl SynapseState {
         } else {
             "synapse_embed"
         };
-        let consumer =
-            aft_base::registration::connect_consumer(owner, &self.connection_file, options)
-                .await
-                .map_err(|error| classify_transport_failure("route setup", &error))?;
+        let consumer = if local_socket_only {
+            #[cfg(windows)]
+            page_transport::require_local_pipe(&self.connection_file)?;
+            aft_base::registration::connect_local_consumer(
+                "synapse_page",
+                &self.connection_file,
+                options,
+            )
+            .await
+        } else {
+            aft_base::registration::connect_consumer(owner, &self.connection_file, options).await
+        }
+        .map_err(|error| classify_transport_failure("route setup", &error))?;
         let listed = aft_base::protocol::module_list::listed_module(&consumer, SYNAPSE_MODULE_ID)
             .await
             .map_err(|error| classify_call_failure("route setup", &error))?;
@@ -2120,7 +2154,16 @@ impl SynapseState {
             )
             .await
             .map_err(|error| classify_call_failure("route setup", &error))?;
-        let connection = Arc::new(ActiveConnection { consumer, route });
+        let supports_battery_pause = listed
+            .as_ref()
+            .and_then(|module| module.module_version.as_deref())
+            .and_then(|version| semver::Version::parse(version).ok())
+            .is_some_and(|version| version >= semver::Version::parse("0.1.0-alpha.13").unwrap());
+        let connection = Arc::new(ActiveConnection {
+            consumer,
+            route,
+            supports_battery_pause,
+        });
         *active = Some(Arc::clone(&connection));
         Ok(connection)
     }
@@ -2394,9 +2437,18 @@ fn transient_refusal(
             });
         }
     }
-    let retry_after_ms = error["retry_after_ms"]
-        .as_u64()
-        .filter(|ms| (MIN_TRANSIENT_RETRY_MS..=MAX_LANE_PAUSE_MS).contains(ms));
+    let retry_after_ms = if code == "on_battery" {
+        Some(
+            details["retry_after_ms"]
+                .as_u64()
+                .unwrap_or(900_000)
+                .clamp(60_000, 1_800_000),
+        )
+    } else {
+        error["retry_after_ms"]
+            .as_u64()
+            .filter(|ms| (MIN_TRANSIENT_RETRY_MS..=MAX_LANE_PAUSE_MS).contains(ms))
+    };
     let lane_id = details["lane_id"]
         .as_str()
         .or_else(|| request.and_then(|request| request["model"].as_str()))
@@ -2410,7 +2462,9 @@ fn transient_refusal(
         paused_until_ms: crate::semantic_index::unix_millis_now()
             .saturating_add(retry_after_ms.unwrap_or(0)),
         reason: format!("{code}: {message}"),
-        cause: if details["reason"] == "device_memory_exhausted" {
+        cause: if code == "on_battery" {
+            PauseCause::OnBattery
+        } else if details["reason"] == "device_memory_exhausted" {
             PauseCause::DeviceMemoryExhausted
         } else if matches!(code, "shape_compiling" | "model_loading") {
             PauseCause::WarmingUp
@@ -2680,10 +2734,18 @@ fn constrained_params(model: &str, identity: &SynapseIdentity, extra: Value) -> 
     Value::Object(params)
 }
 
-fn batch_request_key(model: &str, identity: &SynapseIdentity, items: &[BatchItem]) -> String {
+fn batch_request_key(
+    model: &str,
+    identity: &SynapseIdentity,
+    items: &[BatchItem],
+    can_wait: bool,
+) -> String {
     let mut stable = BTreeMap::new();
     stable.insert("accept_declared", json!(false));
     stable.insert("allow_equivalent", json!(!model.is_empty()));
+    if can_wait {
+        stable.insert("can_wait", json!(true));
+    }
     stable.insert(
         "content_sha256",
         json!(items
@@ -3959,14 +4021,19 @@ mod tests {
         };
         let items = vec![item("item:0", "hello")];
         assert_eq!(
-            batch_request_key("configured-model", &identity, &items),
-            batch_request_key("configured-model", &identity, &items)
+            batch_request_key("configured-model", &identity, &items, false),
+            batch_request_key("configured-model", &identity, &items, false)
         );
     }
 }
 
 /// The Synapse operations a reranker needs; also part of its shared-connection key.
 const RERANK_OPERATIONS: &[&str] = &[MODELS_LIST_OPERATION, RERANK_OPERATION];
+
+#[path = "synapse_page_transport.rs"]
+pub(crate) mod page_transport;
+#[path = "scan_page_model/mod.rs"]
+pub mod scan_page_model;
 
 const RERANK_OPERATION: &str = "rerank.score";
 

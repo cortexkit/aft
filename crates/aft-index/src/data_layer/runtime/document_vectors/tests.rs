@@ -145,3 +145,130 @@ fn document_fill_retry_backs_off_until_the_cause_clears() {
     state.progress.cause = Some(ON_BATTERY);
     assert_eq!(state.retry_after(), RECHECK);
 }
+
+#[test]
+fn on_battery_document_urgency_is_bounded_per_rolling_hour() {
+    let root = Path::new("checkout");
+    let folder = root.join("inbox");
+    let files: Vec<_> = (0..500).map(|i| folder.join(format!("{i}.pdf"))).collect();
+    let mut edits = DocumentEdits::default();
+    let now = Instant::now();
+    edits.pending.insert(b"inbox".to_vec());
+    let first = edits.urgent(files.iter().map(PathBuf::as_path), root, now);
+    assert_eq!(first, files[..20].iter().cloned().collect());
+    edits.pending.insert(b"inbox/0.pdf".to_vec());
+    edits.pending.insert(b"inbox/25.pdf".to_vec());
+    let later = edits.urgent(
+        files.iter().map(PathBuf::as_path),
+        root,
+        now + URGENT_WINDOW / 2,
+    );
+    assert_eq!(later, first, "another edit cannot exceed the hourly limit");
+    let expired = edits.urgent(
+        files.iter().map(PathBuf::as_path),
+        root,
+        now + URGENT_WINDOW,
+    );
+    assert_eq!(
+        expired,
+        HashSet::from([files[0].clone()]),
+        "only the re-edited file is still urgent"
+    );
+    edits.pending.insert(b"inbox/25.pdf".to_vec());
+    assert_eq!(
+        edits.urgent(
+            files.iter().map(PathBuf::as_path),
+            root,
+            now + URGENT_WINDOW
+        ),
+        HashSet::from([files[0].clone(), files[25].clone()])
+    );
+}
+
+#[test]
+fn on_battery_document_fill_parks_idle_work_but_saves_a_recent_edit() {
+    use crate::synapse_embed::route_fixture::{Computer, Daemon, Reply};
+    use std::sync::Mutex;
+
+    let daemon = Daemon::with_computer(Arc::new(Mutex::new(Computer {
+        module_version: "0.1.0-alpha.13",
+        models: json!({"table_epoch":1, "on_battery":true, "models":[{
+            "model_id":"fixture-document-model", "task":"embed", "suited_for":["text"],
+            "fingerprint":"pinned", "dims":2, "device_class":"cpu",
+            "recommended_batch":{"rows":8,"token_budget":3072}
+        }]}),
+        replies: Some(Arc::new(|request| {
+            (request["method"] == "embed.batch" && request["params"]["can_wait"] == true).then(
+                || {
+                    Reply::Error(json!({"code":"on_battery", "message":"CPU on battery",
+                    "detail":{"class":"transient", "details":{"retry_after_ms":900_000}}}))
+                },
+            )
+        })),
+        ..Computer::with_model()
+    })));
+    let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
+    let checkout = fixture.checkout_handle();
+    let work = &checkout.work;
+    let cache = fixture.storage().to_path_buf();
+    let older = fixture.root().join("older.md");
+    std::fs::write(&older, "An untouched document with no vectors yet.").unwrap();
+    fixture.note_paths(&[older]);
+    work.document_vectors.state.lock().settings = Some(Arc::new(Settings {
+        cache: cache.clone(),
+        semantic: daemon.config(0),
+        search: SearchConfig::default(),
+        checkout_retention: Duration::from_secs(3600),
+        read_deny: Vec::new(),
+        scans: false,
+    }));
+    checkout.configure_document_text(super::super::documents::Settings {
+        cache: cache.clone(),
+        model_storage: cache,
+        read_deny: Vec::new(),
+        scans: false,
+    });
+    let paused = || {
+        let state = work.document_vectors.state.lock();
+        !work.document_vectors.running.load(Ordering::Acquire)
+            && state.retry.is_some()
+            && state.progress.cause == Some(ON_BATTERY)
+            && state.engine_paused()
+    };
+    wait_for(work, "idle document pause", paused);
+    assert!(digest(work, "older.md").is_none());
+
+    let edit = fixture.root().join("new.md");
+    std::fs::write(&edit, "A new document written while idle work waits.").unwrap();
+    fixture.note_paths(&[edit]);
+    wait_for(work, "urgent document", || {
+        paused() && digest(work, "new.md").is_some()
+    });
+    assert!(digest(work, "older.md").is_none());
+}
+
+#[test]
+fn pictures_fill_only_the_places_that_documents_leave() {
+    let files = |names: &[(&str, u32)]| -> Vec<_> {
+        names
+            .iter()
+            .map(|(name, modified)| (PathBuf::from(name), *modified))
+            .collect()
+    };
+    let documents = || files(&[("old.pdf", 1), ("new.pdf", 2)]);
+    let pictures = || files(&[("icon.png", 90), ("beach.jpg", 80), ("dog.jpg", 70)]);
+    let mut asked = 0;
+    let mut chosen = |limits| -> Vec<_> {
+        documents_before_pictures(documents(), pictures(), limits, |path| {
+            asked += 1;
+            path != Path::new("icon.png")
+        })
+        .into_iter()
+        .map(|(path, _)| path.to_string_lossy().into_owned())
+        .collect()
+    };
+    assert_eq!(chosen((10, 1)), ["new.pdf", "old.pdf", "beach.jpg"]);
+    assert_eq!(chosen((3, 9)), ["new.pdf", "old.pdf", "beach.jpg"]);
+    assert_eq!(chosen((1, 9)), ["new.pdf"]);
+    assert_eq!(asked, 4, "no picture is checked once its places are taken");
+}

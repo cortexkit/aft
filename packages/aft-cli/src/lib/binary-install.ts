@@ -1,9 +1,9 @@
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { versionedBinaryPath } from "@cortexkit/aft-bridge";
 import { CLI } from "./cli.js";
 import { captureBridgeLog } from "./cli-logger.js";
 import { formatFsError, isPermissionError } from "./fs-errors.js";
-import { getAftBinaryCacheDir, getAftBinaryName } from "./paths.js";
+import { getAftBinaryCacheDir } from "./paths.js";
 
 /**
  * The binary already sitting in the versioned cache for `version`, if any.
@@ -16,8 +16,7 @@ import { getAftBinaryCacheDir, getAftBinaryName } from "./paths.js";
  * found, downloading" when the downloader will in fact reuse the file.
  */
 export function cachedBinaryFor(version: string): string | null {
-  const tag = version.startsWith("v") ? version : `v${version}`;
-  const path = join(getAftBinaryCacheDir(), tag, getAftBinaryName());
+  const path = versionedBinaryPath(getAftBinaryCacheDir(), version);
   try {
     return existsSync(path) ? path : null;
   } catch {

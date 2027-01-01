@@ -168,16 +168,30 @@ pub(super) enum Reply {
     Failed(ScanDiagnostic),
     Rejected(ScanMetrics),
     Observation(quality::Observation),
-    #[cfg(any(target_os = "linux", windows))]
-    PartialObservation(quality::Observation),
+    Oriented {
+        observation: quality::Observation,
+        turns: u8,
+        partial: bool,
+    },
 }
 
-pub(super) fn selection_reply(selection: Option<quality::Selected>) -> Reply {
+pub(super) fn selection_reply(selection: Option<(u8, quality::Selected)>) -> Reply {
     match selection {
-        Some(quality::Selected::Accepted(observation)) => Reply::Observation(observation),
+        Some((turns, quality::Selected::Accepted(observation))) => Reply::Oriented {
+            observation,
+            turns,
+            partial: false,
+        },
         #[cfg(any(target_os = "linux", windows))]
-        Some(quality::Selected::Partial(observation)) => Reply::PartialObservation(observation),
-        Some(quality::Selected::Rejected(metrics)) => Reply::Rejected(metrics),
+        Some((turns, quality::Selected::Partial(observation))) => Reply::Oriented {
+            observation,
+            turns,
+            partial: true,
+        },
+        Some((turns, quality::Selected::Rejected(mut metrics))) => {
+            metrics.turns = Some(turns);
+            Reply::Rejected(metrics)
+        }
         None => Reply::Unreadable,
     }
 }
@@ -449,11 +463,12 @@ fn read_reply(input: &mut impl Read) -> io::Result<Reply> {
     if matches!(&reply, Reply::Observation(observation) if !observation.valid()) {
         return Err(failed());
     }
-    #[cfg(any(target_os = "linux", windows))]
-    if matches!(&reply, Reply::PartialObservation(observation) if !observation.valid()) {
+    if matches!(&reply, Reply::Oriented { observation, turns, .. } if *turns > 3 || !observation.valid())
+    {
         return Err(failed());
     }
     if matches!(&reply, Reply::Rejected(metrics) if metrics.lines > quality::MAX_LINES
+        || metrics.turns.is_some_and(|turns| turns > 3)
         || metrics.lowest.is_some_and(|score| !(0.0..=1.0).contains(&score))
         || metrics.covered.is_some_and(|share| !(0.0..=1.0).contains(&share)))
     {
@@ -467,12 +482,19 @@ fn page(reply: Reply) -> ScanPage {
         Reply::Unreadable => ScanPage::Unreadable,
         Reply::Failed(reason) => ScanPage::Failed(reason),
         Reply::Rejected(metrics) => ScanPage::Rejected(metrics),
-        Reply::Observation(observation) => observation.page(),
-        #[cfg(any(target_os = "linux", windows))]
-        Reply::PartialObservation(observation) => {
-            let mut page = observation.page();
-            if let ScanPage::Text { partial, .. } = &mut page {
-                *partial = true;
+        Reply::Observation(observation) => observation.page(0),
+        Reply::Oriented {
+            observation,
+            turns,
+            partial,
+        } => {
+            let mut page = observation.page(turns);
+            if let ScanPage::Text {
+                partial: incomplete,
+                ..
+            } = &mut page
+            {
+                *incomplete |= partial;
             }
             page
         }
@@ -520,11 +542,7 @@ pub fn run_entry(args: &[impl AsRef<OsStr>]) -> ExitCode {
         eprintln!("scan recogniser could not prove file and network denial");
         return ExitCode::from(3);
     }
-    if idle
-        && unsafe {
-            libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_BACKGROUND, 0)
-        } != 0
-    {
+    if idle && !super::macos::background_priority() {
         return ExitCode::FAILURE;
     }
     if serve(|pixels| match crate::scans::vision::recognize(pixels) {

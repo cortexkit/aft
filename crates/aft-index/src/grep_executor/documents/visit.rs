@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use aft_base::native_stat::NativeStat;
-use aft_documents::{DocumentText, Format};
+use aft_documents::{DocumentText, Format, PartSource};
 use rayon::prelude::*;
 
-use super::{scope, GrepParams, GrepScope, PathFilters};
+use super::{scope, GrepParams, GrepScope, PathFilters, PictureSelection};
 use crate::data_layer::host::IndexHost;
 use crate::document_list::{source, DocumentIdentity, DocumentList};
 
@@ -14,6 +14,8 @@ use crate::document_list::{source, DocumentIdentity, DocumentList};
 pub struct DocumentReport {
     pub handled_paths: HashSet<PathBuf>,
     pub pending: usize,
+    pub pictures_without_text: usize,
+    pub pictures_to_continue: usize,
     pub excess: usize,
     pub failed: Vec<(PathBuf, String)>,
     /// Documents whose saved text leaves words out, even if the filter ruled the text out.
@@ -22,6 +24,19 @@ pub struct DocumentReport {
     pub omitted: scope::Omitted,
     pub(super) filtered: usize,
 }
+
+impl DocumentReport {
+    pub fn unknown_pictures(&self) -> usize {
+        self.pictures_without_text + self.pictures_to_continue
+    }
+}
+
+pub struct PictureRead<'a> {
+    pub model_storage: &'a Path,
+    pub remaining: &'a mut usize,
+}
+
+const PICTURES_PER_CALL: usize = 20;
 
 /// Visit checked document text without collecting it in memory. Saved text is
 /// processed in parallel and cache misses are extracted one at a time.
@@ -34,10 +49,18 @@ pub fn scan(
     params: &GrepParams,
     named_files: &[PathBuf],
     named_formats: &[Format],
+    pictures: &PictureSelection,
     deadline: Instant,
     reuse_walk: bool,
     open: impl Fn(&Path, Instant) -> std::io::Result<Option<NativeStat>> + Sync,
-    read: impl Fn(&Path, &Path, Instant, bool) -> std::io::Result<source::ReadOutcome> + Sync,
+    read: impl Fn(
+            &Path,
+            &Path,
+            Instant,
+            bool,
+            Option<PictureRead<'_>>,
+        ) -> std::io::Result<source::ReadOutcome>
+        + Sync,
     may_match: impl Fn(&Path, &DocumentIdentity) -> bool + Sync,
     visit: impl Fn(&Path, &DocumentText) + Sync,
 ) -> Option<DocumentReport> {
@@ -49,6 +72,7 @@ pub fn scan(
         params,
         named_files,
         named_formats,
+        pictures,
         deadline,
         reuse_walk,
         open,
@@ -68,10 +92,18 @@ pub fn scan_with_notes(
     params: &GrepParams,
     named_files: &[PathBuf],
     named_formats: &[Format],
+    pictures: &PictureSelection,
     deadline: Instant,
     reuse_walk: bool,
     open: impl Fn(&Path, Instant) -> std::io::Result<Option<NativeStat>> + Sync,
-    read: impl Fn(&Path, &Path, Instant, bool) -> std::io::Result<source::ReadOutcome> + Sync,
+    read: impl Fn(
+            &Path,
+            &Path,
+            Instant,
+            bool,
+            Option<PictureRead<'_>>,
+        ) -> std::io::Result<source::ReadOutcome>
+        + Sync,
     may_match: impl Fn(&Path, &DocumentIdentity) -> bool + Sync,
     visit: impl Fn(&Path, &DocumentText) + Sync,
     note: Option<impl Fn(&Path, &str) + Sync>,
@@ -84,10 +116,11 @@ pub fn scan_with_notes(
         params,
         named_files,
         named_formats,
+        pictures,
         deadline,
         reuse_walk,
         open,
-        |path, cache, at, scans, _| read(path, cache, at, scans),
+        |path, cache, at, scans, _, picture| read(path, cache, at, scans, picture),
         may_match,
         visit,
         note,
@@ -104,6 +137,7 @@ pub(super) fn scan_documents(
     params: &GrepParams,
     named_files: &[PathBuf],
     named_formats: &[Format],
+    pictures: &PictureSelection,
     deadline: Instant,
     reuse_walk: bool,
     open: impl Fn(&Path, Instant) -> std::io::Result<Option<NativeStat>> + Sync,
@@ -113,6 +147,7 @@ pub(super) fn scan_documents(
             Instant,
             bool,
             Option<&source::SearchBatch>,
+            Option<PictureRead<'_>>,
         ) -> std::io::Result<source::ReadOutcome>
         + Sync,
     may_match: impl Fn(&Path, &DocumentIdentity) -> bool + Sync,
@@ -120,6 +155,7 @@ pub(super) fn scan_documents(
     note: Option<impl Fn(&Path, &str) + Sync>,
     parallel_mail: bool,
 ) -> Option<DocumentReport> {
+    let scans = aft_documents::SCANS_SUPPORTED && ctx.config().documents_scans;
     let candidates = scope::candidates(
         ctx,
         scope,
@@ -128,12 +164,13 @@ pub(super) fn scan_documents(
         params,
         named_files,
         named_formats,
+        pictures,
+        scans,
         note.is_some(),
         deadline,
         reuse_walk,
     )?;
     let cache = ctx.cache_dir();
-    let scans = aft_documents::SCANS_SUPPORTED && ctx.config().documents_scans;
     let mut lists = HashMap::new();
     for candidate in &candidates.files {
         lists
@@ -151,6 +188,9 @@ pub(super) fn scan_documents(
         .files
         .par_iter()
         .map(|candidate| {
+            if candidate.omit_picture {
+                return Lookup::OmittedPicture;
+            }
             if stopped() {
                 return Lookup::Outcome(source::Outcome::Pending);
             }
@@ -164,9 +204,7 @@ pub(super) fn scan_documents(
                 .ok()
                 .filter(|relative| list.has_path(relative));
             if relative.is_none() && note.is_none() {
-                // There is no saved stamp to validate. The checked read will
-                // get its metadata and bytes from the same handle.
-                return Lookup::Cold;
+                return missed(candidate);
             }
             let _io = crate::bounded_io::enter(io.clone());
             crate::data_layer::read_fence::inherit(fence.clone(), || {
@@ -183,41 +221,84 @@ pub(super) fn scan_documents(
                     };
                 }
                 let Some(relative) = relative else {
-                    return Lookup::Cold;
+                    return missed(candidate);
+                };
+                // A missing or changed photo has no searchable text in this
+                // call. Check its stamp before opening even a known path.
+                let saved = if candidate.picture && !candidate.recognize_picture {
+                    let Ok(observed) = crate::bounded_io::run(path, Some(deadline), |path| {
+                        NativeStat::read(&path)
+                    }) else {
+                        return missed(candidate);
+                    };
+                    let Some(identity) = list.known(relative, &observed) else {
+                        return missed(candidate);
+                    };
+                    match source::known(&cache, identity, scans) {
+                        Some(source::Outcome::Text(text))
+                            if text.scan_candidates().next().is_some()
+                                && !text
+                                    .parts
+                                    .iter()
+                                    .any(|part| part.source == Some(PartSource::Scan)) =>
+                        {
+                            return missed(candidate);
+                        }
+                        Some(answer) => Some((observed, answer)),
+                        None => return missed(candidate),
+                    }
+                } else {
+                    None
                 };
                 let stamp = match open(path, deadline) {
                     Ok(stamp) => stamp,
                     Err(error) => return Lookup::Error(error),
                 };
+                if saved
+                    .as_ref()
+                    .is_some_and(|(observed, _)| Some(observed) != stamp.as_ref())
+                {
+                    return missed(candidate);
+                }
                 let identity = stamp.as_ref().and_then(|stamp| list.known(relative, stamp));
+                let picture_pending = candidate.picture
+                    && identity.is_some_and(|identity| identity.might_have_scans(&cache));
+                if picture_pending && candidate.recognize_picture {
+                    return Lookup::Cold;
+                }
                 let updated = if scans {
                     identity.and_then(|identity| identity.with_scan_metadata(&cache))
                 } else {
                     None
                 };
                 let identity = updated.as_ref().or(identity);
-                if let Some(identity) = identity.filter(|identity| !may_match(path, identity)) {
+                if let Some(identity) =
+                    identity.filter(|identity| !picture_pending && !may_match(path, identity))
+                {
                     return Lookup::Filtered(identity.leaves_out_words());
                 }
-                let known = identity.and_then(|identity| source::known(&cache, identity, scans));
+                let known = saved.map(|(_, answer)| answer).or_else(|| {
+                    identity.and_then(|identity| source::known(&cache, identity, scans))
+                });
                 match known {
                     Some(answer) => looked_up(answer, path, &stopped, &visit),
-                    None => Lookup::Cold,
+                    None => missed(candidate),
                 }
             })
         })
         .collect();
-    let read_cold = |path: &Path, batch: Option<&source::SearchBatch>| {
-        if stopped() {
-            return (Lookup::Outcome(source::Outcome::Pending), None);
-        }
-        match read(path, &cache, deadline, scans, batch) {
-            Ok(source::ReadOutcome { answer, remembered }) => {
-                (looked_up(answer, path, &stopped, &visit), remembered)
+    let read_cold =
+        |path: &Path, batch: Option<&source::SearchBatch>, picture: Option<PictureRead<'_>>| {
+            if stopped() {
+                return (Lookup::Outcome(source::Outcome::Pending), None);
             }
-            Err(error) => (Lookup::Error(error), None),
-        }
-    };
+            match read(path, &cache, deadline, scans, batch, picture) {
+                Ok(source::ReadOutcome { answer, remembered }) => {
+                    (looked_up(answer, path, &stopped, &visit), remembered)
+                }
+                Err(error) => (Lookup::Error(error), None),
+            }
+        };
     let mut parallel = if parallel_mail && !stopped() {
         read_email_batch(
             candidates
@@ -228,7 +309,7 @@ pub(super) fn scan_documents(
             |path, batch| {
                 let _io = crate::bounded_io::enter(io.clone());
                 crate::data_layer::read_fence::inherit(fence.clone(), || {
-                    read_cold(path, Some(batch))
+                    read_cold(path, Some(batch), None)
                 })
             },
             cancellation.clone(),
@@ -242,6 +323,8 @@ pub(super) fn scan_documents(
     let mut result = DocumentReport {
         handled_paths: candidates.excess_mail.into_iter().collect(),
         pending: 0,
+        pictures_without_text: 0,
+        pictures_to_continue: 0,
         excess: candidates.excess,
         failed: Vec::new(),
         partly_searched: Vec::new(),
@@ -249,13 +332,27 @@ pub(super) fn scan_documents(
         omitted: candidates.omitted,
         filtered: 0,
     };
+    let storage = ctx.storage_dir();
+    let mut remaining = PICTURES_PER_CALL;
     for (index, (candidate, lookup)) in candidates.files.into_iter().zip(warm).enumerate() {
+        let is_picture = candidate.picture;
+        let recognize_picture = candidate.recognize_picture;
         let path = candidate.path;
         let (lookup, remembered) = match lookup {
             Lookup::Cold if parallel.peek().is_some_and(|(next, _)| *next == index) => {
                 parallel.next().unwrap().1
             }
-            Lookup::Cold => read_cold(&path, None),
+            Lookup::Cold if recognize_picture && remaining == 0 => {
+                (Lookup::Outcome(source::Outcome::Pending), None)
+            }
+            Lookup::Cold => read_cold(
+                &path,
+                None,
+                recognize_picture.then_some(PictureRead {
+                    model_storage: &storage,
+                    remaining: &mut remaining,
+                }),
+            ),
             other => (other, None),
         };
         if let Some((stamp, identity)) = remembered {
@@ -265,12 +362,28 @@ pub(super) fn scan_documents(
                 *changed = true;
             }
         }
+        let mut note_pending = || {
+            if !is_picture {
+                result.pending += 1;
+            } else if recognize_picture {
+                result.pictures_to_continue += 1;
+            } else {
+                result.pictures_without_text += 1;
+            }
+        };
         match lookup {
+            Lookup::OmittedPicture => {}
             Lookup::Outcome(source::Outcome::NotDocument) => continue,
             Lookup::Outcome(source::Outcome::Failed(error)) => {
                 result.failed.push((path.clone(), error.to_string()))
             }
-            Lookup::Outcome(source::Outcome::Pending) => result.pending += 1,
+            Lookup::Outcome(source::Outcome::Pending) => note_pending(),
+            Lookup::PicturePending { unreadable } => {
+                note_pending();
+                if unreadable {
+                    result.partly_searched.push(path.clone());
+                }
+            }
             Lookup::Filtered(leaves_out_words) => {
                 result.filtered += 1;
                 if leaves_out_words {
@@ -287,7 +400,7 @@ pub(super) fn scan_documents(
                 if aft_base::cloud_files::is_cloud_only_error(&error) {
                     aft_base::cloud_files::note_omission(&path);
                 } else if error.kind() == std::io::ErrorKind::TimedOut || stopped() {
-                    result.pending += 1;
+                    note_pending();
                 } else {
                     crate::bounded_io::note_skipped_file(&path, &error.to_string());
                 }
@@ -397,7 +510,17 @@ enum Lookup {
     Error(std::io::Error),
     Outcome(source::Outcome),
     Searched(bool),
+    PicturePending { unreadable: bool },
+    OmittedPicture,
     Filtered(bool),
+}
+
+fn missed(candidate: &scope::Candidate) -> Lookup {
+    if candidate.picture && !candidate.recognize_picture {
+        Lookup::PicturePending { unreadable: false }
+    } else {
+        Lookup::Cold
+    }
 }
 
 fn looked_up(
@@ -411,6 +534,13 @@ fn looked_up(
             visit(path, &text);
             if stopped() {
                 Lookup::Outcome(source::Outcome::Pending)
+            } else if text.format.is_picture() && text.scan_candidates().next().is_some() {
+                Lookup::PicturePending {
+                    unreadable: text
+                        .gaps
+                        .iter()
+                        .any(|gap| gap.kind == aft_documents::GapKind::UnreadPart),
+                }
             } else {
                 Lookup::Searched(text.leaves_out_words())
             }

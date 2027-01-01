@@ -112,6 +112,11 @@ describe("formatSemanticIndexStatus", () => {
     expect(unrenderable).toEqual([]);
   });
 
+  test("a battery pause is neither building nor failed", () => {
+    expect(semanticIndexStatusKind("paused_on_battery")).toBe("inactive");
+    expect(formatSemanticIndexStatus("paused_on_battery")).toBe("paused until plugged in");
+  });
+
   test("no daemon status word is classified as progress and failure at once", () => {
     // The two kinds decide opposite advice (wait vs act), so the sets that
     // define them must not overlap.

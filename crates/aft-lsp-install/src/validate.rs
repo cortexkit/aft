@@ -625,18 +625,19 @@ async fn smoke_github_binary_with_timeout(
     tokio::pin!(deadline);
     let path = binary.to_owned();
     let spawn = tokio::task::spawn_blocking(move || {
-        Command::new(path)
-            .args(spec.smoke_args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
+        crate::terminate::Tree::spawn(
+            Command::new(path)
+                .args(spec.smoke_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
     })
     .await
     .map_err(io::Error::other)?;
-    let mut child = match spawn {
-        Ok(child) => child,
+    let tree = match spawn {
+        Ok(tree) => tree,
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
         Err(error) => {
             tracing::warn!(
                 path = %binary.display(), code = ?error.kind(), error = %error,
@@ -645,8 +646,20 @@ async fn smoke_github_binary_with_timeout(
             return Ok(None);
         }
     };
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
+    let result = read_smoke_output(&tree, binary, deadline, cancelled).await;
+    if !tree.try_finish().is_ok_and(|status| status.is_some()) {
+        let _ = tree.terminate(false).await;
+    }
+    result
+}
+
+async fn read_smoke_output(
+    tree: &crate::terminate::Tree,
+    binary: &Path,
+    mut deadline: std::pin::Pin<&mut time::Sleep>,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<Option<SmokeVerdict>> {
+    let (mut stdout, mut stderr) = tree.take_output();
     let (mut stdout_open, mut stderr_open) = (true, true);
     let (mut out, mut err) = ([0; 8192], [0; 8192]);
     let mut output_size = 0;
@@ -666,7 +679,7 @@ async fn smoke_github_binary_with_timeout(
                 stderr_open = count != 0;
                 output_size += count;
             }
-            status = child.wait() => return Ok(status?.success().then_some(SmokeVerdict::Passed)),
+            status = tree.wait_leader() => return Ok(status?.success().then_some(SmokeVerdict::Passed)),
         }
         if output_size > SMOKE_OUTPUT_LIMIT {
             tracing::warn!(

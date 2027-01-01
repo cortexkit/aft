@@ -191,6 +191,7 @@ pub use aft_base::log_redact;
 pub use aft_index::local_embed;
 pub mod logging;
 mod lsp_install;
+pub use aft_lsp_install::shutdown_processes_at_exit as shutdown_lsp_install_processes_at_exit;
 #[cfg(any(test, feature = "test-support"))]
 pub use lsp_install::{LspInstallerInputs, NpmCandidate};
 pub mod lsp {

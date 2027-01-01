@@ -139,6 +139,11 @@ pub fn process_group_identities(
     list_process_group(pgid, false, false).map(|listing| listing.identities)
 }
 
+/// Verify that a group has no live members without collecting process descriptions.
+pub fn process_group_is_clean(pgid: i32) -> bool {
+    list_process_group(pgid, false, false).is_ok_and(|listing| listing.is_clean())
+}
+
 #[cfg_attr(
     not(any(target_os = "linux", target_os = "macos")),
     allow(unused_variables)

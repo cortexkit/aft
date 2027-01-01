@@ -68,6 +68,7 @@ mod tests {
                 })
                 .collect(),
             covered: Some(1.0),
+            unread: 0,
         }
     }
 

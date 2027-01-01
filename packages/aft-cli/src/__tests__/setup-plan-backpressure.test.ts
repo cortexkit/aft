@@ -5,10 +5,10 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { versionedBinaryPath } from "@cortexkit/aft-bridge";
 import { linkCachedExecutable } from "../../../aft-bridge/src/__tests__/test-utils/cached-executable.js";
-import { getAftBinaryName } from "../lib/paths.js";
 import { getSelfVersion } from "../lib/self-version.js";
 
 const CLI_ENTRY = fileURLToPath(new URL("../index.ts", import.meta.url));
@@ -34,9 +34,9 @@ test("setup --plan drains a backpressured stdout pipe before exiting", async () 
     const planPath = join(root, "plan.json");
     writeFileSync(planPath, plan);
     const cacheRoot = join(root, "cache");
-    const binaryDir = join(cacheRoot, "bin", `v${getSelfVersion()}`);
-    mkdirSync(binaryDir, { recursive: true });
-    linkCachedExecutable(join(binaryDir, getAftBinaryName()), '#!/bin/sh\ncat "$AFT_TEST_PLAN"\n');
+    const binary = versionedBinaryPath(join(cacheRoot, "bin"), getSelfVersion());
+    mkdirSync(dirname(binary), { recursive: true });
+    linkCachedExecutable(binary, '#!/bin/sh\ncat "$AFT_TEST_PLAN"\n');
 
     const home = join(root, "home");
     mkdirSync(home, { recursive: true });

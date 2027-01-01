@@ -504,6 +504,18 @@ pub(crate) struct RankedFiles {
 pub(crate) const RANKED_COUNT_LINE: &str =
     "{files} files match ({lines} matching lines); one result per file, definitions first.";
 
+/// The count line ends with the same cap and index tags grep's footer carries,
+/// so a floor or a non-ready index is still disclosed.
+pub(crate) fn ranked_count_line(summary: &GrepResult) -> String {
+    format!(
+        "{}{}",
+        RANKED_COUNT_LINE
+            .replace("{files}", &summary.files_with_matches.to_string())
+            .replace("{lines}", &summary.total_matches.to_string()),
+        crate::commands::grep::grep_footer_tags(summary)
+    )
+}
+
 /// Render one page of ranked files the way grep renders matches: each file's
 /// path, then its listed lines, then how many more lines it has. The count
 /// line under them covers every match in the examined files.
@@ -530,15 +542,7 @@ pub(crate) fn format_ranked_page(
         }
         sections.push(section);
     }
-    // The count line ends with the same cap and index tags grep's footer
-    // carries, so a floor or a non-ready index is still disclosed.
-    let footer = format!(
-        "{}{}",
-        RANKED_COUNT_LINE
-            .replace("{files}", &summary.files_with_matches.to_string())
-            .replace("{lines}", &summary.total_matches.to_string()),
-        crate::commands::grep::grep_footer_tags(summary)
-    );
+    let footer = ranked_count_line(summary);
     if sections.is_empty() {
         footer
     } else {

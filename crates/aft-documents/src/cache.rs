@@ -75,6 +75,12 @@ impl Key {
             Format::Email => "email",
             Format::Mailbox => "mailbox",
             Format::Pdf => "pdf",
+            Format::Jpeg => "jpeg",
+            Format::Png => "png",
+            Format::Webp => "webp",
+            Format::Tiff => "tiff",
+            #[cfg(target_os = "macos")]
+            Format::Heic => "heic",
             Format::Unsupported(probe) => probe.cache_key(),
         };
         (
@@ -156,6 +162,11 @@ impl Key {
     }
 
     pub(crate) fn scans(&self, recogniser: &str) -> Option<ScanLayer> {
+        self.scans_at(&format!("{recogniser}-geometry-1"))
+            .or_else(|| self.scans_at(recogniser))
+    }
+
+    fn scans_at(&self, recogniser: &str) -> Option<ScanLayer> {
         let (shard, name) = self.scan_location(recogniser);
         let dir = pin_cache_child_directory(&self.root.join(shard)).ok()?;
         let name = OsStr::new(&name);
@@ -167,6 +178,11 @@ impl Key {
     }
 
     pub(crate) fn scan_summary(&self, recogniser: &str) -> Option<ScanSummary> {
+        self.scan_summary_at(&format!("{recogniser}-geometry-1"))
+            .or_else(|| self.scan_summary_at(recogniser))
+    }
+
+    fn scan_summary_at(&self, recogniser: &str) -> Option<ScanSummary> {
         let (shard, name) = self.scan_location(recogniser);
         let dir = pin_cache_child_directory(&self.root.join(shard)).ok()?;
         let name = OsStr::new(&name);
@@ -186,48 +202,103 @@ impl Key {
         base: &DocumentText,
         writes: &mut Writes,
     ) -> io::Result<ScanLayer> {
-        let (shard, name) = self.scan_location(recogniser);
+        let (_, legacy) = self.scan_location(recogniser);
+        // Old versions look only for the old name. Keep that file intact so
+        // they can still use their text or recognise the page independently.
+        let (shard, name) = self.scan_location(&format!("{recogniser}-geometry-1"));
+        let name = OsStr::new(&name);
+        self.lock_shard(&shard, |root, dir| {
+            let open = |name| dir.open_file(name, false).ok().and_then(scan_payload);
+            let mut layer = open(name)
+                .or_else(|| open(OsStr::new(&legacy)))
+                .unwrap_or_default();
+            let old = layer.0.get(&page);
+            let refresh = old.is_some_and(ScanPage::needs_geometry)
+                && (matches!(&result, ScanPage::Text { geometry: Some(_), .. })
+                    || matches!((old, &result), (Some(ScanPage::Rejected(_)), ScanPage::Rejected(metrics)) if metrics.turns.is_some()));
+            let remaining = Limits::default()
+                .text_bytes
+                .saturating_sub(base.text.len())
+                .saturating_sub(layer.text_cost() - old.map_or(0, ScanPage::text_cost));
+            if old.is_none() || refresh && result.text_cost() <= remaining {
+                layer.0.insert(page, if result.text_cost() <= remaining {
+                    result
+                } else {
+                    ScanPage::Unreadable
+                });
+                layer.1.0.remove(&page);
+                self.publish_scan(root, dir, name, &layer, base, |written| {
+                    writes.should_trim(&self.root, written)
+                })?;
+            }
+            Ok(layer)
+        })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+    pub(crate) fn keep_page_model(
+        &self,
+        recogniser: &str,
+        page: u32,
+        result: crate::page_model::SavedPage,
+        base: &DocumentText,
+        writes: &Mutex<Writes>,
+    ) -> io::Result<()> {
+        let (shard, name) = self.scan_location(&format!("{recogniser}-geometry-1"));
         let name = OsStr::new(&name);
         self.lock_shard(&shard, |root, dir| {
             let mut layer = dir
                 .open_file(name, false)
                 .ok()
-                .and_then(|mut file| scan_payload(&mut file))
+                .and_then(scan_payload)
                 .unwrap_or_default();
-            // Write-once within this version. Concurrent reads must not replace
-            // text (and move its lines) because the recogniser ran twice.
-            let remaining = Limits::default()
-                .text_bytes
-                .saturating_sub(base.text.len())
-                .saturating_sub(layer.text_cost());
-            if let std::collections::btree_map::Entry::Vacant(slot) = layer.0.entry(page) {
-                slot.insert(if result.text_cost() <= remaining {
-                    result
-                } else {
-                    ScanPage::Unreadable
-                });
-                if let Some(merged) = layer.apply(base) {
-                    // Keep the text and its filter in one atomic publication.
-                    // Search can read the small header without expanding OCR.
-                    let header = serde_json::to_vec(&ScanSummary::new(&merged))?;
-                    if header.len() > MAX_SCAN_HEADER {
-                        return Err(io::Error::other(
-                            "document scan metadata exceeded its limit",
-                        ));
-                    }
-                    let mut bytes = (header.len() as u16).to_le_bytes().to_vec();
-                    bytes.extend_from_slice(ContentKey::of(&header).digest().as_bytes());
-                    bytes.extend_from_slice(&header);
-                    bytes.extend_from_slice(&encode(&layer)?);
-                    if bytes.len() as u64 <= MAX_CACHE_BYTES {
-                        Self::publish(root, dir, name, &bytes, MAX_CACHE_BYTES, |written| {
-                            writes.should_trim(&self.root, written)
-                        })?;
-                    }
-                }
+            if layer.0.contains_key(&page) {
+                layer.1 .0.insert(page, result);
+                // As in `put_shared`, the counter is locked after the shard.
+                self.publish_scan(root, dir, name, &layer, base, |written| {
+                    writes.lock().unwrap().should_trim(&self.root, written)
+                })?;
             }
-            Ok(layer)
+            Ok(())
         })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+    fn publish_scan(
+        &self,
+        root: &PinnedDir,
+        dir: &PinnedDir,
+        name: &OsStr,
+        layer: &ScanLayer,
+        base: &DocumentText,
+        should_trim: impl FnOnce(u64) -> bool,
+    ) -> io::Result<()> {
+        let Some(merged) = layer.apply(base) else {
+            return Ok(());
+        };
+        // Keep the text and its filter in one atomic publication. Search can
+        // read the small header without expanding either OCR layer.
+        let header = serde_json::to_vec(&ScanSummary::new(&merged))?;
+        if header.len() > MAX_SCAN_HEADER {
+            return Err(io::Error::other(
+                "document scan metadata exceeded its limit",
+            ));
+        }
+        let mut bytes = (header.len() as u16).to_le_bytes().to_vec();
+        bytes.extend_from_slice(ContentKey::of(&header).digest().as_bytes());
+        bytes.extend_from_slice(&header);
+        if layer.1 .0.is_empty() {
+            bytes.extend_from_slice(&encode(&layer.0)?);
+        } else {
+            bytes.extend_from_slice(&encode(&ScanArchive {
+                scan: &layer.0,
+                model: &layer.1,
+            })?);
+        }
+        if bytes.len() as u64 <= MAX_CACHE_BYTES {
+            Self::publish(root, dir, name, &bytes, MAX_CACHE_BYTES, should_trim)?;
+        }
+        Ok(())
     }
 
     fn lock_shard<T>(
@@ -285,9 +356,24 @@ fn scan_header(mut file: impl Read) -> Option<Vec<u8>> {
     (ContentKey::of(&header).digest().as_bytes() == &digest).then_some(header)
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ScanArchive<Scans, Model> {
+    scan: Scans,
+    model: Model,
+}
+
 fn scan_payload(mut file: impl Read) -> Option<ScanLayer> {
     scan_header(&mut file)?;
-    decode(file)
+    let value: serde_json::Value = decode(file)?;
+    if value.get("scan").is_some() {
+        let archive: ScanArchive<_, _> = serde_json::from_value(value).ok()?;
+        Some(ScanLayer(archive.scan, archive.model))
+    } else {
+        Some(ScanLayer(
+            serde_json::from_value(value).ok()?,
+            Default::default(),
+        ))
+    }
 }
 
 fn decode<T: DeserializeOwned>(file: impl Read) -> Option<T> {
@@ -514,11 +600,19 @@ mod tests {
                 text: "peculiar zebras 437".into(),
                 partial: false,
                 metrics: crate::scans::ScanMetrics::default(),
+                geometry: None,
             },
             &base,
             &mut writes,
         )
         .unwrap();
+        let (_, new_name) = key.scan_location("macos-sample-1-geometry-1");
+        let (shard, old_name) = key.scan_location("macos-sample-1");
+        let old_path = key.root.join(&shard).join(old_name);
+        let new_path = key.root.join(shard).join(new_name);
+        assert!(!old_path.exists());
+        std::fs::rename(&new_path, &old_path).unwrap();
+        let legacy_bytes = std::fs::read(&old_path).unwrap();
         assert_eq!(std::fs::read(native_path).unwrap(), native_bytes);
         assert_eq!(key.get(), Some(Ok(Arc::clone(&base))));
         assert!(key.scans("macos-sample-2").is_none());
@@ -539,6 +633,56 @@ mod tests {
             )
             .unwrap();
         assert_eq!(again.apply(&base), Some(merged));
+        assert!(!new_path.exists());
+        let refreshed = key
+            .keep_scan(
+                "macos-sample-1",
+                1,
+                ScanPage::Text {
+                    text: "peculiar zebras 437".into(),
+                    partial: false,
+                    metrics: crate::scans::ScanMetrics::default(),
+                    geometry: Some(crate::scans::ScanGeometry {
+                        turns: 2,
+                        boxes: vec![[0.1, 0.2, 0.3, 0.4]],
+                    }),
+                },
+                &base,
+                &mut writes,
+            )
+            .unwrap();
+        assert!(!refreshed.0[&1].needs_geometry());
+        let saved = key.scans("macos-sample-1").unwrap();
+        assert!(
+            matches!(&saved.0[&1], ScanPage::Text { geometry: Some(geometry), .. } if geometry.turns == 2 && geometry.boxes == [[0.1, 0.2, 0.3, 0.4]])
+        );
+        assert!(new_path.exists());
+        assert_eq!(std::fs::read(old_path).unwrap(), legacy_bytes);
+
+        let counted = writes.0[&key.root];
+        let writes = Mutex::new(writes);
+        key.keep_page_model("macos-sample-1", 1, crate::page_model::SavedPage {
+            fingerprint: "page-model-v1".into(), blocks_version: 1,
+            rendered: Some("[table, read by a model]\n| Orchard | Count |\n| --- | --- |\n| quince | 437 |".into()),
+            whole: true,
+            blocks: vec![crate::page_model::Rect([3, 5, 120, 110])],
+        }, &base, &writes).unwrap();
+        // It adds to the same count, so a page alone doesn't walk the cache.
+        assert!(writes.lock().unwrap().0[&key.root] > counted);
+        let layered = key.scans("macos-sample-1").unwrap();
+        assert_eq!(layered.1 .0[&1].fingerprint, "page-model-v1");
+        assert_eq!(
+            layered.1 .0[&1].blocks,
+            [crate::page_model::Rect([3, 5, 120, 110])]
+        );
+        assert!(
+            matches!(&layered.0[&1], ScanPage::Text { text, .. } if text == "peculiar zebras 437")
+        );
+        let merged = layered.apply(&base).unwrap();
+        assert!(merged.text.contains("| quince | 437 |"));
+        let summary = key.scan_summary("macos-sample-1").unwrap();
+        assert_eq!(summary.trigrams, crate::trigrams::of_document(&merged));
+        assert_eq!(key.get(), Some(Ok(Arc::clone(&base))));
     }
 
     #[test]

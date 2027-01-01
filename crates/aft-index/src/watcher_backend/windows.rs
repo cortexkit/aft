@@ -152,6 +152,11 @@ impl ProjectWatcher {
         let thread_port = Arc::clone(&completion_port);
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown);
+        let native_exit = {
+            let shutdown = Arc::clone(&shutdown);
+            let port = Arc::clone(&completion_port);
+            tx.register_native_stop(move || request_stop(&shutdown, &port))
+        };
         let thread_counters = Arc::clone(&counters);
         let thread_observed_generation = Arc::new(AtomicU64::new(observed_generation));
         let observed_generation_for_thread = Arc::clone(&thread_observed_generation);
@@ -160,6 +165,7 @@ impl ProjectWatcher {
         let join = match thread::Builder::new()
             .name("aft-windows-rdcw".to_string())
             .spawn(move || {
+                let _native_exit = native_exit;
                 pause_backend_start_for_test(&thread_shutdown);
                 let result = run_completion_loop(
                     thread_port.raw(),
@@ -206,20 +212,18 @@ impl ProjectWatcher {
     }
 }
 
+fn request_stop(shutdown: &AtomicBool, port: &CompletionPort) {
+    if !shutdown.swap(true, Ordering::AcqRel) {
+        // The owned port remains open even if the completion thread exited.
+        unsafe {
+            PostQueuedCompletionStatus(port.raw(), 0, SHUTDOWN_COMPLETION_KEY, ptr::null());
+        }
+    }
+}
+
 impl Drop for ProjectWatcher {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        // `self.completion_port` keeps the handle open, so this post reaches
-        // this watcher's own port even if the completion thread already
-        // exited.
-        unsafe {
-            PostQueuedCompletionStatus(
-                self.completion_port.raw(),
-                0,
-                SHUTDOWN_COMPLETION_KEY,
-                ptr::null(),
-            );
-        }
+        request_stop(&self.shutdown, &self.completion_port);
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -562,7 +566,7 @@ fn run_completion_loop(
     cancel_and_drain(completion_port, &mut watches);
     drain_stats.log(&root);
     if let Err(error) = &loop_result {
-        let _ = tx.send(Err(notify::Error::generic(&error.to_string())));
+        tx.send_terminal_error(notify::Error::generic(&error.to_string()));
     }
     loop_result
 }

@@ -149,12 +149,87 @@ pub(super) fn encode_fitted_image(
     allow_webp: bool,
     deadline: Instant,
 ) -> Result<(Vec<u8>, &'static str), String> {
-    if kind == ImageKind::Jpeg && allow_lossy {
+    let prefer_jpeg = match kind {
+        ImageKind::Jpeg => true,
+        #[cfg(target_os = "macos")]
+        ImageKind::Heic => true,
+        _ => false,
+    };
+    if prefer_jpeg && allow_lossy {
         return encode_jpeg(image).map(|bytes| (bytes, ImageKind::Jpeg.mime()));
     }
     // Lossless encoding retains alpha on transparent images and full precision
     // on 16-bit images; JPEG stays the last-resort fallback in the fit loop.
     encode_webp_or_png(image, allow_webp, deadline)
+}
+
+pub(super) fn fit_image(
+    mut current: DynamicImage,
+    mut result: super::ProcessedImage,
+    kind: ImageKind,
+    allow_lossy: bool,
+    allow_webp: bool,
+    budget: usize,
+    deadline: Instant,
+) -> Result<super::ProcessedImage, String> {
+    use super::{base64_len, image_resize, MAX_IMAGE_FIT_STEPS, MIN_FITTED_IMAGE_DIMENSION};
+
+    for _ in 0..MAX_IMAGE_FIT_STEPS {
+        if Instant::now() >= deadline {
+            return Err("image processing timed out while fitting reply".into());
+        }
+        if base64_len(result.bytes.len()).is_some_and(|bytes| bytes <= budget) {
+            return Ok(result);
+        }
+        let long_side = current.width().max(current.height());
+        let at_floor = long_side <= MIN_FITTED_IMAGE_DIMENSION;
+        if at_floor && result.resized {
+            break;
+        }
+        let next = if at_floor {
+            long_side
+        } else {
+            (long_side * 3 / 4).max(MIN_FITTED_IMAGE_DIMENSION)
+        };
+        let width =
+            ((u64::from(current.width()) * u64::from(next)) / u64::from(long_side)).max(1) as u32;
+        let height =
+            ((u64::from(current.height()) * u64::from(next)) / u64::from(long_side)).max(1) as u32;
+        if !at_floor {
+            current = image_resize::shrink(&current, width, height);
+        }
+        if Instant::now() >= deadline {
+            return Err("image processing timed out while fitting reply".into());
+        }
+        let (mut bytes, mut mime) =
+            encode_fitted_image(&current, kind, allow_lossy, allow_webp, deadline)?;
+        if mime != ImageKind::Jpeg.mime()
+            && base64_len(bytes.len()).is_none_or(|bytes| bytes > budget)
+            && allow_lossy
+        {
+            if Instant::now() >= deadline {
+                return Err("image processing timed out while fitting reply".into());
+            }
+            let jpeg = encode_jpeg(&current)?;
+            if jpeg.len() < bytes.len() {
+                bytes = jpeg;
+                mime = ImageKind::Jpeg.mime();
+            }
+        }
+        result.bytes = bytes;
+        result.mime = mime;
+        result.width = width;
+        result.height = height;
+        result.resized = true;
+        result.source_mime = Some(kind.mime());
+        if result.animation == "preserved" {
+            result.animation = "first_frame";
+        }
+        if at_floor {
+            break;
+        }
+    }
+    Ok(result)
 }
 
 pub(super) fn encode_resized_image(

@@ -21,6 +21,9 @@ pub(in crate::commands) fn format_name(format: Format) -> &'static str {
         Format::Email => "Email",
         Format::Mailbox => "Mailbox",
         Format::Pdf => "PDF",
+        Format::Jpeg | Format::Png | Format::Webp | Format::Tiff => "Picture",
+        #[cfg(target_os = "macos")]
+        Format::Heic => "Picture",
         Format::Unsupported(_) => "Unsupported document",
     }
 }
@@ -32,7 +35,11 @@ fn main_part(format: Format) -> (PartKind, &'static str) {
         Format::PowerPoint | Format::OpenPresentation => (PartKind::Slide, "slide"),
         Format::Epub => (PartKind::Chapter, "chapter"),
         Format::Email | Format::Mailbox => (PartKind::Message, "message"),
-        Format::Pdf => (PartKind::Page, "page"),
+        Format::Pdf | Format::Jpeg | Format::Png | Format::Webp | Format::Tiff => {
+            (PartKind::Page, "page")
+        }
+        #[cfg(target_os = "macos")]
+        Format::Heic => (PartKind::Page, "page"),
         Format::Unsupported(_) => (PartKind::Heading, "heading"),
     }
 }

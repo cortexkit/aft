@@ -167,13 +167,18 @@ fn single_threaded() -> bool {
 
 pub(in crate::process) fn draw_page(
     bytes: Vec<u8>,
+    format: crate::Format,
     scan: ScanRequest,
     limits: Limits,
 ) -> io::Result<Picture> {
     if scan.idle {
         background_priority()?;
     }
-    Ok(raster::picture(bytes, scan.page, limits.unpacked_bytes))
+    if format.is_picture() {
+        Ok(super::picture::raster(&bytes, format, scan.page))
+    } else {
+        Ok(raster::picture(bytes, scan.page, limits.unpacked_bytes))
+    }
 }
 
 #[cfg(target_os = "linux")]

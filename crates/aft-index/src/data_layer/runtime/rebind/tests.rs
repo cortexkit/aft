@@ -290,10 +290,14 @@ fn a_whole_comparison_asked_for_replaces_the_wait_for_a_cookie() {
     let cookie = bound.cookie();
     let started = Instant::now();
     bound.fixture.handle.rescan();
+    // The build that follows can take longer on a busy machine; only the wait
+    // for the cookie has to end early.
+    while cookie.exists() {
+        assert!(started.elapsed() < COOKIE_WAIT, "it does not wait first");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     bound.settle();
     assert!(bound.holds("src/lost.rs"));
-    assert!(started.elapsed() < COOKIE_WAIT, "it does not wait first");
-    assert!(!cookie.exists());
 }
 
 #[test]

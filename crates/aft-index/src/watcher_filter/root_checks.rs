@@ -82,6 +82,7 @@ pub fn wake_watchers_of_missing_roots(present: impl Fn(&Path) -> Option<bool>) {
 mod tests {
     use super::super::*;
     use super::wake_watchers_of_missing_roots;
+    use std::thread::JoinHandle;
 
     const LONG: Duration = Duration::from_secs(60);
 

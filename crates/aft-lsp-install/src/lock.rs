@@ -177,7 +177,16 @@ fn record_is_fresh(path: &Path, now: DateTime<Utc>) -> io::Result<bool> {
             Err(error) => Err(error),
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        match fs::read_to_string(path) {
+            Ok(raw) => Ok(record_pid(&raw).is_none_or(pid_alive)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     Ok(true)
 }
 
@@ -212,6 +221,13 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
     pid > 0
         && (unsafe { libc::kill(pid, 0) } == 0
             || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH))
+}
+
+#[cfg(windows)]
+pub(crate) fn pid_alive(pid: u32) -> bool {
+    use aft_base::process_identity::{probe_process, ProcessLiveness};
+    // Permission failures are not evidence that the owner stopped.
+    probe_process(pid).0 != ProcessLiveness::Gone
 }
 
 pub(crate) fn new_token() -> io::Result<String> {

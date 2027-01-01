@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { PLATFORM_ARCH_MAP } from "./platform.js";
 
 interface CacheEnvironment {
   AFT_CACHE_DIR?: string;
@@ -69,4 +70,21 @@ export function getAftLspPackagesDir(env: CacheEnvironment = process.env): strin
 /** Directory holding GitHub-installed LSP binaries. */
 export function getAftLspBinariesDir(env: CacheEnvironment = process.env): string {
   return join(getAftCacheRoot(env), "lsp-binaries");
+}
+
+/**
+ * Where the binary cache keeps AFT's program for `version`, with or without its
+ * `v`. Downloads, the plugins and the CLI all ask here. Windows has a folder per
+ * processor below the version: a native and an emulated host can share one cache,
+ * and each needs its own pair of program and launcher.
+ */
+export function versionedBinaryPath(
+  cacheDir: string,
+  version: string,
+  platform: string = process.platform,
+  arch: string = process.arch,
+): string {
+  const versionDir = join(cacheDir, version.startsWith("v") ? version : `v${version}`);
+  if (platform !== "win32") return join(versionDir, "aft");
+  return join(versionDir, PLATFORM_ARCH_MAP.win32?.[arch] ?? `win32-${arch}`, "aft.exe");
 }

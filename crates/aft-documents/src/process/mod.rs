@@ -30,6 +30,12 @@ pub use child::probe_confinement;
 pub(crate) use child::recover_pdf;
 pub use child::{run_entry, ENTRY_ARG};
 #[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use scan::heic::{
+    decode_media, run_entry as run_heic_decoder_entry, DecodedHeic,
+    ENTRY_ARG as HEIC_DECODER_ENTRY_ARG,
+};
+#[cfg(target_os = "macos")]
 pub use scan::verify_recogniser_box;
 pub use scan::SUPPORTED as SCANS_SUPPORTED;
 #[cfg(all(feature = "test-support", any(target_os = "linux", windows)))]
@@ -108,11 +114,16 @@ impl DocumentReader {
             .map_or(base, Arc::new)
     }
 
-    pub fn scan_summary(&self, root: &Path, content: ContentKey) -> Option<crate::ScanSummary> {
+    pub fn scan_summary(
+        &self,
+        root: &Path,
+        format: Format,
+        content: ContentKey,
+    ) -> Option<crate::ScanSummary> {
         if !crate::SCANS_SUPPORTED {
             return None;
         }
-        Key::new(root, Format::Pdf, content).scan_summary(scan::version())
+        Key::new(root, format, content).scan_summary(scan::version())
     }
 
     #[cfg(feature = "test-support")]
@@ -126,6 +137,34 @@ impl DocumentReader {
     pub fn set_executable_for_test(path: std::path::PathBuf) {
         let installed = transport::TEST_EXECUTABLE.get_or_init(|| path.clone());
         assert_eq!(installed, &path);
+    }
+
+    #[cfg(all(
+        feature = "test-support",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
+    pub fn keep_scan_for_test(
+        &self,
+        root: &Path,
+        content: ContentKey,
+        base: &DocumentText,
+        page: u32,
+        text: &str,
+    ) {
+        use crate::scans::{ScanMetrics, ScanPage};
+        let scan = if text.is_empty() {
+            ScanPage::Blank
+        } else {
+            ScanPage::Text {
+                text: text.into(),
+                partial: false,
+                metrics: ScanMetrics::default(),
+                geometry: None,
+            }
+        };
+        Key::new(root, base.format, content)
+            .keep_scan(scan::version(), page, scan, base, &mut Writes::default())
+            .unwrap();
     }
 
     /// Read bytes already opened and hashed by the caller. `None` means that
@@ -168,6 +207,11 @@ impl DocumentReader {
         deadline: Instant,
         checked_cache: bool,
     ) -> Result<Option<Cached>, DocumentError> {
+        if format.is_picture() && bytes.len() as u64 > crate::PICTURE_FILE_BYTES {
+            return Err(DocumentError::FileTooLarge {
+                limit: crate::PICTURE_FILE_BYTES,
+            });
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         scan::foreground();
         let limits = Limits::default();
@@ -619,6 +663,11 @@ fn read_in_child(
         Err(DocumentError::FileTooLarge { limit: file_limit })
     } else {
         let deadline = Instant::now() + timeout;
+        #[cfg(target_os = "macos")]
+        if request.format == Format::Heic {
+            return scan::heic::describe(bytes, request.limits, deadline)
+                .map(|result| result.map(Arc::new));
+        }
         // A setup failure says nothing about these bytes. Unlike a reader
         // lost during extraction, it must not poison the document cache.
         let result = ready_child(child, deadline)?.read(request, bytes, deadline);

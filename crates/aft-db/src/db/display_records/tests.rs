@@ -25,6 +25,55 @@ fn display_read_store_ack_window_is_inclusive_and_unacked_survives_twenty_four_h
 }
 
 #[test]
+fn pending_notices_recover_only_unconfirmed_live_notices_from_before_the_writer() {
+    let conn = database();
+    let now = 100_000_000;
+    let started = now - 100;
+    let old = "notice:01-old";
+    let awaited = "notice:awaited:active";
+    for (id, at) in [
+        (old, now - 86_400_000),
+        ("notice:confirmed", started - 1),
+        ("notice:expired", now - 86_400_001),
+        ("draft:notice:awaited:prepared", started - 1),
+        ("notice:at-start", started),
+        ("notice:after-start", started + 1),
+        ("notice;other", started - 1),
+        ("record:tool", started - 1),
+        (awaited, started + 1),
+    ] {
+        assert!(persist(&conn, id, b"body", at).unwrap());
+    }
+    acknowledged(&conn, "notice:confirmed", started - 1).unwrap();
+
+    assert_eq!(count_pending_notices(&conn, now, started).unwrap(), 2);
+    assert_eq!(
+        pending_notice(&conn, now, started, &[]).unwrap().as_deref(),
+        Some(old)
+    );
+    assert_eq!(
+        pending_notice(&conn, now, started, &[old.into()])
+            .unwrap()
+            .as_deref(),
+        Some(awaited)
+    );
+    assert_eq!(
+        pending_notice(&conn, now, started, &[old.into(), awaited.into()]).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn pending_notices_skip_zero_timestamps_even_when_unexpired() {
+    let conn = database();
+    let now = 1_000;
+    assert!(persist(&conn, "notice:awaited:unlinked", b"body", 0).unwrap());
+
+    assert_eq!(count_pending_notices(&conn, now, now - 1).unwrap(), 0);
+    assert_eq!(pending_notice(&conn, now, now - 1, &[]).unwrap(), None);
+}
+
+#[test]
 fn display_read_store_admits_a_peak_ten_minute_window() {
     let conn = database();
     let count = 5_000;

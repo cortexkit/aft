@@ -1,6 +1,6 @@
 [package]
 name = "aft-lsp-install"
-version = "0.89.0"
+version = "0.90.0"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT"
@@ -11,7 +11,7 @@ description = "Managed language server installation for Agent Foundational Toolk
 test-support = []
 
 [dependencies]
-aft-base = { path = "../aft-base", version = "0.89.0" }
+aft-base = { path = "../aft-base", version = "0.90.0" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 dirs = "6"
 flate2 = "1.1"
@@ -30,6 +30,15 @@ zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 filetime = "0.2"

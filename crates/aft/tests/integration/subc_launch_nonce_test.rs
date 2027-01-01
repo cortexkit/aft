@@ -56,6 +56,9 @@ fn spawn_module_with_pipe_nonce(
         .env("XDG_CONFIG_HOME", config_home)
         .env("XDG_DATA_HOME", data_home)
         .env_remove("SUBC_MODULE_ID")
+        // Another test of this process may have set it to its own folder,
+        // which goes away while this module still runs.
+        .env_remove("AFT_STORAGE_DIR")
         .env(SUBC_LAUNCH_NONCE_ENV, ENV_COPY_NONCE)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

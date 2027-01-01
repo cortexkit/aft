@@ -1,11 +1,13 @@
 //! What the filter does between the loss of events and the recovery it asks
 //! for. Waits a test must not run into are an hour long.
 
+use super::runtime::wake_for_shutdown;
 use super::*;
 use crate::watcher_backend::change_sink::WatcherChangeSink;
 use crate::watcher_backend::counters::WatcherCounters;
 use notify::event::{CreateKind, DataChange, ModifyKind};
 use notify::{Event, EventKind};
+use std::thread::JoinHandle;
 
 const NEVER: Duration = Duration::from_secs(3600);
 const LONG: Duration = Duration::from_secs(60);
@@ -136,7 +138,7 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        wake_for_shutdown(&self.shutdown);
+        wake_for_shutdown(&self.shutdown, false);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

@@ -588,6 +588,7 @@ fn report_inner(ctx: &dyn IndexHost, cached_only: bool) -> Option<DataStoreRepor
                     waiting: false,
                     times: Default::default(),
                     builtin_code_model: false,
+                    battery_until_ms: None,
                 }),
                 ..DataStoreReport::both(plane(config.indexes.trigram))
             }
@@ -701,6 +702,7 @@ pub struct MeaningReport {
     /// them (see [`super::meaning::FillTimes`]).
     pub(crate) times: super::meaning::FillTimes,
     pub(crate) builtin_code_model: bool,
+    battery_until_ms: Option<u64>,
 }
 
 /// How the meaning plane stands; see [`MeaningReport`].
@@ -846,6 +848,9 @@ impl MeaningReport {
         if self.waiting {
             value["stage"] = json!(super::meaning::WAITING_STAGE);
         }
+        if value["status"] == BUILDING && self.battery_until_ms.is_some() {
+            value["status"] = json!(aft_base::semantic_status::BATTERY_PAUSE_STATE);
+        }
         value["state"] = value["status"].clone();
         value["refreshing_count"] = json!(match &self.plane {
             MeaningPlane::Serving {
@@ -956,6 +961,11 @@ impl MeaningReport {
             // saw it.
             health.since_ms = self.times.started_at_ms;
             fill.last_progress_at_ms = self.times.stored_at_ms;
+            if let Some(until) = self.battery_until_ms {
+                health.status = aft_base::semantic_status::BATTERY_PAUSE_STATE;
+                health.paused_until_ms = Some(until);
+                health.next_retry_ms = Some(until);
+            }
         }
         health.fill = (fill != SemanticFillHealth::default()).then_some(fill);
         health
@@ -972,8 +982,13 @@ fn meaning_report(
 ) -> Option<MeaningReport> {
     use super::meaning_query::DataSemantic;
     use crate::data_layer::status::SemanticIndexStatus;
+    let battery_until_ms = checkout.meaning_battery_pause_until_ms();
     let semantic = if cached_only {
-        DataSemantic::from_state(checkout.cached_meaning_status(view), || failure.cloned())?
+        DataSemantic::from_state(
+            checkout.cached_meaning_status(view),
+            battery_until_ms,
+            || failure.cloned(),
+        )?
     } else {
         DataSemantic::of_checkout(checkout)?
     };
@@ -1015,6 +1030,7 @@ fn meaning_report(
         waiting,
         times: checkout.meaning_fill_times(),
         builtin_code_model: checkout.builtin_code_model(),
+        battery_until_ms,
     })
 }
 
@@ -2089,13 +2105,16 @@ pub fn fill_root(
     meaning.read_deny().follow(read_deny);
     meaning.configure(Some(config));
     loop {
-        match meaning.round(&checkout) {
+        match meaning.round(&checkout, None) {
             Round::More => {}
             Round::Waiting => super::vectors::wait_for_other_fill(checkout.family_dir())
                 .map_err(|error| error.to_string())?,
             Round::Done => break,
             Round::Idle => return Err("the checkout has nothing published to fill".to_string()),
             Round::DiskFullWaiting => return Err(crate::view_disk_full::MESSAGE.into()),
+            Round::OnBattery(_) | Round::BatteryWaiting => {
+                return Err(aft_base::semantic_status::BATTERY_PAUSE_LINE.into());
+            }
             Round::Failed(failure) => return Err(failure.message().to_string()),
         }
     }
@@ -2374,6 +2393,7 @@ pub(crate) mod tests {
         };
         let filling = MeaningReport {
             builtin_code_model: false,
+            battery_until_ms: None,
             plane: MeaningPlane::Serving {
                 complete: false,
                 refreshing: false,
@@ -2420,6 +2440,7 @@ pub(crate) mod tests {
         // Filled: ready, with only the failures it recorded.
         let ready = MeaningReport {
             builtin_code_model: false,
+            battery_until_ms: None,
             plane: MeaningPlane::Serving {
                 complete: true,
                 refreshing: false,
@@ -2445,6 +2466,7 @@ pub(crate) mod tests {
 
         let failed = MeaningReport {
             builtin_code_model: false,
+            battery_until_ms: None,
             plane: MeaningPlane::Failed("embedding model: no backend".into()),
             filling: false,
             waiting: false,
@@ -2471,6 +2493,7 @@ pub(crate) mod tests {
             let report = MeaningReport {
                 plane: MeaningPlane::Off(off),
                 builtin_code_model: false,
+                battery_until_ms: None,
                 filling: false,
                 waiting: false,
                 times: FillTimes::default(),
@@ -2485,6 +2508,7 @@ pub(crate) mod tests {
         }
         let starting = MeaningReport {
             builtin_code_model: false,
+            battery_until_ms: None,
             plane: MeaningPlane::Building {
                 stage: crate::data_layer::meaning::STARTING_STAGE.into(),
                 files: None,
@@ -2506,6 +2530,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn on_battery_status_preserves_meaning_progress_fields() {
+        let report = MeaningReport {
+            plane: MeaningPlane::Building {
+                stage: super::super::meaning::FILLING_STAGE.into(),
+                files: Some(19),
+                entries_done: Some(0),
+                entries_total: Some(19),
+            },
+            battery_until_ms: Some(900_000),
+            builtin_code_model: false,
+            filling: false,
+            waiting: false,
+            times: Default::default(),
+        };
+        let status = report.status_json();
+        assert_eq!(status["state"], "paused_on_battery");
+        assert_eq!(status["status"], "paused_on_battery");
+        assert_eq!(status["files"], 19);
+        assert_eq!(status["entries_total"], 19);
+        assert!(status.get("error").is_none());
+        let health = report.health();
+        assert_eq!(health.status, "paused_on_battery");
+        assert_eq!(health.paused_until_ms, Some(900_000));
+        assert!(health.reason.is_none());
+    }
+
+    #[test]
     fn builtin_code_model_uses_local_labels_and_the_same_note_in_status_and_health() {
         let mut report = DataStoreReport::both(PlaneReport::of(READY));
         report.meaning = Some(MeaningReport {
@@ -2514,6 +2565,7 @@ pub(crate) mod tests {
             waiting: false,
             times: Default::default(),
             builtin_code_model: true,
+            battery_until_ms: None,
         });
         let mut status = json!({"semantic_index": {"backend": "synapse", "model": ""}});
         apply_to_status_push(&mut status, &report);
@@ -2534,6 +2586,7 @@ pub(crate) mod tests {
         for luau_failed in [0, 1] {
             let report = MeaningReport {
                 builtin_code_model: false,
+                battery_until_ms: None,
                 plane: MeaningPlane::Serving {
                     complete: luau_failed == 0,
                     refreshing: true,

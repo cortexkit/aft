@@ -201,10 +201,10 @@ fn recorded_job_clients_read_both_engines_and_keep_exact_f32_values() {
         let (daemon, _) = recorded_daemon(set, steps);
         let mut client = SynapseEmbeddingClient::from_config(&daemon.config(0)).unwrap();
         let inline = client
-            .embed_batch_page(&recorded_items(set, "batch-inline"), "sample-inline")
+            .embed_batch_page(&recorded_items(set, "batch-inline"), "sample-inline", false)
             .unwrap();
         let paged = client
-            .embed_batch_page(&recorded_items(set, "batch-job"), "sample-paged")
+            .embed_batch_page(&recorded_items(set, "batch-job"), "sample-paged", false)
             .unwrap();
         assert_eq!(inline.len(), 1);
         assert_eq!(paged.len(), 3);
@@ -299,10 +299,16 @@ fn recorded_batch_key_conflict_does_not_reuse_the_rejected_key_even_after_succes
     let mut client = SynapseEmbeddingClient::from_config(&daemon.config(0)).unwrap();
     let items = recorded_items(NEXT, "batch-inline");
     let stable = "sample-conflicted-batch";
-    let error = client.embed_batch_page(&items, stable).unwrap_err();
+    let error = client.embed_batch_page(&items, stable, false).unwrap_err();
     assert!(error.to_string().contains("idempotency_conflict"));
     for _ in 0..2 {
-        assert_eq!(client.embed_batch_page(&items, stable).unwrap().len(), 1);
+        assert_eq!(
+            client
+                .embed_batch_page(&items, stable, false)
+                .unwrap()
+                .len(),
+            1
+        );
     }
     {
         let keys = keys.lock().unwrap();
