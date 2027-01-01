@@ -2117,7 +2117,7 @@ fn handle_external_unindexed_fallback(
                     &outcome.hits,
                     |hit| hit.is_exact(),
                     &display_root,
-                    |hit| (&hit.grep, hit.row_json()),
+                    |hit| document_lane::TextRow::line(&hit.grep, hit.row_json()),
                 )
             });
         return response::external_fallback_response(
@@ -2598,7 +2598,7 @@ fn handle_grep_search(
     }
     if let Some(mixed) = mixed {
         interval_has_more |= interval_end < mixed.total;
-        text = format!("{}\n[interpreted_as: {interpreted_as}]", mixed.text);
+        text = mixed.pattern_text(ranked_total, &result, interpreted_as);
         if let Some(note) = examination_note.as_deref() {
             text.push_str(&format!("\n{note}"));
         }

@@ -324,6 +324,39 @@ fn document_search_mixes_exact_text_and_document_rows_and_pages_them() {
 }
 
 #[test]
+fn document_search_pattern_lists_every_line_of_a_text_file_beside_a_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(
+        root.join("code.ts"),
+        "export function DuplicateItem() {}\n\nexport const first = DuplicateItem();\n\nexport const second = DuplicateItem();\n",
+    )
+    .unwrap();
+    fs::write(root.join("many.txt"), "DuplicateItem\n".repeat(12)).unwrap();
+    fs::write(root.join("once.txt"), "head\nDuplicateItem 222\n").unwrap();
+    fs::write(
+        root.join("notes.docx"),
+        word_with_body("DuplicateItem in a document"),
+    )
+    .unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_grep(&mut aft, &root, true, &[]);
+    wait_for_text_index(&mut aft);
+    let found = search(&mut aft, json!({"pattern":"DuplicateItem"}));
+    let text = found["text"].as_str().unwrap();
+    for listed in [
+        "code.ts\n      1: export function DuplicateItem() {}\n      3: export const first = DuplicateItem();\n      5: export const second = DuplicateItem();",
+        "many.txt\n      1: DuplicateItem\n",
+        "      +7 more in this file",
+        "once.txt:2\n      DuplicateItem 222",
+        "notes.docx:1 [document]\n      1: DuplicateItem in a document",
+        "Besides documents, 3 files match (16 matching lines)",
+    ] {
+        assert!(text.contains(listed), "{listed}\n---\n{text}");
+    }
+}
+
+#[test]
 fn document_search_finds_pattern_beside_multilingual_question_and_names_unreadable() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

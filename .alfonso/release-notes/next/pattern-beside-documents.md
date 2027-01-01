@@ -1,0 +1,1 @@
+- **Search for an exact pattern lists every matching line again** when a document matches, too. Since 0.88.0 it showed only one line of each text file then, and didn't say so (#2385). Thanks to @chrisolszewski for the exact report.
