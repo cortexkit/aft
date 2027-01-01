@@ -114,11 +114,19 @@ fn inspect_with_managed_typescript(
 ) -> Value {
     let mut aft = crate::helpers::AftProcess::spawn_with_env(&[("TMPDIR", temp_root.as_os_str())]);
     configure_managed_typescript(&mut aft, modules, root);
-    // A loaded machine can be too slow for the server's first answers. The
-    // reply then asks for another try, so give it one.
+    first_managed_typescript_answer(&mut aft, scope)
+}
+
+/// A loaded machine can be too slow for the server's first answers. The reply
+/// then asks for another try, so give it one.
+#[cfg(unix)]
+fn first_managed_typescript_answer(
+    aft: &mut crate::helpers::AftProcess,
+    scope: impl serde::Serialize,
+) -> Value {
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
-        let response = inspect_managed_typescript(&mut aft, &scope);
+        let response = inspect_managed_typescript(aft, &scope);
         if !response.to_string().contains("typescript_sync_timeout") || Instant::now() >= deadline {
             return response;
         }
@@ -152,7 +160,7 @@ fn scoped_typescript_inspect_sees_external_declaration_creation() {
         )]);
         configure_managed_typescript(&mut aft, &modules, &root);
 
-        let before = inspect_managed_typescript(&mut aft, "src/a.ts");
+        let before = first_managed_typescript_answer(&mut aft, "src/a.ts");
         assert_managed_typescript(&before);
         assert_eq!(before["complete"], true, "{before:#}");
         assert_eq!(before["summary"]["diagnostics"]["errors"], 1, "{before:#}");
@@ -171,7 +179,7 @@ fn scoped_typescript_inspect_sees_external_declaration_creation() {
         }
         fs::write(root.join("types/env.d.ts"), generated).unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let after = inspect_managed_typescript(&mut aft, "src/a.ts");
             if after["complete"] == true {
