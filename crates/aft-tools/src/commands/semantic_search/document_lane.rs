@@ -120,11 +120,14 @@ impl Scope {
             path_exclusion: crate::project_content::closes_cortexkit_data()
                 .then_some(grep::closed_cortexkit_data_path),
         };
-        let named_files = file
-            .as_deref()
-            .map(Path::to_path_buf)
-            .into_iter()
-            .collect::<Vec<_>>();
+        // The scope resolved the name once more, and on Windows it spells a path
+        // in another way than `file`. The scan compares with the scope's roots.
+        let named_files = if named {
+            let roots = grep_scope.roots.iter();
+            roots.map(|root| root.search_root.clone()).collect()
+        } else {
+            Vec::new()
+        };
         let report = documents::scan(
             ctx,
             &mut grep_scope,
