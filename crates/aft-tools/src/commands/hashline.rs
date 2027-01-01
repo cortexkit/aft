@@ -10,8 +10,8 @@ use crate::harness::Harness;
 use crate::hashline::apply::{plan_apply, MutationState, SectionPlanInput};
 use crate::hashline::integration::{
     display_files_from_envelope, effective_for_capture, hashline_preflight_from_args,
-    render_mutation_response, render_mutation_response_with, render_rejection_response,
-    BindingGuard, DisplayFileBytes, MutationRenderInput, TransportKind,
+    render_mutation_response_with, render_rejection_response, BindingGuard, DisplayFileBytes,
+    MutationRenderInput, TransportKind,
 };
 use crate::hashline::syntax::{
     parse_hashline_patch, resolve_patch_sections_with_error as resolve_patch_sections, Baseline,
@@ -369,17 +369,18 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
                 project_root: Some(&root),
                 transport: transport_kind(ctx),
             };
-            let mut payload = if let Some(post_write) = post_write {
-                render_mutation_response_with(
-                    input,
-                    &|index| post_write.tag_context(index),
-                    |payload| {
+            let mut payload = render_mutation_response_with(
+                input,
+                &|index| post_write.as_ref()?.tag_context(index),
+                |payload| {
+                    if let Some(post_write) = &post_write {
                         post_write.append_to(payload, &envelope, &display_files);
-                    },
-                )
-            } else {
-                render_mutation_response(input)
-            };
+                    }
+                    if !envelope.preview {
+                        post_write::append_syntax(ctx, &root, &envelope, &display_files, payload);
+                    }
+                },
+            );
             if let (Some(object), Some(reason)) =
                 (payload.as_object_mut(), envelope.backup_skipped_reason())
             {
