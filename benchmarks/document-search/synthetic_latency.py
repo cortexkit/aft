@@ -30,6 +30,7 @@ class StandIn:
                       "dims": 384, "recommended_batch": {"rows": 64, "token_budget": 8192}}
         self.batch_rows = 0
         self.query_rows = 0
+        self.query_started = None
 
     def ask(self, method, params):
         if method in {"models.list", "models.catalog"}:
@@ -42,6 +43,7 @@ class StandIn:
         else:
             items = [params]
             self.query_rows += 1
+            self.query_started = time.monotonic()
         return {"fingerprint": params["required_fingerprint"], "table_epoch": params["required_epoch"],
                 "vectors": [{"id": item["id"], "content_sha256": item["content_sha256"],
                              "vector": self.vectors[int(item["content_sha256"][:8], 16) % len(self.vectors)]}
@@ -76,8 +78,13 @@ def search(call, query, engine):
     reply = call("tool_call", name="search", session_id="document-measurement", arguments={"query": query, "topK": 5})
     wall = (time.monotonic() - started) * 1000
     measurement = reply.get("document_measurement") or {}
+    reached_engine = engine.query_rows > queried
+    before_embed = (engine.query_started - started) * 1000 if reached_engine else None
+    rank_start = measurement.get("before_ranking_ms")
     return {"wall_ms": wall, "before_ranking_ms": measurement.get("before_ranking_ms"),
-            "query_reached_engine": engine.query_rows > queried,
+            "pre_embed_wall_ms": before_embed,
+            "embed_to_rank_estimate_ms": max(0, rank_start - before_embed) if rank_start is not None and before_embed is not None else None,
+            "query_reached_engine": reached_engine,
             "pending_documents": reply.get("documents_pending"),
             "walk_incomplete": reply.get("document_walk_incomplete"),
             "complete": reply.get("complete")}
@@ -105,17 +112,21 @@ def run(args, root):
             print(f"Prepared {files} files in {filled:.1f} s through AFT; submitted {engine.batch_rows} synthetic vectors", flush=True)
             if engine.batch_rows != args.passages:
                 raise RuntimeError(f"Expected {args.passages} real store rows; stand-in saw {engine.batch_rows}")
+            segments = list((storage / "document-vectors-v1").rglob("*.seg"))
+            print(f"Document vector plane: {len(segments)} segments, {sum(segment.stat().st_size for segment in segments)} bytes", flush=True)
+            if not segments:
+                raise RuntimeError("no vector segments found in the document plane")
         # A fresh AFT process has not yet handled a query. The machine's page
         # cache is not cleared; time the first query after the index is ready.
         for i in range(args.restarts):
             with aft(binary, project, storage, config, env, pids.append) as call:
                 coverage(call, files, 90)
                 time.sleep(0.25)
-                cold.append(search(call, f"What if I terminate my tenancy early, alternative {i}?", engine))
+                cold.append(search(call, f"What if I terminate my tenancy early, alternative {args.passages + i + 1}?", engine))
                 print("First search:", json.dumps(cold[-1]), flush=True)
                 if i == 0:
                     for j in range(args.warm_questions):
-                        warm.append(search(call, f"How much notice is required before I can leave, alternative {j}?", engine))
+                        warm.append(search(call, f"What if I terminate my tenancy early, alternative {args.passages + args.restarts + j + 1}?", engine))
                 resident.append(memory(pids[-1]))
         if engine.batch_rows != args.passages:
             raise RuntimeError(f"Reopening the store sent {engine.batch_rows - args.passages} more vectors")
@@ -125,6 +136,9 @@ def run(args, root):
               f"before ranking {summary(measured)} ms; wall {summary([row['wall_ms'] for row in rows])} ms; "
               f"walk incomplete {sum(bool(row['walk_incomplete']) for row in rows)}; "
               f"query reached engine {sum(row['query_reached_engine'] for row in rows)}")
+        before = [row["pre_embed_wall_ms"] for row in rows if row["pre_embed_wall_ms"] is not None]
+        after = [row["embed_to_rank_estimate_ms"] for row in rows if row["embed_to_rank_estimate_ms"] is not None]
+        print(f"{label}: pre-embedding wall {summary(before)} ms; estimated embedding-to-rank {summary(after)} ms")
     for name, column in (("RSS", 0), ("peak RSS", 1)):
         print(f"AFT {name} additional MiB against a configured empty folder: {summary([row[column] - baseline[column] for row in resident])}")
 
