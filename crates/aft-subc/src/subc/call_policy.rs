@@ -11,6 +11,8 @@
 use super::*;
 
 mod document_author;
+#[cfg(feature = "test-hooks")]
+pub use document_author::with_document_author_for_test;
 
 /// Run `work` as tool `tool` with `arguments` on `identity`, under that
 /// route's access policy, then pass its result to `finish` while the policy

@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use subc_protocol::scope::{ScopeKind, ScopeStamp};
 
 use super::{AppContext, RouteIdentity};
@@ -8,12 +10,34 @@ pub(super) fn with_author<R>(
     identity: &RouteIdentity,
     work: impl FnOnce() -> R,
 ) -> R {
-    let lookup = identity.scope.as_ref().and_then(agent_id).map(|id| {
+    let app = ctx.app();
+    with_scope_author(
+        identity.scope.as_ref(),
+        move |id, deadline| fleet_display_name(app.subc_connection_file()?, id, deadline),
+        work,
+    )
+}
+
+fn with_scope_author<R>(
+    scope: Option<&ScopeStamp>,
+    fetch: impl Fn(&str, Instant) -> Option<String> + 'static,
+    work: impl FnOnce() -> R,
+) -> R {
+    let lookup = scope.and_then(agent_id).map(|id| {
         let id = id.to_owned();
-        let app = ctx.app();
-        move |deadline| fleet_display_name(app.subc_connection_file()?, &id, deadline)
+        move |deadline| fetch(&id, deadline)
     });
     aft_tools::commands::document_author::with_lookup(lookup, work)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn with_document_author_for_test<R>(
+    scope: &ScopeStamp,
+    fetch: impl Fn(&str, Instant) -> Option<String> + 'static,
+    work: impl FnOnce() -> R,
+) -> R {
+    with_scope_author(Some(scope), fetch, work)
 }
 
 fn agent_id(scope: &ScopeStamp) -> Option<&str> {

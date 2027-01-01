@@ -168,6 +168,29 @@ fn document_author_asks_only_once_for_multiple_hunks_in_one_file() {
 }
 
 #[test]
+fn document_author_uses_the_workers_sponsor_in_word() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = context(root.path());
+    let word = root.path().join("notes.docx");
+    document(&word, true, BODY);
+    let worker = serde_json::from_value(json!({
+        "owner":{"kind":"reserved","module_id":"prefrontal"},
+        "ref":"word-worker","scope_epoch":1,"kind":"worker","owner_authorized":true,
+        "attributes":{"agent_id":"worker","on_behalf_of_agent":"sponsoring-agent"},
+    }))
+    .unwrap();
+    aft_subc::subc::with_document_author_for_test(
+        &worker,
+        |id, _| {
+            assert_eq!(id, "sponsoring-agent");
+            Some("Ada".into())
+        },
+        || assert_ok(edit(&ctx, &word, "old text", "changed text", false)),
+    );
+    assert!(xml(&word).contains("w:author=\"Ada\""));
+}
+
+#[test]
 fn document_author_does_not_ask_for_plain_untracked_preview_or_refused_edits() {
     let root = tempfile::tempdir().unwrap();
     let ctx = context(root.path());
