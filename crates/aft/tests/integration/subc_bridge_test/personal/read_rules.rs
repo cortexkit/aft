@@ -1,6 +1,6 @@
 use super::*;
 
-fn rules(entries: &[(&str, &str)]) -> Value {
+pub(super) fn rules(entries: &[(&str, &str)]) -> Value {
     json!({"version":1,"rules":entries.iter().map(|(resource, effect)| {
         json!({"resource":resource,"effect":effect})
     }).collect::<Vec<_>>()})
@@ -16,7 +16,7 @@ fn linked_read_rules_root(root: &Path) -> (tempfile::TempDir, std::path::PathBuf
     (owner, linked)
 }
 
-async fn submit(
+pub(super) async fn submit(
     stream: &mut tokio::net::TcpStream,
     channel: u16,
     corr: u64,

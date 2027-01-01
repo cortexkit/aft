@@ -1,21 +1,19 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 use subc_protocol::session::ModuleControlRequest;
-use subc_protocol::{BindIdentity, Frame, FrameType, Principal, RouteTarget, PROTOCOL_VERSION};
-use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VERSION};
-use tokio::net::{TcpListener, TcpStream};
+use subc_protocol::{BindIdentity, Frame, FrameType, Principal, RouteTarget};
+use tokio::net::TcpStream;
 
 use crate::test_helpers::{aft_binary::aft_binary, AftProcess};
 
 use super::super::{
     read_any_frame_timeout, send_control_request, send_registered_tool_call, tool_result_body,
-    FAKE_DAEMON_VERSION,
 };
-use super::accept_fake_module;
+use super::module_process::Module;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -127,72 +125,6 @@ fn seed_database(path: &Path, damage: Damage) {
     fs::write(path, bytes).unwrap();
 }
 
-struct Module(Child);
-
-impl Drop for Module {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-async fn spawn_module(
-    fixture: &Fixture,
-) -> (
-    Module,
-    TcpListener,
-    Vec<u8>,
-    [u8; subc_transport::DAEMON_ID_LEN],
-) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let key = vec![0x42; subc_transport::KEY_LEN];
-    let daemon_id = [0x24; subc_transport::DAEMON_ID_LEN];
-    let path = fixture.home.path().join("connection.json");
-    connection_file::write_atomic(
-        &path,
-        &ConnectionInfo {
-            schema: SCHEMA_VERSION,
-            wire_version: Some(PROTOCOL_VERSION),
-            endpoints: vec![Endpoint {
-                host: "127.0.0.1".into(),
-                port: listener.local_addr().unwrap().port(),
-            }],
-            key: key.clone(),
-            daemon_id,
-            pid: std::process::id(),
-            daemon_ver: FAKE_DAEMON_VERSION.into(),
-        },
-    )
-    .unwrap();
-    let module = Command::new(aft_binary())
-        .arg("--subc")
-        .arg(path)
-        .current_dir(&fixture.root)
-        .env_remove("SUBC_MODULE_ID")
-        .env_remove("SUBC_LAUNCH_NONCE")
-        .env("HOME", fixture.home.path())
-        .env("USERPROFILE", fixture.home.path())
-        .env("XDG_CONFIG_HOME", fixture.home.path().join("config"))
-        .env("XDG_DATA_HOME", fixture.home.path().join("data"))
-        .env("AFT_CACHE_DIR", fixture.home.path().join("cache"))
-        .env("AFT_STORAGE_DIR", &fixture.storage)
-        .env("AFT_TEST_DISABLE_FILE_WATCHER", "1")
-        .env(
-            "AFT_TEST_MAINTENANCE_INTERVAL_MS",
-            if fixture.fast_housekeeping {
-                "200"
-            } else {
-                "60000"
-            },
-        )
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(fs::File::create(fixture.home.path().join("module.log")).unwrap())
-        .spawn()
-        .unwrap();
-    (Module(module), listener, key, daemon_id)
-}
-
 async fn reply(stream: &mut TcpStream, corr: u64) -> Frame {
     loop {
         let frame = read_any_frame_timeout(stream, "damaged database reply").await;
@@ -236,13 +168,17 @@ struct Session {
 
 impl Session {
     async fn start(fixture: &Fixture) -> Self {
-        let (module, listener, key, daemon_id) = spawn_module(fixture).await;
-        let (stream, _) = tokio::time::timeout(
-            DEADLINE,
-            accept_fake_module(&listener, &key, &daemon_id, &[], false),
+        let (module, stream) = Module::start(
+            fixture.home.path(),
+            &fixture.root,
+            &fixture.storage,
+            if fixture.fast_housekeeping {
+                "200"
+            } else {
+                "60000"
+            },
         )
-        .await
-        .expect("the module registers");
+        .await;
         Self {
             module,
             stream,

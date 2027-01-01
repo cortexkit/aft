@@ -232,7 +232,7 @@ struct Counts {
     queries: usize,
 }
 
-struct Embedder {
+pub(crate) struct Embedder {
     url: String,
     requests: Arc<Mutex<Vec<EmbeddingRequest>>>,
     address: std::net::SocketAddr,
@@ -241,7 +241,7 @@ struct Embedder {
 }
 
 impl Embedder {
-    fn start(backend: &'static str, requires_key: bool) -> Self {
+    pub(crate) fn start(backend: &'static str, requires_key: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -326,7 +326,7 @@ impl Embedder {
             })
     }
 
-    fn settings(&self, backend: &str) -> Value {
+    pub(crate) fn settings(&self, backend: &str) -> Value {
         json!({
             "indexes": {"semantic": true, "trigram": true, "callgraph": false},
             "semantic": {"backend":backend, "model":"fixture-embedding", "base_url":self.url},

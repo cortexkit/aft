@@ -10,6 +10,8 @@ mod vectors;
 
 #[path = "personal/approval.rs"]
 mod approval;
+#[path = "personal/documents.rs"]
+mod documents;
 #[path = "personal/mutations.rs"]
 mod mutations;
 #[path = "personal/outside.rs"]

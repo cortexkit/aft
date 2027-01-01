@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use super::helpers::{canonicalize_like_product, AftProcess};
 
 #[cfg(unix)]
-mod service;
+pub(crate) mod service;
 
 // Every wait ends as soon as its event comes. macOS checks a new program before
 // its first start, which takes longer than ten seconds for a debug build.
