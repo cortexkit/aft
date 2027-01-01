@@ -1,6 +1,6 @@
 use super::*;
 
-fn project_with_history() -> tempfile::TempDir {
+pub(super) fn project_with_history() -> tempfile::TempDir {
     // History is disabled under system temp directories.
     let scratch = crate::test_helpers::cargo_manifest_dir().join("../../target/scratch");
     std::fs::create_dir_all(&scratch).unwrap();
@@ -24,7 +24,7 @@ async fn approve(stream: &mut tokio::net::TcpStream, corr: u64, name: &str, args
     );
 }
 
-async fn stop_pending(
+pub(super) async fn stop_pending(
     stream: &mut tokio::net::TcpStream,
     corr: u64,
     reverse: u64,

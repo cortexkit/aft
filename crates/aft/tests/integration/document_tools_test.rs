@@ -21,7 +21,7 @@ mod open_document;
 
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const RELS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
-const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+pub(super) const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
 const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 
@@ -39,7 +39,7 @@ fn zip(entries: &[(&str, &str)]) -> Vec<u8> {
     output.finish().unwrap().into_inner()
 }
 
-fn office(kind: &str, main: &str, entries: &[(&str, &str)]) -> Vec<u8> {
+pub(super) fn office(kind: &str, main: &str, entries: &[(&str, &str)]) -> Vec<u8> {
     let root = format!(
         r#"<Relationships xmlns="{RELS}"><Relationship Id="main" Type="{R}/officeDocument" Target="content/main.xml"/></Relationships>"#
     );
@@ -305,7 +305,7 @@ fn document_grep_finds_places_in_spreadsheets_and_mail() {
     assert_eq!(cell["matches"][0]["place"], "Budget!B2", "{cell}");
 }
 
-fn slides() -> Vec<u8> {
+pub(super) fn slides() -> Vec<u8> {
     let main = format!(
         r#"<p:presentation xmlns:p="{P}" xmlns:r="{R}"><p:sldIdLst><p:sldId id="30" r:id="slide"/></p:sldIdLst></p:presentation>"#
     );
@@ -477,7 +477,7 @@ fn xlsx() -> Vec<u8> {
     )
 }
 
-fn xlsx_with_rows(rows: &str) -> Vec<u8> {
+pub(super) fn xlsx_with_rows(rows: &str) -> Vec<u8> {
     const S: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     let sheet = format!("<worksheet xmlns='{S}'><sheetData>{rows}</sheetData></worksheet>");
     let book = format!(

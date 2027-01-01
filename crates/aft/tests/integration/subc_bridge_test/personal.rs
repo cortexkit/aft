@@ -10,6 +10,8 @@ mod vectors;
 
 #[path = "personal/approval.rs"]
 mod approval;
+#[path = "personal/documents.rs"]
+mod documents;
 #[path = "personal/mutations.rs"]
 mod mutations;
 #[path = "personal/outside.rs"]
@@ -704,6 +706,20 @@ async fn send(
 
 async fn send_envelope(stream: &mut tokio::net::TcpStream, corr: u64, body: Value) {
     send_at(stream, CH, corr, body).await;
+}
+
+async fn request_head_catalog(stream: &mut tokio::net::TcpStream, channel: u16, corr: u64) {
+    send_at(
+        stream,
+        channel,
+        corr,
+        json!({"name":"tool.catalog", "arguments":{"preset":"head"}}),
+    )
+    .await;
+    let reply = read_frame_timeout(stream, "personal head catalog").await;
+    let catalog = tool_result_body(&reply);
+    assert_eq!(reply.header.corr, corr);
+    assert!(catalog["tools"].is_array(), "{catalog}");
 }
 
 async fn send_at(stream: &mut tokio::net::TcpStream, channel: u16, corr: u64, body: Value) {

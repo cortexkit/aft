@@ -24,6 +24,8 @@ use super::{
 
 #[path = "damaged_database.rs"]
 mod damaged_database;
+#[path = "module_process.rs"]
+mod module_process;
 
 pub(super) async fn drive_pending_bind_health_daemon(input: FakeDaemonInput) {
     let FakeDaemonSession {

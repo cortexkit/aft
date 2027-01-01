@@ -480,6 +480,18 @@ fn prepare(
                             return error;
                         }
                     }
+                    // History preflight only selects backups. Check for an open
+                    // Office file before asking to restore it, not just at install.
+                    if matches!(command.as_str(), "undo" | "restore_checkpoint")
+                        && subject["undo_unavailable"] != true
+                    {
+                        use aft_base::office_lock::{check_office_lock, OfficeWrite};
+                        for path in &paths {
+                            if let Err(error) = check_office_lock(path, OfficeWrite::Restore) {
+                                return Response::from_error(&run.request_id, &error);
+                            }
+                        }
+                    }
                     paths.sort();
                     paths.dedup();
                     if command == "safety_purge" {
