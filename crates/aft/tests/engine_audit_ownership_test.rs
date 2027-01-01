@@ -330,6 +330,7 @@ fn slices() -> Vec<Slice> {
                 "crates/aft-index/src/search_state/rerank/remote.rs",
                 "crates/aft-index/src/search_state/rerank/remote_fixture.rs",
                 "crates/aft-index/src/search_state/rerank/slot.rs",
+                "crates/aft-index/src/search_state/rerank/slot/retry.rs",
                 "crates/aft-index/src/search_state/rerank/synapse.rs",
                 "crates/aft-index/src/search_state/rerank/synapse_fixture.rs",
                 "crates/aft-index/src/search_state/rerank/test_build_inputs.rs",
@@ -684,7 +685,7 @@ fn semantic_stage_modules_have_one_owner_and_the_first_slice_owns_the_seam() {
         .collect::<BTreeSet<_>>();
     assert_eq!(
         modules.len(),
-        69,
+        70,
         "every semantic lane/stage module is inventoried"
     );
     for module in modules {

@@ -1,0 +1,9 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/document_search_test.rs"
+  ],
+  "note": "The reranker's retry after an unreachable engine waits on one shared timer and ends with the project's last route. What is sent, how answers are applied, candidates, scores and order stay the same. The first search through many email documents reads them in parallel; rows for code and other text files are untouched."
+}

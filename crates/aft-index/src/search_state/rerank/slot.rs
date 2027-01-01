@@ -3,21 +3,24 @@
 //! Building a backend can need I/O: loading a model, reading a score pack,
 //! asking a server which model it serves. None of that may happen while a
 //! search waits. So each context owns a [`BackendSlot`]. Whenever the inputs
-//! that decide the backend change (the published config, or whether the
-//! process runs under the SubC daemon), the slot starts a build on its own
-//! thread and installs the result, tagged with a generation so a build for
-//! superseded inputs is discarded. A search only reads the slot: while nothing
+//! that decide the backend change, the slot starts a build off the search
+//! path. Faults go to a shared timed retry queue. A generation prevents an
+//! obsolete build from publishing after an input change or an unbind. A search
+//! only reads the slot: while nothing
 //! is installed (a build is running, failed, or reranking is off) it is not
 //! reranked, and nothing is committed for its list.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use super::{RerankSettings, SelectedBackend, FIXTURE_PACK_ENV, RECORD_PACK_ENV};
 use crate::config::{Config, RerankBackendKind, SearchConfig, SemanticBackendConfig};
 use crate::ort_install::managed::{late_onnx_runtime_for_backend, WAITING_FOR_RUNTIME};
 use crate::semantic_index::LateOnnxRuntime;
+
+mod retry;
 
 /// Quick attempts for one set of inputs before switching to search-driven probes.
 #[doc(hidden)]
@@ -27,6 +30,7 @@ pub const MAX_BUILD_ATTEMPTS: u32 = 6;
 pub(crate) const BUILD_BACKOFF: Duration = Duration::from_secs(2);
 pub(crate) const MAX_BUILD_BACKOFF: Duration = Duration::from_secs(60);
 const RECHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
+static NEXT_SLOT_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Everything that decides which backend a context uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,8 +57,7 @@ pub(crate) struct OrtInstallStorage(Option<PathBuf>);
 impl BuildInputs {
     #[doc(hidden)]
     pub fn from_config(config: &Config, under_subc: bool) -> Self {
-        // Only ONNX reads the local model cache. A remote build may keep
-        // retrying after its root closes and must not keep that cache in use.
+        // Only ONNX reads the local model cache; remote builds need no lease.
         let backend = config
             .search
             .rerank
@@ -124,6 +127,7 @@ pub enum Installed {
 
 struct SlotState {
     generation: u64,
+    suspended: bool,
     inputs: Option<BuildInputs>,
     installed: Installed,
     retry_at: Option<Instant>,
@@ -134,6 +138,7 @@ struct SlotState {
 /// change.
 #[doc(hidden)]
 pub struct BackendSlot {
+    id: u64,
     state: Arc<Mutex<SlotState>>,
     constructor: Mutex<Builder>,
     backoff: Mutex<Duration>,
@@ -157,8 +162,10 @@ impl BackendSlot {
 
     fn new(constructor: Builder, recheck_interval: Duration) -> Self {
         Self {
+            id: NEXT_SLOT_ID.fetch_add(1, Ordering::Relaxed),
             state: Arc::new(Mutex::new(SlotState {
                 generation: 0,
+                suspended: false,
                 inputs: None,
                 installed: Installed::Off,
                 retry_at: None,
@@ -187,8 +194,32 @@ impl BackendSlot {
         self.update(inputs, false);
     }
 
+    /// Cancel due and sleeping retries without waiting for any running build.
+    #[doc(hidden)]
+    pub fn suspend(&self) {
+        let mut state = lock(&self.state);
+        state.suspended = true;
+        state.generation += 1;
+        retry::remove(self.id);
+        if matches!(state.installed, Installed::NotReady(_)) {
+            // Rebind must retry even when the configuration did not change.
+            state.inputs = None;
+            state.retry_at = None;
+            state.absence_reported = false;
+        }
+    }
+
+    /// Permit a new attempt on rebind.
+    #[doc(hidden)]
+    pub fn resume(&self) -> bool {
+        std::mem::take(&mut lock(&self.state).suspended)
+    }
+
     fn update(&self, inputs: BuildInputs, requested: bool) -> Installed {
         let mut state = lock(&self.state);
+        if state.suspended {
+            return state.installed.clone();
+        }
         let changed = state.inputs.as_ref() != Some(&inputs);
         let stale_pin = matches!(&state.installed, Installed::Ready(backend) if backend.backend.needs_rebuild());
         let slow_probe = state
@@ -200,6 +231,7 @@ impl BackendSlot {
         let slow_probe = !changed && slow_probe;
         state.generation += 1;
         let generation = state.generation;
+        retry::remove(self.id);
         state.retry_at = None;
         if !slow_probe {
             state.absence_reported = false;
@@ -218,22 +250,21 @@ impl BackendSlot {
 
         let constructor = lock(&self.constructor).clone();
         let backoff = *lock(&self.backoff);
-        let shared = self.state.clone();
         let recheck_interval = self.recheck_interval;
         let attempts = if slow_probe { 1 } else { MAX_BUILD_ATTEMPTS };
-        let build = move || {
-            build_with_retries(
-                shared,
-                generation,
-                inputs,
-                constructor,
-                backoff,
-                recheck_interval,
-                attempts,
-            )
+        let attempt = Attempt {
+            id: self.id,
+            state: Arc::downgrade(&self.state),
+            generation,
+            inputs,
+            constructor,
+            backoff,
+            recheck_interval,
+            attempts,
+            number: 1,
         };
         if crate::environment::non_empty_os_var(FIXTURE_PACK_ENV).is_some() {
-            build();
+            attempt.run();
             let state = lock(&self.state);
             return if state.generation == generation {
                 state.installed.clone()
@@ -243,7 +274,7 @@ impl BackendSlot {
         }
         let spawned = std::thread::Builder::new()
             .name("aft-rerank-build".to_string())
-            .spawn(build);
+            .spawn(move || attempt.run());
         if let Err(error) = spawned {
             let mut state = lock(&self.state);
             if state.generation == generation {
@@ -265,23 +296,39 @@ impl BackendSlot {
     }
 }
 
-fn build_with_retries(
-    state: Arc<Mutex<SlotState>>,
+impl Drop for BackendSlot {
+    fn drop(&mut self) {
+        self.suspend();
+    }
+}
+
+struct Attempt {
+    id: u64,
+    state: Weak<Mutex<SlotState>>,
     generation: u64,
     inputs: BuildInputs,
     constructor: Builder,
     backoff: Duration,
     recheck_interval: Duration,
     attempts: u32,
-) {
-    let mut wait = backoff;
-    for attempt in 1..=attempts {
-        if lock(&state).generation != generation {
+    number: u32,
+}
+
+impl Attempt {
+    fn run(mut self) {
+        if self
+            .state
+            .upgrade()
+            .is_none_or(|state| lock(&state).generation != self.generation)
+        {
             return;
         }
-        let built = constructor(&inputs);
+        let built = (self.constructor)(&self.inputs);
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
         let mut current = lock(&state);
-        if current.generation != generation {
+        if current.generation != self.generation {
             // The inputs changed while this build ran; a newer build owns the
             // slot.
             return;
@@ -289,16 +336,13 @@ fn build_with_retries(
         match built {
             Ok(None) => {
                 current.installed = Installed::Off;
-                return;
             }
             Ok(Some(backend)) => {
                 current.installed = Installed::Ready(backend);
-                return;
             }
             Err(BuildFailure::RuntimePending) => {
                 current.installed = Installed::NotReady(WAITING_FOR_RUNTIME.to_owned());
                 current.retry_at = Some(Instant::now() + BUILD_BACKOFF);
-                return;
             }
             Err(BuildFailure::Absent(reason)) => {
                 if !current.absence_reported {
@@ -306,24 +350,31 @@ fn build_with_retries(
                     current.absence_reported = true;
                 }
                 current.installed = Installed::NotReady(reason);
-                current.retry_at = Some(Instant::now() + recheck_interval);
-                return;
+                current.retry_at = Some(Instant::now() + self.recheck_interval);
             }
             Err(BuildFailure::Fault(reason)) => {
+                let attempt = self.number;
+                let attempts = self.attempts;
                 crate::slog_warn!(
                     "rerank backend build failed (attempt {attempt}/{attempts}): {reason}"
                 );
                 current.installed = Installed::NotReady(reason);
                 current.absence_reported = false;
+                let recheck_interval = self.recheck_interval;
                 if attempt == attempts {
                     current.retry_at = Some(Instant::now() + recheck_interval);
                     return;
                 }
+                let at = Instant::now() + self.backoff;
+                self.number += 1;
+                self.backoff = (self.backoff * 2).min(MAX_BUILD_BACKOFF);
+                // Invalidation takes the same slot lock before clearing its
+                // timer, so an obsolete attempt cannot requeue after unbind.
+                if !retry::schedule(at, self) {
+                    current.retry_at = Some(Instant::now() + recheck_interval);
+                }
             }
         }
-        drop(current);
-        std::thread::sleep(wait);
-        wait = (wait * 2).min(MAX_BUILD_BACKOFF);
     }
 }
 
@@ -517,6 +568,76 @@ mod tests {
     use crate::synapse_embed::route_fixture::{Computer, Daemon, Reply};
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    fn enabled_inputs() -> BuildInputs {
+        let mut config = Config::default();
+        config.search.rerank = Some(RerankConfig {
+            backend: Some(RerankBackendKind::Synapse),
+            ..RerankConfig::default()
+        });
+        BuildInputs::from_config(&config, true)
+    }
+
+    fn wait_for(mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(
+                Instant::now() < deadline,
+                "backend did not reach expected state"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn suspending_or_dropping_a_slot_removes_its_timer() {
+        let slot = BackendSlot::with_constructor(Arc::new(|_| Err("unavailable".into())));
+        *lock(&slot.backoff) = Duration::from_secs(600);
+        let id = slot.id;
+        let inputs = enabled_inputs();
+        slot.reconcile(inputs.clone());
+        wait_for(|| retry::contains(id));
+        slot.suspend();
+        assert!(!retry::contains(id));
+        assert!(slot.resume());
+        slot.reconcile(inputs);
+        wait_for(|| retry::contains(id));
+        drop(slot);
+        assert!(!retry::contains(id));
+    }
+
+    #[test]
+    fn unbind_while_a_due_retry_is_running_does_not_strand_the_rebound_slot() {
+        let (entered, due) = mpsc::channel();
+        let (release, proceed) = mpsc::channel();
+        let proceed = Mutex::new(proceed);
+        let calls = AtomicUsize::new(0);
+        let inputs = enabled_inputs();
+        let slot = BackendSlot::with_constructor(Arc::new(move |_| {
+            match calls.fetch_add(1, Ordering::SeqCst) {
+                0 => Err("unavailable".into()),
+                1 => {
+                    entered.send(()).unwrap();
+                    lock(&proceed).recv_timeout(Duration::from_secs(5)).unwrap();
+                    Err("obsolete failure".into())
+                }
+                2 => Ok(None),
+                n => panic!("unexpected attempt {n}"),
+            }
+        }));
+        *lock(&slot.backoff) = Duration::ZERO;
+        slot.reconcile(inputs.clone());
+        due.recv_timeout(Duration::from_secs(5)).unwrap();
+        slot.suspend();
+        assert!(!retry::contains(slot.id));
+        slot.reconcile(inputs.clone());
+        assert!(lock(&slot.state).inputs.is_none());
+        assert!(slot.resume());
+        slot.reconcile(inputs);
+        wait_for(|| matches!(lock(&slot.state).installed, Installed::Off));
+        release.send(()).unwrap();
+    }
 
     #[test]
     fn synapse_slot_finds_a_late_download_and_repins_after_refusals() {
@@ -560,16 +681,6 @@ mod tests {
         });
         let inputs = BuildInputs::from_config(&config, true);
         let slot = BackendSlot::new(Arc::new(build), Duration::from_millis(25));
-        let wait_for = |condition: &mut dyn FnMut() -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !condition() {
-                assert!(
-                    Instant::now() < deadline,
-                    "backend did not reach expected state"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
         assert!(matches!(slot.read(inputs.clone()), Installed::NotReady(_)));
         wait_for(&mut || {
             lock(&slot.state)
