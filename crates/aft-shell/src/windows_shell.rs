@@ -68,10 +68,8 @@ impl WindowsShell {
         name.into_owned().into()
     }
 
-    /// Argument vector to pass alongside the user's command string.
-    /// PowerShell variants take `-Command <string>`; cmd takes `/D /C <string>`
-    /// (`/D` disables AutoRun macros that could otherwise inject env-trust
-    /// behavior into our isolated invocation); POSIX shells take `-c <string>`.
+    /// Run wrapper text inline in tests; production passes a private wrapper file.
+    #[cfg(test)]
     pub(crate) fn args<'a>(&'a self, command: &'a str) -> Vec<&'a str> {
         match self {
             WindowsShell::Pwsh | WindowsShell::Powershell => vec![
