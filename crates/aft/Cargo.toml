@@ -221,7 +221,7 @@ rustls.workspace = true
 # compile-time regex selection without pulling in onig's C library.
 tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
 cortexkit-role-tool-provider = "=0.15.50"
-cortexkit-role-llm-runner = "=0.10.120"
+cortexkit-role-llm-runner = "=0.10.136"
 cortexkit-role-tool-display = "=0.1.19"
 cortexkit-doctor = "=0.7.12"
 cortexkit-causes = "=0.1.3"

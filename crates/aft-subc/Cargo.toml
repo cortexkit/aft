@@ -77,7 +77,7 @@ rustls.workspace = true
 # runs only at the --subc transport edge; AFT's command core stays synchronous.
 cortexkit-persona = "=0.3.1"
 cortexkit-role-tool-provider = "=0.15.50"
-cortexkit-role-llm-runner = "=0.10.120"
+cortexkit-role-llm-runner = "=0.10.136"
 cortexkit-role-tool-display = "=0.1.19"
 cortexkit-role-agent-data = "=0.5.6"
 cortexkit-role-agent-orchestrator = "=0.3.0"
@@ -141,7 +141,7 @@ aft-net = { path = "../aft-net", version = "0.90.0", features = ["test-support"]
 aft-db = { path = "../aft-db", version = "0.90.0", features = ["test-support"] }
 cortexkit-test-support = "=0.1.21"
 cortexkit-role-tool-provider = { version = "=0.15.50", features = ["test-vectors"] }
-cortexkit-role-llm-runner = { version = "=0.10.120", features = ["test-vectors"] }
+cortexkit-role-llm-runner = { version = "=0.10.136", features = ["test-vectors"] }
 cortexkit-role-agent-data = { version = "=0.5.6", features = ["test-vectors"] }
 cortexkit-role-agent-orchestrator = { version = "=0.3.0", features = ["test-vectors"] }
 subc-client-rs = { version = "=0.52.53", features = ["test-support"] }
