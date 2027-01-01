@@ -16,6 +16,13 @@ const TOTAL_PREVIEW_PARSE: Duration = Duration::from_millis(150);
 const PREVIEW_CACHE_BYTES: usize = 4 * 1024 * 1024;
 const PREVIEW_CACHE_FILES: usize = 64;
 
+/// Source code that exact search may still have read, because
+/// `search_index_max_file_size` allows it, but that is too large to parse here.
+pub(super) fn is_source_too_large(path: &Path) -> bool {
+    super::exact_lane::is_definition_source(path)
+        && crate::bounded_io::metadata(path).is_ok_and(|file| file.len() > MAX_SOURCE_BYTES)
+}
+
 /// A checked file snapshot suitable for search-time syntax work. The length
 /// check at open also covers files that grew since a prior observation.
 pub(super) fn read_parse_source(path: &Path) -> Option<Arc<request_files::RequestFile>> {
