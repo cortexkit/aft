@@ -61,6 +61,17 @@ pub(super) fn read_with_capture(
                 None,
             ));
         }
+        if let Some(input) = crate::commands::document::Input::prepare_unsupported(
+            path,
+            &buffer[..filled],
+            &mut file,
+            file_size,
+        )? {
+            let size = input.size;
+            return Ok(input
+                .conversion_response(&crate::root_cache::cache_root(&ctx.config()), &req.id)
+                .unwrap_or_else(|| ranged_line::binary(req, size)));
+        }
     }
     if let Some(media) = sniff_media(&buffer[..filled.min(MEDIA_MAGIC_BYTES)]) {
         return read_media(req, media, file, buffer, filled);

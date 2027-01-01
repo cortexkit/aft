@@ -261,7 +261,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         .as_ref()
         .map(|saved| serde_json::json!(saved.path()));
 
-    let (scope, missing_roots) = match grep_executor::resolve_partial_grep_scope(
+    let (mut scope, missing_roots) = match grep_executor::resolve_partial_grep_scope(
         ctx,
         saved_path.as_ref().or_else(|| req.params.get("path")),
         max_results,
@@ -326,7 +326,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         .then(|| {
             grep_executor::documents::search(
                 ctx,
-                &scope,
+                &mut scope,
                 &project_root,
                 &filters,
                 &params,
@@ -634,21 +634,10 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     }
     if let Some(documents) = &document_result {
         documents::disclose(&mut body, &documents.report, &project_root);
-    }
-    if document_enabled
-        && result.total_matches == 0
-        && !documents_in_scope
-        && !scope.explicit_single_file
-    {
-        if let Some(note) = grep_executor::documents::omitted(
-            ctx,
-            &scope,
-            &filters,
-            &project_root,
-            &params,
-            &named_formats,
-        ) {
-            documents::append(&mut body, &note);
+        if result.total_matches == 0 {
+            if let Some(note) = documents.report.omitted.note(true) {
+                documents::append(&mut body, &note);
+            }
         }
     }
 

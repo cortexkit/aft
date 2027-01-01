@@ -49,7 +49,7 @@ struct Accumulator {
     rows: BTreeMap<(PathBuf, u32), GrepMatch>,
 }
 
-pub use scope::{is_plain, omitted};
+pub use scope::{is_plain, Omitted};
 pub use visit::{scan, DocumentReport};
 
 /// A grep matcher that shares the original-file access check and text read
@@ -108,7 +108,7 @@ impl<'a> PatternMatches<'a> {
 /// in parallel; cache misses are extracted one at a time, newest first.
 pub fn search(
     ctx: &impl IndexHost,
-    scope: &GrepScope,
+    scope: &mut GrepScope,
     project: &Path,
     filters: &PathFilters,
     params: &GrepParams,
@@ -117,7 +117,7 @@ pub fn search(
     pattern: &CompiledPattern,
     deadline: Instant,
     open: impl Fn(&Path, Instant) -> std::io::Result<Option<aft_base::native_stat::NativeStat>> + Sync,
-    read: impl Fn(&Path, &Path, Instant, bool) -> std::io::Result<source::Outcome>,
+    read: impl Fn(&Path, &Path, Instant, bool) -> std::io::Result<source::ReadOutcome>,
 ) -> Option<DocumentGrep> {
     let matches = PatternMatches::new(pattern, deadline, params.max_results);
     let report = scan(
@@ -129,6 +129,7 @@ pub fn search(
         named_files,
         named_formats,
         deadline,
+        true,
         open,
         read,
         |_, identity| matches.may_match(identity),
@@ -288,6 +289,7 @@ fn place(
         Format::Pdf => PartKind::Page,
         Format::Epub => PartKind::Chapter,
         Format::Email | Format::Mailbox => PartKind::Message,
+        Format::Unsupported(_) => return "document".into(),
     };
     let Some(part) = parts.iter().rev().find(|part| part.kind == kind) else {
         return "document".into();

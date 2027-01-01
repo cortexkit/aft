@@ -73,6 +73,7 @@ impl Key {
             Format::Email => "email",
             Format::Mailbox => "mailbox",
             Format::Pdf => "pdf",
+            Format::Unsupported(probe) => probe.cache_key(),
         };
         (
             hash[..2].to_owned(),

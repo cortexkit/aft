@@ -2776,6 +2776,8 @@ struct Published {
     /// its [`TextSegment`]s from them without reading the segments again.
     texts: Vec<(usize, TextSections)>,
     membership: TextMembership,
+    /// Positions of document names, shared by every search on this publication.
+    documents: Vec<usize>,
     graph: Arc<StoredSlices>,
     /// The graph's producer, checked against the paths before opening its records.
     graph_version: Option<String>,
@@ -2902,6 +2904,10 @@ impl CheckoutView {
     #[must_use]
     pub fn state(&self) -> &CheckoutState {
         &self.published.state
+    }
+
+    pub(crate) fn published_documents(&self) -> &[usize] {
+        &self.published.documents
     }
 
     /// Names what text answers this view gives: it differs between two
@@ -4130,6 +4136,7 @@ impl MemoryParts {
             segments,
             texts,
             membership,
+            documents,
             graph,
             graph_built: _,
             unparsed,
@@ -4145,8 +4152,10 @@ impl MemoryParts {
             + state.heap_bytes(seen)
             + segments.heap_bytes(seen)
             + lease.heap_bytes(seen);
-        self.text +=
-            texts.heap_bytes(seen) + membership.heap_bytes(seen) + path_texts.heap_bytes(seen);
+        self.text += texts.heap_bytes(seen)
+            + membership.heap_bytes(seen)
+            + path_texts.heap_bytes(seen)
+            + documents.heap_bytes(seen);
         self.callgraph +=
             graph.heap_bytes(seen) + unparsed.heap_bytes(seen) + dead_code.heap_bytes(seen);
     }

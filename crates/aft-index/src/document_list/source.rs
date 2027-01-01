@@ -187,6 +187,12 @@ pub enum Outcome {
     Failed(DocumentError),
 }
 
+/// A checked read may also supply the evidence to reuse its result on a later call.
+pub struct ReadOutcome {
+    pub answer: Outcome,
+    pub remembered: Option<(NativeStat, DocumentIdentity)>,
+}
+
 /// The caller has just admitted and opened the original file. Only now can
 /// its unchanged stamp stand in for reading and hashing the bytes again.
 pub fn known(cache: &Path, identity: &DocumentIdentity, scans: bool) -> Option<Outcome> {

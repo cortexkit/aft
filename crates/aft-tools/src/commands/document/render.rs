@@ -19,6 +19,7 @@ pub(in crate::commands) fn format_name(format: Format) -> &'static str {
         Format::Email => "Email",
         Format::Mailbox => "Mailbox",
         Format::Pdf => "PDF",
+        Format::Unsupported(_) => "Unsupported document",
     }
 }
 
@@ -30,6 +31,7 @@ fn main_part(format: Format) -> (PartKind, &'static str) {
         Format::Epub => (PartKind::Chapter, "chapter"),
         Format::Email | Format::Mailbox => (PartKind::Message, "message"),
         Format::Pdf => (PartKind::Page, "page"),
+        Format::Unsupported(_) => (PartKind::Heading, "heading"),
     }
 }
 

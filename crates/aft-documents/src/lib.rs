@@ -22,6 +22,7 @@ mod scans;
 mod text;
 #[doc(hidden)]
 pub mod trigrams;
+mod unsupported;
 
 pub use aft_base::office_lock::lock_file_beside;
 pub use edit::{EditAuthor, EditNote, EditRefusal, EditRequest, EditedDocument, FormulaRefusal};
@@ -32,6 +33,7 @@ pub use process::DocumentReader;
 pub use process::SCANS_SUPPORTED;
 pub use scans::{ScanCandidate, ScanSummary, SCAN_TEXT_WARNING};
 pub use text::{DocumentText, Gap, GapKind, Locator, Part, PartKind, PartSource, TextBuilder};
+pub use unsupported::{Conversion, UnsupportedProbe};
 
 /// What one document may cost. A reader checks these while it works, not afterwards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -83,5 +85,10 @@ pub fn read(format: Format, bytes: &[u8], limits: &Limits) -> Result<DocumentTex
         }
         Format::Email | Format::Mailbox => readers::mail::read(format, bytes, limits),
         Format::Pdf => readers::pdf::read(bytes, limits),
+        Format::Unsupported(probe) => Err(probe
+            .identify(bytes)
+            .map_or(DocumentError::NotSupported, |format| {
+                DocumentError::NeedsConversion { format }
+            })),
     }
 }

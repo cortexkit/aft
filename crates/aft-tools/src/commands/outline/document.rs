@@ -11,7 +11,23 @@ use crate::commands::document::{self, Input, Mode, Opened, Outcome, Summary};
 use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
 
-pub(super) fn document_outline(
+pub(super) fn outline_named(
+    req: &RawRequest,
+    ctx: &AppContext,
+    path: &Path,
+    file: &str,
+) -> Option<Response> {
+    let input = document::probe_named(path, false)?;
+    if matches!(input.format, Format::Unsupported(_)) {
+        return input.conversion_response(&crate::root_cache::cache_root(&ctx.config()), &req.id);
+    }
+    super::capture::single_file();
+    let response = document_outline(req, ctx, input, path, file);
+    super::capture::single_done(response.data["complete"] == true);
+    Some(response)
+}
+
+fn document_outline(
     req: &RawRequest,
     ctx: &AppContext,
     input: Input,
