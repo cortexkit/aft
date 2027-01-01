@@ -49,10 +49,12 @@ python3 crates/aft/examples/page_model_trial/smoke.py \
 
 This uses the repository's synthetic scanned PDF, the real confined document
 child and real `read` and `grep` handlers. It needs no Python packages, kit or
-network. On macOS, AFT runs native OCR; on Linux, `--fake` seeds simple OCR
-geometry to avoid portable model downloads, but still rasterizes with the real
-child. Windows cannot run the trial because the trial's page endpoint is
-Unix-only. To build both executables, use:
+network. On macOS, AFT runs Apple's native text recognition. The smoke test
+cannot pass on virtual Macs where that recognition is unavailable: it can read
+the PDF but never reaches the table-model requests. On Linux, `--fake` seeds
+simple OCR geometry to avoid portable model downloads, but still rasterizes
+with the real child. Windows cannot run the trial because the trial's page
+endpoint is Unix-only. To build both executables, use:
 
 ```sh
 cargo build --profile stage -p agent-file-tools --features test-hooks,aft-tools/test-support \
