@@ -85,6 +85,7 @@ fn document_fill_timer_does_not_read_finished_files_or_membership() {
             }));
             checkout.configure_document_text(super::super::documents::Settings {
                 cache: cache.to_path_buf(),
+                model_storage: cache.to_path_buf(),
                 read_deny: Vec::new(),
                 scans: false,
             });

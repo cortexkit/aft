@@ -365,21 +365,10 @@ pub(super) mod capture_reads;
 
 // Every host displays this Rust-owned text verbatim instead of reconstructing
 // an unsafe preview from bash_status or the capture files after a restart.
+// The capture file's path follows this sentence. `bash_status` withholds the
+// same output, so the sentence must not send the agent there.
 pub(super) const RESTART_PREVIEW_WITHHELD: &str =
-    "Output preview withheld: this task's secret values aren't available after the daemon restarted; read the output with bash_status.";
-/// The watch-match form of [`RESTART_PREVIEW_WITHHELD`]. A watch usually
-/// fires while its task still runs, and `bash_status` shows no output for a
-/// running task, so the notice names the output file to read instead.
-pub(super) const RESTART_WATCH_PREVIEW_WITHHELD: &str =
-    "Output preview withheld: this task's secret values aren't available after the daemon restarted.";
-
-pub(super) fn restart_preview_withheld() -> &'static str {
-    if aft_base::tool_gate::reply_tool_available("bash_status") {
-        RESTART_PREVIEW_WITHHELD
-    } else {
-        RESTART_WATCH_PREVIEW_WITHHELD
-    }
-}
+    "Output preview withheld: this task's secret values aren't available after the daemon restarted. Read the output file instead.";
 pub(super) const TRUNCATED_PREVIEW_WITHHELD: &str =
     "Part of the output is left out here, because it could show part of a password or key. Read it again when the command has written more or has ended.";
 
@@ -419,16 +408,16 @@ impl UnavailablePreview {
         Self {
             line_limit: false,
             restart: true,
-            reason: restart_preview_withheld(),
+            reason: RESTART_PREVIEW_WITHHELD,
         }
     }
 }
 
 /// What a watch notice shows in place of output withheld after a restart:
-/// [`RESTART_WATCH_PREVIEW_WITHHELD`] and, when known, the capture file the
+/// [`RESTART_PREVIEW_WITHHELD`] and, when known, the capture file the
 /// match was found in, so the agent can read it directly.
 pub(super) fn restart_watch_notice(output_file: Option<&std::path::Path>) -> String {
-    let mut notice = RESTART_WATCH_PREVIEW_WITHHELD.to_string();
+    let mut notice = RESTART_PREVIEW_WITHHELD.to_string();
     if let Some(path) = output_file {
         notice.push_str("\nOutput file: ");
         notice.push_str(&aft_redactor(&path.to_string_lossy()));
@@ -1184,7 +1173,7 @@ impl BgTaskRegistry {
         let secrets = if !has_live_values && self.recovered_capture_can_preview(metadata, paths) {
             Default::default()
         } else if !has_live_values && Self::requires_recovered_capture_proof(metadata) {
-            return withhold(restart_preview_withheld());
+            return withhold(RESTART_PREVIEW_WITHHELD);
         } else {
             match super::agent_output::agent_secret_values(self, metadata, task.as_deref()) {
                 Ok(values) => values,
@@ -1220,7 +1209,7 @@ impl BgTaskRegistry {
             .then_some(&empty_secrets)
         });
         let Some(secrets) = secrets else {
-            return withheld_preview(restart_preview_withheld(), cache);
+            return withheld_preview(RESTART_PREVIEW_WITHHELD, cache);
         };
         let secrets = &self.with_chat_output_masks(&metadata.session_id, secrets.clone());
         if cache.output_preview.is_empty() {

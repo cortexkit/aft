@@ -3111,29 +3111,15 @@ fn write_format_validate_impl(
                 syntax_skipped_reason = check.skipped_reason;
                 return check.valid;
             }
-            let check = check_edited_source_syntax(language_path, source);
+            let check = check_final_edit_syntax_with_original(
+                tool_policy,
+                language_path,
+                source,
+                pre_write_content.as_deref(),
+                &mut was_syntax_valid,
+            );
             syntax_skipped_reason = check.skipped_reason;
-            let syntax_valid = check.valid;
-            #[cfg(all(test, unix))]
-            swift::rollback_diagnostics::record(path, "edited tree-sitter validity", syntax_valid);
-            if bash::applies(language_path) {
-                bash::confirm_if_needed(
-                    tool_policy,
-                    source,
-                    pre_write_content.as_deref(),
-                    &mut was_syntax_valid,
-                    syntax_valid,
-                )
-            } else {
-                swift::confirm_if_needed(
-                    tool_policy,
-                    language_path,
-                    source,
-                    pre_write_content.as_deref(),
-                    &mut was_syntax_valid,
-                    syntax_valid,
-                )
-            }
+            check.valid
         });
     #[cfg(all(test, unix))]
     swift::rollback_diagnostics::record(
@@ -3262,6 +3248,40 @@ fn write_format_validate_impl(
 pub struct SyntaxVerdict {
     pub valid: Option<bool>,
     pub skipped_reason: Option<&'static str>,
+}
+
+/// Check final edit bytes without using the verdict to decide whether to roll back.
+pub fn check_final_edit_syntax(
+    tool_policy: &dyn tool_launcher::ToolLauncher,
+    path: &Path,
+    source: &str,
+) -> SyntaxVerdict {
+    check_final_edit_syntax_with_original(tool_policy, path, source, None, &mut None)
+}
+
+fn check_final_edit_syntax_with_original(
+    tool_policy: &dyn tool_launcher::ToolLauncher,
+    path: &Path,
+    source: &str,
+    original: Option<&str>,
+    original_valid: &mut Option<bool>,
+) -> SyntaxVerdict {
+    let mut check = check_edited_source_syntax(path, source);
+    #[cfg(all(test, unix))]
+    swift::rollback_diagnostics::record(path, "edited tree-sitter validity", check.valid);
+    check.valid = if bash::applies(path) {
+        bash::confirm_if_needed(tool_policy, source, original, original_valid, check.valid)
+    } else {
+        swift::confirm_if_needed(
+            tool_policy,
+            path,
+            source,
+            original,
+            original_valid,
+            check.valid,
+        )
+    };
+    check
 }
 
 impl SyntaxVerdict {

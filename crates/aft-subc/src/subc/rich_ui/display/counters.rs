@@ -96,10 +96,15 @@ counters! {
     AlreadyStored => "already_stored",
     WriterCloseRoute => "writer_close_route_failed",
     WriterStopped => "writer_stopped",
+    StagingLost => "staging_lost_before_announcement",
 }
 
 pub(in crate::subc::rich_ui) fn count(counter: Counter) {
-    COUNTS[counter as usize].fetch_add(1, Ordering::Relaxed);
+    count_many(counter, 1);
+}
+
+pub(super) fn count_many(counter: Counter, count: u64) {
+    COUNTS[counter as usize].fetch_add(count, Ordering::Relaxed);
 }
 
 #[cfg(test)]

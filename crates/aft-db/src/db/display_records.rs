@@ -282,6 +282,27 @@ pub fn persist(conn: &Connection, id: &str, bytes: &[u8], now_ms: i64) -> rusqli
     Ok(true)
 }
 
+/// Stage an ordinary display record without waiting on the shared connection
+/// or SQLite's write lock. In either case the caller retains it for retry.
+pub fn try_stage(
+    db: &super::DbMutex,
+    id: &str,
+    bytes: &[u8],
+    now_ms: i64,
+    on_stored: impl Fn(),
+) -> bool {
+    matches!(
+        super::maintenance_write(db, Duration::ZERO, |conn| {
+            let stored = persist(conn, id, bytes, now_ms)?;
+            if stored {
+                on_stored();
+            }
+            Ok(stored)
+        }),
+        Ok(true)
+    )
+}
+
 fn remove_if_expired(conn: &Connection, id: &str, now_ms: i64) -> rusqlite::Result<()> {
     conn.execute(
         &format!("DELETE FROM display_records WHERE record_id=?1 AND {EXPIRY} < ?2"),

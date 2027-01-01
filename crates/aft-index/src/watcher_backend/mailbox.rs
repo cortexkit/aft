@@ -20,15 +20,39 @@ pub(super) enum Message {
     Events(Events),
     Loss,
     Wake,
+    #[cfg(target_os = "linux")]
+    Failed(notify::Error),
 }
 
 #[derive(Debug)]
-pub(super) struct Wake(Sender<()>);
+pub(super) struct Wake {
+    channel: Sender<()>,
+    #[cfg(target_os = "linux")]
+    worker: std::sync::OnceLock<super::workers::Signal>,
+}
 
 impl Wake {
     pub(super) fn signal(&self) -> bool {
         // A pending wake already sends the backend around to check its controls.
-        !matches!(self.0.try_send(()), Err(TrySendError::Disconnected(())))
+        let alive = !matches!(
+            self.channel.try_send(()),
+            Err(TrySendError::Disconnected(()))
+        );
+        #[cfg(target_os = "linux")]
+        self.kick_worker();
+        alive
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn connect(&self, worker: super::workers::Signal) {
+        let _ = self.worker.set(worker);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn kick_worker(&self) {
+        if let Some(worker) = self.worker.get() {
+            worker.wake();
+        }
     }
 }
 
@@ -37,13 +61,27 @@ pub(super) struct NativeSender {
     data: Sender<Events>,
     loss: Arc<AtomicBool>,
     wake: Arc<Wake>,
+    #[cfg(target_os = "linux")]
+    failure: Sender<notify::Error>,
 }
 
 impl NativeSender {
+    #[cfg(target_os = "linux")]
+    pub(super) fn fail(&self, error: notify::Error) {
+        // A dead reader cannot send any more events. Its terminal notice
+        // must not be dropped even when the ordinary mailbox is full.
+        let _ = self.failure.try_send(error);
+        self.wake.signal();
+    }
+
     /// False means the queue dropped these events and recorded the loss instead.
     pub(super) fn send(&self, events: Events) -> Result<bool, ()> {
         match self.data.try_send(events) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                #[cfg(target_os = "linux")]
+                self.wake.kick_worker();
+                Ok(true)
+            }
             Err(TrySendError::Full(_)) => {
                 if !self.loss.swap(true, Ordering::AcqRel) {
                     self.wake.signal();
@@ -59,17 +97,27 @@ pub(super) struct Mailbox {
     data: Receiver<Events>,
     loss: Arc<AtomicBool>,
     wake: Receiver<()>,
+    #[cfg(target_os = "linux")]
+    failure: Receiver<notify::Error>,
 }
 
 pub(super) fn channel() -> (NativeSender, Mailbox, Arc<Wake>) {
     let (data, input) = crossbeam_channel::bounded(NATIVE_QUEUE_CAPACITY);
     let (signal, wake) = crossbeam_channel::bounded(1);
-    let signal = Arc::new(Wake(signal));
+    let signal = Arc::new(Wake {
+        channel: signal,
+        #[cfg(target_os = "linux")]
+        worker: std::sync::OnceLock::new(),
+    });
     let loss = Arc::new(AtomicBool::new(false));
+    #[cfg(target_os = "linux")]
+    let (failure_tx, failure) = crossbeam_channel::bounded(1);
     let tx = NativeSender {
         data,
         loss: loss.clone(),
         wake: signal.clone(),
+        #[cfg(target_os = "linux")]
+        failure: failure_tx,
     };
     (
         tx,
@@ -77,6 +125,8 @@ pub(super) fn channel() -> (NativeSender, Mailbox, Arc<Wake>) {
             data: input,
             loss,
             wake,
+            #[cfg(target_os = "linux")]
+            failure,
         },
         signal,
     )
@@ -104,6 +154,10 @@ impl Mailbox {
         &self,
         deadline: Option<Instant>,
     ) -> Result<Message, mpsc::RecvTimeoutError> {
+        #[cfg(target_os = "linux")]
+        if let Ok(error) = self.failure.try_recv() {
+            return Ok(Message::Failed(error));
+        }
         let timer = deadline.map_or_else(crossbeam_channel::never, crossbeam_channel::at);
         crossbeam_channel::select_biased! {
             recv(self.wake) -> wake => wake.map(|()| Message::Wake).map_err(|_| mpsc::RecvTimeoutError::Disconnected),
@@ -127,6 +181,21 @@ pub(super) fn next_deadline(first: Option<Instant>, second: Option<Instant>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminal_reader_error_has_room_in_a_full_mailbox() {
+        let (sender, receiver, _) = channel();
+        for _ in 0..NATIVE_QUEUE_CAPACITY {
+            assert!(sender
+                .send(Ok(notify::Event::new(notify::EventKind::Other)))
+                .unwrap());
+        }
+        sender.fail(notify::Error::generic("reader stopped"));
+        assert!(
+            matches!(receiver.receive(Some(Instant::now())), Ok(Message::Failed(error)) if error.to_string() == "reader stopped")
+        );
+    }
 
     #[test]
     fn index_store_regression_native_queue_bounds_callback_backlog() {

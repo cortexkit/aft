@@ -444,6 +444,7 @@ fn resolve_zoom_file(
         } else {
             let (outcome, scans) = input.resolve_open(
                 &root,
+                &ctx.storage_dir(),
                 super::document::deadline(),
                 config.documents_scans,
                 req.session(),

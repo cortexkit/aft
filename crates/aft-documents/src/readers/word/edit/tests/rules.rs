@@ -31,6 +31,23 @@ fn edit_refuses_signed_enforced_and_tracking_packages() {
 }
 
 #[test]
+fn tracked_author_is_not_needed_for_a_refused_or_unchanged_edit() {
+    let body =
+        "<w:p><w:fldSimple w:instr='PAGE'><w:r><w:t>computed</w:t></w:r></w:fldSimple></w:p>";
+    let settings = format!("<w:settings xmlns:w='{WORD}'><w:trackRevisions/></w:settings>");
+    let parts = [("word/settings.xml", settings.as_str())];
+    assert_eq!(
+        attempt(body, "", &parts, |old| old.replace("computed", "new")).unwrap_err(),
+        EditRefusal::Computed
+    );
+    let bytes = document(body, "", &parts);
+    let limits = Limits::default();
+    let text = crate::read(Format::Word, &bytes, &limits).unwrap().text;
+    let unchanged = edit(bytes.clone(), EditRequest::new(&text, &text), &limits).unwrap();
+    assert_eq!(unchanged.bytes, bytes);
+}
+
+#[test]
 fn edit_preserves_ranges_inserted_runs_and_unrendered_markers() {
     let body = "<w:p><w:bookmarkStart w:id='2' w:name='keep'/><w:permStart w:id='5'/><w:ins w:id='12' w:author='Made up'><w:r><w:t>pre</w:t></w:r><w:proofErr w:type='spellStart'/><w:r><w:t>view</w:t></w:r></w:ins><w:bookmarkEnd w:id='2'/><w:permEnd w:id='5'/></w:p>";
     let edited = attempt(body, "", &[], |text| text.replace("preview", "final")).unwrap();

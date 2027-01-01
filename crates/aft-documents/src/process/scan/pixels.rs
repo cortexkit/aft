@@ -14,7 +14,7 @@ impl Raster {
         (count != 0 && count <= MAX_PIXELS).then_some(count as usize)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub fn is_blank(&self) -> bool {
         let Some(&first) = self.gray.first() else {
             return true;

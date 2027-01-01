@@ -309,6 +309,48 @@ pub fn verify_exact_matches_in_text_with_member(
     )
 }
 
+/// A prepared exact pass, reused when several passes check the same file.
+#[doc(hidden)]
+pub struct ExactFileQuery<'a> {
+    declaration: Option<DeclarationQuery<'a>>,
+    phrase: String,
+    tokens: Vec<String>,
+    member: Option<QualifiedMember>,
+}
+
+impl<'a> ExactFileQuery<'a> {
+    #[doc(hidden)]
+    pub fn new(query: &'a str, declaration: bool) -> Self {
+        Self {
+            declaration: declaration.then(|| DeclarationQuery::new(query)).flatten(),
+            phrase: normalize_exact_phrase(exact_phrase(query)),
+            tokens: exact_verification_tokens(query),
+            member: qualified_member_name(query),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn verify(
+        &self,
+        path: &Path,
+        source: &str,
+        prepared: impl FnOnce() -> Arc<PreparedExactText>,
+    ) -> Option<Vec<CandidateResult>> {
+        if let Some(declaration) = &self.declaration {
+            declaration.verify(path, source)
+        } else {
+            verify_prepared_exact_matches(
+                path,
+                source,
+                &prepared(),
+                &self.phrase,
+                &self.tokens,
+                self.member.as_ref().map(|member| member.member.as_str()),
+            )
+        }
+    }
+}
+
 struct PreparedExactSymbol {
     name: String,
     range: SymbolOffsetRange,

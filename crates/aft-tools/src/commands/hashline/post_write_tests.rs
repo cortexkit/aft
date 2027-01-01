@@ -60,6 +60,41 @@ fn formatting_config() -> Config {
 }
 
 #[test]
+fn hashline_post_write_reports_invalid_syntax_without_rolling_back() {
+    let (_temp, root, ctx) = fixture(Config {
+        format_on_edit: false,
+        ..Config::default()
+    });
+    let code = root.join("a.ts");
+    let prose = root.join("b.txt");
+    fs::write(&code, "let value = 1;\n").unwrap();
+    fs::write(&prose, "before\n").unwrap();
+    let a = tag(&ctx, &code);
+    let b = tag(&ctx, &prose);
+    let response = handle_edit(
+        &request(
+            "hashline_edit",
+            json!({"patch":format!(
+                "[a.ts#{a}]\nPUT 1:\n+let value = ;\n[b.txt#{b}]\nPUT 1:\n+after"
+            )}),
+        ),
+        &ctx,
+    );
+    assert!(response.success, "{response:?}");
+    assert_eq!(response.data["syntax_valid"], false, "{response:?}");
+    let files = response.data["metadata"]["files"].as_array().unwrap();
+    assert_eq!(files[0]["syntax_valid"], false, "{response:?}");
+    assert!(files[1].get("syntax_valid").is_none(), "{response:?}");
+    let output = response.data["output"].as_str().unwrap();
+    assert!(
+        output.contains("invalid syntax in a.ts. The change was kept."),
+        "{output}"
+    );
+    assert_eq!(fs::read_to_string(&code).unwrap(), "let value = ;\n");
+    assert_eq!(fs::read_to_string(&prose).unwrap(), "after\n");
+}
+
+#[test]
 fn hashline_post_write_formats_all_written_files_but_respects_none() {
     let (_temp, root, ctx) = fixture(formatting_config());
     executable(

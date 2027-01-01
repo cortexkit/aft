@@ -47,7 +47,7 @@ async fn session(
     daemon_id: &[u8; subc_transport::DAEMON_ID_LEN],
     upstream: SocketAddr,
 ) -> Result<()> {
-    subc_transport::authenticate_server(client, key, daemon_id, VERSION, Duration::from_secs(3))
+    subc_transport::authenticate_server(client, key, daemon_id, VERSION, Duration::from_secs(30))
         .await?;
     while let Some(request) = aft_base::subc_fake::read_frame(client).await? {
         let body: Value = match serde_json::from_slice(&request.body) {

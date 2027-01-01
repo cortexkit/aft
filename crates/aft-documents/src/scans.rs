@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{DocumentText, Format, GapKind, Limits, Locator, PartKind, PartSource};
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 pub(crate) mod order;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod quality;
 #[cfg(target_os = "macos")]
 pub(crate) mod vision;
@@ -27,7 +27,7 @@ pub struct ScanSummary {
 }
 
 impl ScanSummary {
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     pub(crate) fn new(text: &DocumentText) -> Self {
         Self {
             trigrams: crate::trigrams::of_document(text),
@@ -108,17 +108,18 @@ pub(crate) struct ScanMetrics {
     pub covered: Option<f64>,
 }
 
-// NSError descriptions can include input. Keep only a fixed classification
-// of the domain and the numeric code, even within the private pipe.
+// Backend errors can include input. Keep only a fixed domain and numeric code,
+// even within the private pipe.
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub(crate) enum ScanDiagnostic {
     Vision(i64),
     TextRecognition(i64),
     ObjectiveC(i64),
     Other(i64),
+    Paddle(i64),
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl std::fmt::Display for ScanDiagnostic {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (domain, code) = match *self {
@@ -126,6 +127,7 @@ impl std::fmt::Display for ScanDiagnostic {
             Self::TextRecognition(code) => ("text recognition", code),
             Self::ObjectiveC(code) => ("objc", code),
             Self::Other(code) => ("other", code),
+            Self::Paddle(code) => ("paddle", code),
         };
         write!(out, "{domain} {code}")
     }
@@ -145,7 +147,7 @@ impl ScanPage {
 pub(crate) struct ScanLayer(pub(crate) BTreeMap<u32, ScanPage>);
 
 impl ScanLayer {
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     pub(crate) fn text_cost(&self) -> usize {
         self.0
             .values()

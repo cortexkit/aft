@@ -38,6 +38,7 @@ struct State {
 #[derive(PartialEq, Eq)]
 pub(super) struct Settings {
     pub(super) cache: PathBuf,
+    pub(super) model_storage: PathBuf,
     pub(super) read_deny: Vec<PathBuf>,
     pub(super) scans: bool,
 }
@@ -66,6 +67,7 @@ impl DataCheckout {
         }
         if !self.configure_document_text(Settings {
             cache: ctx.cache_dir(),
+            model_storage: ctx.storage_dir(),
             read_deny: ctx.config().sandbox.read_deny.clone(),
             scans: aft_documents::SCANS_SUPPORTED && ctx.config().documents_scans,
         }) {

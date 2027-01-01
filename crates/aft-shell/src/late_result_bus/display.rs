@@ -245,11 +245,11 @@ pub(crate) fn body(id: &str) -> Result<Vec<u8>, &'static str> {
 pub(crate) async fn announce(
     hooks: Option<&Hooks>,
     id: String,
-    pull_bytes: Vec<u8>,
+    pull_bytes: impl Into<Option<Vec<u8>>>,
     publish: DisplayPublish<'_>,
 ) -> Result<(), &'static str> {
     let hooks = hooks.ok_or("display_store_not_started")?;
-    (hooks.announce)(id, pull_bytes, publish).await
+    (hooks.announce)(id, pull_bytes.into(), publish).await
 }
 
 pub(crate) mod ready {
@@ -309,25 +309,29 @@ pub(crate) async fn publish_one(
     let Some(hooks) = hooks else {
         return false;
     };
-    let Some((id, pull_bytes)) = (hooks.take_due_read)() else {
-        if notice_reader().ok().flatten().is_none() {
-            return false;
-        }
-        return match (hooks.publish_awaited)(Box::new(|id| {
+    let due = (hooks.take_due_read)();
+    // Let notices go first, even when the ordinary display queue is full.
+    if due.as_ref().is_none_or(|(_, bytes)| bytes.is_none())
+        && notice_reader().ok().flatten().is_some()
+    {
+        match (hooks.publish_awaited)(Box::new(|id| {
             Box::pin(async move { publisher.ready(&id, body(&id)?).await })
         }))
         .await
         {
             Ok(Some(id)) => {
                 completed(hooks, &id, Ok(()));
-                true
+                return true;
             }
-            Ok(None) => false,
+            Ok(None) => {}
             Err(error) => {
                 completed(hooks, "", Err(error));
-                false
+                return false;
             }
-        };
+        }
+    }
+    let Some((id, pull_bytes)) = due else {
+        return false;
     };
     let result = announce(
         Some(hooks),
@@ -545,7 +549,7 @@ mod tests {
     static HOOKS: Hooks = Hooks {
         take_due_read: || {
             let id = QUEUE.lock().unwrap().first()?.clone();
-            Some((id, Vec::new()))
+            Some((id, Some(Vec::new())))
         },
         mark_read_published: |id, _| QUEUE.lock().unwrap().retain(|queued| queued != id),
         publish_awaited: |_| Box::pin(async { Ok(None) }),

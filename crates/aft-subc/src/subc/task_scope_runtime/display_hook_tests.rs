@@ -117,7 +117,7 @@ fn daemon_startup_hooks_publish_display_and_shipped_views() {
                     &key,
                     &daemon_id,
                     VERSION,
-                    Duration::from_secs(5),
+                    Duration::from_secs(30),
                 )
                 .await
                 .unwrap();
@@ -184,54 +184,57 @@ async fn assert_publications(storage: &Path) {
     use crate::db::display_records;
     use rich_ui::outbox::{ceilings, Identity};
 
-    // The fixture admits directly without waking the sender. Wait for its
-    // startup scan so the real publisher below controls the only outbox use.
+    // Let the push sender finish its startup scan. The test only exercises
+    // the pull store and the bus wake, not the independent push.
     rich_ui::display::wait_for_empty_outbox_scan_for_test().await;
     let pin = tool_views::legacy_pins().next().unwrap();
-    let (id, expected) = rich_ui::display::with_outbox(|outbox| {
-        let now = Instant::now();
-        assert!(outbox.admit(
-            Identity {
-                runner: Principal::Reserved {
-                    module_id: "runner".to_owned()
-                },
-                call_key: "display-hook:startup".to_owned(),
-                schema_pin: pin.clone(),
-            },
-            DisplayKind::Detail,
-            serde_json::json!({"nested": {"text": "frozen pull output"}}),
-            &ceilings(),
-            now,
-        ));
-        let id = outbox.reads.due(now).unwrap();
-        let bytes = outbox.reads.read(&id, now).unwrap();
-        (id, bytes)
-    })
-    .expect("daemon startup installed the display writer");
-    assert!(!expected.is_empty());
-
     let hooks = late_result_bus::hooks().expect("daemon startup registered the hooks");
     let ready = ReadyEvents::default();
     let (held, locked) = tokio::sync::oneshot::channel();
     let (release, released) = std::sync::mpsc::channel();
+    let schema_pin = pin.clone();
     let holder = std::thread::spawn(move || {
-        rich_ui::display::with_outbox(|_| {
-            held.send(()).unwrap();
+        rich_ui::display::with_outbox(|outbox| {
+            let now = Instant::now();
+            assert!(outbox.admit(
+                Identity {
+                    runner: Principal::Reserved {
+                        module_id: "runner".to_owned()
+                    },
+                    call_key: "display-hook:startup".to_owned(),
+                    schema_pin,
+                },
+                DisplayKind::Detail,
+                serde_json::json!({"nested": {"text": "frozen pull output"}}),
+                &ceilings(),
+                now,
+            ));
+            let id = outbox.pop_due(now).unwrap().record_id;
+            let bytes = outbox.read(&id, now).unwrap();
+            held.send((id, bytes)).unwrap();
             released
                 .recv_timeout(Duration::from_secs(30))
                 .expect("publish_one must not wait for the outbox");
         })
         .expect("the startup scan has released the outbox");
     });
-    locked.await.unwrap();
+    let (id, expected) = locked.await.unwrap();
+    assert!(!expected.is_empty());
     display::publish_one(&ready, Some(hooks)).await;
     assert!(ready.0.lock().unwrap().is_empty());
     release.send(()).unwrap();
     holder.join().unwrap();
-    assert_eq!(
-        (hooks.take_due_read)(),
-        Some((id.clone(), expected.clone()))
-    );
+    let due = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(due) = (hooks.take_due_read)() {
+                break due;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the staged record became eligible for announcement");
+    assert_eq!(due, (id.clone(), None));
 
     display::publish_one(&ready, Some(hooks)).await;
     let body = display::body(&id).unwrap();

@@ -1,6 +1,6 @@
 [package]
 name = "aft-documents"
-version = "0.88.0"
+version = "0.89.0"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT"
@@ -11,8 +11,8 @@ description = "Text and places from Word, Excel, PowerPoint, EPUB, email and PDF
 test-support = []
 
 [dependencies]
-aft-base = { path = "../aft-base", version = "0.88.0" }
-aft-store = { path = "../aft-store", version = "0.88.0" }
+aft-base = { path = "../aft-base", version = "0.89.0" }
+aft-store = { path = "../aft-store", version = "0.89.0" }
 calamine = "=0.41.0"
 cfb = "=0.17.0"
 flate2 = "1"
@@ -34,8 +34,14 @@ zip = { version = "=9.1.0", default-features = false, features = ["deflate-flate
 cortexkit-sandbox = "=0.3.15"
 libc = "0.2"
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 pdf_oxide = { version = "=0.3.82", default-features = false, features = ["rendering"] }
+
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
+ort = { version = "=2.0.0-rc.11", default-features = false, features = ["load-dynamic"] }
+yaml_serde = "=0.10.7"
+
+[target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "=0.6.5"
 objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFData", "CFString"] }
 objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["std", "CGColorSpace", "CGDataProvider", "CGImage"] }
@@ -47,6 +53,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_JobObjects",
+    "Win32_System_Power",
     "Win32_System_Threading",
 ] }
 

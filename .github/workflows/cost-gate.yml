@@ -172,6 +172,12 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+      # mac-cost-gate.py builds outside the checkout. The Mac mini's disk is
+      # shared with the build servers, so nothing stays until the next night.
+      - name: Delete the build
+        if: always()
+        run: rm -rf "$HOME/aft-nightly-cost/target"
+
   cost-gate-linux:
     name: OSS index cost gate
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.runner == 'linux' }}

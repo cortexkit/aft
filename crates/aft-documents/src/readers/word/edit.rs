@@ -28,11 +28,7 @@ pub(crate) fn edit(
     request: EditRequest<'_>,
     limits: &Limits,
 ) -> Result<EditedDocument> {
-    let author = if guard(&bytes, limits)? {
-        Some(request.author.ok_or(EditRefusal::TrackingOn)?)
-    } else {
-        None
-    };
+    let tracked = guard(&bytes, limits)?;
     let mut places = Places::default();
     let old = read_inner(&bytes, limits, Some(&mut places))?;
     check_text(&old)?;
@@ -52,21 +48,19 @@ pub(crate) fn edit(
         .changes
         .map(|ranges| diff::kept_lines(&old_lines, &new_lines, ranges))
         .transpose()?;
-    let (plan, expected) = Plan::build(
-        &old_lines,
-        &new_lines,
-        &places,
-        author.is_some(),
-        request.changes,
-    )?;
+    let (plan, expected) = Plan::build(&old_lines, &new_lines, &places, tracked, request.changes)?;
     if kept.is_none() {
         identity::refuse_ambiguous_removal(
             &bytes, limits, &old_lines, &new_lines, &places, &expected,
         )?;
     }
-    let mut revisions = author
-        .map(|author| Revisions::scan(&bytes, limits, author))
-        .transpose()?;
+    let mut revisions = if tracked {
+        // The caller can ask for an author now that the change has a plan.
+        let author = request.author.ok_or(EditRefusal::TrackingOn)?;
+        Some(Revisions::scan(&bytes, limits, author)?)
+    } else {
+        None
+    };
     let parts = plan.parts(&bytes, limits, revisions.as_mut())?;
     let changed: Vec<_> = parts.keys().cloned().collect();
     let original = bytes;

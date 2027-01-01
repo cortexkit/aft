@@ -49,11 +49,28 @@ impl Fixture {
 }
 
 fn publish(storage: &Path, source: &File, key: &ImageKey, owner: Option<&Path>) -> PathBuf {
-    key.pin_with(&storage.join("run"), source, owner, |_, _| {
-        Err(io::Error::from_raw_os_error(libc::EXDEV))
-    })
-    .unwrap()
-    .0
+    let image = key
+        .pin_with(&storage.join("run"), source, owner, |_, _| {
+            Err(io::Error::from_raw_os_error(libc::EXDEV))
+        })
+        .unwrap()
+        .0;
+    // A concurrent test's fork can retain the publisher's open file
+    // description until exec, even though its descriptor is close-on-exec.
+    // The test needs a completed publish before its nonblocking cleanup pass.
+    let lock = open_image_lock(image.parent().unwrap(), false).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(error) => panic!("the image lock stayed in use after publishing: {error}"),
+        }
+    }
+    lock.unlock().unwrap();
+    image
 }
 
 #[test]

@@ -1,6 +1,6 @@
 mod metadata;
 mod page;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod raster;
 
 #[cfg(test)]

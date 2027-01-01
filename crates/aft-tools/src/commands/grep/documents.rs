@@ -65,20 +65,38 @@ pub(in crate::commands) fn read(
     deadline: Instant,
     scans: bool,
 ) -> io::Result<ReadOutcome> {
+    read_with_batch(path, cache, deadline, scans, None)
+}
+
+pub(in crate::commands) fn read_with_batch(
+    path: &Path,
+    cache: &Path,
+    deadline: Instant,
+    scans: bool,
+    batch: Option<&source::SearchBatch>,
+) -> io::Result<ReadOutcome> {
     if Format::from_name(path).is_some_and(Format::is_mail) {
-        let open = optional(crate::bounded_io::with_optional_read(|| {
-            crate::bounded_io::run(path, Some(deadline), |path| {
+        // A timeout opening or loading one email leaves it pending. Neither
+        // step should replace the matches already found with an I/O error.
+        let (stamp, prepared, _bytes) = optional(crate::bounded_io::with_optional_read(|| {
+            let open = crate::bounded_io::run(path, Some(deadline), |path| {
                 let (file, _) = checked_file(&path)?;
                 source::OpenDocument::from_open_file(file, &path)
-            })
+            })?;
+            let bytes = batch
+                .map(|batch| batch.reserve(&open, deadline))
+                .transpose()?;
+            let stamp = open.stamp.clone();
+            #[cfg(test)]
+            tests::pause_mail_reader(path, deadline);
+            let prepared = if batch.is_some() {
+                open.prepare(path, cache, deadline)?
+            } else {
+                open.prepare_for_search(path, deadline)?
+            };
+            Ok((stamp, prepared, bytes))
         }))?;
-        let stamp = open.stamp.clone();
-        let prepared = open.prepare(path, cache, deadline)?;
-        let identity = prepared.extract(cache, deadline);
-        let answer = identity
-            .as_ref()
-            .and_then(|identity| source::known(cache, identity, scans))
-            .unwrap_or(Outcome::Pending);
+        let (answer, identity) = prepared.search(cache, deadline, scans, batch);
         return Ok(ReadOutcome {
             answer,
             remembered: stamp.zip(identity),
@@ -225,6 +243,85 @@ pub(super) fn row(row: &crate::search_index::GrepMatch, text: &str, file: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        static SLOW_MAIL: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn pause_mail_reader(path: &Path, deadline: Instant) {
+        if SLOW_MAIL
+            .get()
+            .is_some_and(|name| path.file_name().is_some_and(|file| file == name))
+        {
+            SLOW_MAIL.set(None);
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    #[test]
+    fn document_grep_keeps_partial_matches_when_mail_reader_reaches_deadline() {
+        use aft_documents::{read, DocumentReader, Limits};
+        use aft_store::ContentKey;
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::policy_path::policy_path(dir.path());
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = crate::test_context(
+            crate::context::default_language_provider_factory(),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                storage_dir: Some(storage.path().to_path_buf()),
+                ..Default::default()
+            },
+        );
+        let cache = crate::root_cache::cache_root(&ctx.config());
+        for (name, bytes, seconds) in [
+            ("fast.eml", b"Subject: Fast\n\nfast needle\n".as_slice(), 20),
+            ("slow.eml", b"Subject: Slow\n\nslow needle\n".as_slice(), 10),
+        ] {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + seconds))
+                .unwrap();
+            DocumentReader::global().keep_for_test(
+                &cache,
+                ContentKey::of(bytes),
+                read(Format::Email, bytes, &Limits::default()).unwrap(),
+            );
+        }
+        let req = serde_json::from_value(
+            json!({"id":"mail-deadline", "command":"grep", "pattern":"needle"}),
+        )
+        .unwrap();
+        // Pause the older mail's input reader after its checked open, while its
+        // deadline still leaves time to reply with matches from the newer mail.
+        SLOW_MAIL.set(Some("slow.eml"));
+        let budget = crate::bounded_io::Budget::after(Duration::from_secs(2));
+        let partial =
+            crate::bounded_io::with_budget(Some(budget), || super::super::handle_grep(&req, &ctx));
+        assert!(
+            partial.success,
+            "partial reply replaced: {:?}",
+            partial.data
+        );
+        assert_eq!(partial.data["total_matches"], 1, "{:?}", partial.data);
+        assert_eq!(partial.data["documents_pending"], 1, "{:?}", partial.data);
+        assert_eq!(partial.data["complete"], false);
+        assert!(partial.data["matches"][0]["file"]
+            .as_str()
+            .unwrap()
+            .ends_with("fast.eml"));
+
+        let retry = super::super::handle_grep(&req, &ctx);
+        assert!(retry.success, "{:?}", retry.data);
+        assert_eq!(retry.data["total_matches"], 2, "{:?}", retry.data);
+        assert_eq!(retry.data["complete"], true);
+    }
 
     #[test]
     fn document_scan_disclosure_follows_structured_places_not_matching_words() {

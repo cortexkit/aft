@@ -29,10 +29,16 @@ use crate::{
 pub use child::probe_confinement;
 pub(crate) use child::recover_pdf;
 pub use child::{run_entry, ENTRY_ARG};
-pub use scan::SUPPORTED as SCANS_SUPPORTED;
 #[cfg(target_os = "macos")]
-pub use scan::{run_recogniser_entry, verify_recogniser_box, RECOGNISER_ENTRY_ARG};
-pub use scan::{scans_can_fill, ScanInput};
+pub use scan::verify_recogniser_box;
+pub use scan::SUPPORTED as SCANS_SUPPORTED;
+#[cfg(all(feature = "test-support", any(target_os = "linux", windows)))]
+pub use scan::{measure_recogniser, measure_recogniser_start};
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use scan::{run_recogniser_entry, RECOGNISER_ENTRY_ARG};
+pub use scan::{scans_can_fill, ScanInput, ScanUnavailable};
+#[cfg(any(target_os = "linux", windows))]
+pub use scan::{PortableModels, PortablePaths};
 pub(crate) use wire::MAX_ANSWER_BYTES;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -46,6 +52,7 @@ const MAX_QUEUED_BYTES: usize = 128 << 20;
 /// finish later and publish a result for the next caller.
 pub struct DocumentReader {
     worker: Mutex<Option<Worker>>,
+    writes: Arc<Mutex<Writes>>,
     idle_timeout: Duration,
     document_timeout: Duration,
     queued_bytes: usize,
@@ -60,6 +67,7 @@ impl DocumentReader {
     fn new(idle_timeout: Duration, document_timeout: Duration) -> Self {
         Self {
             worker: Mutex::new(None),
+            writes: Arc::default(),
             idle_timeout,
             document_timeout,
             queued_bytes: MAX_QUEUED_BYTES,
@@ -112,6 +120,14 @@ impl DocumentReader {
         self.keep(root, content, text);
     }
 
+    /// Let a harness invoking tool handlers in-process use the actual reader
+    /// binary rather than trying to re-execute the test harness as a reader.
+    #[cfg(all(feature = "test-support", not(test)))]
+    pub fn set_executable_for_test(path: std::path::PathBuf) {
+        let installed = transport::TEST_EXECUTABLE.get_or_init(|| path.clone());
+        assert_eq!(installed, &path);
+    }
+
     /// Read bytes already opened and hashed by the caller. `None` means that
     /// the document isn't read yet: it's still in the queue or in the reader, or
     /// the queue had no room for it until the deadline.
@@ -123,18 +139,50 @@ impl DocumentReader {
         bytes: Vec<u8>,
         deadline: Instant,
     ) -> Result<Option<Arc<DocumentText>>, DocumentError> {
-        #[cfg(target_os = "macos")]
+        self.read_file(root, format, content, bytes, deadline, false)?
+            .transpose()
+    }
+
+    /// Return the reading in hand, distinguishing an unreadable document from
+    /// a supervisor or launch failure that says nothing about its contents.
+    /// With `checked_cache` the caller already missed the cache while loading
+    /// the source and will keep the reply if it is still waiting for it.
+    pub fn read_for_search(
+        &self,
+        root: &Path,
+        format: Format,
+        content: ContentKey,
+        bytes: Vec<u8>,
+        deadline: Instant,
+        checked_cache: bool,
+    ) -> Result<Option<Result<Arc<DocumentText>, DocumentError>>, DocumentError> {
+        self.read_file(root, format, content, bytes, deadline, checked_cache)
+    }
+
+    fn read_file(
+        &self,
+        root: &Path,
+        format: Format,
+        content: ContentKey,
+        bytes: Vec<u8>,
+        deadline: Instant,
+        checked_cache: bool,
+    ) -> Result<Option<Cached>, DocumentError> {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         scan::foreground();
         let limits = Limits::default();
         let request = wire::Request::native(format, limits);
         let key = Key::new(root, format, content);
+        if checked_cache && Instant::now() >= deadline {
+            return Ok(None);
+        }
         let (pending, tx) = self.worker()?;
-        let flight = {
+        let (flight, owner) = {
             let mut queue = pending.wait_for_room(bytes.len(), self.queued_bytes, deadline, |q| {
                 q.flights.contains_key(&key)
             });
             if let Some(flight) = queue.flights.get(&key) {
-                Arc::clone(flight)
+                (Arc::clone(flight), false)
             } else if !queue.has_room(bytes.len(), self.queued_bytes) {
                 return Ok(None);
             } else {
@@ -145,14 +193,31 @@ impl DocumentReader {
                     request,
                     bytes,
                     flight: Arc::clone(&flight),
+                    publish_by: checked_cache.then_some(deadline),
                 }))
                 .map_err(|_| ended("document reader supervisor ended"))?;
                 queue.bytes += size;
-                queue.flights.insert(key, Arc::clone(&flight));
-                flight
+                queue.flights.insert(key.clone(), Arc::clone(&flight));
+                (flight, true)
             }
         };
-        flight.wait_until(deadline)
+        let Some(reply) = flight.wait_until(deadline)? else {
+            return Ok(None);
+        };
+        if owner && reply.save_in_caller {
+            let publication = OwnedFlight(pending, key);
+            let answer = reply.answer.clone();
+            let writes = Arc::clone(&self.writes);
+            // Cache I/O is optional. Do not lose the reading in hand or overrun
+            // the caller's deadline if publication runs into a slow volume.
+            let _ = aft_base::bounded_io::with_optional_read(|| {
+                aft_base::bounded_io::run(root, Some(deadline), move |_| {
+                    publication.save(&answer, &writes);
+                    Ok(())
+                })
+            });
+        }
+        Ok(Some(reply.answer))
     }
 
     /// Prepare a replacement in the reader process. This never writes the file.
@@ -164,7 +229,7 @@ impl DocumentReader {
         request: EditRequest<'_>,
         deadline: Instant,
     ) -> Result<Option<EditedDocument>, EditRefusal> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         scan::foreground();
         let limits = Limits::default();
         crate::edit::check_request(format, bytes.len(), request, &limits)?;
@@ -226,8 +291,12 @@ impl DocumentReader {
         let mut worker = self.worker.lock().unwrap();
         if worker.is_none() {
             *worker = Some(
-                Worker::start(self.idle_timeout, self.document_timeout)
-                    .map_err(|_| ended("could not start document reader supervisor"))?,
+                Worker::start(
+                    self.idle_timeout,
+                    self.document_timeout,
+                    Arc::clone(&self.writes),
+                )
+                .map_err(|_| ended("could not start document reader supervisor"))?,
             );
         }
         let worker = worker.as_ref().unwrap();
@@ -241,12 +310,18 @@ fn ended(what: &str) -> DocumentError {
 
 #[derive(Default)]
 struct Flight {
-    answer: Mutex<Option<Cached>>,
+    answer: Mutex<Option<Result<Reply, DocumentError>>>,
     complete: Condvar,
 }
 
+#[derive(Clone)]
+struct Reply {
+    answer: Cached,
+    save_in_caller: bool,
+}
+
 impl Flight {
-    fn wait_until(&self, deadline: Instant) -> Result<Option<Arc<DocumentText>>, DocumentError> {
+    fn wait_until(&self, deadline: Instant) -> Result<Option<Reply>, DocumentError> {
         let guard = self.answer.lock().unwrap();
         let (guard, _) = self
             .complete
@@ -262,16 +337,63 @@ impl Flight {
         }
     }
 
-    fn publish(&self, answer: Cached) {
-        *self.answer.lock().unwrap() = Some(answer);
+    fn publish(&self, answer: Result<Cached, DocumentError>) {
+        *self.answer.lock().unwrap() = Some(answer.map(|answer| Reply {
+            answer,
+            save_in_caller: false,
+        }));
         self.complete.notify_all();
     }
+
+    /// Make the caller which queued this flight responsible for its cache
+    /// write. Test its deadline under the same lock used to wait for a reply:
+    /// once the caller can leave without a reply, the supervisor must save it.
+    fn publish_to_caller(&self, answer: &Cached, deadline: Instant) -> bool {
+        let mut reply = self.answer.lock().unwrap();
+        if Instant::now() >= deadline {
+            return false;
+        }
+        *reply = Some(Ok(Reply {
+            answer: answer.clone(),
+            save_in_caller: true,
+        }));
+        self.complete.notify_all();
+        true
+    }
+}
+
+struct RetireFlight<'a>(&'a Pending, &'a Key);
+
+impl Drop for RetireFlight<'_> {
+    fn drop(&mut self) {
+        retire_flight(self.0, self.1);
+    }
+}
+
+struct OwnedFlight(Pending, Key);
+
+impl OwnedFlight {
+    fn save(self, answer: &Cached, writes: &Mutex<Writes>) {
+        self.1.put_shared(answer, writes);
+    }
+}
+
+impl Drop for OwnedFlight {
+    fn drop(&mut self) {
+        retire_flight(&self.0, &self.1);
+    }
+}
+
+fn retire_flight(pending: &Pending, key: &Key) {
+    pending.queue.lock().unwrap().flights.remove(key);
+    // A caller without room may have waited for this very document.
+    pending.room.notify_all();
 }
 
 enum Job {
     Read(ReadJob),
     Edit(EditJob),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Scan(scan::RasterJob),
 }
 
@@ -291,7 +413,7 @@ impl Job {
                         .map_or(0, |(name, date)| name.len() + date.len())
                     + job.edit.changes.as_deref().map_or(0, std::mem::size_of_val)
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Self::Scan(job) => job.bytes.len(),
         }
     }
@@ -302,6 +424,7 @@ struct ReadJob {
     request: wire::Request,
     bytes: Vec<u8>,
     flight: Arc<Flight>,
+    publish_by: Option<Instant>,
 }
 
 struct EditJob {
@@ -362,22 +485,31 @@ struct Worker {
 }
 
 impl Worker {
-    fn start(idle_timeout: Duration, document_timeout: Duration) -> io::Result<Self> {
+    fn start(
+        idle_timeout: Duration,
+        document_timeout: Duration,
+        writes: Arc<Mutex<Writes>>,
+    ) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let pending = Pending::default();
         let jobs = Arc::clone(&pending);
         thread::Builder::new()
             .name("document-supervisor".into())
             .spawn(move || {
-                run_queue(rx, &jobs, idle_timeout, document_timeout);
+                run_queue(rx, &jobs, idle_timeout, document_timeout, &writes);
             })?;
         Ok(Self { pending, tx })
     }
 }
 
-fn run_queue(rx: mpsc::Receiver<Job>, pending: &Pending, idle: Duration, timeout: Duration) {
+fn run_queue(
+    rx: mpsc::Receiver<Job>,
+    pending: &Pending,
+    idle: Duration,
+    timeout: Duration,
+    writes: &Mutex<Writes>,
+) {
     let mut child = None;
-    let mut writes = Writes::default();
     loop {
         let job = match rx.recv_timeout(idle) {
             Ok(job) => job,
@@ -397,25 +529,37 @@ fn run_queue(rx: mpsc::Receiver<Job>, pending: &Pending, idle: Duration, timeout
             request,
             bytes,
             flight,
+            publish_by,
         } = match job {
             Job::Read(read) => read,
             Job::Edit(edit) => {
                 edit_in_child(edit, &mut child, timeout);
                 continue;
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Job::Scan(scan) => {
                 scan::render(scan, &mut child, timeout);
                 continue;
             }
         };
-        let answer = key.get().unwrap_or_else(|| {
-            read_and_keep(&key, request, bytes, &mut child, timeout, &mut writes)
-        });
+        if publish_by.is_none() {
+            if let Some(answer) = key.get() {
+                let _retire = RetireFlight(pending, &key);
+                flight.publish(Ok(answer));
+                continue;
+            }
+        }
+        let answer = read_in_child(request, bytes, &mut child, timeout);
+        if let Ok(answer) = &answer {
+            if publish_by.is_some_and(|deadline| flight.publish_to_caller(answer, deadline)) {
+                // Keep the flight available to other callers until the owner
+                // publishes the cache entry and retires it.
+                continue;
+            }
+            key.put_shared(answer, writes);
+        }
+        let _retire = RetireFlight(pending, &key);
         flight.publish(answer);
-        pending.queue.lock().unwrap().flights.remove(&key);
-        // A caller without room may have waited for this very document.
-        pending.room.notify_all();
     }
 }
 
@@ -464,14 +608,12 @@ fn ready_child(
     Ok(child.as_mut().unwrap())
 }
 
-fn read_and_keep(
-    key: &Key,
+fn read_in_child(
     request: wire::Request,
     bytes: Vec<u8>,
     child: &mut Option<transport::Reader>,
     timeout: Duration,
-    writes: &mut Writes,
-) -> Cached {
+) -> Result<Cached, DocumentError> {
     let file_limit = request.limits.file_bytes;
     let answer = if bytes.len() as u64 > file_limit {
         Err(DocumentError::FileTooLarge { limit: file_limit })
@@ -485,6 +627,5 @@ fn read_and_keep(
         }
         result
     };
-    key.put(&answer, writes);
-    answer
+    Ok(answer)
 }

@@ -13,6 +13,9 @@ use super::*;
 
 #[path = "tests/fixture.rs"]
 mod fixture;
+#[cfg(any(target_os = "linux", windows))]
+#[path = "tests/scan.rs"]
+mod scan;
 
 const LIBRARY: &[u8] = b"native runtime fixture, not an actual shared library";
 
@@ -535,10 +538,15 @@ async fn rust_and_bridge_share_the_installed_cache_layout() {
     let base = rust.path().join("onnxruntime");
     let server = Server::new(fixture::zip(pin.entry, LIBRARY), Reply::Ranges);
     install(&base, pin, server.url.clone()).await.unwrap();
+    let bridge_base = ts.path().join("onnxruntime");
+    aft_base::private_storage::create_dir(&bridge_base).unwrap();
+    let guard = lock::InstallLock::try_claim(&bridge_base.join(LOCK_NAME))
+        .unwrap()
+        .unwrap();
     let package = aft_base::test_support::manifest_dir().join("../../packages/aft-bridge");
     let output = Command::new("bun").current_dir(package).args(["-e", r#"
         import { strict as assert } from 'node:assert';
-        import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+        import { readFileSync, writeFileSync } from 'node:fs';
         import { join } from 'node:path';
         import { sha256File } from './src/binary-identity.ts';
         import { __test__ as ort } from './src/onnx-runtime.ts';
@@ -556,12 +564,24 @@ async fn rust_and_bridge_share_the_installed_cache_layout() {
         assert.equal(resolved, rustVersion);
         assert.equal(await sha256File(join(resolved, ORT_LIB)), meta.sha256);
         const bridgeVersion = join(BRIDGE_ORT_ROOT, 'onnxruntime', ort.ORT_VERSION);
-        mkdirSync(join(BRIDGE_ORT_ROOT, 'onnxruntime'));
+        // The native installer still owns the lock in this cache. The bridge
+        // must wait for publication, not download or sweep the native install.
+        let attemptedDownload = false;
+        const waiting = ort.resolveOnnxRuntime(BRIDGE_ORT_ROOT, {
+            platformInfo: { rid: 'fixture', libName: ORT_LIB, librarySha256: meta.sha256 },
+            async download() { attemptedDownload = true; return null; },
+            systemSearchPaths: [],
+            lockPollMs: 10,
+        });
+        await new Promise(setImmediate);
+        assert.equal(attemptedDownload, false);
+        // Publish a fixture while the native lock is held, as Rust's installer does.
         await ort.stageOnnxLibrary(bridgeVersion, ORT_LIB, readFileSync(join(resolved, ORT_LIB)));
         writeFileSync(join(bridgeVersion, ort.ONNX_INSTALLED_META_FILE), JSON.stringify({
             version: ort.ORT_VERSION, installedAt: new Date().toISOString(),
             sha256: await sha256File(join(bridgeVersion, ORT_LIB)),
         }));
+        assert.equal(await waiting, bridgeVersion);
     "#]).env("RUST_ORT_ROOT", rust.path()).env("BRIDGE_ORT_ROOT", ts.path()).env("ORT_LIB", pin.lib())
         .output().expect("run the Bun cache interoperability test");
     assert!(
@@ -570,6 +590,7 @@ async fn rust_and_bridge_share_the_installed_cache_layout() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    guard.ensure_owned().unwrap();
     let detected = managed::find_compatible(ts.path(), |path| {
         crate::ort_pin::sha256_file(path).is_ok_and(|hash| hash == pin.sha256)
     });

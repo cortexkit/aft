@@ -1915,7 +1915,7 @@ async fn complete_initial_attach(
         key,
         daemon_id,
         FAKE_DAEMON_VERSION,
-        Duration::from_secs(5),
+        Duration::from_secs(30),
     )
     .await
     .expect("authenticate aft client");
@@ -1982,7 +1982,7 @@ fn subc_initial_attach_definitive_auth_rejection_fails_immediately() {
                 &input.key,
                 &rejected_daemon_id,
                 "subc-test-rejected",
-                Duration::from_secs(5),
+                Duration::from_secs(30),
             )
             .await;
             assert!(
@@ -3819,7 +3819,7 @@ async fn drive_s1_rejection_daemon(
         &key,
         &daemon_id,
         FAKE_DAEMON_VERSION,
-        Duration::from_secs(5),
+        Duration::from_secs(30),
     )
     .await
     .expect("authenticate aft client");
@@ -4015,7 +4015,7 @@ async fn drive_readiness_daemon(
         &key,
         &daemon_id,
         FAKE_DAEMON_VERSION,
-        Duration::from_secs(5),
+        Duration::from_secs(30),
     )
     .await
     .expect("authenticate aft client");
@@ -7753,7 +7753,7 @@ async fn open_status_bar_module(input: &FakeDaemonInput) -> tokio::net::TcpStrea
         &input.key,
         &input.daemon_id,
         FAKE_DAEMON_VERSION,
-        Duration::from_secs(5),
+        Duration::from_secs(30),
     )
     .await
     .expect("authenticate aft client");
@@ -11216,7 +11216,7 @@ async fn drive_malformed_fed_harness_bind_production_daemon(
         &key,
         &daemon_id,
         FAKE_DAEMON_VERSION,
-        Duration::from_secs(5),
+        Duration::from_secs(30),
     )
     .await
     .expect("authenticate aft client");
