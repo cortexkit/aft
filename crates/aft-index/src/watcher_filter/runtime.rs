@@ -363,10 +363,13 @@ fn run_watcher<W, E, F>(
                                     Ok(turn) => turn,
                                     Err(_) => {
                                         panicked = true;
-                                        crate::slog_warn!(
-                                            "watcher filter panicked: {}",
-                                            filter.config.project_root.display()
-                                        );
+                                        // The panic hook already writes the private details. In exported
+                                        // diagnostics, identify the stopped watcher without its path.
+                                        let root = raw_rx
+                                            .attachment_root()
+                                            .unwrap_or(&filter.config.project_root);
+                                        let root_id = blake3::hash(root.as_os_str().as_encoded_bytes());
+                                        tracing::warn!(root_id = %root_id, "watcher filter panicked");
                                         filter.config.counters.note_reporting_break();
                                         raw_rx.close();
                                         #[cfg(any(test, target_os = "macos", windows))]
