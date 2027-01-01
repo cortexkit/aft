@@ -1985,7 +1985,6 @@ mod tests {
         texts.extend([
             running_status("pty"),
             running_status("pipes"),
-            crate::commands::bash_watch::worker_watch_next_steps(task, hints),
             format_watch_line_batch(
                 task,
                 &LineBatch {
@@ -2075,7 +2074,14 @@ mod tests {
         let argument = regex::Regex::new(r"(?x)^\s*(\w+):\s*(.*?)\s*$").unwrap();
         for harness in ["pi", "opencode", "opencode2", "runner", "mcp:claude-code"] {
             let mut covered = HashSet::new();
-            for text in server_rendered_bash_reply_texts(harness) {
+            // Only a chat that has `bash_watch` gets this reply, so the check of
+            // companions above leaves it out.
+            let watched = crate::commands::bash_watch::worker_watch_next_steps(
+                "bash-0123456789abcdef",
+                crate::bash_background::BashHintNames::for_harness_label(harness),
+            );
+            let texts = server_rendered_bash_reply_texts(harness);
+            for text in texts.into_iter().chain([watched]) {
                 for example in calls.captures_iter(&text) {
                     let name = &example[1];
                     let args: serde_json::Map<String, Value> = example[2]
