@@ -1,5 +1,7 @@
 //! Select document models by their advertised task and purpose, not by model ID.
 
+use std::collections::HashSet;
+
 use serde_json::Value;
 
 pub(crate) fn select<'a>(
@@ -57,6 +59,36 @@ pub(crate) fn embed_query(template: &str, question: &str) -> Option<String> {
     ))
 }
 
+pub(crate) fn reranks_without_language_hint(row: &Value, catalog: &[Value]) -> bool {
+    let languages = row.get("languages").or_else(|| {
+        let lane = row["model_id"].as_str().or_else(|| row["model"].as_str())?;
+        catalog
+            .iter()
+            .find(|entry| {
+                entry["id"] == lane
+                    || entry["backends"].as_array().is_some_and(|backends| {
+                        backends.iter().any(|backend| backend["lane_id"] == lane)
+                    })
+            })?
+            .get("languages")
+    });
+    // AFT cannot reliably identify the language of a short question. Use the
+    // word/meaning order instead of guessing for a narrowly trained model.
+    languages.is_none_or(|languages| {
+        languages.as_array().is_some_and(|languages| {
+            languages
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|language| !language.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect::<HashSet<_>>()
+                .len()
+                >= 10
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,6 +119,24 @@ mod tests {
         second["default_for_task"] = json!("rerank");
         let rows = [first, second];
         assert_eq!(select(&rows, "rerank", false, |_| true), Some(&rows[1]));
+    }
+
+    #[test]
+    fn document_models_require_ten_distinct_declared_languages_to_rerank_without_a_hint() {
+        let languages = ["en", "de", "tr", "el", "fr", "ja", "it", "pt", "es", "nl"];
+        assert!(reranks_without_language_hint(&json!({}), &[]));
+        assert!(reranks_without_language_hint(
+            &json!({"languages": languages}),
+            &[],
+        ));
+        assert!(!reranks_without_language_hint(
+            &json!({"languages": languages[..9]}),
+            &[],
+        ));
+        assert!(!reranks_without_language_hint(
+            &json!({"languages": ["en", " EN ", "", "en", "en", "en", "en", "en", "en", "en"]}),
+            &[],
+        ));
     }
 
     #[test]

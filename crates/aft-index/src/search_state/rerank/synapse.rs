@@ -129,13 +129,29 @@ impl SynapseReranker {
                 )?;
                 if documents {
                     let rows = model_rows(&response)?;
-                    let row = crate::document_models::select(
-                        rows,
-                        "rerank",
-                        false,
-                        crate::synapse_embed::model_is_servable,
-                    )
-                    .ok_or_else(|| DiscoveryError::Absent(MODEL_REQUIRED.into()))?;
+                    let select = |catalog: &[Value]| {
+                        crate::document_models::select(rows, "rerank", false, |row| {
+                            crate::synapse_embed::model_is_servable(row)
+                                && crate::document_models::reranks_without_language_hint(
+                                    row, catalog,
+                                )
+                        })
+                        .ok_or_else(|| DiscoveryError::Absent(MODEL_REQUIRED.into()))
+                    };
+                    let mut row = select(&[])?;
+                    if row.get("languages").is_none() {
+                        // Synapse can declare languages in its catalogue even
+                        // when the active model row omits them.
+                        if let Ok(catalog) = transport.call(
+                            "models.catalog",
+                            json!({"task":"rerank", "runnable_here":true}),
+                            deadline,
+                        ) {
+                            if let Ok(catalog_rows) = model_rows(&catalog) {
+                                row = select(catalog_rows)?;
+                            }
+                        }
+                    }
                     row_fingerprint(row)?
                 } else {
                     discover_pin(&response, &model)?

@@ -141,11 +141,16 @@ fn document_inference_on_device_ranks_only_through_the_text_engine_for_every_bac
         let (provider, endpoint) = endpoint();
         let models = json!({"result":{"models":[
             {"task":"rerank", "model_id":"code-default", "default_for_task":"rerank", "fingerprint":"code"},
+            {"task":"rerank", "model_id":"narrow-metal", "default_for_task":"rerank", "suited_for":["text"], "fingerprint":"narrow"},
             {"task":"rerank", "model_id":"chosen-text", "suited_for":["text"], "fingerprint":"text"},
+        ]}});
+        let catalog = json!({"result":{"models":[
+            {"id":"narrow", "languages":["en"], "backends":[{"lane_id":"narrow-metal"}]},
         ]}});
         let (_dir, path, daemon) = fake_daemon(
             vec![
                 Some(models),
+                Some(catalog),
                 Some(json!({"result":{"fingerprint":"text", "scores":[0.75]}})),
             ],
             true,
@@ -169,9 +174,10 @@ fn document_inference_on_device_ranks_only_through_the_text_engine_for_every_bac
             Ok(vec![0.75])
         );
         let requests = daemon.join().unwrap();
-        assert_eq!(requests[1]["params"]["model"], "chosen-text");
+        assert_eq!(requests[1]["method"], "models.catalog");
+        assert_eq!(requests[2]["params"]["model"], "chosen-text");
         assert_eq!(
-            requests[1]["params"]["candidates"][0],
+            requests[2]["params"]["candidates"][0],
             "passage not for a provider"
         );
         never_connected(&provider);
