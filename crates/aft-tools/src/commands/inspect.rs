@@ -1350,7 +1350,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
     let _read_deny = ctx.read_deny_guard();
     let _shares = ctx.network_share_guard(&req.id);
     let read_deny = crate::context::confinement::read_deny::current();
-    let watcher_pending = crate::response_finalize::watcher_query_pending(&ctx, "inspect");
+    let watcher_gap = crate::response_finalize::watcher_query_gap(&ctx, "inspect");
     let request_id = req.id.clone();
     let phase_log = InspectPhaseLog::for_request(request_id.clone());
     let mut deadline = InspectRequestDeadline::for_request_at(req, &ctx.config(), now());
@@ -1510,7 +1510,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
                     request_deadline_terminal(next_phase(&applicability), deadline),
                 ),
             };
-            crate::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
+            crate::response_finalize::attach_watcher_query_gap(&mut response, watcher_gap);
             if response.success {
                 if let Some(payload) = response.data.as_object_mut() {
                     let sections = parse_sections(request.params.get("sections"))
@@ -2331,10 +2331,10 @@ fn set_inspect_completion(payload: &mut Map<String, Value>, sections: &Sections)
 pub(crate) fn attach_tool_call_watcher_gap(
     req: &RawRequest,
     response: &mut Response,
-    pending: bool,
+    gap: Option<crate::response_finalize::WatcherQueryGap>,
 ) {
-    crate::response_finalize::attach_watcher_query_gap(response, pending);
-    if pending && response.success {
+    crate::response_finalize::attach_watcher_query_gap(response, gap);
+    if gap.is_some() && response.success {
         if let Some(payload) = response.data.as_object_mut() {
             let sections = parse_sections(req.params.get("sections"))
                 .expect("inspect sections were validated during preflight");

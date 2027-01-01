@@ -1,6 +1,7 @@
 //! Starts, installs and restores the file watcher of a project.
 
 use super::*;
+use crate::context::WatcherStartup;
 
 static WATCHER_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -37,11 +38,27 @@ pub(super) fn start_project_watcher_with_spawn<W, E, F, S>(
         + 'static,
     S: FnOnce(thread::Builder, Box<dyn FnOnce() + Send>) -> std::io::Result<thread::JoinHandle<()>>,
 {
-    if let Some(prepared) =
-        prepare_project_watcher_runtime(ctx, root_path, extra_watch_paths, attach, spawn, false)
-    {
+    let startup = claim_start_for_test(ctx);
+    if let Some(prepared) = prepare_project_watcher_runtime(
+        ctx,
+        startup,
+        root_path,
+        extra_watch_paths,
+        attach,
+        spawn,
+        false,
+    ) {
         prepared.publish(ctx, None, false);
     }
+}
+
+#[cfg(test)]
+fn claim_start_for_test(ctx: &AppContext) -> Arc<WatcherStartup> {
+    let startup = ctx
+        .expect_project_watcher(ctx.configure_generation(), ctx.watcher_gap_epoch())
+        .unwrap();
+    assert!(startup.claim());
+    startup
 }
 
 pub(super) struct PreparedWatcher {
@@ -77,6 +94,7 @@ fn watcher_preparation_does_not_hold_admission_or_publish_into_a_closed_generati
         let restore = scope.spawn(move || {
             let prepared = prepare_project_watcher_runtime(
                 ctx,
+                claim_start_for_test(ctx),
                 path,
                 Vec::new(),
                 move |_, _, tx| {
@@ -169,6 +187,7 @@ fn watcher_review3_gap_change_before_install_refuses_publication() {
     let prepare = || {
         prepare_project_watcher_runtime(
             &ctx,
+            claim_start_for_test(&ctx),
             root.path(),
             Vec::new(),
             |_, _, tx| Ok::<_, &'static str>(tx),
@@ -193,10 +212,13 @@ fn watcher_review3_gap_change_before_install_refuses_publication() {
     );
     assert_eq!(ctx.watcher_runtime_thread_id_for_test(), Some(initial_id));
     assert!(ctx.watcher_gap_pending());
+    assert!(!ctx
+        .watcher_unavailable_for_query_at(Instant::now() + watcher_filter::WATCHER_STARTUP_GRACE));
 }
 
 pub(super) fn prepare_project_watcher_runtime<W, E, F, S>(
     ctx: &AppContext,
+    startup: Arc<WatcherStartup>,
     root_path: &Path,
     extra_watch_paths: Vec<PathBuf>,
     attach: F,
@@ -221,7 +243,7 @@ where
     let thread_attached = Arc::clone(&attached);
     let attached_at = Arc::new(OnceLock::new());
     let thread_attached_at = Arc::clone(&attached_at);
-    let start = ctx.project_watcher_start(root_path);
+    let start = ctx.project_watcher_start(root_path, startup);
     let thread_start = start.clone();
 
     let root_path = root_path.to_path_buf();
@@ -299,6 +321,7 @@ where
     let join = match join {
         Ok(join) => join,
         Err(error) => {
+            start.failed();
             slog_warn!(
                 "watcher filter thread could not start for generation {generation}: {error}"
             );
@@ -320,7 +343,7 @@ where
         start,
     };
     if sync_start {
-        let ready = match start_rx.recv_timeout(Duration::from_secs(5)) {
+        let ready = match start_rx.recv_timeout(watcher_filter::WATCHER_STARTUP_GRACE) {
             Ok(Ok(())) => true,
             Ok(Err(error)) => {
                 slog_warn!("{error}");
@@ -334,6 +357,7 @@ where
             }
         };
         if await_backend && !ready {
+            prepared.start.failed();
             return None;
         }
     }
@@ -365,6 +389,7 @@ pub(super) fn file_watcher_sync_start_for_test() -> bool {
 
 pub(super) fn prepare_project_watcher(
     ctx: &AppContext,
+    startup: Arc<WatcherStartup>,
     root_path: &Path,
     await_backend: bool,
 ) -> Option<PreparedWatcher> {
@@ -391,6 +416,7 @@ pub(super) fn prepare_project_watcher(
     let native_repair_slot = repair_slot.clone();
     let mut prepared = prepare_project_watcher_runtime(
         ctx,
+        startup,
         root_path,
         extra_watch_paths,
         move |root, extra_watch_paths, tx| {
@@ -417,16 +443,21 @@ pub(super) fn prepare_project_watcher(
 pub(super) fn configure_project_watcher(
     ctx: &AppContext,
     generation: u64,
-    prepare: impl FnOnce(bool) -> Option<PreparedWatcher>,
+    prepare: impl FnOnce(Arc<WatcherStartup>, bool) -> Option<PreparedWatcher>,
 ) -> Option<bool> {
     let gap_epoch = ctx.watcher_gap_epoch();
+    let startup = ctx.expect_project_watcher(generation, gap_epoch)?;
+    if !startup.claim() {
+        return ctx.run_if_subc_bound_generation(generation, || false);
+    }
     // A real gap waits for the replacement backend before requesting its
     // scan. Standalone startup installs asynchronously and scans on attach,
     // reporting the call graph as building meanwhile. Every other start
     // compares in the background.
     let gap_pending = gap_epoch & 1 != 0;
     let reconcile_on_attach = !gap_pending && ctx.standalone_watcher_reconcile_pending();
-    let Some(mut prepared) = prepare(gap_pending) else {
+    let Some(mut prepared) = prepare(startup.clone(), gap_pending) else {
+        startup.failed();
         return ctx.run_if_subc_bound_generation(generation, || false);
     };
     if !gap_pending && !reconcile_on_attach {
@@ -444,7 +475,7 @@ pub(super) fn configure_project_watcher(
     published
 }
 
-pub(super) fn begin_watcher_restore(ctx: &AppContext) -> Option<(u64, u64)> {
+fn begin_watcher_restore(ctx: &AppContext) -> Option<(u64, u64, Arc<WatcherStartup>)> {
     if ctx.root_too_broad() || ctx.subc_unbound_quiesced() {
         ctx.stop_watcher_runtime();
         return None;
@@ -459,17 +490,32 @@ pub(super) fn begin_watcher_restore(ctx: &AppContext) -> Option<(u64, u64)> {
     } else if !ctx.watcher_gap_pending() {
         ctx.mark_watcher_gap_pending();
     }
-    Some((ctx.configure_generation(), ctx.watcher_gap_epoch()))
+    let generation = ctx.configure_generation();
+    let epoch = ctx.watcher_gap_epoch();
+    Some((
+        generation,
+        epoch,
+        ctx.expect_project_watcher(generation, epoch)?,
+    ))
 }
 
-pub(super) fn restore_watcher(ctx: &AppContext, generation: u64, gap_epoch: u64) {
+fn restore_watcher(
+    ctx: &AppContext,
+    generation: u64,
+    gap_epoch: u64,
+    startup: Arc<WatcherStartup>,
+    prepare: impl FnOnce(&AppContext, Arc<WatcherStartup>, &Path, bool) -> Option<PreparedWatcher>,
+) {
     let Some(root_path) = ctx.canonical_cache_root_opt() else {
+        startup.failed();
         return;
     };
     if !root_path.is_dir() {
+        startup.failed();
         return;
     }
-    let Some(prepared) = prepare_project_watcher(ctx, &root_path, true) else {
+    let Some(prepared) = prepare(ctx, startup.clone(), &root_path, true) else {
+        startup.failed();
         return;
     };
     if prepared.publish_if_current(ctx, generation, gap_epoch, false) == Some(true) {
@@ -492,13 +538,18 @@ pub fn fence_subc_watcher_gap(ctx: &AppContext) {
 /// indexes. Filesystem and SQLite work never runs on the frame loop.
 #[doc(hidden)]
 pub fn restore_subc_watcher(ctx: Arc<AppContext>) {
-    let Some((generation, epoch)) = begin_watcher_restore(&ctx) else {
+    let Some((generation, epoch, startup)) = begin_watcher_restore(&ctx) else {
         return;
     };
+    if !startup.claim() {
+        return;
+    }
+    let start = startup.clone();
     if let Err(error) = thread::Builder::new()
         .name("aft-watcher-restore".into())
-        .spawn(move || restore_watcher(&ctx, generation, epoch))
+        .spawn(move || restore_watcher(&ctx, generation, epoch, start, prepare_project_watcher))
     {
+        startup.failed();
         slog_warn!("watcher restoration could not start: {error}");
     }
 }
@@ -506,7 +557,95 @@ pub fn restore_subc_watcher(ctx: Arc<AppContext>) {
 /// Synchronous watcher restoration for callers outside the daemon frame loop.
 #[doc(hidden)]
 pub fn ensure_project_watcher(ctx: &AppContext) {
-    if let Some((generation, epoch)) = begin_watcher_restore(ctx) {
-        restore_watcher(ctx, generation, epoch);
+    if let Some((generation, epoch, startup)) = begin_watcher_restore(ctx) {
+        if startup.claim() {
+            restore_watcher(ctx, generation, epoch, startup, prepare_project_watcher);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn watcher_restore_grace_starts_at_the_fence_not_publication() {
+    use crate::response_finalize::{query_pending, WatcherQueryGap};
+
+    for attach_succeeds in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Config {
+                project_root: Some(path.clone()),
+                storage_dir: Some(path.join("state")),
+                ..Config::default()
+            },
+        );
+        ctx.set_canonical_cache_root(path);
+        ctx.mark_subc_bound();
+        let fenced_at = Instant::now();
+        fence_subc_watcher_gap(&ctx);
+        let fence_complete = Instant::now();
+        let assert_starting = || {
+            assert!(
+                !ctx.watcher_runtime_active(),
+                "restore has not published a runtime yet"
+            );
+            assert!(query_pending(&ctx, "search").0 != Some(WatcherQueryGap::Unavailable));
+        };
+        assert_starting();
+
+        std::thread::scope(|scope| {
+            let (entered, wait) = mpsc::channel();
+            let (ready, release) = mpsc::channel();
+            let ctx = &ctx;
+            let restore = scope.spawn(move || {
+                let (generation, epoch, startup) = begin_watcher_restore(ctx).unwrap();
+                assert!(startup.claim());
+                restore_watcher(
+                    ctx,
+                    generation,
+                    epoch,
+                    startup,
+                    |ctx, startup, root, await_backend| {
+                        entered.send(()).unwrap();
+                        release.recv().unwrap();
+                        prepare_project_watcher_runtime(
+                            ctx,
+                            startup,
+                            root,
+                            Vec::new(),
+                            move |_, _, tx| {
+                                if attach_succeeds {
+                                    Ok(tx)
+                                } else {
+                                    Err("native attach refused")
+                                }
+                            },
+                            |builder, job| builder.spawn(job),
+                            await_backend,
+                        )
+                    },
+                );
+            });
+            wait.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert_starting();
+            assert!(!ctx.watcher_unavailable_for_query_at(fenced_at));
+            assert!(ctx.watcher_unavailable_for_query_at(
+                fence_complete + watcher_filter::WATCHER_STARTUP_GRACE
+            ));
+            ready.send(()).unwrap();
+            restore.join().unwrap();
+        });
+
+        assert_eq!(ctx.watcher_runtime_active(), attach_succeeds);
+        assert_eq!(
+            ctx.watcher_unavailable_for_query_at(fenced_at),
+            !attach_succeeds,
+            "a completed attempt must not depend on the startup clock"
+        );
+        assert_eq!(
+            query_pending(&ctx, "search").0 == Some(WatcherQueryGap::Unavailable),
+            !attach_succeeds,
+        );
     }
 }

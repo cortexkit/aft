@@ -2656,10 +2656,12 @@ mod tests {
         // Changes that an index hasn't taken in can't be missing here.
         let mut response = response;
         let answer = response.data.clone();
-        crate::response_finalize::attach_watcher_query_gap(&mut response, true);
+        use crate::response_finalize::{attach_watcher_query_gap, WatcherQueryGap};
+        attach_watcher_query_gap(&mut response, Some(WatcherQueryGap::Pending));
+        attach_watcher_query_gap(&mut response, Some(WatcherQueryGap::Unavailable));
         assert_eq!(response.data, answer);
         response.notices.read_from_disk = false;
-        crate::response_finalize::attach_watcher_query_gap(&mut response, true);
+        attach_watcher_query_gap(&mut response, Some(WatcherQueryGap::Pending));
         assert_eq!(response.data["complete"], false);
     }
 

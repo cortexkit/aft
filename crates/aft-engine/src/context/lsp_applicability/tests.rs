@@ -102,7 +102,15 @@ impl Fixture {
 
     /// Installs a watcher runtime whose operating system watch is not attached.
     fn install_watcher(&self) -> ProjectWatcherStart {
-        let start = self.ctx.project_watcher_start(&self.root);
+        let startup = self
+            .ctx
+            .expect_project_watcher(
+                self.ctx.configure_generation(),
+                self.ctx.watcher_gap_epoch(),
+            )
+            .unwrap();
+        assert!(startup.claim());
+        let start = self.ctx.project_watcher_start(&self.root, startup);
         let (_events, receiver) = crossbeam_channel::unbounded();
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&shutdown);

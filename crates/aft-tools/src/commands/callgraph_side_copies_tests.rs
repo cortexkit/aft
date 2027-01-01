@@ -1064,7 +1064,9 @@ fn side_copy_callgraph_stalled_checks_hide_only_dynamic_members() {
 #[test]
 fn side_copy_callgraph_does_not_name_pending_session_paths() {
     use crate::context::CallgraphUnappliedChanges;
-    use crate::response_finalize::{attach_callgraph_pending_gaps, attach_watcher_query_gap};
+    use crate::response_finalize::{
+        attach_callgraph_pending_gaps, attach_watcher_query_gap, WatcherQueryGap,
+    };
 
     let f = Fixture::new();
     let ctx = f.context();
@@ -1074,14 +1076,14 @@ fn side_copy_callgraph_does_not_name_pending_session_paths() {
         ..Default::default()
     };
     let mut local = settled(|| callers(&ctx, &f.main.join(TARGET)));
-    attach_watcher_query_gap(&mut local, true);
+    attach_watcher_query_gap(&mut local, Some(WatcherQueryGap::Pending));
     attach_callgraph_pending_gaps(&mut local, Some(&pending));
     assert!(local.data["gaps"].to_string().contains(path), "{local:?}");
 
     let mut side = settled(|| callers(&ctx, &f.side.join(TARGET)));
     assert_caller(&side, "side_caller");
     let before = side.data.clone();
-    attach_watcher_query_gap(&mut side, true);
+    attach_watcher_query_gap(&mut side, Some(WatcherQueryGap::Pending));
     attach_callgraph_pending_gaps(&mut side, Some(&pending));
     assert_eq!(side.data, before);
 }

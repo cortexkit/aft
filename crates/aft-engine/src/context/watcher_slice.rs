@@ -16,6 +16,12 @@ use super::{
 
 #[path = "watcher_coverage.rs"]
 mod watcher_coverage;
+pub use watcher_coverage::WatcherStartup;
+
+#[derive(Default)]
+pub(super) struct WatcherRuntimeState {
+    startup: Option<Arc<WatcherStartup>>,
+}
 
 pub(crate) struct WatcherDrainSource {
     pub(crate) receiver: Option<crossbeam_channel::Receiver<WatcherDispatchEvent>>,

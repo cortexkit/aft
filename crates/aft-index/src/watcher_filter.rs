@@ -43,6 +43,7 @@ pub mod test_helpers;
 pub type SharedGitignore = Arc<RwLock<Option<Arc<IgnoreMatcher>>>>;
 
 pub const WATCHER_FLUSH_WINDOW: Duration = Duration::from_millis(250);
+pub const WATCHER_STARTUP_GRACE: Duration = Duration::from_secs(5);
 pub const WATCHER_MAX_BATCH_PATHS: usize = 1024;
 pub const WATCHER_DISPATCH_CHANNEL_CAPACITY: usize = 1024;
 #[cfg(any(

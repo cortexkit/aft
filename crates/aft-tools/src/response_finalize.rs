@@ -1299,13 +1299,49 @@ mod tests {
 }
 
 pub const WATCHER_PENDING_NOTICE: &str = "Watcher changes pending: indexed or cached results may omit unapplied file changes. Retry after maintenance catches up; a missing result is not evidence of absence.";
+pub(crate) const WATCHER_UNAVAILABLE_NOTICE: &str =
+    "AFT can't watch this folder right now, so changes made outside AFT may be missing here.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WatcherQueryGap {
+    Pending,
+    Unavailable,
+}
+
+impl WatcherQueryGap {
+    fn capture(ctx: &AppContext, pending: bool) -> Option<Self> {
+        if ctx.watcher_unavailable_for_query() {
+            Some(Self::Unavailable)
+        } else {
+            pending.then_some(Self::Pending)
+        }
+    }
+
+    fn details(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Pending => (
+                "watcher_pending",
+                "file changes not yet applied to indexed or cached producers",
+                WATCHER_PENDING_NOTICE,
+            ),
+            Self::Unavailable => (
+                "watcher_unavailable",
+                "file watcher unavailable for the project",
+                WATCHER_UNAVAILABLE_NOTICE,
+            ),
+        }
+    }
+}
 
 /// Capture before execution: finishing maintenance cannot make an already
 /// computed index-backed answer fresh retroactively. Live disk reads are exempt,
 /// and so are `outline` and `zoom`: they parse the file on disk, and the symbol
 /// cache they consult is checked against each file's current mtime and size.
-pub fn watcher_query_pending(ctx: &AppContext, command: &str) -> bool {
-    is_watcher_query_command(command) && ctx.watcher_query_has_pending_changes()
+pub fn watcher_query_gap(ctx: &AppContext, command: &str) -> Option<WatcherQueryGap> {
+    if !is_watcher_query_command(command) {
+        return None;
+    }
+    WatcherQueryGap::capture(ctx, ctx.watcher_query_has_pending_changes())
 }
 
 /// Commands whose answers come from indexed or cached producers that the
@@ -1344,8 +1380,8 @@ fn is_callgraph_command(command: &str) -> bool {
 
 /// Two values captured together before a command runs, because a refresh that
 /// lands while the answer is computed does not make that answer current:
-/// whether unsorted watcher events exist (as [`watcher_query_pending`]
-/// reports), and the files the call graph has not applied yet (`None` for
+/// whether the watcher has a gap (as [`watcher_query_gap`] reports),
+/// and the files the call graph has not applied yet (`None` for
 /// commands not answered from the call graph and when nothing is pending).
 ///
 /// One pass reads each stage a changed file travels (the watcher thread's
@@ -1359,15 +1395,22 @@ fn is_callgraph_command(command: &str) -> bool {
 pub fn query_pending(
     ctx: &AppContext,
     command: &str,
-) -> (bool, Option<crate::context::CallgraphUnappliedChanges>) {
+) -> (
+    Option<WatcherQueryGap>,
+    Option<crate::context::CallgraphUnappliedChanges>,
+) {
     let watcher_command = is_watcher_query_command(command);
     let callgraph_command = is_callgraph_command(command);
     if !watcher_command && !callgraph_command {
-        return (false, None);
+        return (None, None);
     }
     let pending = ctx.pending_changes_for_query(callgraph_command);
     (
-        watcher_command && pending.watcher,
+        if watcher_command {
+            WatcherQueryGap::capture(ctx, pending.watcher)
+        } else {
+            None
+        },
         Some(pending.callgraph).filter(|changes| callgraph_command && !changes.is_empty()),
     )
 }
@@ -1532,17 +1575,16 @@ fn callgraph_pending_notice(response: &Response) -> Option<String> {
     ))
 }
 
-pub fn attach_watcher_query_gap(response: &mut Response, pending: bool) {
-    if !pending
-        || !response.success
-        || response.notices.side_copy_callgraph
-        || response.notices.read_from_disk
+pub fn attach_watcher_query_gap(response: &mut Response, gap: Option<WatcherQueryGap>) {
+    let Some(gap) = gap else { return };
+    if !response.success || response.notices.side_copy_callgraph || response.notices.read_from_disk
     {
         return;
     }
     if let Some(data) = response.data.as_object_mut() {
         data.insert("complete".into(), Value::Bool(false));
-        let gap = serde_json::json!({"kind":"watcher_pending", "reason":"file changes not yet applied to indexed or cached producers"});
+        let (kind, reason, notice) = gap.details();
+        let gap = serde_json::json!({"kind":kind, "reason":reason});
         let gaps = data
             .entry("gaps")
             .or_insert_with(|| Value::Array(Vec::new()));
@@ -1552,25 +1594,22 @@ pub fn attach_watcher_query_gap(response: &mut Response, pending: bool) {
             }
         }
         if let Some(Value::String(text)) = data.get_mut("text") {
-            if !text.contains(WATCHER_PENDING_NOTICE) {
-                append_trailing_line(text, WATCHER_PENDING_NOTICE);
+            if !text.contains(notice) {
+                append_trailing_line(text, notice);
             }
         }
     }
 }
 
 pub(crate) fn append_watcher_query_notice(text: &mut String, response: &Response) {
-    if response
-        .data
-        .get("gaps")
-        .and_then(Value::as_array)
-        .is_some_and(|gaps| {
-            gaps.iter()
-                .any(|gap| gap.get("kind").and_then(Value::as_str) == Some("watcher_pending"))
-        })
-        && !text.contains(WATCHER_PENDING_NOTICE)
-    {
-        append_trailing_line(text, WATCHER_PENDING_NOTICE);
+    let Some(gaps) = response.data.get("gaps").and_then(Value::as_array) else {
+        return;
+    };
+    for gap in [WatcherQueryGap::Pending, WatcherQueryGap::Unavailable] {
+        let (kind, _, notice) = gap.details();
+        if gaps.iter().any(|gap| gap["kind"] == kind) && !text.contains(notice) {
+            append_trailing_line(text, notice);
+        }
     }
 }
 

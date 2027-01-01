@@ -4,6 +4,19 @@ use notify::{Event, EventKind};
 
 const TIMEOUT: Duration = Duration::from_secs(8);
 
+#[test]
+fn attachment_grace_ends_only_if_the_watcher_has_not_attached() {
+    let mut runtime = WatcherThreadHandle::new(Arc::default(), thread::spawn(|| {}));
+    let attached = Arc::new(AtomicBool::new(false));
+    runtime.set_attached_flag(attached.clone());
+    let deadline = runtime.started_at + WATCHER_STARTUP_GRACE;
+    assert!(!runtime.attachment_timed_out(deadline - Duration::from_millis(1)));
+    assert!(runtime.attachment_timed_out(deadline));
+    attached.store(true, Ordering::Release);
+    assert!(!runtime.attachment_timed_out(deadline));
+    runtime.shutdown_and_join();
+}
+
 #[derive(Clone, Debug)]
 pub(in crate::watcher_filter) enum IntakeHook {
     Hold(

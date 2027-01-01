@@ -333,7 +333,10 @@ fn watcher_parity_response(text: &str, pending: bool) -> Value {
     };
     // Use the production gap attachment and wire serialization, not a second
     // hand-written definition of where a pending watcher gap should appear.
-    aft::response_finalize::attach_watcher_query_gap(&mut response, pending);
+    aft::response_finalize::attach_watcher_query_gap(
+        &mut response,
+        pending.then_some(aft::response_finalize::WatcherQueryGap::Pending),
+    );
     serde_json::to_value(response).expect("serialize watcher parity response")
 }
 
