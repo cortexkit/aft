@@ -8,11 +8,18 @@
 //! the next undo reaches the one below.
 
 use super::{
-    canonicalize_key, request_session, BackupEntry, BackupEntryKind, BackupStore, OperationPlan,
-    PathFingerprint,
+    canonicalize_key, request_session, BackupEntry, BackupEntryKind, BackupStore,
+    ExternalChangeSaver, OperationPlan, PathFingerprint, RestoredLatest, RestoredOperation,
+    UndoHeads,
 };
 use crate::error::AftError;
 use std::path::{Path, PathBuf};
+
+pub enum ApprovedFileUndo {
+    Stale,
+    OnlyLink,
+    Restored(Box<RestoredLatest>),
+}
 
 /// Whether `entry`, a step of `path`, belongs to an edit through a link and
 /// holds only the link.
@@ -99,7 +106,7 @@ impl BackupStore {
     pub fn drop_link_steps(
         &mut self,
         session: &str,
-        mut plan: OperationPlan,
+        plan: OperationPlan,
         dropped: &mut Vec<PathBuf>,
     ) -> Result<Option<OperationPlan>, AftError> {
         self.history_admission().require_generation()?;
@@ -117,6 +124,15 @@ impl BackupStore {
             // then makes a new one.
             return Ok(Some(plan));
         }
+        self.drop_loaded_link_steps(session, plan, dropped)
+    }
+
+    fn drop_loaded_link_steps(
+        &mut self,
+        session: &str,
+        mut plan: OperationPlan,
+        dropped: &mut Vec<PathBuf>,
+    ) -> Result<Option<OperationPlan>, AftError> {
         for key in std::mem::take(&mut plan.keys) {
             let Some(backup_id) = self.link_step(session, &key) else {
                 plan.keys.push(key);
@@ -128,6 +144,85 @@ impl BackupStore {
             dropped.push(key);
         }
         Ok((!plan.keys.is_empty()).then_some(plan))
+    }
+
+    /// Keep the locks from the final plan check through any stack pop or
+    /// restore. An approved question cannot fall through to a different plan.
+    pub fn restore_approved_operation(
+        &mut self,
+        session: &str,
+        plan: &OperationPlan,
+        dropped: &mut Vec<PathBuf>,
+        save_external: &mut ExternalChangeSaver<'_>,
+    ) -> Result<Option<RestoredOperation>, AftError> {
+        self.history_admission().require_generation()?;
+        let session = &*request_session(session)?;
+        self.select_resident_namespace();
+        let (_locks, current) = match self.select_last_operation_locked(session) {
+            Err(AftError::NoUndoHistory { .. }) => return Ok(None),
+            other => other?,
+        };
+        if &current != plan {
+            return Ok(None);
+        }
+        let Some(current) = self.drop_loaded_link_steps(session, current, dropped)? else {
+            return Ok(None);
+        };
+        self.apply_planned_operation_locked(session, &current, save_external)
+            .map(Some)
+    }
+
+    /// A named undo must verify the backup while the stack is locked, not just
+    /// verify which filename the undo will write.
+    pub fn restore_approved_file(
+        &mut self,
+        session: &str,
+        path: &Path,
+        expected: &UndoHeads,
+        save_external: &mut ExternalChangeSaver<'_>,
+    ) -> Result<ApprovedFileUndo, AftError> {
+        self.history_admission().require_generation()?;
+        let session = &*request_session(session)?;
+        super::refuse_storage_path(path)?;
+        self.run_restore_maintenance()?;
+        let key = self.undo_key(session, path);
+        let path = if key == canonicalize_key(path) {
+            path
+        } else {
+            key.as_path()
+        };
+        let _lock = self.acquire_stack_disk_lock(session, &key)?;
+        self.load_from_disk_if_needed_locked(session, &key)?;
+        if self
+            .entries
+            .get(session)
+            .and_then(|files| files.get(&key))
+            .is_none_or(Vec::is_empty)
+        {
+            let _ = self.load_from_db_if_present(session, &key);
+        }
+        let Some(top) = self
+            .entries
+            .get(session)
+            .and_then(|files| files.get(&key))
+            .and_then(|stack| self.eligible_top(stack))
+        else {
+            return Ok(ApprovedFileUndo::Stale);
+        };
+        if !matches!(expected.files.as_slice(), [(path, id)] if path == &key && id == &top.backup_id)
+            || expected.operation != top.op_id
+        {
+            return Ok(ApprovedFileUndo::Stale);
+        }
+        if holds_only_the_link(top, &key) {
+            let id = top.backup_id.clone();
+            self.commit_restored_backup_locked(session, &key, &id)?;
+            return Ok(ApprovedFileUndo::OnlyLink);
+        }
+        let restored =
+            self.restore_top_preserving_external_change(session, &key, path, save_external)?;
+        self.touch_session(session);
+        Ok(ApprovedFileUndo::Restored(Box::new(restored)))
     }
 
     /// The newest loaded step of `key`, if it holds only a link.

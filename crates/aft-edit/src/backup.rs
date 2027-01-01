@@ -26,10 +26,13 @@ mod database;
 mod depth;
 mod entry_meta;
 mod history_reads;
+use history_reads::BackupEntryHead;
+pub use history_reads::UndoHeads;
 #[cfg(test)]
 mod interrupted_step_tests;
 pub mod keys;
 mod link_steps;
+pub use link_steps::ApprovedFileUndo;
 mod locks;
 use locks::*;
 pub mod latency;
@@ -646,31 +649,6 @@ impl DiskFileVersion {
     #[cfg(not(unix))]
     pub(crate) fn of_path(_path: &Path) -> Option<Self> {
         None
-    }
-}
-
-#[derive(Debug, Clone)]
-struct BackupEntryHead {
-    order: u128,
-    history_generation: HistoryGeneration,
-    op_id: Option<String>,
-}
-
-impl BackupEntryHead {
-    fn from_entry(entry: &BackupEntry) -> Self {
-        Self {
-            order: entry.order,
-            history_generation: entry.history_generation,
-            op_id: entry.op_id.clone(),
-        }
-    }
-
-    fn from_row(row: &BackupRow) -> Self {
-        Self {
-            order: row.order,
-            history_generation: generation_from_row(row),
-            op_id: row.op_id.clone(),
-        }
     }
 }
 

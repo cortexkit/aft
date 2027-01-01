@@ -279,6 +279,7 @@ impl StepOrder {
                 waiter.keepalive_at = now + KEEPALIVE_INTERVAL;
             }
         }
+        registry.send_personal_reader_keepalives(now, KEEPALIVE_INTERVAL, send);
     }
 }
 

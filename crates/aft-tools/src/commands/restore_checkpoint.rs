@@ -42,11 +42,15 @@ fn handle_restore_checkpoint_impl(
     };
 
     let requested_paths = requested_restore_paths(req, ctx)?;
+    let approval = super::edit_approval::approved_restore();
     let checkpoint_paths = {
         let mut checkpoint_store = ctx.checkpoint().lock();
         checkpoint_store
             .file_paths(req.session(), name)
             .map_err(|error| {
+                if approval.is_some() && matches!(error, AftError::CheckpointNotFound { .. }) {
+                    return super::edit_approval::stale(&req.id);
+                }
                 checkpoint_not_found_response(
                     &req.id,
                     error,
@@ -57,6 +61,9 @@ fn handle_restore_checkpoint_impl(
     let restore_paths = if let Some(requested_paths) = requested_paths {
         for path in &requested_paths {
             if !checkpoint_paths.contains(path) {
+                if approval.is_some() {
+                    return Err(super::edit_approval::stale(&req.id));
+                }
                 return Ok(Response::error(
                     &req.id,
                     "invalid_request",
@@ -67,7 +74,13 @@ fn handle_restore_checkpoint_impl(
                 ));
             }
         }
-        with_link_targets(req, ctx, name, requested_paths)?
+        with_link_targets(req, ctx, name, requested_paths).map_err(|error| {
+            if approval.is_some() && error.data["code"] == "checkpoint_not_found" {
+                super::edit_approval::stale(&req.id)
+            } else {
+                error
+            }
+        })?
     } else {
         validate_restore_paths(&req.id, ctx, &checkpoint_paths)?
     };
@@ -83,14 +96,26 @@ fn handle_restore_checkpoint_impl(
     );
     let restored = {
         let mut checkpoint = ctx.checkpoint().lock();
-        if super::edit_approval::active() {
-            let current = checkpoint.file_paths(req.session(), name);
-            if !current.is_ok_and(|paths| paths == checkpoint_paths) {
+        if let Some((mut expected_paths, expected)) = approval {
+            let mut current = restore_paths.clone();
+            expected_paths.sort();
+            current.sort();
+            if current != expected_paths {
                 return Err(super::edit_approval::stale(&req.id));
             }
-            super::edit_approval::check_paths(&req.id, restore_paths.iter().cloned())?;
+            match checkpoint.restore_validated_if_current(
+                req.session(),
+                name,
+                &restore_paths,
+                &expected,
+            ) {
+                Ok(Some(info)) => Ok(info),
+                Ok(None) => return Err(super::edit_approval::stale(&req.id)),
+                Err(error) => Err(error),
+            }
+        } else {
+            checkpoint.restore_validated(req.session(), name, &restore_paths)
         }
-        checkpoint.restore_validated(req.session(), name, &restore_paths)
     };
     match restored {
         Ok(info) => {

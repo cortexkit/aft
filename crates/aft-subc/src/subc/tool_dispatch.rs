@@ -2453,6 +2453,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                 reply_limit: tool_response_body_limit,
                 shutdown: Arc::clone(shutdown),
                 rust_analyzer_session,
+                permission_wait: Duration::ZERO,
             },
             plain_run,
             lane,

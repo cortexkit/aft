@@ -337,8 +337,30 @@ impl BackupStore {
         session: &str,
         path: Option<&Path>,
     ) -> Option<BackupSkippedReason> {
+        self.take_skipped_undo_if(session, path, |_| true)
+    }
+
+    pub fn preview_skipped_undo(
+        &self,
+        session: &str,
+        path: Option<&Path>,
+    ) -> Option<(u128, BackupSkippedReason)> {
+        let session = &*request_session(session).ok()?;
+        self.latest_skip_for_undo(session, path)
+            .map(|skip| (skip.order, skip.reason))
+    }
+
+    pub fn take_skipped_undo_if(
+        &mut self,
+        session: &str,
+        path: Option<&Path>,
+        matches: impl FnOnce(u128) -> bool,
+    ) -> Option<BackupSkippedReason> {
         let session = &*request_session(session).ok()?;
         let latest = self.latest_skip_for_undo(session, path)?;
+        if !matches(latest.order) {
+            return None;
+        }
         self.forget_skips(session, |skip| {
             if skip.generation != latest.generation {
                 return false;

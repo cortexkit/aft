@@ -205,6 +205,31 @@ pub(crate) struct TreeManifest {
 }
 
 impl TreeManifest {
+    /// Directories change while their children are unlinked, so only leaves
+    /// keep versions for the unlink loop. Include directories in the question
+    /// snapshot too: replacing an empty directory must invalidate a yes.
+    pub(super) fn approval_versions(
+        &self,
+    ) -> std::io::Result<std::collections::BTreeMap<PathBuf, EntryVersion>> {
+        self.entries
+            .iter()
+            .map(|entry| {
+                #[cfg(any(unix, windows))]
+                if let Some(version) = &entry.version {
+                    return Ok((entry.path.clone(), version.clone()));
+                }
+                let metadata = std::fs::symlink_metadata(&entry.path)?;
+                if !metadata.is_dir() || recorded_identity(&metadata) != entry.identity {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                Ok((
+                    entry.path.clone(),
+                    EntryVersion::observed(&entry.path, &metadata),
+                ))
+            })
+            .collect()
+    }
+
     /// Number of offending entries per kind, for the refusal log line.
     pub(crate) fn unsupported_counts(&self) -> Vec<(UnsupportedKind, usize)> {
         let mut counts: HashMap<UnsupportedKind, usize> = HashMap::new();

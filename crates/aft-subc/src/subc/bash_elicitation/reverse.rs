@@ -123,3 +123,35 @@ pub(in crate::subc) fn cancel_call(writer: &WriterSender, route: RouteChannel, c
                 || !pending.writer.same_channel(writer)
         });
 }
+
+/// Stop and reply both claim the pending entry before touching the active call.
+/// Dropping the sender wakes the question task to withdraw the question, but
+/// only the stop path can answer the tool request once it removes the call.
+pub(in crate::subc) fn stop_personal_questions(
+    writer: &WriterSender,
+    active: &ActiveToolCalls,
+    session: &cortexkit_role_tool_provider::stop_session::SessionKey,
+) -> Vec<(RouteChannel, u64, RequestFrameMeta)> {
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut active = active.lock().unwrap_or_else(|e| e.into_inner());
+    let mut stopped = Vec::new();
+    pending.retain(|key, question| {
+        let Some(call) = &question.personal_call else {
+            return true;
+        };
+        let request = (key.route, call.corr);
+        if !question.writer.same_channel(writer)
+            || !active
+                .get(&request)
+                .is_some_and(|call| !call.answering && call.stop_key.as_ref() == Some(session))
+        {
+            return true;
+        }
+        let call = active
+            .remove(&request)
+            .expect("claimed under the active call lock");
+        stopped.push((request.0, request.1, call.request));
+        false
+    });
+    stopped
+}

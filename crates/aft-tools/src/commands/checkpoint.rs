@@ -595,10 +595,19 @@ fn checkpoint_paths(req: &RawRequest, ctx: &AppContext) -> Response {
         Err(response) => return response,
     };
 
-    let saved_paths = ctx
-        .checkpoint()
-        .lock()
-        .absolute_file_paths(req.session(), name);
+    let (saved_paths, approval) = if super::edit_approval::active() {
+        match ctx.checkpoint().lock().preview_restore(req.session(), name) {
+            Ok(approval) => (Ok(approval.absolute_paths()), Some(approval)),
+            Err(error) => (Err(error), None),
+        }
+    } else {
+        (
+            ctx.checkpoint()
+                .lock()
+                .absolute_file_paths(req.session(), name),
+            None,
+        )
+    };
     match saved_paths {
         Ok(paths) => {
             let paths = match requested_paths {
@@ -622,6 +631,12 @@ fn checkpoint_paths(req: &RawRequest, ctx: &AppContext) -> Response {
                 }
                 None => paths,
             };
+            if let Some(approval) = approval {
+                super::edit_approval::record_history(super::edit_approval::Baseline::Restore(
+                    paths.clone(),
+                    approval,
+                ));
+            }
             Response::success(
                 &req.id,
                 serde_json::json!({

@@ -13,8 +13,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::backup::restore_files::rollback_created_dirs;
 use crate::backup::{hash_session, BackupStore, CapturedRegularFile, DiskFileVersion};
+
+mod approval;
 use crate::error::AftError;
 use crate::fs_lock;
+pub use approval::CheckpointApproval;
 
 use crate::backup::namespace;
 
@@ -1263,12 +1266,29 @@ impl CheckpointStore {
         name: &str,
         validated_paths: &[PathBuf],
     ) -> Result<CheckpointInfo, AftError> {
+        self.restore_validated_impl(session, name, validated_paths, None)
+            .map(|result| result.expect("restore without approval cannot go stale"))
+    }
+
+    fn restore_validated_impl(
+        &mut self,
+        session: &str,
+        name: &str,
+        validated_paths: &[PathBuf],
+        expected: Option<&CheckpointApproval>,
+    ) -> Result<Option<CheckpointInfo>, AftError> {
         self.history_admission().require_named()?;
         let session = &*crate::backup::namespace::request_session(session)?;
         let _mutation_lock = self.acquire_mutation_lock(Some(session))?;
         self.run_process_maintenance_once_locked(session)?;
         self.hydrate_session_locked(session)?;
-        let checkpoint = self.get(session, name)?;
+        let checkpoint = match self.get(session, name) {
+            Err(AftError::CheckpointNotFound { .. }) if expected.is_some() => return Ok(None),
+            other => other?,
+        };
+        if expected.is_some_and(|expected| &CheckpointApproval::of(checkpoint) != expected) {
+            return Ok(None);
+        }
 
         for path in validated_paths {
             checkpoint
@@ -1287,6 +1307,7 @@ impl CheckpointStore {
             });
         }
         self.restore_loaded(session, name, validated_paths.to_vec())
+            .map(Some)
     }
 
     fn restore_loaded(

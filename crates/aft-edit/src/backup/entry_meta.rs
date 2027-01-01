@@ -203,6 +203,7 @@ pub(super) fn backup_head_from_meta(
         .unwrap_or_else(|| legacy_entry_order(timestamp, &backup_id));
     BackupEntryHead {
         order,
+        backup_id,
         history_generation: generation_from_meta(entry_meta),
         op_id: entry_meta
             .and_then(|meta| meta.get("op_id"))
