@@ -97,6 +97,16 @@ pub(crate) enum Ns {
     Html,
     Svg,
     Enc,
+    OdfOffice,
+    OdfText,
+    OdfTable,
+    OdfDraw,
+    OdfStyle,
+    OdfPresentation,
+    OdfManifest,
+    OdfSvg,
+    XLink,
+    Xml,
 }
 
 impl Ns {
@@ -134,6 +144,16 @@ impl Ns {
             b"http://www.w3.org/1999/xhtml" => Self::Html,
             b"http://www.w3.org/2000/svg" => Self::Svg,
             b"http://www.w3.org/2001/04/xmlenc#" => Self::Enc,
+            b"urn:oasis:names:tc:opendocument:xmlns:office:1.0" => Self::OdfOffice,
+            b"urn:oasis:names:tc:opendocument:xmlns:text:1.0" => Self::OdfText,
+            b"urn:oasis:names:tc:opendocument:xmlns:table:1.0" => Self::OdfTable,
+            b"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" => Self::OdfDraw,
+            b"urn:oasis:names:tc:opendocument:xmlns:style:1.0" => Self::OdfStyle,
+            b"urn:oasis:names:tc:opendocument:xmlns:presentation:1.0" => Self::OdfPresentation,
+            b"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" => Self::OdfManifest,
+            b"urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" => Self::OdfSvg,
+            b"http://www.w3.org/1999/xlink" => Self::XLink,
+            b"http://www.w3.org/XML/1998/namespace" => Self::Xml,
             _ => Self::Other,
         })
     }

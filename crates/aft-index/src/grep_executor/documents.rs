@@ -271,9 +271,9 @@ fn place(
     lines: &WholeLines<'_>,
 ) -> String {
     let kind = match format {
-        Format::Word => PartKind::Heading,
+        Format::Word | Format::OpenText => PartKind::Heading,
         Format::Excel | Format::OldExcel | Format::OpenSheet => PartKind::Sheet,
-        Format::PowerPoint => PartKind::Slide,
+        Format::PowerPoint | Format::OpenPresentation => PartKind::Slide,
         Format::Pdf => PartKind::Page,
         Format::Epub => PartKind::Chapter,
         Format::Email | Format::Mailbox => PartKind::Message,

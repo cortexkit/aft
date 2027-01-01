@@ -14,6 +14,8 @@ mod search;
 
 #[path = "document_edit_tools_test.rs"]
 mod edit_tools;
+#[path = "document_open_document_test.rs"]
+mod open_document;
 
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const RELS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";

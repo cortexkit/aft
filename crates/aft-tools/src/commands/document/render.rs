@@ -14,6 +14,8 @@ pub(in crate::commands) fn format_name(format: Format) -> &'static str {
         Format::Word => "Word",
         Format::Excel | Format::OldExcel => "Excel",
         Format::OpenSheet => "OpenDocument spreadsheet",
+        Format::OpenText => "OpenDocument text",
+        Format::OpenPresentation => "OpenDocument presentation",
         Format::PowerPoint => "PowerPoint",
         Format::Epub => "EPUB",
         Format::Email => "Email",
@@ -24,9 +26,9 @@ pub(in crate::commands) fn format_name(format: Format) -> &'static str {
 
 fn main_part(format: Format) -> (PartKind, &'static str) {
     match format {
-        Format::Word => (PartKind::Heading, "heading"),
+        Format::Word | Format::OpenText => (PartKind::Heading, "heading"),
         Format::Excel | Format::OldExcel | Format::OpenSheet => (PartKind::Sheet, "sheet"),
-        Format::PowerPoint => (PartKind::Slide, "slide"),
+        Format::PowerPoint | Format::OpenPresentation => (PartKind::Slide, "slide"),
         Format::Epub => (PartKind::Chapter, "chapter"),
         Format::Email | Format::Mailbox => (PartKind::Message, "message"),
         Format::Pdf => (PartKind::Page, "page"),

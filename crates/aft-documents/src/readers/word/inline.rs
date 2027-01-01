@@ -497,7 +497,7 @@ fn symbol(node: &Node) -> Option<char> {
     }
 }
 
-fn safe_url(value: &str) -> bool {
+pub(in crate::readers) fn safe_url(value: &str) -> bool {
     value.split_once(':').is_some_and(|(scheme, _)| {
         ["https", "http", "mailto", "ftp"]
             .iter()
@@ -505,7 +505,7 @@ fn safe_url(value: &str) -> bool {
     })
 }
 
-fn url(line: &mut Line, value: &str) {
+pub(in crate::readers) fn url(line: &mut Line, value: &str) {
     for ch in value.chars() {
         if line.is_cut() {
             break;
