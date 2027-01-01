@@ -167,12 +167,20 @@ impl Request {
             unchanged.append(&mut words);
             return (unchanged, reply);
         }
+        let word_leader = if exact.is_empty() {
+            words.first().map(Address::from)
+        } else {
+            None
+        };
         let ranked = ranking::rank(
             search.ranking.as_deref(),
             question,
             self.config.documents,
             by_meaning,
-            by_word,
+            ranking::WordCandidates {
+                rows: by_word,
+                leader: word_leader,
+            },
             &mut reply,
             started,
         );
@@ -195,6 +203,12 @@ fn embed(
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Address(PathBuf, usize);
+
+impl Address {
+    fn matches(&self, hit: &rank::Hit) -> bool {
+        self.0 == hit.file && self.1 == hit.byte_offset
+    }
+}
 
 impl From<&rank::Hit> for Address {
     fn from(hit: &rank::Hit) -> Self {

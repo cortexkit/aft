@@ -1,14 +1,15 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use aft_documents::passages::estimated_tokens;
 use aft_index::document_inference::{DocumentRanking, Unavailable};
 use aft_index::grep_executor::documents::rank::Hit;
+use aft_index::query_shape::is_content_stop_word;
 use aft_index::search_state::rerank::{RerankDoc, RerankFingerprint};
 use parking_lot::Mutex;
 
-use super::{Candidate, DocumentMeaning, Reply, HEAD};
+use super::{Address, Candidate, DocumentMeaning, Reply, HEAD};
 
 const BUDGET: Duration = Duration::from_millis(400);
 const PAIR_LIMIT: usize = 512;
@@ -34,16 +35,21 @@ fn last_rate(model: &RerankFingerprint) -> Option<f64> {
         .map(|rate| rate.tokens_per_second)
 }
 
+pub(super) struct WordCandidates {
+    pub(super) rows: Vec<Candidate>,
+    pub(super) leader: Option<Address>,
+}
+
 pub(super) fn rank(
     ranking: Option<&DocumentRanking>,
     query: &str,
     mode: DocumentMeaning,
     meaning: Vec<Candidate>,
-    words: Vec<Candidate>,
+    words: WordCandidates,
     reply: &mut Reply,
     retrieval_started: Instant,
 ) -> Vec<Hit> {
-    let mut candidates = alternate(meaning, words);
+    let mut candidates = alternate(meaning, words.rows);
     let started = Instant::now();
     reply.candidates(
         query,
@@ -107,10 +113,43 @@ pub(super) fn rank(
             }
         }
     }
+    keep_word_winner(query, &mut candidates, words.leader.as_ref());
     candidates
         .into_iter()
         .map(|candidate| candidate.hit)
         .collect()
+}
+
+fn keep_word_winner(query: &str, candidates: &mut [Candidate], word_leader: Option<&Address>) {
+    let Some(leader) = word_leader else { return };
+    let Some(index) = candidates.iter().position(|row| leader.matches(&row.hit)) else {
+        return;
+    };
+    if index != 0 && covers_a_fifth(query, &candidates[index].input) {
+        // Keep the clear word winner without changing the order of the other
+        // candidates. A successful ranking model owns the order instead.
+        candidates[..=index].rotate_right(1);
+    }
+}
+
+fn covers_a_fifth(query: &str, text: &str) -> bool {
+    use aft_documents::fold;
+
+    let query = fold::text(query);
+    let mut missing = HashSet::new();
+    fold::words(&query, |word| {
+        if !is_content_stop_word(word) {
+            missing.insert(word);
+        }
+    });
+    let count = missing.len();
+    if count == 0 {
+        return false;
+    }
+    fold::words(&fold::text(text), |word| {
+        missing.remove(word);
+    });
+    count - missing.len() >= count.div_ceil(5)
 }
 
 fn alternate(meaning: Vec<Candidate>, words: Vec<Candidate>) -> Vec<Candidate> {
@@ -262,6 +301,41 @@ mod tests {
         );
         assert_eq!(ranked[0].hit.file.to_str(), Some("semantic"));
         assert_eq!(ranked[1].hit.file.to_str(), Some("lexical"));
+    }
+
+    #[test]
+    fn document_ranking_fallback_keeps_a_clear_word_winner_without_reordering_the_rest() {
+        let word = candidate("deposit", true);
+        let address = Address::from(&word.hit);
+        let ranked = rank(
+            None,
+            "When does deposit paid unlock lease expire?",
+            DocumentMeaning::OnDevice,
+            vec![candidate("semantic", false), word],
+            WordCandidates {
+                rows: vec![candidate("another", false)],
+                leader: Some(address),
+            },
+            &mut Reply::default(),
+            Instant::now(),
+        );
+        assert_eq!(ranked[0].file.to_str(), Some("deposit"));
+        assert_eq!(ranked[1].file.to_str(), Some("semantic"));
+        assert_eq!(ranked[2].file.to_str(), Some("another"));
+    }
+
+    #[test]
+    fn document_ranking_fallback_does_not_count_common_or_repeated_query_words() {
+        assert!(!covers_a_fifth(
+            "When does the lease end?",
+            "when does the tenant pay",
+        ));
+        assert!(!covers_a_fifth("when how and the", "when how and the"));
+        assert!(!covers_a_fifth(
+            "rent rent rent deposit charge lease payment notice",
+            "RENT",
+        ));
+        assert!(covers_a_fifth("rent deposit charge lease payment", "RENT"));
     }
 
     #[test]
