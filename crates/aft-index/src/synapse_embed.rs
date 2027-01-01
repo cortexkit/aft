@@ -3363,6 +3363,7 @@ mod tests {
             state: transport.state,
             metadata,
             models_list_envelope: envelope.to_vec(),
+            document: None,
         };
         let outer = tokio::runtime::Builder::new_current_thread()
             .enable_all()

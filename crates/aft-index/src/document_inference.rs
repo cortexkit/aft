@@ -146,6 +146,13 @@ impl DocumentEmbedding {
         matches!(self.model, Embedder::Provider(_))
     }
 
+    pub(crate) fn table_epoch(&self) -> Option<u64> {
+        match &self.model {
+            Embedder::Local(client) => Some(client.identity().table_epoch),
+            Embedder::Provider(_) => None,
+        }
+    }
+
     pub fn batch_size(&self) -> usize {
         self.batch_size
     }

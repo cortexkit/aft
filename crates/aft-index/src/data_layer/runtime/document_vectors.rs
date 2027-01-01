@@ -46,6 +46,7 @@ struct State {
     settings: Option<Arc<Settings>>,
     model: Option<Arc<Mutex<DocumentEmbedding>>>,
     model_key: Option<String>,
+    table_epoch: Option<u64>,
     query: Option<Arc<Mutex<DocumentEmbedding>>>,
     ranking: Option<Arc<DocumentRanking>>,
     vectors: Option<Arc<DocumentVectors>>,
@@ -236,17 +237,23 @@ impl Work {
                 if changed {
                     state.dirty = true;
                     state.vectors = None;
+                }
+                // A restart can change the request pin without changing the model's
+                // vectors. Reconnect for queries; keep the rows already published.
+                if changed || state.table_epoch != model.table_epoch() {
                     state.query = None;
                     state.ranking = None;
                 }
                 state.progress.cause = model.waits_on_battery().then_some("on_battery");
                 state.progress.download_bytes = None;
                 state.model_key = Some(model.key().to_owned());
+                state.table_epoch = model.table_epoch();
                 state.model = Some(Arc::new(Mutex::new(model)));
             }
             Err(error) => {
                 state.model = None;
                 state.model_key = None;
+                state.table_epoch = None;
                 state.query = None;
                 state.ranking = None;
                 state.vectors = None;
