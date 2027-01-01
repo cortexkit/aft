@@ -403,28 +403,18 @@ mod tests {
     #[test]
     fn pictures_disclose_unknown_text_separately_and_offer_a_useful_next_call() {
         let mut body = json!({"text": "No matches", "complete": true});
-        disclose(
-            &mut body,
-            &DocumentReport {
-                pictures_without_text: 1,
-                ..Default::default()
-            },
-            Path::new("."),
-        );
+        let mut report = DocumentReport::default();
+        report.pictures_without_text = 1;
+        disclose(&mut body, &report, Path::new("."));
         assert_eq!(body["pictures_without_text"], 1);
         assert_eq!(body["complete"], false);
         assert!(body.get("documents_pending").is_none());
         assert!(body["text"].as_str().unwrap().ends_with("The text in 1 picture isn't known yet, so a match there isn't listed. Search with include \"*.{jpg,jpeg,png,webp,tif,tiff}\" to read them, newest first."));
 
         let mut body = json!({"text": "Some matches"});
-        disclose(
-            &mut body,
-            &DocumentReport {
-                pictures_to_continue: 40,
-                ..Default::default()
-            },
-            Path::new("."),
-        );
+        report.pictures_without_text = 0;
+        report.pictures_to_continue = 40;
+        disclose(&mut body, &report, Path::new("."));
         assert_eq!(body["pictures_without_text"], 40);
         assert!(body["text"].as_str().unwrap().ends_with(
             "The text in 40 more pictures isn't known yet. Repeat the search to go on."
