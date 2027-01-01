@@ -90,9 +90,22 @@ describe("semantic renderer", () => {
         makeResult("", {
           status: "ready",
           results: [
-            { file: "lease.pdf", lane: "document", place: "page 4", start_line: 212, end_line: 218, snippet: "214: Lease deposit" },
+            {
+              file: "lease.pdf",
+              lane: "document",
+              place: "page 4",
+              start_line: 212,
+              end_line: 218,
+              snippet: "214: Lease deposit",
+            },
             { file: "notes.txt", source: "lexical", snippet: "deposit notes" },
-            { file: "lease.pdf", lane: "document", place: "page 7", start_line: 315, end_line: 315 },
+            {
+              file: "lease.pdf",
+              lane: "document",
+              place: "page 7",
+              start_line: 315,
+              end_line: 315,
+            },
           ],
         }),
         { query: "lease deposit" },

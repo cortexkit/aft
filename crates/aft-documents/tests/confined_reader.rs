@@ -11,6 +11,8 @@ fn main() -> ExitCode {
 
 #[cfg(unix)]
 const PROBE_ARG: &str = "--probe-confinement";
+#[cfg(unix)]
+const TEST_NAME: &str = "every_format_is_read_by_a_confined_process";
 
 #[cfg(unix)]
 fn main() -> ExitCode {
@@ -28,6 +30,14 @@ fn main() -> ExitCode {
             return aft_documents::process::probe_confinement(parent);
         }
     }
+    // A test runner asks for the tests first, as it asks Rust's own harness,
+    // and asks again for the ignored ones only.
+    if args.iter().any(|arg| arg == "--list") {
+        if !args.iter().any(|arg| arg == "--ignored") {
+            println!("{TEST_NAME}: test");
+        }
+        return ExitCode::SUCCESS;
+    }
     let probe = std::process::Command::new(std::env::current_exe().unwrap())
         .args([PROBE_ARG, &std::process::id().to_string()])
         .stdin(std::process::Stdio::null())
@@ -44,7 +54,7 @@ fn main() -> ExitCode {
     if let Some(path) = std::env::var_os("AFT_TEST_SCAN_PDF") {
         confined::measure_scans(path);
     }
-    println!("confined_reader: every format is read by a confined process");
+    println!("{TEST_NAME}: passed");
     ExitCode::SUCCESS
 }
 

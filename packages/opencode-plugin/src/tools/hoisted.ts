@@ -15,8 +15,8 @@ import {
   coerceBoolean,
   coerceStringArray,
   type DescriptionParts,
-  deleteBackupParts,
   DOCUMENT_EDIT_DESCRIPTION,
+  deleteBackupParts,
   hashlineTagSourceSentence,
   isFindReplaceOnlyEdit,
   needsTools,
@@ -1224,13 +1224,14 @@ function createEditTool(ctx: PluginContext, writeToolName = "write"): ToolDefini
       const beforeContent = diff.before ?? "";
       const afterContent = diff.after ?? "";
       const documentPatch = (data.metadata as { diff?: string } | undefined)?.diff;
-      const patch = data.document_edit === true
-        ? (documentPatch ?? "")
-        : truncated
-          ? typeof preview.preview_diff === "string"
-            ? preview.preview_diff
-            : ""
-          : buildUnifiedDiff(filePath, beforeContent, afterContent);
+      const patch =
+        data.document_edit === true
+          ? (documentPatch ?? "")
+          : truncated
+            ? typeof preview.preview_diff === "string"
+              ? preview.preview_diff
+              : ""
+            : buildUnifiedDiff(filePath, beforeContent, afterContent);
       const uiMeta = {
         diff: patch,
         ...(data.document_edit === true
