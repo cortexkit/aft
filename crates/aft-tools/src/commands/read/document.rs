@@ -20,6 +20,7 @@ pub(super) fn read_with_capture(
     model_storage: &Path,
     input: Input,
     recognize_scans: bool,
+    page_engine: Option<std::path::PathBuf>,
     capture_source: Option<(&Path, &mut Option<super::CapturedRead>)>,
 ) -> Response {
     let size = input.size;
@@ -44,6 +45,7 @@ pub(super) fn read_with_capture(
             document::deadline(),
             local_scans,
             req.session(),
+            page_engine,
             |doc| {
                 let Ok(window) = read_window(req) else {
                     return Vec::new();
@@ -53,7 +55,7 @@ pub(super) fn read_with_capture(
                 if first > last {
                     return Vec::new();
                 }
-                doc.scan_candidates()
+                doc.scan_open_candidates()
                     .filter(|page| {
                         u64::from(page.first_line) <= last && u64::from(page.last_line) >= first
                     })
@@ -99,6 +101,7 @@ pub(super) fn read_with_capture(
         }
         let previous = response.data[key].as_str().unwrap_or_default();
         response.data[key] = format!("{previous}\n{notice}").into();
+        scan_notice.append_model(&mut response.data, key);
         response.data["document_notice"] = notice.into();
         return response;
     }

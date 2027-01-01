@@ -448,6 +448,7 @@ fn resolve_zoom_file(
                 super::document::deadline(),
                 config.documents_scans,
                 req.session(),
+                ctx.app().subc_connection_file(),
                 |text| {
                     if let Some(targets) = req
                         .params

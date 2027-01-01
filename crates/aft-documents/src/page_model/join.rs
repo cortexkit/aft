@@ -1,0 +1,223 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use super::{numbers, table, Block, Kind, SimplePage};
+
+const MAX_PAGE_TEXT: usize = 256 * 1024;
+const MAX_OFFER_COLUMNS: usize = 16;
+
+pub struct Reading {
+    pub block: Block,
+    /// Only complete, nonempty block replies are passed here.
+    pub text: String,
+}
+
+pub fn join(page: &SimplePage, size: (u32, u32), readings: &[Reading]) -> Option<String> {
+    let mut at = BTreeMap::<usize, Vec<String>>::new();
+    let mut removed = HashSet::new();
+    let mut inserted_bytes = 0;
+    for Reading { block, text } in readings {
+        if text.is_empty() || text.len() > MAX_PAGE_TEXT || !block.rect.fits(size.0, size.1) {
+            continue;
+        }
+        let [left, top, right, bottom] = block.rect.0;
+        let inside: Vec<_> = page
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, rect))| {
+                let [x0, y0, x1, y1] = rect;
+                let x = (x0 + x1) * 0.5 * size.0 as f32;
+                let y = (y0 + y1) * 0.5 * size.1 as f32;
+                (x >= left as f32 && x < right as f32 && y >= top as f32 && y < bottom as f32)
+                    .then_some(i)
+            })
+            .collect();
+        if inside.iter().any(|i| removed.contains(i)) {
+            continue;
+        }
+        let position = inside.first().copied().unwrap_or_else(|| {
+            page.lines
+                .iter()
+                .position(|(_, rect)| rect[1] * size.1 as f32 >= top as f32)
+                .unwrap_or(page.lines.len())
+        });
+        let (rendered, replace) = match block.kind {
+            Kind::Table => {
+                let Some(table) = table::parse(text) else {
+                    continue;
+                };
+                let cmp = numbers::compare(
+                    inside.iter().map(|&i| page.lines[i].0.as_str()),
+                    table.cells(),
+                );
+                if cmp.rejected() {
+                    ("[Table not used: more than a quarter of the numbers differ from the first reading.]\n".to_owned(), false)
+                } else {
+                    let mut rendered = format!("[table, read by a model]\n{}", table.markdown());
+                    if let Some(notice) = cmp.notice() {
+                        rendered.push_str(&notice);
+                        rendered.push('\n');
+                    }
+                    (rendered, true)
+                }
+            }
+            Kind::Text if page.unknown_letters => {
+                let mut rendered = String::from("[text, read by a model]\n");
+                for line in text.lines() {
+                    rendered.push_str(&table::inline_text(line));
+                    rendered.push('\n');
+                }
+                (rendered, true)
+            }
+            _ => continue,
+        };
+        inserted_bytes += rendered.len();
+        if inserted_bytes > MAX_PAGE_TEXT {
+            return None;
+        }
+        at.entry(position).or_default().push(rendered);
+        if replace {
+            removed.extend(inside);
+        }
+    }
+    if at.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for i in 0..=page.lines.len() {
+        for piece in at.remove(&i).into_iter().flatten() {
+            out.push_str(&piece);
+        }
+        if let Some((line, _)) = page.lines.get(i).filter(|_| !removed.contains(&i)) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    (out.len() <= MAX_PAGE_TEXT).then(|| out.trim_end_matches('\n').to_owned())
+}
+
+pub fn looks_like_table(page: &SimplePage) -> bool {
+    let mut cells: Vec<_> = page.lines.iter().map(|(_, rect)| *rect).collect();
+    cells.sort_by(|a, b| a[1].total_cmp(&b[1]));
+    for offset in [0.0, 0.5] {
+        let mut combinations = HashMap::<_, u32>::new();
+        let mut remaining = cells.as_slice();
+        while let Some(first) = remaining.first() {
+            let y = first[1];
+            let tolerance = ((first[3] - y) * 0.35).clamp(0.002, 0.012);
+            let num = remaining
+                .partition_point(|cell| cell[1] <= y + tolerance)
+                .max(1);
+            let (row, rest) = remaining.split_at(num);
+            remaining = rest;
+            if !(3..=MAX_OFFER_COLUMNS).contains(&row.len()) {
+                continue;
+            }
+            let mut cells = row.to_vec();
+            cells.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            let mut unique = HashSet::new();
+            for (i, first) in cells.iter().enumerate() {
+                for (j, second) in cells.iter().enumerate().skip(i + 1) {
+                    for third in &cells[j + 1..] {
+                        if first[2] >= second[0] || second[2] >= third[0] {
+                            continue;
+                        }
+                        for mask in 0..8u8 {
+                            let column = |cell: &[f32; 4], bit| {
+                                let edge = (mask >> bit) & 1u8;
+                                (((cell[2 * edge as usize] * 100.0 + offset).floor() as u16) << 1)
+                                    | u16::from(edge)
+                            };
+                            unique.insert([column(first, 0), column(second, 1), column(third, 2)]);
+                        }
+                    }
+                }
+            }
+            for key in unique {
+                let rows = combinations.entry(key).or_default();
+                *rows += 1;
+                if *rows >= 4 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::page_model::Rect;
+
+    fn line(text: &str, x: f32, y: f32) -> (String, [f32; 4]) {
+        (text.into(), [x, y, x + 0.1, y + 0.025])
+    }
+
+    #[test]
+    fn page_model_join_replaces_only_the_bill_block_and_warns_about_a_changed_total() {
+        let page = SimplePage {
+            turns: 0,
+            unknown_letters: false,
+            lines: vec![
+                line("Başlık", 0.1, 0.05),
+                line("Rechnung 37", 0.1, 0.15),
+                line("Malzeme 1.240,00", 0.1, 0.25),
+                line("Versand 4,25", 0.1, 0.35),
+                line("Toplam 1.244,25", 0.1, 0.45),
+                line("Thank you", 0.1, 0.8),
+            ],
+        };
+        let block = Block {
+            kind: Kind::Table,
+            rect: Rect([0, 100, 1000, 550]),
+            order: 0,
+            score: 0.9,
+        };
+        let changed = "<table><tr><th>Line</th><th>Amount</th></tr><tr><td>Invoice</td><td>37</td></tr><tr><td>Materials</td><td>1,210.00</td></tr><tr><td>Shipping</td><td>4.25</td></tr><tr><td>Total</td><td>1,244.25</td></tr></table>";
+        let result = join(
+            &page,
+            (1000, 1000),
+            &[Reading {
+                block,
+                text: changed.into(),
+            }],
+        )
+        .unwrap();
+        assert!(result.starts_with("Başlık\n[table, read by a model]\n| Line | Amount |\n"));
+        assert!(result.ends_with(
+            "Numbers that the first reading saw differently: 1.240,00 / 1,210.00\nThank you"
+        ));
+        let result = join(
+            &page,
+            (1000, 1000),
+            &[Reading {
+                block,
+                text: changed.replace("4.25", "7.25"),
+            }],
+        )
+        .unwrap();
+        assert!(!result.contains("| Line | Amount |"));
+        assert!(result.contains("more than a quarter"));
+        assert!(result.contains("Rechnung 37\nMalzeme 1.240,00\nVersand 4,25"));
+        assert!(join(&page, (1000, 1000), &[]).is_none());
+    }
+
+    #[test]
+    fn page_model_offer_needs_four_rows_of_three_aligned_boxes() {
+        let mut page = SimplePage {
+            turns: 0,
+            unknown_letters: false,
+            lines: Vec::new(),
+        };
+        for row in 0..4 {
+            let y = row as f32 * 0.05;
+            for x in [0.1, 0.35, 0.7] {
+                page.lines.push(line("ABC", x, y));
+            }
+        }
+        assert!(looks_like_table(&page));
+        page.lines.pop();
+        assert!(!looks_like_table(&page));
+    }
+}

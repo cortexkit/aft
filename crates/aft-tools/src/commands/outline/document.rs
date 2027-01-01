@@ -43,6 +43,7 @@ fn document_outline(
         document::deadline(),
         local_scans,
         req.session(),
+        None,
         |_| Vec::new(),
     );
     let text = match outcome.into_text(&req.id, "outline") {

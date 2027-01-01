@@ -241,6 +241,7 @@ impl PreparedPathRead {
                     &ctx.storage_dir(),
                     input,
                     config.documents_scans,
+                    ctx.app().subc_connection_file(),
                     capture_source,
                 );
             }
