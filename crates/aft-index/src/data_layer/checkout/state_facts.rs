@@ -318,6 +318,16 @@ impl FactStore {
         }
     }
 
+    /// Forgets the families in the folder `data` whose own folder is none of
+    /// `names`, in order.
+    pub(super) fn keep_families(&self, data: &Path, names: &[&str]) {
+        self.families().retain(|family, _| {
+            let name = family.file_name().and_then(|name| name.to_str());
+            family.parent() != Some(data)
+                || name.is_some_and(|name| names.binary_search(&name).is_ok())
+        });
+    }
+
     /// What the family's facts take in memory, each shared part once.
     #[cfg(test)]
     pub(super) fn bytes(&self, family: &Path) -> usize {
@@ -427,6 +437,26 @@ mod tests {
         assert!(far.is_sorted(), "{far:?}");
         assert!(far[0] < far[2] && far[1] < far[3], "{far:?}");
         assert_eq!(far[3], 40_000);
+    }
+
+    #[test]
+    fn families_that_were_removed_are_forgotten() {
+        let facts = FactStore::default();
+        let state = StateRef {
+            checkout: CheckoutId::from_digest(Digest128::of(b"one")),
+            number: 1,
+            len: 1,
+            digest: Digest128::of(b"state"),
+        };
+        let families = ["storage/data/a", "storage/data/b", "elsewhere/c"].map(Path::new);
+        for family in families {
+            facts.put(family, state, Fact::Unreadable);
+        }
+        facts.keep_families(Path::new("storage/data"), &["b"]);
+        assert_eq!(
+            families.map(|family| facts.get(family, &state).is_some()),
+            [false, true, true]
+        );
     }
 
     #[test]

@@ -529,6 +529,13 @@ impl StorageUpkeep {
         let states_read = layer.facts.states_read();
         let data = request.storage.join("data");
         let families = families_in(&data, error);
+        if error.is_none() {
+            let names = families
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>();
+            layer.facts.keep_families(&data, &names);
+        }
         if families.is_empty() {
             return report;
         }
