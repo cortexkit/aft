@@ -1,0 +1,1 @@
+- **Grep** keeps the matches it found and reports how many email documents are still unread when the search runs out of time.
