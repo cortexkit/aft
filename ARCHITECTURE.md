@@ -62,9 +62,6 @@ the filter registry and the list envelope of bash output
 it owns URL fetching, secret consent, the secret proxy and local-secret policy.
 `aft-base` owns process-group supervision (`process`), which the shell and
 language servers share.
-`aft-documents` owns document text and source locations. AFT passes opened,
-hashed bytes to a separate, bounded reader process. Compressed text is cached
-by content, format and reader version outside the project index families.
 
 `aft-shell` compiles beside `aft-index` and `aft-inspect`, so its library must
 not depend on either; it reaches the file watcher through an interface that the
@@ -158,9 +155,22 @@ from fastembed, an OpenAI-compatible endpoint, Ollama, or Synapse.
 Parent-folder sessions query child checkouts; standing roots are indexed
 independently of sessions.
 
+**Documents.** `read`, `outline` and `zoom` work on the extracted text of Word,
+Excel, PowerPoint, EPUB, email and PDF files. `grep` and `search` look into a
+document that is named or matched by `include`, and into all documents in
+folders confirmed to be outside a Git repository. `edit`, `write` and `patch`
+change Word and Excel files through that text, and the reader process proves
+each change before AFT writes it. On a Mac, a second confined process reads
+scanned PDF pages. `aft-documents` owns text and source locations; AFT
+passes opened, hashed bytes to a separate, bounded reader process. Compressed
+text is cached by content, format and reader version outside the project index
+families. A per-checkout list (`crates/aft-index/src/document_list/`) lets
+`grep` skip documents that cannot match; it never grants read access.
+
 **Edit, patch, and hashline.** `aft-edit` provides the shared snapshot, mutate,
 diff, and validate path for writes, edits, and refactors, and runs configured
-formatters and checkers. `apply_patch` rejects invalid patches before
+formatters and checkers. Text writers refuse files that aren't UTF-8 text or a
+document that AFT can change. `apply_patch` rejects invalid patches before
 execution. Replacements are atomic per file, not across a patch: successful
 changes are kept if another hunk fails, with snapshots available to undo them.
 In hashline mode, `read` tags lines and `edit` applies one patch addressed by
@@ -268,11 +278,11 @@ permission revocations and one-time approval claims and recovers lost call admis
 
 ## Code map
 
+Crate and package homes are in [STRUCTURE.md](STRUCTURE.md).
+
 | Subsystem | Where |
 |---|---|
-| Harness plugins | `packages/opencode-plugin/`, `packages/pi-plugin/` |
 | Bridge, transports, binary resolution | `packages/aft-bridge/src/` (`transport-factory.ts`, `pool.ts`, `bridge.ts`, `subc-transport.ts`, `resolver.ts`) |
-| CLI | `packages/aft-cli/src/`; native subcommands in `crates/aft-tools/src/cli/` |
 | Process entry, standalone loop | `crates/aft/src/` (`main.rs`, `startup.rs`, `dispatch.rs`, `pipe/`), `crates/aft-base/src/protocol.rs` |
 | Subc edge (binds, trust, push, drain) | `crates/aft-subc/src/subc/` |
 | Tool-call pipeline | `crates/aft-tools/src/` (`run_tool_call.rs`, `subc_translate.rs`, `subc_format.rs`, `response_finalize.rs`, `bounded_io_command.rs`, `tool_output.rs`, `commands/tool_call.rs`), `crates/aft-index/src/list_surfaces/` |
@@ -280,12 +290,8 @@ permission revocations and one-time approval claims and recovers lost call admis
 | Remote calls (federated) | `crates/aft-subc/src/subc/` (`remote_calls.rs`, `remote_call_service.rs`, `remote_consent.rs`, `remote_bash.rs`), `crates/aft-edit/src/agent_data/transport.rs` (project registry), `crates/aft-shell/src/sandbox_spawn/remote.rs`, `crates/aft-db/src/db/` (`remote_grant_rows.rs`, `remote_audit_rows.rs`) |
 | Scopes, runs, code mode | `crates/aft-subc/src/subc/` (`scope_describe.rs`, `run_scope.rs`, `codemode.rs`, `flow_read.rs`) |
 | Access policy, consent, grants | `crates/aft-db/src/` (`access_policy.rs`, `db/access_grants.rs`), `crates/aft-subc/src/subc/` (`call_policy.rs`, `consent.rs`, `access_grants.rs`) |
-| Command handlers | `crates/aft-tools/src/commands/` |
 | Executor | `crates/aft-base/src/executor/`, `crates/aft-base/src/cold_build_limiter.rs` |
 | Runtime state | `crates/aft-engine/src/context.rs` (`AppContext`) |
-| ENGRAM backup catalog | `crates/aft-engine/src/engram_catalog.rs` |
-| Index store formats | `crates/aft-store/` |
-| Document text, reader process and cache | `crates/aft-documents/` |
 | Index store in AFT | `crates/aft-index/src/data_layer/`, `crates/aft-inspect/src/inspect/data_sources.rs`, `crates/aft-tools/src/` (`data_layer.rs`, `trace_measure_run.rs`, `commands/data_callgraph.rs`, `commands/data_search.rs`) |
 | Text search | `crates/aft-index/src/grep_executor.rs`, `crates/aft-index/src/data_layer/text_scope.rs` |
 | Semantic search | `crates/aft-tools/src/commands/semantic_search/`; `crates/aft-index/src/` (`search_b2/`, `search_state/`, `synapse_embed.rs`, `semantic_index.rs`, `data_layer/vectors.rs`) |
@@ -297,10 +303,6 @@ permission revocations and one-time approval claims and recovers lost call admis
 | Bash | `crates/aft-shell/src/` (`bash_rewrite/`, `bash_permissions/`, `bash_background/`, `bash_db_hints/`, `sandbox_spawn.rs`, `agent_child_env.rs`), `crates/aft-engine/src/bash_rewrite/` (context wiring), `crates/aft-db/src/sandbox_profile.rs`, `crates/aft-tools/src/cli/sandbox_launch/`, `crates/aft-base/src/pty_render.rs` |
 | Remote execution, secrets | `crates/aft-shell/src/` (`exec_remote/`, `bash_background/remote.rs`), `crates/aft-net/src/` (`secret/`, `secret_proxy/`), `crates/aft-subc/src/subc/secret_consent.rs` |
 | Local secrets | `local_secret/` under `crates/aft-shell/src/`, `crates/aft-net/src/`, `crates/aft-subc/src/` and `crates/aft-db/src/` |
-| URL fetching | `crates/aft-net/src/url_fetch.rs` |
-| Output compression | `crates/aft-compress/src/` (`compress/`, `bash_list_surface.rs`) |
-| Inspect | `crates/aft-inspect/src/inspect/`, `crates/aft-tools/src/commands/inspect.rs` |
-| LSP | `crates/aft-inspect/src/` (`lsp/`, `lsp_hints.rs`) |
 | Process-group supervision | `crates/aft-base/src/process.rs`, `crates/aft-base/src/process/macos_ancestry.rs` |
 | LSP installation | `crates/aft-lsp-install/src/`, `crates/aft-engine/src/lsp_install/` (coordinator), `crates/aft-base/src/lsp_install_state.rs` (shared state) |
 | Config | `crates/aft-base/src/` (`config.rs`, `config_resolve.rs`, `feature_config.rs`, `config_fix.rs`, `subc_config.rs`), `crates/aft-engine/src/config_live/` (reloads) |
@@ -309,7 +311,6 @@ permission revocations and one-time approval claims and recovers lost call admis
 | Backups, checkpoints | `crates/aft-edit/src/` (`backup.rs`, `checkpoint.rs`, `agent_data/`), `crates/aft-db/src/db/backups.rs` |
 | Health, alerts | `crates/aft-engine/src/status_snapshot.rs`, `crates/aft-inspect/src/alert_state.rs`, `crates/aft-tools/src/` (`response_finalize.rs`, `commands/health_digest.rs`), `crates/aft-subc/src/subc/health.rs`, `crates/aft-base/src/` (`alert_records.rs`, `memory.rs`) |
 | Watcher | `crates/aft-index/src/` (`watcher_backend/`, `watcher_filter.rs`, `watcher_filter/`), `crates/aft-engine/src/context/watcher_changes.rs` (context wiring) |
-| Persistence | `crates/aft-db/src/db/` |
 
 ## Honest Reporting Convention
 
@@ -340,6 +341,10 @@ The canonical field list is the `Response` doc comment in
   escape the root.
 - **Check a Windows network path by its text first.** Opening or resolving one
   signs in to the server (`crates/aft-base/src/network_share.rs`).
+- **Don't download cloud files.** Opening a macOS or Windows cloud placeholder
+  fetches it. Search, indexing and inspection check
+  `aft_base::cloud_files` before reading content, and searches disclose what
+  they skipped.
 - **Guard broad walks on macOS.** Walk trees with `GuardedWalkBuilder`
   (`crates/aft-base/src/project_walk/guarded.rs`), which skips protected folders
   such as Documents unless the search starts inside them.

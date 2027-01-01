@@ -90,6 +90,7 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
     files_to_scan.push(shell_dir.join("bash_background/registry/wake_sessions.rs"));
     files_to_scan.push(tools_dir.join("run_tool_call.rs"));
     files_to_scan.push(tools_dir.join("subc_format.rs"));
+    files_to_scan.push(tools_dir.join("subc_format/zoom.rs"));
     files_to_scan.push(subc_dir.join("subc/bind_log.rs"));
     files_to_scan.push(subc_dir.join("subc/diagnostics_findings.rs"));
     // Remote downloads and the emergency rendered-reply ceiling also cut
