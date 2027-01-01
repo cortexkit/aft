@@ -247,9 +247,7 @@ fn personal_ask_to_change_deferred_search_and_inspect_cover_inside_and_outside()
                     std::fs::write(path, "pub fn paired_probe() {}\n").unwrap();
                 }
                 let root_id = ProjectRootId::from_path(&root).unwrap();
-                let hold = aft_index::data_layer::runtime::hold_builds_for_test(
-                    &root.canonicalize().unwrap(),
-                );
+                let hold = aft_index::data_layer::runtime::hold_builds_for_test(root_id.as_path());
                 bind_chat_configured(
                     &mut stream,
                     &root,
