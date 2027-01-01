@@ -245,7 +245,9 @@ fn start_fixture(root: &Path) -> Recogniser {
 #[cfg(any(target_os = "linux", windows))]
 #[test]
 fn scan_inference_failure_leaves_the_page_unreadable_and_starts_fresh() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir =
+        aft_base::private_storage::create_temp_dir_in(&std::env::temp_dir(), "aft-scan-recovery")
+            .unwrap();
     let mut supervisor = Supervisor::default();
     let mut starts = 0;
     let mut read = |case| {
