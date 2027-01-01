@@ -6,7 +6,7 @@ use std::{
 
 use super::{report, Result};
 
-pub const FAKE_WORD: &str = "TrialMarigold913";
+pub const FAKE_WORD: &str = "TrialMarigold";
 const WORKER: &str = "--isolated-worker";
 const USAGE: &str = "Usage: page_model_trial --aft <aft> [--kit <folder>] --scratch <folder> --out <folder> [--word <literal>] [--fake] <pdf> [more pdfs]";
 

@@ -216,7 +216,7 @@ fn read_page(ctx: &AppContext, file: &Path, doc: &DocumentText, page: u32) -> Re
     Ok(handle_read(
         &request(
             &format!("read-{page}"),
-            json!({"file": file, "startLine": start, "endLine": end}),
+            json!({"file": file, "start_line": start, "end_line": end}),
         ),
         ctx,
     ))

@@ -154,11 +154,13 @@ fn fake_reply(method: &str, params: &Value) -> Result<Value> {
     let height = u32::from_be_bytes(header[20..24].try_into()?);
     let image = json!({"width":width,"height":height});
     match method {
+        // The synthetic test pages leave this corner blank, so the invented
+        // table doesn't replace any numbers from the first reading.
         LAYOUT => Ok(json!({"result":{"module_generation":1,"image":image,
-            "blocks":[{"kind":"table","box":[0,0,width,height],"score":0.99}]}})),
+            "blocks":[{"kind":"table","box":[width - width/4,height - height/4,width,height],"score":0.99}]}})),
         READ if params["task"] == "table" => Ok(json!({"result":{"module_generation":1,
             "fingerprint":FINGERPRINT,"image":image,"finish":"complete","empty":false,
-            "text":format!("<table><tr><th>Item</th><th>Amount</th></tr><tr><td>{FAKE_WORD}</td><td>12.50</td></tr></table>")}})),
+            "text":format!("<table><tr><th>Item</th><th>Color</th></tr><tr><td>{FAKE_WORD}</td><td>Gold</td></tr></table>")}})),
         _ => Err("expected a table read".into()),
     }
 }

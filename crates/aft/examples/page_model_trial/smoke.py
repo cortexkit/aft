@@ -29,11 +29,16 @@ def main(trial, aft, work):
         subprocess.run([*command, "--scratch", str(root / "scratch")], env=env, check=True, timeout=300)
         [report] = out.glob("trial-*/*.md")
         text = report.read_text(encoding="utf-8")
-        for marker in ("## Page 1", "First answer:", "Final answer:", "### Read after grep", "TrialMarigold913"):
+        for marker in ("## Page 1", "First answer:", "Final answer:", "### Read after grep", "TrialMarigold"):
             if marker not in text:
                 raise RuntimeError(f"report missing {marker!r}")
         if not re.search(r"Grep matches: [1-9][0-9]*\.", text):
             raise RuntimeError("grep did not find the fake-only table cell")
+        for page in (1, 2):
+            section = text.split(f"## Page {page}\n", 1)[1].split("\n## ", 1)[0]
+            rendered = section.split("### Final read\n", 1)[1]
+            if set(re.findall(r"^\s*\d+: .*?\bpage (\d+)\b.*?──", rendered, re.M)) != {str(page)}:
+                raise RuntimeError(f"read for page {page} did not select that page alone")
         answers = report.with_suffix(".answers")
         for operation, key in (("models.catalog", "models"), ("page.layout", "blocks"), ("page.read", "text")):
             replies = list(answers.glob(f"*-{operation}.json"))
