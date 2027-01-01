@@ -2,8 +2,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
-use std::thread::{self, JoinHandle};
+#[cfg(any(test, feature = "test-support", feature = "test-timing-hooks"))]
+use std::sync::OnceLock;
+use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::data_layer::ignore_rules::IgnoreMatcher;
@@ -20,13 +22,19 @@ mod loss_burst;
 #[cfg(test)]
 mod loss_burst_tests;
 mod permissions;
+mod publication;
 pub mod raw_inbox;
 #[doc(hidden)]
 pub mod root_checks;
+mod runtime;
 pub(crate) mod watch_error;
 
 pub use raw_inbox::{
     raw_event_channel, RawEventReceiver, RawEventSender, RawInboxWaker, RAW_INBOX_CAPACITY,
+};
+pub use runtime::{
+    run_shared_watcher, run_watcher_thread, SharedFilterWorker, WatcherJoinOutcome,
+    WatcherThreadHandle,
 };
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -163,6 +171,8 @@ pub struct WatcherFilterConfig {
     /// The daemon looks whether the root still exists, so the thread needs no
     /// timer for it.
     root_checked_by_daemon: bool,
+    #[cfg(test)]
+    intake_hook: Option<runtime::tests::IntakeHook>,
 }
 
 impl WatcherFilterConfig {
@@ -174,6 +184,8 @@ impl WatcherFilterConfig {
             counters,
             config_reload: None,
             root_checked_by_daemon: false,
+            #[cfg(test)]
+            intake_hook: None,
         }
     }
 
@@ -255,193 +267,6 @@ pub fn watcher_event_is_content_only(kind: &notify::EventKind) -> bool {
 #[doc(hidden)]
 pub fn file_watcher_disabled_for_test() -> bool {
     std::env::var("AFT_TEST_DISABLE_FILE_WATCHER").is_ok_and(|value| value == "1")
-}
-
-pub struct WatcherThreadHandle {
-    shutdown: Arc<AtomicBool>,
-    join: Option<JoinHandle<()>>,
-    #[cfg(target_os = "linux")]
-    shared: Option<Arc<SharedFilterWorker>>,
-    repair: crate::watcher_backend::watch_repair::WatchRepairSlot,
-    attachment_reconcile: Option<Arc<AtomicBool>>,
-    /// Set by the thread once its backend reports the root's events.
-    attached: Option<Arc<AtomicBool>>,
-    /// Set with `attached`, when the index still has to be compared with the
-    /// files for what changed before.
-    attached_at: Option<Arc<OnceLock<Instant>>>,
-}
-
-/// Result of a bounded watcher-thread join.
-pub enum WatcherJoinOutcome {
-    Joined,
-    TimedOut(WatcherThreadHandle),
-}
-
-#[cfg(target_os = "linux")]
-#[doc(hidden)]
-#[derive(Default)]
-pub struct SharedFilterWorker(OnceLock<crate::watcher_backend::workers::Signal>);
-
-impl WatcherThreadHandle {
-    pub fn new(shutdown: Arc<AtomicBool>, join: JoinHandle<()>) -> Self {
-        Self {
-            shutdown,
-            join: Some(join),
-            #[cfg(target_os = "linux")]
-            shared: None,
-            repair: Default::default(),
-            attachment_reconcile: None,
-            attached: None,
-            attached_at: None,
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[doc(hidden)]
-    pub fn set_shared_worker(&mut self, shared: Arc<SharedFilterWorker>) {
-        self.shared = Some(shared);
-    }
-
-    #[doc(hidden)]
-    pub fn set_attached_flag(&mut self, attached: Arc<AtomicBool>) {
-        self.attached = Some(attached);
-    }
-
-    /// The flag this thread sets once its backend reports the root's events,
-    /// when it has. No other watcher has the same one, so holding on to it
-    /// tells this watcher from any that replaces it.
-    #[doc(hidden)]
-    pub fn attached_flag(&self) -> Option<&Arc<AtomicBool>> {
-        self.attached
-            .as_ref()
-            .filter(|attached| attached.load(Ordering::Acquire))
-    }
-
-    #[doc(hidden)]
-    pub fn reconcile_on_attachment(&mut self, attached: Arc<AtomicBool>) {
-        self.attachment_reconcile = Some(attached);
-    }
-
-    #[doc(hidden)]
-    pub fn take_attachment_reconcile(&mut self) -> bool {
-        if !self
-            .attachment_reconcile
-            .as_ref()
-            .is_some_and(|attached| attached.load(Ordering::Acquire))
-        {
-            return false;
-        }
-        self.attachment_reconcile = None;
-        true
-    }
-
-    /// Has [`Self::take_attachment_to_compare`] give the time the thread
-    /// writes to `attached_at` once its backend reports the root's events.
-    #[doc(hidden)]
-    pub fn compare_after_attachment(&mut self, attached_at: Arc<OnceLock<Instant>>) {
-        self.attached_at = Some(attached_at);
-    }
-
-    #[doc(hidden)]
-    pub fn attachment_to_compare(&self) -> Option<Instant> {
-        self.attached_at.as_ref()?.get().copied()
-    }
-
-    #[doc(hidden)]
-    pub fn take_attachment_to_compare(&mut self) -> Option<Instant> {
-        let attached_at = self.attachment_to_compare()?;
-        self.attached_at = None;
-        Some(attached_at)
-    }
-
-    #[doc(hidden)]
-    pub fn set_watch_repair_slot(
-        &mut self,
-        repair: crate::watcher_backend::watch_repair::WatchRepairSlot,
-    ) {
-        self.repair = repair;
-    }
-
-    #[doc(hidden)]
-    pub fn watch_repair_slot(&self) -> crate::watcher_backend::watch_repair::WatchRepairSlot {
-        self.repair.clone()
-    }
-
-    #[doc(hidden)]
-    pub fn shutdown_flag(&self) -> Arc<AtomicBool> {
-        self.shutdown.clone()
-    }
-
-    pub fn request_shutdown(&self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        wake_for_shutdown(&self.shutdown);
-    }
-
-    pub fn is_finished(&self) -> bool {
-        if self.join.as_ref().is_some_and(|join| !join.is_finished()) {
-            return false;
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(worker) = self.shared.as_ref().and_then(|shared| shared.0.get()) {
-            return worker.is_finished();
-        }
-        true
-    }
-
-    /// Bytes reserved for raw event slots, not the events' heap or kernel watches.
-    /// `None` if the census would have to wait for the runtime.
-    pub fn try_raw_inbox_slot_bytes(&self) -> Option<u64> {
-        let waker = shutdown_wakers()
-            .try_lock()
-            .ok()?
-            .get(&(Arc::as_ptr(&self.shutdown) as usize))
-            .cloned();
-        waker.map_or(Some(0), |waker| waker.try_slot_bytes())
-    }
-
-    pub fn shutdown_and_join(mut self) {
-        self.request_shutdown();
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(worker) = self.shared.as_ref().and_then(|shared| shared.0.get()) {
-            worker.wait();
-        }
-    }
-
-    /// Request shutdown and wait only up to `timeout` for the watcher thread.
-    /// The caller owns the still-live watcher on timeout and can monitor it
-    /// without blocking an executor or transport loop.
-    pub fn shutdown_and_join_timeout(self, timeout: Duration) -> WatcherJoinOutcome {
-        self.request_shutdown();
-        let deadline = Instant::now() + timeout;
-        while self.join.as_ref().is_some_and(|join| !join.is_finished())
-            && Instant::now() < deadline
-        {
-            thread::sleep(Duration::from_millis(10));
-        }
-        #[cfg(target_os = "linux")]
-        if self.join.as_ref().is_none_or(|join| join.is_finished()) {
-            if let Some(worker) = self.shared.as_ref().and_then(|shared| shared.0.get()) {
-                if !worker.wait_until(deadline) {
-                    return WatcherJoinOutcome::TimedOut(self);
-                }
-            }
-        }
-        if self.is_finished() {
-            self.shutdown_and_join();
-            WatcherJoinOutcome::Joined
-        } else {
-            WatcherJoinOutcome::TimedOut(self)
-        }
-    }
-}
-
-impl Drop for WatcherThreadHandle {
-    fn drop(&mut self) {
-        self.request_shutdown();
-    }
 }
 
 pub fn watcher_dispatch_channel() -> (Sender<WatcherDispatchEvent>, Receiver<WatcherDispatchEvent>)
@@ -2765,209 +2590,6 @@ where
     filter_canonical_paths(config, matcher, raw_paths)
 }
 
-type ShutdownWakers = std::collections::HashMap<usize, RawInboxWaker>;
-
-/// The inbox waker of each running filter thread, keyed by the address of its
-/// shutdown flag, so [`WatcherThreadHandle::request_shutdown`] can wake the
-/// thread instead of the thread polling the flag.
-fn shutdown_wakers() -> &'static Mutex<ShutdownWakers> {
-    static WAKERS: std::sync::OnceLock<Mutex<ShutdownWakers>> = std::sync::OnceLock::new();
-    WAKERS.get_or_init(Mutex::default)
-}
-
-/// Removes a filter thread's waker when the thread ends. It holds the flag so
-/// the flag's address, the key, cannot be reused meanwhile.
-struct ShutdownWakerRegistration(Arc<AtomicBool>);
-
-impl Drop for ShutdownWakerRegistration {
-    fn drop(&mut self) {
-        shutdown_wakers()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&(Arc::as_ptr(&self.0) as usize));
-    }
-}
-
-/// Registered before the filter loop first reads the flag: a shutdown
-/// requested before registration is seen by that read, and one requested
-/// after it finds the waker.
-fn register_shutdown_waker(
-    shutdown: &Arc<AtomicBool>,
-    waker: RawInboxWaker,
-) -> ShutdownWakerRegistration {
-    shutdown_wakers()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(Arc::as_ptr(shutdown) as usize, waker);
-    ShutdownWakerRegistration(Arc::clone(shutdown))
-}
-
-fn wake_for_shutdown(shutdown: &Arc<AtomicBool>) {
-    let waker = shutdown_wakers()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&(Arc::as_ptr(shutdown) as usize))
-        .cloned();
-    if let Some(waker) = waker {
-        waker.wake();
-    }
-}
-
-pub fn run_watcher_thread<W, E, F>(
-    config: WatcherFilterConfig,
-    extra_watch_paths: Vec<PathBuf>,
-    matcher: SharedGitignore,
-    matcher_generation: Arc<AtomicU64>,
-    dispatch_tx: Sender<WatcherDispatchEvent>,
-    shutdown: Arc<AtomicBool>,
-    attach: F,
-) where
-    W: Send + 'static,
-    E: std::fmt::Display,
-    F: FnOnce(PathBuf, Vec<PathBuf>, RawEventSender) -> Result<W, E>,
-{
-    run_watcher(
-        config,
-        extra_watch_paths,
-        matcher,
-        matcher_generation,
-        dispatch_tx,
-        shutdown,
-        attach,
-        #[cfg(target_os = "linux")]
-        None,
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[doc(hidden)]
-pub fn run_shared_watcher<W, E, F>(
-    config: WatcherFilterConfig,
-    extra_watch_paths: Vec<PathBuf>,
-    matcher: SharedGitignore,
-    matcher_generation: Arc<AtomicU64>,
-    dispatch_tx: Sender<WatcherDispatchEvent>,
-    shutdown: Arc<AtomicBool>,
-    attach: F,
-    worker: &SharedFilterWorker,
-) where
-    W: Send + 'static,
-    E: std::fmt::Display,
-    F: FnOnce(PathBuf, Vec<PathBuf>, RawEventSender) -> Result<W, E>,
-{
-    run_watcher(
-        config,
-        extra_watch_paths,
-        matcher,
-        matcher_generation,
-        dispatch_tx,
-        shutdown,
-        attach,
-        Some(worker),
-    );
-}
-
-fn run_watcher<W, E, F>(
-    config: WatcherFilterConfig,
-    extra_watch_paths: Vec<PathBuf>,
-    matcher: SharedGitignore,
-    matcher_generation: Arc<AtomicU64>,
-    dispatch_tx: Sender<WatcherDispatchEvent>,
-    shutdown: Arc<AtomicBool>,
-    attach: F,
-    #[cfg(target_os = "linux")] worker: Option<&SharedFilterWorker>,
-) where
-    W: Send + 'static,
-    E: std::fmt::Display,
-    F: FnOnce(PathBuf, Vec<PathBuf>, RawEventSender) -> Result<W, E>,
-{
-    let (raw_tx, raw_rx) = raw_event_channel();
-    let _waker = register_shutdown_waker(&shutdown, raw_rx.waker());
-    let root_path = config.project_root.clone();
-    #[cfg(feature = "test-timing-hooks")]
-    if hold_watcher_attach_for_test(&shutdown) {
-        return;
-    }
-    match attach(root_path.clone(), extra_watch_paths, raw_tx) {
-        Ok(_watcher) => {
-            if shutdown.load(Ordering::SeqCst) {
-                return;
-            }
-            crate::slog_info!("watcher started: {}", root_path.display());
-            let mut filter = WatcherFilterThread::new(
-                config,
-                matcher,
-                matcher_generation,
-                dispatch_tx,
-                shutdown,
-            );
-            let _root_checks = filter.config.root_checked_by_daemon.then(|| {
-                root_checks::register(
-                    root_path,
-                    Arc::clone(&filter.root_check_requested),
-                    raw_rx.waker(),
-                )
-            });
-            #[cfg(target_os = "linux")]
-            if let Some(worker) = worker {
-                use crate::watcher_backend::workers::{self, Turn};
-                let resources = (_watcher, _waker, _root_checks);
-                let pool = match workers::filter() {
-                    Ok(pool) => pool,
-                    Err(error) => {
-                        filter.queue_final_dispatch(WatcherDispatchEvent::Error(error.to_string()));
-                        while matches!(
-                            filter.finish_dispatch(&FilterDrive::Thread),
-                            FilterTurn::Ready
-                        ) {}
-                        return;
-                    }
-                };
-                let session = aft_base::log_ctx::current_context();
-                let waker = raw_rx.waker();
-                let mut drive = FilterDrive::Shared(None);
-                filter.begin(&raw_rx);
-                let signal = pool.submit(
-                    move || {
-                        let _keep_resources_live = &resources;
-                        aft_base::log_ctx::with_context(session.clone(), || {
-                            for _ in 0..workers::EVENTS_PER_TURN {
-                                match filter.step(&raw_rx, &mut drive) {
-                                    FilterTurn::Ready => {}
-                                    FilterTurn::Idle(at) => {
-                                        drive = FilterDrive::Shared(Some(at));
-                                        return Turn::Park(Some(at));
-                                    }
-                                    FilterTurn::Stopped => {
-                                        filter.finish();
-                                        return Turn::Done;
-                                    }
-                                }
-                            }
-                            Turn::Ready
-                        })
-                    },
-                    |signal| waker.connect(signal),
-                );
-                let _ = worker.0.set(signal);
-                return;
-            }
-            filter.run(raw_rx);
-        }
-        Err(error) => {
-            if !shutdown.load(Ordering::SeqCst) {
-                log::debug!(
-                    "watcher init failed: {} — callers will work with stale data",
-                    error
-                );
-                let _ = dispatch_tx.send(WatcherDispatchEvent::Error(format!(
-                    "watcher init failed: {error}"
-                )));
-            }
-        }
-    }
-}
-
 struct OverflowSummary {
     counts: Vec<(RescanReason, u64)>,
     first: Instant,
@@ -3001,6 +2623,7 @@ struct WatcherFilterThread {
     /// Events the dispatch channel had no room for, oldest first. Changed
     /// paths are merged into one event while they wait; see `hold_event`.
     backlog: VecDeque<WatcherDispatchEvent>,
+    pending_cookies: VecDeque<publication::PendingCookie>,
     finishing_dispatch: bool,
     overflow_burst: Option<OverflowSummary>,
     loss_burst: loss_burst::LossBurst,
@@ -3013,14 +2636,12 @@ struct WatcherFilterThread {
 
 enum FilterTurn {
     Ready,
-    #[cfg(target_os = "linux")]
     Idle(Instant),
     Stopped,
 }
 
 enum FilterDrive {
     Thread,
-    #[cfg(target_os = "linux")]
     Shared(Option<Instant>),
 }
 
@@ -3060,6 +2681,7 @@ impl WatcherFilterThread {
             next_root_check: Instant::now(),
             root_check_requested: Arc::new(AtomicBool::new(false)),
             backlog: VecDeque::new(),
+            pending_cookies: VecDeque::new(),
             finishing_dispatch: false,
             overflow_burst: None,
             loss_burst: loss_burst::LossBurst::default(),
@@ -3092,7 +2714,6 @@ impl WatcherFilterThread {
             match self.step(&raw_rx, &mut FilterDrive::Thread) {
                 FilterTurn::Ready => {}
                 FilterTurn::Stopped => return,
-                #[cfg(target_os = "linux")]
                 FilterTurn::Idle(_) => unreachable!("a dedicated filter waits on its inbox"),
             }
         }
@@ -3127,32 +2748,25 @@ impl WatcherFilterThread {
         if self.stop_for_deleted_root(root_missing) {
             return FilterTurn::Stopped;
         }
+        if let Some(turn) = self.publish_cookie(raw_rx) {
+            return turn;
+        }
         if self.flush_deadline_reached() {
             if !self.flush_pending() {
                 return FilterTurn::Stopped;
             }
             return FilterTurn::Ready;
         }
-
-        // A full inbox dropped events. Like an operating-system queue
-        // overflow, that is handled as a rescan request.
-        let received = if raw_rx.take_overflow() {
-            Ok(Ok(notify::Event::new(notify::EventKind::Other)
-                .set_flag(notify::event::Flag::Rescan)
-                .set_info(raw_inbox::RAW_INBOX_OVERFLOW_INFO)))
-        } else {
-            match drive {
-                FilterDrive::Thread => raw_rx.recv_timeout(self.next_recv_timeout()),
-                #[cfg(target_os = "linux")]
-                FilterDrive::Shared(wake_at) => {
-                    if let Some(event) = raw_rx.poll() {
-                        *wake_at = None;
-                        event
-                    } else if wake_at.take().is_some_and(|at| Instant::now() >= at) {
-                        Err(mpsc::RecvTimeoutError::Timeout)
-                    } else {
-                        return FilterTurn::Idle(Instant::now() + self.next_recv_timeout());
-                    }
+        let received = match drive {
+            FilterDrive::Thread => raw_rx.recv_timeout_for_filter(self.next_recv_timeout()),
+            FilterDrive::Shared(wake_at) => {
+                if let Some(event) = raw_rx.poll() {
+                    *wake_at = None;
+                    event
+                } else if wake_at.take().is_some_and(|at| Instant::now() >= at) {
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                } else {
+                    return FilterTurn::Idle(Instant::now() + self.next_recv_timeout());
                 }
             }
         };
@@ -3163,6 +2777,10 @@ impl WatcherFilterThread {
         }
         match received {
             Ok(Ok(mut event)) => {
+                #[cfg(test)]
+                if let Some(hook) = self.config.intake_hook.take() {
+                    self.config.intake_hook = hook.run(&event);
+                }
                 #[cfg(feature = "test-timing-hooks")]
                 hold_watcher_intake_for_test(&self.shutdown);
                 self.config.counters.note_raw_event();
@@ -3190,11 +2808,8 @@ impl WatcherFilterThread {
                 }
                 if self.loss_burst.is_open() && !event.need_rescan() {
                     self.note_event_in_loss_burst(&event);
-                    // Whoever waits for a cookie hears that reporting broke
-                    // off. For the others it proves nothing, as in
-                    // `hold_event`.
                     for cookie in cookies {
-                        self.config.counters.cookie_arrived(&cookie);
+                        self.hold_cookie(cookie, false);
                     }
                     return FilterTurn::Ready;
                 }
@@ -3282,14 +2897,9 @@ impl WatcherFilterThread {
                     if !self.flush_pending() {
                         return FilterTurn::Stopped;
                     }
-                    if self.config.counters.cookie_arrived(&cookie) {
-                        continue;
-                    }
-                    if self.send_dispatch(WatcherDispatchEvent::CookieObserved(cookie))
-                        == Dispatch::Closed
-                    {
-                        return FilterTurn::Stopped;
-                    }
+                    // A timed-out matcher rebuild can keep the earlier paths
+                    // pending and ask for a rescan instead of dispatching them.
+                    self.hold_cookie(cookie, self.raw_paths.is_empty());
                 }
             }
             Ok(Err(error)) => {
@@ -3317,6 +2927,9 @@ impl WatcherFilterThread {
                         return FilterTurn::Stopped;
                     }
                     return FilterTurn::Ready;
+                }
+                if !self.flush_pending() || !self.finish_loss_burst() {
+                    return FilterTurn::Stopped;
                 }
                 self.queue_final_dispatch(WatcherDispatchEvent::Error(error.to_string()));
                 return FilterTurn::Stopped;
@@ -3717,7 +3330,7 @@ impl WatcherFilterThread {
                 .saturating_duration_since(Instant::now())
                 .min(root_timeout)
         });
-        if !self.backlog.is_empty() {
+        if !self.backlog.is_empty() || !self.pending_cookies.is_empty() {
             timeout = timeout.min(DISPATCH_BACKLOG_RETRY_INTERVAL);
         }
         if let Some(end) = self.loss_burst.ends_at() {
@@ -3940,7 +3553,6 @@ impl WatcherFilterThread {
                 thread::sleep(DISPATCH_SEND_POLL_INTERVAL);
                 FilterTurn::Ready
             }
-            #[cfg(target_os = "linux")]
             FilterDrive::Shared(_) => {
                 FilterTurn::Idle(Instant::now() + DISPATCH_SEND_POLL_INTERVAL)
             }
@@ -8513,6 +8125,8 @@ mod tests {
     /// the wake counting as an event sender.
     #[test]
     fn a_shutdown_request_wakes_the_waiting_filter() {
+        use super::runtime::register_shutdown_waker;
+
         let (raw_tx, raw_rx) = raw_event_channel();
         let shutdown = Arc::new(AtomicBool::new(false));
         let _registration = register_shutdown_waker(&shutdown, raw_rx.waker());

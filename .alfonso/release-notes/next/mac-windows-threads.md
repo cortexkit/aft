@@ -1,0 +1,1 @@
+- **Open projects cost less on a Mac and on Windows:** one waiting thread for each open project instead of two.
