@@ -74,10 +74,10 @@ ssh-key = { version = "0.6.7", features = ["ed25519", "p256", "p384", "rsa", "en
 ssh-signature = { package = "signature", version = "2" }
 rsa = "0.9"
 similar = "2"
-subc-client-rs = "=0.52.50"
+subc-client-rs = "=0.52.53"
 subc-os = { version = "=0.1.105", features = ["tokio"] }
 subc-protocol = "=0.40.32"
-subc-transport = "=0.20.7"
+subc-transport = "=0.20.8"
 tempfile = { version = "3.27.0", optional = true }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros", "process"] }
 tokio-util = { version = "0.7", features = ["io"] }
