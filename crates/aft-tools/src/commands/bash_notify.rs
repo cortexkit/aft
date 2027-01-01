@@ -169,18 +169,19 @@ mod tests {
             }
         }
         let _cleanup = Cleanup(&ctx, task_id.clone());
-        let request = |session: &str| {
+        // Each watch needs its own pattern: the same one again counts once.
+        let request = |session: &str, number: usize| {
             serde_json::from_value(json!({
                 "id": "notify-session-test",
                 "command": "bash_notify",
                 "session_id": session,
-                "params": { "task_id": task_id, "pattern": "never-emitted" },
+                "params": { "task_id": task_id, "pattern": format!("never-emitted-{number}") },
             }))
             .unwrap()
         };
 
-        for _ in 0..8 {
-            let denied = handle(&request("other"), &ctx);
+        for number in 0..8 {
+            let denied = handle(&request("other", number), &ctx);
             assert!(
                 !denied.success,
                 "another session registered a watch: {:?}",
@@ -188,8 +189,8 @@ mod tests {
             );
             assert_eq!(denied.data["message"], "task_not_found");
         }
-        for _ in 0..8 {
-            let allowed = handle(&request("owner"), &ctx);
+        for number in 0..8 {
+            let allowed = handle(&request("owner", number), &ctx);
             assert!(
                 allowed.success,
                 "owner quota was consumed: {:?}",
@@ -198,7 +199,7 @@ mod tests {
             assert!(allowed.data["watch_id"].as_str().is_some());
         }
         assert_eq!(
-            handle(&request("owner"), &ctx).data["code"],
+            handle(&request("owner", 8), &ctx).data["code"],
             "too_many_watches"
         );
     }

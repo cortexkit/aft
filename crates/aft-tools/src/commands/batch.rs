@@ -13,6 +13,7 @@ use crate::edit;
 use crate::protocol::{RawRequest, Response};
 
 use super::content_target::{language_link, validate_content_path};
+use super::edit_target;
 
 #[cfg(test)]
 #[path = "batch_error_tests.rs"]
@@ -84,14 +85,13 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
     let link = language_link(ctx, Path::new(file), &path);
     let language_path = link.as_deref().unwrap_or(&path);
 
-    let (source, observation) = match edit::read_edit_source(&path) {
+    let edit_target::Source {
+        text: source,
+        observation,
+        document,
+    } = match edit_target::read(ctx, &path) {
         Ok(s) => s,
-        Err(e) => {
-            return edit::text_target::refusal(&e).map_or_else(
-                || Response::error(&req.id, "file_not_found", format!("{}: {}", file, e)),
-                |error| Response::from_error(&req.id, error),
-            );
-        }
+        Err(e) => return e.response(req, file),
     };
 
     // Phase 1: Validate all edits and resolve to byte offsets
@@ -178,6 +178,34 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
         Ok(content) => content,
         Err(e) => return Response::error(&req.id, e.code(), e.to_string()),
     };
+
+    if let Some(document) = document {
+        let changes = edit_target::changed_lines(
+            &source,
+            &content,
+            resolved
+                .iter()
+                .rev()
+                .map(|edit| (edit.byte_start..edit.byte_end, edit.replacement.len())),
+        );
+        let mut result =
+            serde_json::json!({"file": file, "edits_applied": edits.len(), "formatted": false});
+        if !fuzzy_matches.is_empty() {
+            result["fuzzy_matches"] = serde_json::json!(fuzzy_matches);
+        }
+        return edit_target::finish(
+            req,
+            ctx,
+            &path,
+            file,
+            &op_id,
+            "batch: pre-batch backup",
+            &document,
+            &observation,
+            (&content, &changes),
+            result,
+        );
+    }
 
     if edit::wants_preview(&req.params) {
         let mut result = serde_json::json!({

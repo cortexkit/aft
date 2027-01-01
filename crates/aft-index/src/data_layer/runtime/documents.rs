@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod scans;
+
 const REQUEST: &str = "data-layer-document-fill";
 const SLICE_FILES: usize = 32;
 const CHECKPOINT_FILES: usize = 256;
@@ -29,12 +31,15 @@ struct State {
     settings: Option<Arc<Settings>>,
     dirty: bool,
     round: Option<Round>,
+    scans: Option<scans::Round>,
+    scans_waiting: bool,
 }
 
 #[derive(PartialEq, Eq)]
-struct Settings {
-    cache: PathBuf,
-    read_deny: Vec<PathBuf>,
+pub(super) struct Settings {
+    pub(super) cache: PathBuf,
+    pub(super) read_deny: Vec<PathBuf>,
+    pub(super) scans: bool,
 }
 
 struct Round {
@@ -46,34 +51,51 @@ struct Round {
     total: usize,
     cloud: usize,
     excess: usize,
+    scans: VecDeque<PathBuf>,
 }
 
 impl DataCheckout {
     pub(super) fn configure_documents(&self, ctx: &dyn IndexHost) {
-        if !self.checkout().planes().text
-            || !aft_base::git_probe::repository_absence_confirmed(self.root())
-        {
+        let text = self.checkout().planes().text;
+        let plain = text && aft_base::git_probe::repository_absence_confirmed(self.root());
+        self.configure_document_vectors(ctx, plain);
+        if !text {
             let mut state = self.work.documents.state.lock();
             *state = State::default();
             return;
         }
-        let settings = Settings {
+        if !self.configure_document_text(Settings {
             cache: ctx.cache_dir(),
             read_deny: ctx.config().sandbox.read_deny.clone(),
-        };
+            scans: aft_documents::SCANS_SUPPORTED && ctx.config().documents_scans,
+        }) {
+            self.work.start_document_vectors(false);
+        }
+    }
+
+    pub(super) fn configure_document_text(&self, settings: Settings) -> bool {
         let mut state = self.work.documents.state.lock();
-        if state.settings.as_deref() != Some(&settings) {
+        let changed = state.settings.as_deref() != Some(&settings);
+        if changed {
             state.settings = Some(Arc::new(settings));
             state.round = None;
+            state.scans = None;
+            state.dirty = true;
         }
+        let pending = state.dirty || state.round.is_some();
         drop(state);
-        let work = Arc::downgrade(&self.work);
-        self.checkout().set_document_fill(Arc::new(move || {
-            if let Some(work) = work.upgrade() {
-                work.documents_changed();
-            }
-        }));
-        self.work.documents_changed();
+        if changed {
+            let work = Arc::downgrade(&self.work);
+            self.checkout().set_document_fill(Arc::new(move || {
+                if let Some(work) = work.upgrade() {
+                    work.documents_changed();
+                }
+            }));
+        }
+        if pending {
+            self.work.start_documents();
+        }
+        pending || self.work.documents.running.load(Ordering::Acquire)
     }
 }
 
@@ -101,19 +123,35 @@ impl Work {
             if work.documents_stopped() {
                 return;
             }
-            let ran = work.document_round();
+            let fill_text = {
+                let state = work.documents.state.lock();
+                state.dirty || state.round.is_some()
+            };
+            let ran = if fill_text {
+                work.document_round()
+            } else {
+                work.scan_round()
+            };
             drop(flag);
             let more = {
                 let state = work.documents.state.lock();
-                state.settings.is_some() && (state.dirty || (ran && state.round.is_some()))
+                state.settings.is_some()
+                    && (state.dirty
+                        || (ran
+                            && (state.round.is_some()
+                                || (state.scans.is_some() && !state.scans_waiting))))
             };
             if more {
                 work.start_documents();
+            } else {
+                // Only a finished round changed what the vectors are made of. A
+                // recognition that waits for its turn comes by every two seconds.
+                work.start_document_vectors(ran);
             }
         });
     }
 
-    fn documents_stopped(&self) -> bool {
+    pub(super) fn documents_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire) || crate::executor::current_job_cancelled()
     }
 
@@ -124,6 +162,9 @@ impl Work {
                 return false;
             };
             let dirty = std::mem::take(&mut state.dirty);
+            if dirty {
+                state.scans = None;
+            }
             let round = state.round.take().filter(|_| !dirty);
             (settings, round)
         };
@@ -217,6 +258,12 @@ impl Work {
                 ms = round.started.elapsed().as_millis() as u64,
                 "the text of documents is ready"
             );
+            if !round.scans.is_empty() {
+                state.scans = Some(scans::Round {
+                    remaining: round.scans,
+                    list: round.list,
+                });
+            }
         } else {
             state.round = Some(round);
         }
@@ -225,15 +272,16 @@ impl Work {
 
     fn survey_documents(&self, settings: &Settings) -> Option<Round> {
         let root = self.checkout.root();
-        if !aft_base::git_probe::repository_absence_confirmed(root) {
+        let plain = crate::grep_executor::documents::is_plain(root);
+        let view = self.checkout.view()?;
+        let scope = ViewScope::for_documents(view, root)?;
+        let mut files = scope
+            .document_rows()
+            .filter(|(path, _)| plain || Format::from_name(path).is_some_and(Format::is_mail))
+            .collect::<Vec<_>>();
+        if !plain && files.is_empty() {
             return None;
         }
-        let view = self.checkout.view()?;
-        let scope = ViewScope::of(view, root)?;
-        let mut files = scope
-            .listing_rows()
-            .filter(|(path, _)| Format::from_name(path).is_some())
-            .collect::<Vec<_>>();
         files.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let excess = files.len().saturating_sub(MAX_DOCUMENTS);
         files.truncate(MAX_DOCUMENTS);
@@ -243,6 +291,15 @@ impl Work {
             .collect();
         let mut list = DocumentList::load(&settings.cache, root);
         let changed = list.retain(|path| members.contains(path));
+        let scans = if settings.scans {
+            files
+                .iter()
+                .filter(|(path, _)| Format::from_name(path) == Some(Format::Pdf))
+                .map(|(path, _)| path.to_owned())
+                .collect()
+        } else {
+            VecDeque::new()
+        };
         Some(Round {
             total: files.len(),
             remaining: files.into(),
@@ -252,6 +309,7 @@ impl Work {
             started: Instant::now(),
             cloud: 0,
             excess,
+            scans,
         })
     }
 }

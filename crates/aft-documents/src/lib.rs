@@ -1,4 +1,4 @@
-//! The text of documents: Word, Excel, PowerPoint, EPUB, email and PDF files.
+//! The text of Word, Excel, PowerPoint, OpenDocument, EPUB, email and PDF files.
 //!
 //! A reader turns the bytes of one file into a [`DocumentText`]: plain text whose
 //! lines every tool shows and takes, and parts that say where each stretch of it
@@ -6,22 +6,34 @@
 //! their own and never open a file themselves.
 
 mod cache;
+mod edit;
 mod error;
+pub mod fold;
 mod format;
 pub(crate) mod html;
 #[doc(hidden)]
 pub mod list_storage;
 mod normalize;
 mod package;
+pub mod passages;
 pub mod process;
 pub mod readers;
+mod scans;
 mod text;
+#[doc(hidden)]
+pub mod trigrams;
+mod unsupported;
 
+pub use aft_base::office_lock::lock_file_beside;
+pub use edit::{EditAuthor, EditNote, EditRefusal, EditRequest, EditedDocument, FormulaRefusal};
 pub use error::DocumentError;
 pub use format::{Format, HEAD_BYTES};
 pub use normalize::nfc;
 pub use process::DocumentReader;
-pub use text::{DocumentText, Gap, GapKind, Locator, Part, PartKind, TextBuilder};
+pub use process::SCANS_SUPPORTED;
+pub use scans::{ScanCandidate, ScanSummary, SCAN_TEXT_WARNING};
+pub use text::{DocumentText, Gap, GapKind, Locator, Part, PartKind, PartSource, TextBuilder};
+pub use unsupported::{Conversion, UnsupportedProbe};
 
 /// What one document may cost. A reader checks these while it works, not afterwards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -67,11 +79,17 @@ pub fn read(format: Format, bytes: &[u8], limits: &Limits) -> Result<DocumentTex
     match format {
         Format::Word => readers::word::read(bytes, limits),
         Format::PowerPoint => readers::slides::read(bytes, limits),
+        Format::OpenText | Format::OpenPresentation => readers::odf::read(format, bytes, limits),
         Format::Epub => readers::epub::read(bytes, limits),
         Format::Excel | Format::OldExcel | Format::OpenSheet => {
             readers::sheets::read(format, bytes, limits)
         }
         Format::Email | Format::Mailbox => readers::mail::read(format, bytes, limits),
         Format::Pdf => readers::pdf::read(bytes, limits),
+        Format::Unsupported(probe) => Err(probe
+            .identify(bytes)
+            .map_or(DocumentError::NotSupported, |format| {
+                DocumentError::NeedsConversion { format }
+            })),
     }
 }

@@ -15,10 +15,10 @@
 //! A fold keeps the units another checkout already reads where that one
 //! reads them, chooses the segments it shares from as a build does
 //! ([`Checkout::leave_out_shared`]), and retires what no checkout reads as a
-//! build does ([`Checkout::unneeded`]), so afterwards the store holds what a
-//! build would leave and the checkout answers as it did before.
+//! build does ([`Checkout::reading_after`]), so afterwards the store holds
+//! what a build would leave and the checkout answers as it did before.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -26,15 +26,18 @@ use std::time::Instant;
 use aft_store::cache::BlockCache;
 use aft_store::checkout::CheckoutState;
 use aft_store::content::{ContentSegment, RecordKey};
-use aft_store::family::{Publication, Snapshot, WriteSession};
+use aft_store::family::{Publication, Snapshot, StateRef, WriteSession};
 use aft_store::graph::{FragmentKey, GraphSegment};
 use aft_store::ids::{CheckoutId, ContentKey, SegmentId};
 use aft_store::segment::{Segment, SegmentError, SegmentWriter};
 use aft_store::text::{Located, TextCopy, TextLocator, TextSegment};
 
+use super::family_units::{OpenSegments, Units};
+use super::other_readers::{Asked, Known, Readers};
+use super::state_facts::{Fact, Graph};
 use super::{
-    checkpoint, elapsed_ms, known_sections, Checkout, DataError, DiskWrite, OtherStates, Planes,
-    Published, ReadByOthers, ReadUnit, SharedUnits, WriteClass, COMPACT_AT, READ_AT,
+    checkpoint, elapsed_ms, known_sections, Checkout, DataError, DiskWrite, Planes, Published,
+    ReadUnit, SharedUnits, WriteClass, COMPACT_AT, READ_AT,
 };
 
 /// What folding a checkout's segments did.
@@ -83,7 +86,8 @@ pub enum Folded {
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct OtherFoldReport {
     /// Other checkouts whose counts it examined: every checkout of the
-    /// newest generation but this one and those whose folder is gone.
+    /// newest generation but this one, those whose folder is gone, and those
+    /// whose state this process has not read yet.
     pub examined: usize,
     /// The checkout it folded, by its root folder (`None` when none was
     /// due, or its root was not recorded).
@@ -101,6 +105,14 @@ pub struct OtherFoldReport {
     /// Milliseconds spent finding the checkout, and in all.
     pub examine_ms: f64,
     pub ms: f64,
+}
+
+/// A checkout that calls for a fold.
+struct Due {
+    state: StateRef,
+    /// The segments it reads from that nobody else does, and all it reads.
+    own: usize,
+    read: usize,
 }
 
 /// The block cache a fold copies through (see [`Checkout::fold`]). Each
@@ -320,7 +332,12 @@ impl Checkout {
                 "the publication has no call graph".to_string(),
             ));
         }
-        let bound = self.bound_states();
+        // What the others read decides what the fold shares. Found out before
+        // the writer is taken, since every other checkout waits for that.
+        self.fill_others(
+            &self.family.snapshot().map_err(DataError::store)?,
+            self.checkout,
+        )?;
         let mut session = self.writer()?;
         // With the writer held, no process publishes until this one does,
         // so this is the generation the fold changes.
@@ -339,7 +356,6 @@ impl Checkout {
             self.checkout,
             &published.state,
             self.planes,
-            &bound,
         )? {
             Ok(done) => done,
             Err(why) => return Ok(Folded::NeedsBuild(why)),
@@ -357,9 +373,8 @@ impl Checkout {
     /// no checkout reads any more left out, under `session`, which the
     /// caller holds over `snapshot`. `checkout` may be this checkout or
     /// another one of the family ([`Self::fold_other`]); the state stays
-    /// the one published either way. Vector segments the states of `bound`
-    /// read stay too (see [`Self::unneeded_besides`]). `Err` says why the
-    /// store cannot give what the fold needs; nothing is published then.
+    /// the one published either way. `Err` says why the store cannot give
+    /// what the fold needs; nothing is published then.
     fn fold_state(
         &self,
         attempt: &mut DiskWrite<'_>,
@@ -368,7 +383,6 @@ impl Checkout {
         checkout: CheckoutId,
         state: &CheckoutState,
         planes: Planes,
-        bound: &[CheckoutState],
     ) -> Result<Result<(SegmentId, FoldReport), String>, DataError> {
         let known = known_sections();
         // What the fold reads it reads once, in order, so it reads through a
@@ -407,7 +421,15 @@ impl Checkout {
         let segment = session.finish_segment(pending).map_err(DataError::store)?;
         // The new segment holds everything the state reads that other
         // checkouts do not read from where it shares, as a build's does.
-        let unneeded = self.unneeded_besides(checkout, state, false, bound)?;
+        let reading = self.reading_after(
+            session,
+            snapshot,
+            &[segment],
+            checkout,
+            state,
+            Graph::of(state),
+        )?;
+        let unneeded = reading.unneeded;
         let mut report = FoldReport {
             text_units: plan.text.len(),
             records: plan.records.len(),
@@ -429,6 +451,9 @@ impl Checkout {
                 retire_checkouts: unneeded.checkouts,
             },
         )?;
+        if let Some(state) = session.base().checkout(checkout) {
+            self.note_facts(*state, reading.facts);
+        }
         report.segment_bytes = session.base().segment(segment).map_or(0, |entry| entry.len);
         // As after a build: a view still reading the older generation holds
         // a lease on it, so its files stay until the view drops.
@@ -460,6 +485,10 @@ impl Checkout {
     /// lease keeps on disk, until it next publishes. At most one checkout is
     /// folded per call.
     ///
+    /// This runs after every publication that does not fold its own
+    /// checkout, so it goes by what the process knows of the others, and
+    /// reads only the state of the checkout it folds.
+    ///
     /// # Errors
     ///
     /// When the store cannot be read or written, or a newer build wrote a
@@ -479,79 +508,114 @@ impl Checkout {
         let mut report = OtherFoldReport::default();
         self.family.check_formats().map_err(DataError::store)?;
         checkpoint()?;
-        // What checkouts bound here read now, published or not, read
-        // before the writer is held.
-        let bound = self.bound_states();
-        let mut session = self.writer()?;
+        // Nearly always nobody is due, and then nobody has to wait for the
+        // writer.
         let snapshot = self.family.snapshot().map_err(DataError::store)?;
-        // A state this build cannot read could read any segment: nothing
-        // can be counted then.
-        let OtherStates::Read {
-            mut states,
-            mut ids,
-            ..
-        } = self.other_states(&snapshot)?
-        else {
-            return Ok(report);
-        };
-        let candidates = states.len();
-        report.examined = candidates;
-        // This checkout reads too, from its published state.
-        match snapshot.checkout_state(self.checkout) {
-            Ok(Some(own)) => {
-                states.push(own);
-                ids.push(self.checkout);
-            }
-            Ok(None) => {}
-            Err(error) if error.is_unusable_file() => return Ok(report),
-            Err(error) => return Err(DataError::store(error)),
-        }
-        let members = states.iter().collect::<Vec<_>>();
-        let mut reads = vec![BTreeSet::new(); members.len()];
-        self.segments_read_noting(&snapshot, &members, |member, _, holder| {
-            reads[member].insert(holder);
-        })?;
-        // Each candidate's counts as its own publication reports them, and
-        // of those due a fold, the one with the most segments only it reads.
-        let due = (0..candidates)
-            .map(|member| {
-                let others = reads
-                    .iter()
-                    .enumerate()
-                    .filter(|(other, _)| *other != member)
-                    .flat_map(|(_, read)| read.iter().copied())
-                    .collect::<HashSet<_>>();
-                let own = reads[member]
-                    .iter()
-                    .filter(|place| !others.contains(place))
-                    .count();
-                (member, own, reads[member].len())
-            })
-            .filter(|(_, own, read)| *own > COMPACT_AT || *read > READ_AT)
-            .max_by_key(|(member, own, read)| (*own, *read, std::cmp::Reverse(*member)));
+        let due = self.due_a_fold(&snapshot, &mut report)?;
         report.examine_ms = elapsed_ms(started);
-        let Some((member, own, read)) = due else {
+        let Some(due) = due else {
             report.ms = report.examine_ms;
             return Ok(report);
         };
-        report.root = states[member].root().map(std::path::Path::to_path_buf);
-        report.own_segments = own;
-        report.read_segments = read;
+        self.fill_others(&snapshot, due.state.checkout)?;
+        drop(snapshot);
+        let mut session = self.writer()?;
+        let snapshot = self.family.snapshot().map_err(DataError::store)?;
+        let due = self.due_a_fold(&snapshot, &mut report)?;
+        report.examine_ms = elapsed_ms(started);
+        let Some(due) = due else {
+            report.ms = report.examine_ms;
+            return Ok(report);
+        };
+        let Some((state, _)) = self.layer.facts.read_state(&snapshot, &due.state)? else {
+            report.ms = elapsed_ms(started);
+            return Ok(report);
+        };
+        report.root = state.root().map(std::path::Path::to_path_buf);
+        report.own_segments = due.own;
+        report.read_segments = due.read;
         checkpoint()?;
         match self.fold_state(
             attempt,
             &mut session,
             &snapshot,
-            ids[member],
-            &states[member],
+            due.state.checkout,
+            &state,
             Planes::ALL,
-            &bound,
         )? {
             Ok((_, fold)) => report.fold = Some(fold),
             Err(why) => report.skipped = Some(why),
         }
         report.ms = elapsed_ms(started);
         Ok(report)
+    }
+
+    /// The other checkout of `snapshot` that calls for a fold and reads from
+    /// the most segments nobody else reads.
+    ///
+    /// While a state was not read yet, it may read any segment, so none is
+    /// known to be a checkout's own. How many a checkout reads in all
+    /// ([`READ_AT`]) is known all the same, and a fold brings that down
+    /// whoever else reads them, so until then that alone calls for one.
+    fn due_a_fold(
+        &self,
+        snapshot: &Snapshot,
+        report: &mut OtherFoldReport,
+    ) -> Result<Option<Due>, DataError> {
+        report.examined = 0;
+        let (facts, family) = (&self.layer.facts, self.family.dir());
+        let segments = OpenSegments::of(snapshot, &self.layer.cache)?;
+        let units = Units::open(&segments)?;
+        let all = Readers::of(
+            facts,
+            family,
+            snapshot,
+            &units,
+            &Asked {
+                besides: &|_| false,
+                leave_out_gone: true,
+            },
+        )?;
+        if all.known == Known::Never {
+            return Ok(None);
+        }
+        // How many checkouts read each segment, and what each candidate reads.
+        let mut readers = vec![0_usize; segments.entries.len()];
+        let mut candidates = Vec::new();
+        for state in snapshot.manifest().checkouts() {
+            let Some(Fact::Reads(known)) = facts.get(family, state) else {
+                continue;
+            };
+            if all.gone.contains(&state.checkout) {
+                continue;
+            }
+            let Some(read) = super::other_readers::places_read(&known, &units)? else {
+                continue;
+            };
+            for &place in &read {
+                readers[place] += 1;
+            }
+            // A fold looks content records up by the names this version gives
+            // them. It would miss another version's, and the segment that
+            // holds them would leave the store with their only copy.
+            if state.checkout != self.checkout && known.graph != Graph::Other {
+                candidates.push((*state, read));
+            }
+        }
+        report.examined = candidates.len();
+        Ok(candidates
+            .into_iter()
+            .map(|(state, read)| Due {
+                state,
+                own: if all.known == Known::All {
+                    read.iter().filter(|place| readers[**place] == 1).count()
+                } else {
+                    0
+                },
+                read: read.len(),
+            })
+            .filter(|due| due.own > COMPACT_AT || due.read > READ_AT)
+            .max_by_key(|due| (due.own, due.read, std::cmp::Reverse(due.state.checkout))))
     }
 
     /// Copies into a new segment what `published` reads and `snapshot`, the
@@ -564,8 +628,9 @@ impl Checkout {
         published: &Published,
     ) -> Result<Vec<SegmentId>, DataError> {
         let mut held = GraphProjection::load_planes(published, self.planes)?;
-        let read = self.segments_read_by(snapshot, &[&published.state])?;
-        held.plan.leave_out(|unit| !read.unheld.contains(&unit));
+        let segments = OpenSegments::of(snapshot, &self.layer.cache)?;
+        let stored = Units::open(&segments)?.stored(held.plan.units())?;
+        held.plan.leave_out(|unit| stored.holds(unit));
         if held.plan.units().next().is_none() {
             return Ok(Vec::new());
         }
@@ -656,14 +721,10 @@ impl Checkout {
         checkout: CheckoutId,
         plan: &mut Plan,
     ) -> Result<SharedUnits, DataError> {
-        let Some(read) = self.read_by_others_than(snapshot, checkout)? else {
-            return Ok(SharedUnits::default());
-        };
-        let kept = shared_holders(&read, plan.units());
-        Ok(plan.leave_out(|unit| {
-            read.holder(unit)
-                .is_some_and(|holder| kept.contains(&holder))
-        }))
+        let mut shared = self.read_by_others(snapshot, checkout, plan.units())?;
+        let kept = shared.best_holders();
+        shared.retain(|holder| kept.contains(&holder));
+        Ok(plan.leave_out(|unit| shared.holds(unit)))
     }
 
     /// Serves the folded publication in `snapshot` in place of `started`,
@@ -715,28 +776,6 @@ impl Checkout {
         self.carry_engine(started, &folded, &BTreeMap::new());
         Ok(())
     }
-}
-
-/// The segments a new segment shares units from, by place in the manifest:
-/// of those the other checkouts read the given `units` from, the
-/// [`super::SHARE_FROM`] that serve the most; between equals, the newer.
-pub(super) fn shared_holders(
-    read: &ReadByOthers,
-    units: impl IntoIterator<Item = ReadUnit>,
-) -> HashSet<usize> {
-    let mut serves = HashMap::<usize, usize>::new();
-    for unit in units {
-        if let Some(holder) = read.holder(unit) {
-            *serves.entry(holder).or_default() += 1;
-        }
-    }
-    let mut ranked = serves.into_iter().collect::<Vec<_>>();
-    ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
-    ranked
-        .into_iter()
-        .take(super::SHARE_FROM)
-        .map(|(holder, _)| holder)
-        .collect()
 }
 
 /// The place and ordinal of the unit `find` finds in the newest of

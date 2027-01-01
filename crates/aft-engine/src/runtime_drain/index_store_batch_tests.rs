@@ -92,3 +92,68 @@ fn a_changed_ignore_file_reaches_the_index_store() {
     assert!(!indexed(&ctx, "hidden.rs"));
     assert!(indexed(&ctx, "seed.rs"));
 }
+
+fn candidates(ctx: &AppContext, text: &str) -> Vec<Vec<u8>> {
+    use aft_store::text::{plan_pattern, Scope};
+
+    let checkout = ctx.data_checkout().unwrap();
+    let view = checkout.view().unwrap();
+    view.text_candidates(&plan_pattern(text, false).unwrap(), Scope::All)
+        .unwrap()
+}
+
+#[test]
+fn reporting_one_hard_link_updates_both_search_candidates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let first = root.join("a.rs");
+    let second = root.join("b.rs");
+    std::fs::write(&first, "fn old_name() {}\n").unwrap();
+    std::fs::hard_link(&first, &second).unwrap();
+    let (ctx, tx) = indexed_context(&root);
+    let both = [b"a.rs".to_vec(), b"b.rs".to_vec()];
+    assert_eq!(candidates(&ctx, "old_name"), both);
+
+    std::fs::write(&first, "fn new_name() {}\n").unwrap();
+    assert_eq!(std::fs::read(&second).unwrap(), b"fn new_name() {}\n");
+    tx.send(WatcherDispatchEvent::Paths(vec![first])).unwrap();
+    drain_watcher_events_bounded(&ctx, WATCHER_PATH_DRAIN_BATCH_CAP);
+
+    assert_eq!(candidates(&ctx, "new_name"), both);
+    assert!(candidates(&ctx, "old_name").is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_watcher_path_keeps_a_literal_backslash() {
+    check_watcher_path_bytes(b"dir\\a.rs");
+}
+
+// A Mac's file system refuses such a name.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn a_watcher_path_keeps_non_utf8_bytes() {
+    check_watcher_path_bytes(b"invalid-\xff.rs");
+}
+
+#[cfg(unix)]
+fn check_watcher_path_bytes(name: &[u8]) {
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let file = root.join(std::ffi::OsStr::from_bytes(name));
+    std::fs::write(&file, "fn old_name() {}\n").unwrap();
+    let (ctx, tx) = indexed_context(&root);
+    assert_eq!(candidates(&ctx, "old_name"), [name.to_vec()]);
+
+    std::fs::write(&file, "fn new_name() {}\n").unwrap();
+    tx.send(WatcherDispatchEvent::Paths(vec![file])).unwrap();
+    drain_watcher_events_bounded(&ctx, WATCHER_PATH_DRAIN_BATCH_CAP);
+
+    assert_eq!(candidates(&ctx, "new_name"), [name.to_vec()]);
+    assert!(candidates(&ctx, "old_name").is_empty());
+}
+
+#[cfg(target_os = "linux")]
+mod external_rules;

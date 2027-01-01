@@ -128,7 +128,13 @@ fn mutation(args: &Value, reply: &Value, root: &str, write: bool) -> Option<Valu
     let name = path_arg(args)?;
     let diff = reply.get("diff").filter(|d| d.is_object())?;
     let file = absolute(name, root);
-    let patch = if diff["truncated"] == true {
+    let patch = if reply["document_edit"] == true {
+        reply
+            .pointer("/metadata/diff")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .into()
+    } else if diff["truncated"] == true {
         reply["preview_diff"].as_str().unwrap_or_default().into()
     } else {
         let before = diff["before"].as_str().unwrap_or_default();
@@ -139,6 +145,7 @@ fn mutation(args: &Value, reply: &Value, root: &str, write: bool) -> Option<Valu
         opencode_diff::unified(&file, before, after)
     };
     let mut metadata = Map::new();
+    super::select_document_details(reply, &mut metadata);
     metadata.insert("diff".into(), json!(patch));
     if !patch.is_empty() {
         let counts = |key| {
@@ -163,6 +170,11 @@ fn mutation(args: &Value, reply: &Value, root: &str, write: bool) -> Option<Valu
 
 fn hashline_edit(reply: &Value, root: &str) -> Value {
     let mut metadata = reply["metadata"].as_object().cloned().unwrap_or_default();
+    select(
+        reply,
+        &[("document_files", "document_files")],
+        &mut metadata,
+    );
     if let Some(entries) = reply["metadata"].as_array() {
         metadata.extend(
             entries

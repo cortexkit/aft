@@ -536,6 +536,22 @@ impl AppContext {
         }
     }
 
+    /// An ignore rule outside a checkout cannot be recorded as one of its
+    /// paths. As with lost events, queries must disclose the gap while the
+    /// checkout finds the files that changed scope without being edited.
+    pub(crate) fn data_note_external_ignore_paths(&self, paths: &[PathBuf]) {
+        let session = self.config().project_root.clone();
+        let checkout = self.data_checkout.lock().clone();
+        for checkout in checkout.into_iter().chain(self.data_children.bound()) {
+            if paths
+                .iter()
+                .any(|path| external_rule_applies(path, checkout.root(), session.as_deref()))
+            {
+                checkout.rescan_after_loss();
+            }
+        }
+    }
+
     /// Tells the data layer the watcher lost events: as [`Self::data_rescan`],
     /// and queries count as incomplete until that comparison has recorded
     /// what the watcher did not report.
@@ -802,5 +818,41 @@ mod sourcekit_scratch_tests {
             external_scratch.is_dir(),
             "cleanup never follows a user-configured external path"
         );
+    }
+}
+
+/// Whether the changed ignore file `path` can change what the checkout at
+/// `root` indexes, without being one of its own files. An ignore file in a
+/// folder of the session rules only what lies below that folder, so in a
+/// parent folder session it leaves the sibling repositories alone. Git's own
+/// exclude files apply wherever they are kept.
+fn external_rule_applies(path: &Path, root: &Path, session: Option<&Path>) -> bool {
+    if path.starts_with(root) {
+        return false;
+    }
+    let folder_rule = session.is_some_and(|session| path.starts_with(session))
+        && crate::watcher_filter::watcher_path_is_ignore_file(path);
+    !folder_rule || path.parent().is_some_and(|folder| root.starts_with(folder))
+}
+
+#[cfg(test)]
+mod external_rule_tests {
+    use super::*;
+
+    #[test]
+    fn a_folders_ignore_file_leaves_sibling_repositories_alone() {
+        let applies = |path: &str| {
+            external_rule_applies(
+                Path::new(path),
+                Path::new("/work/group/app"),
+                Some(Path::new("/work")),
+            )
+        };
+        assert!(applies("/work/.ignore"));
+        assert!(applies("/work/group/.aftignore"));
+        assert!(!applies("/work/group/library/.gitignore"));
+        assert!(!applies("/work/group/app/.gitignore"));
+        assert!(applies("/work/group/main/.git/info/exclude"));
+        assert!(applies("/home/person/dotfiles/.gitignore"));
     }
 }

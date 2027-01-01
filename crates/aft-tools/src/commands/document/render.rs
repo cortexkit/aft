@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
 
-use aft_documents::{DocumentText, Format, Gap, GapKind, Locator, Part, PartKind};
+use aft_documents::{DocumentText, Format, Gap, GapKind, Locator, Part, PartKind, PartSource};
 use serde::Serialize;
 use serde_json::json;
 
@@ -14,22 +14,26 @@ pub(in crate::commands) fn format_name(format: Format) -> &'static str {
         Format::Word => "Word",
         Format::Excel | Format::OldExcel => "Excel",
         Format::OpenSheet => "OpenDocument spreadsheet",
+        Format::OpenText => "OpenDocument text",
+        Format::OpenPresentation => "OpenDocument presentation",
         Format::PowerPoint => "PowerPoint",
         Format::Epub => "EPUB",
         Format::Email => "Email",
         Format::Mailbox => "Mailbox",
         Format::Pdf => "PDF",
+        Format::Unsupported(_) => "Unsupported document",
     }
 }
 
 fn main_part(format: Format) -> (PartKind, &'static str) {
     match format {
-        Format::Word => (PartKind::Heading, "heading"),
+        Format::Word | Format::OpenText => (PartKind::Heading, "heading"),
         Format::Excel | Format::OldExcel | Format::OpenSheet => (PartKind::Sheet, "sheet"),
-        Format::PowerPoint => (PartKind::Slide, "slide"),
+        Format::PowerPoint | Format::OpenPresentation => (PartKind::Slide, "slide"),
         Format::Epub => (PartKind::Chapter, "chapter"),
         Format::Email | Format::Mailbox => (PartKind::Message, "message"),
         Format::Pdf => (PartKind::Page, "page"),
+        Format::Unsupported(_) => (PartKind::Heading, "heading"),
     }
 }
 
@@ -115,6 +119,12 @@ fn gap_phrase(gap: &Gap) -> String {
             |name| format!("{name} has no text layer"),
         );
     }
+    if gap.kind == GapKind::ScanUnreadable {
+        return place.map_or_else(
+            || format!("AFT couldn't read {} scanned pages", gap.count),
+            |name| format!("AFT couldn't read the scan on {name}"),
+        );
+    }
     if gap.kind == GapKind::TextCut {
         return place.map_or_else(
             || "the text reached its limit".into(),
@@ -129,8 +139,9 @@ fn gap_phrase(gap: &Gap) -> String {
         GapKind::DeletedText => ("tracked deletion", "tracked deletions"),
         GapKind::Attachment => ("attachment", "attachments"),
         GapKind::RowsLeftOut => ("row left out", "rows left out"),
+        GapKind::ColumnsLeftOut => ("column left out", "columns left out"),
         GapKind::UnreadPart => ("unread part", "unread parts"),
-        GapKind::PageWithoutText | GapKind::TextCut => unreachable!(),
+        GapKind::PageWithoutText | GapKind::ScanUnreadable | GapKind::TextCut => unreachable!(),
     };
     let name = if gap.count == 1 { singular } else { plural };
     match place {
@@ -168,6 +179,7 @@ pub(in crate::commands) fn outline(
     doc: &DocumentText,
     file: &str,
     path: &Path,
+    local_scans: bool,
 ) -> serde_json::Value {
     let summary = Summary::of(doc);
     let mut title = summary.label();
@@ -178,6 +190,13 @@ pub(in crate::commands) fn outline(
     let mut shown = Vec::new();
     let total = doc.text.lines().count();
     let mut lines = doc.text.lines().enumerate().peekable();
+    let pending: HashSet<_> = if local_scans {
+        doc.scan_candidates()
+            .map(|candidate| candidate.label)
+            .collect()
+    } else {
+        HashSet::new()
+    };
     for (index, part) in doc.parts.iter().enumerate() {
         let start = part.first_line as usize;
         let end = part_end(doc, index, total);
@@ -205,14 +224,25 @@ pub(in crate::commands) fn outline(
         let header_text = header_line
             .map(|header| format!(" · header line {header}"))
             .unwrap_or_default();
-        let row = format!("\n{indent}{label}{detail_text}  lines {start}-{end}{header_text}");
+        let scan = if part.source == Some(PartSource::Scan) {
+            " (scan)"
+        } else if part.kind == PartKind::Page && pending.contains(part.label.as_str()) {
+            " (scan not read)"
+        } else {
+            ""
+        };
+        let row = format!("\n{indent}{label}{scan}{detail_text}  lines {start}-{end}{header_text}");
         if text.len() + row.len() > crate::tool_output::LIST_BODY_BYTES
             || shown.len() == crate::tool_output::LIST_BODY_LINES
         {
             break;
         }
         text.push_str(&row);
-        shown.push(json!({"label":part.label,"kind":part.kind,"level":part.level,"first_line":start,"end_line":end,"detail":detail,"header_line":header_line}));
+        let mut row = json!({"label":part.label,"kind":part.kind,"level":part.level,"first_line":start,"end_line":end,"detail":detail,"header_line":header_line});
+        if let Some(source) = part.source {
+            row["source"] = json!(source);
+        }
+        shown.push(row);
     }
     let complete = shown.len() == doc.parts.len();
     if !complete {
@@ -285,22 +315,7 @@ pub(in crate::commands) fn zoom(
             return cells::zoom(id, doc, path, part, part_end(doc, index, total), range);
         }
     }
-    let selected = doc
-        .parts
-        .iter()
-        .enumerate()
-        .find(|(_, part)| labels_match(part, selector));
-    let Some((label, start, end)) = selected
-        .map(|(index, part)| {
-            (
-                part.label.as_str(),
-                part.first_line as usize,
-                part_end(doc, index, total),
-            )
-        })
-        .or_else(|| pages(doc, selector, total).map(|(start, end)| (selector, start, end)))
-        .filter(|(_, start, end)| *start <= *end)
-    else {
+    let Some((label, start, end)) = zoom_range(doc, selector, total) else {
         let labels: Vec<_> = doc
             .parts
             .iter()
@@ -323,6 +338,26 @@ pub(in crate::commands) fn zoom(
         );
     };
     zoom_lines(id, doc, path, label, start, end)
+}
+
+pub(in crate::commands) fn zoom_range<'a>(
+    doc: &'a DocumentText,
+    selector: &'a str,
+    total: usize,
+) -> Option<(&'a str, usize, usize)> {
+    doc.parts
+        .iter()
+        .enumerate()
+        .find(|(_, part)| labels_match(part, selector))
+        .map(|(index, part)| {
+            (
+                part.label.as_str(),
+                part.first_line as usize,
+                part_end(doc, index, total),
+            )
+        })
+        .or_else(|| pages(doc, selector, total).map(|(start, end)| (selector, start, end)))
+        .filter(|(_, start, end)| *start <= *end)
 }
 
 pub(in crate::commands) fn zoom_lines(
@@ -356,6 +391,10 @@ pub(in crate::commands) fn zoom_lines(
             "content_files":[path], "complete":shown_end == end,
         }),
     );
+    if let Some(line) = super::scans::first_source_line(doc, start, shown_end) {
+        response.data["source"] = json!(PartSource::Scan);
+        response.data["document_scan_warning_line"] = json!(line);
+    }
     let mut notices = Vec::new();
     if shown_end < end {
         notices.push(format!("Showing only lines {start}-{shown_end} of {start}-{end}. Use read with startLine {} to continue.", shown_end + 1));

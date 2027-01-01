@@ -439,7 +439,7 @@ The Settings page in the Alfonso apps shows these settings in the same order:
 - **Search by meaning:** `/semantic`
 - **Code health:** `/inspect`
 - **Language servers:** `/lsp`
-- **Tools:** `/revision_reads`, `/url_fetch_allow_private`
+- **Tools:** `/revision_reads`, `/url_fetch_allow_private`, `/documents/scans`
 - **Remote runs:** `/remote_exec`
 - **Shell environment:** `/shell`
 - **Always-indexed folders:** `/index`
@@ -1052,6 +1052,15 @@ A CortexKit safety level sets these AFT settings:
 - **Set in:** your user settings only
 - **Applies:** after AFT restarts
 
+### `/semantic/documents`
+
+**Search by meaning in documents.** Choose where to search documents by meaning. Notes already sent to your provider continue to use it until a document model is on this device.
+
+- **Values:** `off` (By words only), `on_device` (Keep on my devices), `provider` (May use my provider)
+- **Default:** `on_device`
+- **Set in:** user or project settings; a project can only choose a stricter value
+- **Applies:** at once
+
 ### `/semantic/model`
 
 **Embedding model.** Choose the embedding model; Local AI Engine uses its default model when none is set. For an OpenAI-compatible or Ollama server, name a model that the server has. A new model makes AFT build the index again.
@@ -1446,6 +1455,15 @@ A CortexKit safety level sets these AFT settings:
 - **Set in:** your user settings only
 - **Applies:** at once
 
+### `/documents/scans`
+
+**Read text in scans and photos.** Read text in scans and photos. Currently reads scanned PDF pages on macOS. Recognition runs on your device. A project can turn it off, but can't turn it on if you turned it off.
+
+- **Values:** `true` or `false`
+- **Default:** `true`
+- **Set in:** user or project settings; a project can only turn it off
+- **Applies:** at once
+
 ### `/remote_exec`
 
 **Remote runs.** Run commands on a remote build server when an agent asks for it. It needs the Remote Builds module.
@@ -1765,6 +1783,10 @@ As `/format_on_edit`, for one coding app only.
 
 As `/revision_reads`, for one coding app only.
 
+### `/harnesses/documents/scans`
+
+As `/documents/scans`, for one coding app only.
+
 ### `/harnesses/formatter_timeout_secs`
 
 As `/formatter_timeout_secs`, for one coding app only.
@@ -2066,6 +2088,7 @@ Clean up:
 | AFT couldn't check the free disk space. | Nothing, unless AFT has other problems. |
 | AFT can't read its data format file, so it can't start. | Check that your account can open the file that doctor names. If it can, send a report with `ck doctor --issue`. |
 | AFT's data needs a newer AFT. | Run `ck upgrade`. |
+| AFT's database is damaged, or `aft.db` is missing or empty while `aft.db-wal` still holds data. | Keep these files for recovery. To start over, stop CortexKit and set aside all files that exist from this set: `aft.db`, `aft.db-wal`, `aft.db-shm` and `aft.db-journal`. Then restart. |
 | AFT can't read its settings file. | Open the file at the line that doctor names, and correct it. |
 | The settings file uses old setting names. | Run `ck doctor --fix`. It saves a copy of the file, changes old names to the new ones, and removes settings that no longer exist. |
 

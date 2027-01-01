@@ -2,6 +2,7 @@ use super::super::composed_checks::{callers_of, candidates_for, family, write};
 use super::*;
 
 mod cleaning;
+mod giving_back;
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const KEEP_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -370,20 +371,19 @@ fn a_checkout_in_use_is_never_retired_and_counts_as_used() {
 #[test]
 fn a_repository_in_an_open_folder_of_repositories_is_in_use() {
     let mut store = Store::new();
-    let root = store.indexed("repositories/one");
-    let folder = root.parent().unwrap().to_path_buf();
-    let kind = crate::data_layer::bound_checkouts::note_root;
-    kind(&canonicalize_normalized(&folder), RootKind::Repositories);
-    // The state records the root as it was bound, so ask by that spelling.
-    let canonical = canonicalize_normalized(&root);
-    if canonical != root {
-        let checkout = store.bind(&canonical);
-        checkout.build().unwrap();
-        assert!(checkout.view().is_some());
-    }
+    let project = store.project("repositories/one");
+    // A folder's repositories are bound by the path the system resolves,
+    // which on Windows starts with `\\?\`.
+    let root = std::fs::canonicalize(&project).unwrap();
+    let folder = canonicalize_normalized(project.parent().unwrap());
+    crate::data_layer::bound_checkouts::note_root(&folder, RootKind::Repositories);
+    let checkout = store.bind(&root);
+    checkout.build().unwrap();
+    assert!(checkout.view().is_some() && store.holds(&root));
+    drop(checkout);
     let later = SystemTime::now() + 300 * DAY;
     store.pass(later, &[folder]);
-    assert!(store.holds(&canonical));
+    assert!(store.holds(&root));
 }
 
 #[test]
@@ -460,6 +460,9 @@ fn a_state_nobody_can_read_keeps_its_data() {
     std::fs::remove_dir_all(&unreadable).unwrap();
     std::fs::remove_dir_all(&deleted).unwrap();
     let (_, named) = store.segments();
+    // What this process learned from the state while it was intact would
+    // still hold, so this is one that never read it.
+    store.layer = Arc::new(DataLayer::new(8 << 20, 2));
 
     let report = store.pass(SystemTime::now() + 300 * DAY, &[]);
     assert_eq!((report.gone, report.unused), (1, 0), "{report:?}");
@@ -481,6 +484,45 @@ fn a_family_a_newer_build_wrote_is_left_alone() {
     for (path, bytes) in segments {
         assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
+}
+
+#[test]
+fn upkeep_reclaims_a_state_left_by_an_interrupted_publication() {
+    const FAMILY_DIR: &str = "AFT_TEST_INTERRUPTED_STATE_FAMILY";
+    if let Some(dir) = std::env::var_os(FAMILY_DIR) {
+        let family = Family::open(Path::new(&dir), family()).unwrap();
+        let snapshot = family.snapshot().unwrap();
+        let main = snapshot.manifest().checkouts()[0].checkout;
+        let state = snapshot.checkout_state(main).unwrap().unwrap();
+        let mut writer = family.try_write().unwrap().unwrap();
+        writer
+            .write_checkout_state(checkout_id(Path::new("sibling")), &state)
+            .unwrap();
+        // The state has its final filename; no manifest was committed and
+        // dropping the writer normally would clean up the staged file.
+        std::process::exit(73);
+    }
+
+    let mut store = Store::new();
+    let root = store.indexed("main");
+    let family = store.family();
+    family.try_write().unwrap().unwrap().reclaim().unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["upkeep_reclaims_a_state_left_by_an_interrupted_publication"])
+        .env(FAMILY_DIR, store.family_dir())
+        .status()
+        .unwrap();
+    assert_eq!(child.code(), Some(73));
+    let orphan = store.family_dir().join(format!(
+        "checkouts/{}/STATE-1",
+        checkout_id(Path::new("sibling"))
+    ));
+    assert!(orphan.is_file());
+
+    let report = store.pass(SystemTime::now(), std::slice::from_ref(&root));
+    assert_eq!(report.families, 1);
+    assert!(!orphan.exists(), "upkeep left the uncommitted state behind");
+    assert!(store.holds(&root));
 }
 
 #[test]

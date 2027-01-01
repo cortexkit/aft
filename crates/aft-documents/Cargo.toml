@@ -1,6 +1,6 @@
 [package]
 name = "aft-documents"
-version = "0.87.0"
+version = "0.88.0"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT"
@@ -11,12 +11,13 @@ description = "Text and places from Word, Excel, PowerPoint, EPUB, email and PDF
 test-support = []
 
 [dependencies]
-aft-base = { path = "../aft-base", version = "0.87.0" }
-aft-store = { path = "../aft-store", version = "0.87.0" }
+aft-base = { path = "../aft-base", version = "0.88.0" }
+aft-store = { path = "../aft-store", version = "0.88.0" }
 calamine = "=0.41.0"
 cfb = "=0.17.0"
 flate2 = "1"
 html5ever = "0.38.0"
+icu_casemap = { version = "2.4", default-features = false, features = ["compiled_data"] }
 icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 icu_properties = { version = "2.4", default-features = false, features = ["compiled_data"] }
 mail-parser = "=0.11.1"
@@ -25,10 +26,21 @@ quick-xml = "0.39.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sheet-xml = { package = "quick-xml", version = "=0.42.0" }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+unicode-segmentation = "1"
 zip = { version = "=9.1.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(unix)'.dependencies]
+cortexkit-sandbox = "=0.3.15"
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+pdf_oxide = { version = "=0.3.82", default-features = false, features = ["rendering"] }
+objc2 = "=0.6.5"
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFData", "CFString"] }
+objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["std", "CGColorSpace", "CGDataProvider", "CGImage"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSEnumerator", "NSObject", "NSString"] }
+objc2-vision = { version = "=0.3.2", default-features = false, features = ["std", "VNDetectTextRectanglesRequest", "VNObservation", "VNRecognizeTextRequest", "VNRequest", "VNRequestHandler", "VNTypes", "objc2-core-foundation", "objc2-core-graphics"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -37,3 +49,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }
+
+# Its own program is also the reader, so the reader has one thread as in AFT.
+[[test]]
+name = "confined_reader"
+path = "tests/confined_reader.rs"
+harness = false

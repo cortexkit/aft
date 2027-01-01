@@ -53,6 +53,8 @@ fn approved_level(path: &str) -> Level {
     match path {
         "backup.enabled"
         | "bash.compress"
+        | "documents"
+        | "documents.scans"
         | "file_access"
         | "file_access.outside_project"
         | "format_on_edit"
@@ -133,6 +135,7 @@ fn approved_level(path: &str) -> Level {
         | "semantic"
         | "semantic.api_key"
         | "semantic.backend"
+        | "semantic.documents"
         | "semantic.base_url"
         | "semantic.max_files"
         | "semantic.model"

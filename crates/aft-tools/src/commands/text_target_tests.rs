@@ -131,46 +131,47 @@ macro_rules! refuses_format {
     };
 }
 
-refuses_format!(
-    pdf,
-    "report.txt",
-    PDF,
-    "PDF",
-    "is a PDF file",
-    "Text would destroy it."
-);
-refuses_format!(
-    word,
-    "Letter.docx",
-    b"PK\x03\x04\0stub",
-    "Word",
-    "is a Word file",
-    "Text would destroy it."
-);
-refuses_format!(
-    excel,
-    "Budget.xlsx",
-    b"PK\x03\x04\0stub",
-    "Excel",
-    "is an Excel file",
-    "Text would destroy it."
-);
-refuses_format!(
-    powerpoint,
-    "slides.pptx",
-    b"PK\x03\x04\0stub",
-    "PowerPoint",
-    "is a PowerPoint file",
-    "Text would destroy it."
-);
-refuses_format!(
-    epub,
-    "book.epub",
-    b"PK\x03\x04\0stub",
-    "EPUB",
-    "is an EPUB file",
-    "Text would destroy it."
-);
+#[test]
+fn write_refuses_documents_and_names_the_supported_operation() {
+    let f = Fixture::new();
+    for (name, bytes, advice) in [
+        (
+            "report.txt",
+            PDF,
+            "AFT can read this file, but not change it yet.",
+        ),
+        (
+            "Letter.docx",
+            b"PK\x03\x04\0stub",
+            "Use edit or patch on the text that read shows for this document.",
+        ),
+        (
+            "Budget.xlsx",
+            b"PK\x03\x04\0stub",
+            "Use edit or patch on the text that read shows for this document.",
+        ),
+        (
+            "slides.pptx",
+            b"PK\x03\x04\0stub",
+            "AFT can read this file, but not change it yet.",
+        ),
+        (
+            "book.epub",
+            b"PK\x03\x04\0stub",
+            "AFT can read this file, but not change it yet.",
+        ),
+    ] {
+        let path = f.file(name, bytes);
+        let response = f.write(&path);
+        assert!(!response.success, "{response:?}");
+        assert!(
+            response.data["message"].as_str().unwrap().ends_with(advice),
+            "{response:?}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        f.no_backup(&path);
+    }
+}
 refuses_format!(
     picture,
     "image.txt",
@@ -360,8 +361,11 @@ fn patch_add_existing_binary() {
     let path = f.file("budget.xlsx", b"PK\x03\x04\0stub");
     let before = checksum(&path);
     let response = f.patch(&format!("*** Add File: {}\n+replacement", path.display()));
-    refusal(&response, &path, "Excel",
-        "budget.xlsx is an Excel file, so it wasn't changed. Text would destroy it. To replace it on purpose, delete it first.");
+    assert!(!response.success, "{response:?}");
+    assert_eq!(
+        response.data["failures"][0]["error"],
+        "Use edit or patch on the text that read shows for this document."
+    );
     assert_eq!(checksum(&path), before);
     f.no_backup(&path);
 }
@@ -383,8 +387,8 @@ fn patch_update_binary_does_not_stop_later_text_update() {
     assert_eq!(
         response.data["failures"][0],
         json!({
-            "path": path,"code":"not_a_text_file","kind":"PDF",
-            "error":"data.txt is a PDF file, so it wasn't changed. Text would destroy it. To replace it on purpose, delete it first."
+            "path": path,"code":"invalid_request",
+            "error":"AFT can read this file, but not change it yet."
         })
     );
     assert_eq!(checksum(&path), before);

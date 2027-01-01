@@ -85,11 +85,14 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
     files_to_scan.extend(collect_rs_files(&index_dir.join("search_state")));
     files_to_scan.extend(collect_rs_files(&index_dir.join("search_index")));
     files_to_scan.push(index_dir.join("data_layer/callgraph_store_adapter.rs"));
+    files_to_scan.push(index_dir.join("document_plane/disk.rs"));
+    files_to_scan.push(index_dir.join("data_layer/runtime/document_vectors.rs"));
     files_to_scan.push(shell_dir.join("bash_background/scoped_tasks.rs"));
     files_to_scan.push(shell_dir.join("bash_changed_files.rs"));
     files_to_scan.push(shell_dir.join("bash_background/registry/wake_sessions.rs"));
     files_to_scan.push(tools_dir.join("run_tool_call.rs"));
     files_to_scan.push(tools_dir.join("subc_format.rs"));
+    files_to_scan.push(tools_dir.join("subc_format/zoom.rs"));
     files_to_scan.push(subc_dir.join("subc/bind_log.rs"));
     files_to_scan.push(subc_dir.join("subc/diagnostics_findings.rs"));
     // Remote downloads and the emergency rendered-reply ceiling also cut
@@ -128,6 +131,10 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
         "MAX_DISPLAY_",
         "MAX_CWD_PATHS",
         "REFORMATTED_EXCERPT_MAX_",
+        "*count >= MAX_HEAD_PASSAGES_PER_FILE",
+        "position < request.interval_end()",
+        "by_word.len() == HEAD",
+        "by_meaning.len() == HEAD",
     ];
 
     let mut discovered = Vec::new();
@@ -160,6 +167,11 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
             // Scan their explicit budget checks; this file's other maintenance
             // limits do not govern lists returned to callers.
             if rel_path == "runtime_drain.rs" && !trimmed.contains("budget.exhausted()") {
+                continue;
+            }
+            if rel_path == "data_layer/runtime/document_vectors.rs"
+                && !trimmed.contains("files.truncate(")
+            {
                 continue;
             }
             // URL normalization may trim whitespace, but only these bounds
@@ -203,6 +215,8 @@ fn surface_matches_file(command: &str, file: &str) -> bool {
         "callgraph" => file == "data_layer/callgraph_store_adapter.rs" || file == "subc_format.rs",
         "search" => {
             file == "commands/semantic_search/mod.rs"
+                || file == "commands/semantic_search/document_lane.rs"
+                || file == "commands/semantic_search/response.rs"
                 || file == "commands/semantic_search/exact_lane.rs"
                 || file == "commands/semantic_search/exact_lane/fallback_files.rs"
                 || file == "search_state/request_files.rs"
@@ -212,7 +226,11 @@ fn surface_matches_file(command: &str, file: &str) -> bool {
                 || file == "commands/parent_query/engine.rs"
                 || file == "subc_format.rs"
         }
-        "read" => file == "commands/read.rs" || file == "subc_format.rs",
+        "read" => matches!(
+            file,
+            "commands/read.rs" | "commands/document/scans.rs" | "subc_format.rs"
+        ),
+        "zoom" => file == "commands/document/scans.rs",
         "outline" => file == "commands/outline.rs" || file == "subc_format.rs",
         "inspect" => {
             file == "commands/inspect.rs"

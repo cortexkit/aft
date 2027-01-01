@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use aft_base::native_stat::NativeStat;
 use aft_documents::Format;
-use aft_index::document_list::source::Outcome;
-use aft_index::grep_executor::documents::DocumentGrep;
+use aft_index::document_list::source::{self, Outcome, ReadOutcome};
+use aft_index::grep_executor::documents::DocumentReport;
 use serde_json::{json, Value};
 
 use crate::commands::document::{self, Input, Mode, Opened};
@@ -31,13 +31,18 @@ pub(super) fn include_formats(include: &[String]) -> Vec<Format> {
     formats
 }
 
-fn checked(path: &Path) -> io::Result<Opened> {
+fn checked_file(path: &Path) -> io::Result<(std::fs::File, std::fs::Metadata)> {
     if aft_db::read_fence::refuses(path) || aft_base::read_deny::leaves_out_target(path) {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
     aft_base::cloud_files::require_local(path)?;
     let (file, metadata) = aft_base::project_content::open_with_metadata(path)?;
     aft_base::cloud_files::require_local_metadata(path, &metadata)?;
+    Ok((file, metadata))
+}
+
+fn checked(path: &Path) -> io::Result<Opened> {
+    let (file, metadata) = checked_file(path)?;
     Ok(Opened::from_file(path, file, metadata))
 }
 
@@ -45,7 +50,7 @@ fn optional<T>(result: Option<io::Result<T>>) -> io::Result<T> {
     result.unwrap_or_else(|| Err(io::Error::from(io::ErrorKind::TimedOut)))
 }
 
-pub(super) fn stamp(path: &Path, deadline: Instant) -> io::Result<Option<NativeStat>> {
+pub(in crate::commands) fn stamp(path: &Path, deadline: Instant) -> io::Result<Option<NativeStat>> {
     optional(crate::bounded_io::with_optional_read(|| {
         crate::bounded_io::run(path, Some(deadline), |path| {
             let opened = checked(&path)?;
@@ -54,21 +59,51 @@ pub(super) fn stamp(path: &Path, deadline: Instant) -> io::Result<Option<NativeS
     }))
 }
 
-pub(super) fn read(path: &Path, cache: &Path, deadline: Instant) -> io::Result<Outcome> {
+pub(in crate::commands) fn read(
+    path: &Path,
+    cache: &Path,
+    deadline: Instant,
+    scans: bool,
+) -> io::Result<ReadOutcome> {
+    if Format::from_name(path).is_some_and(Format::is_mail) {
+        let open = optional(crate::bounded_io::with_optional_read(|| {
+            crate::bounded_io::run(path, Some(deadline), |path| {
+                let (file, _) = checked_file(&path)?;
+                source::OpenDocument::from_open_file(file, &path)
+            })
+        }))?;
+        let stamp = open.stamp.clone();
+        let prepared = open.prepare(path, cache, deadline)?;
+        let identity = prepared.extract(cache, deadline);
+        let answer = identity
+            .as_ref()
+            .and_then(|identity| source::known(cache, identity, scans))
+            .unwrap_or(Outcome::Pending);
+        return Ok(ReadOutcome {
+            answer,
+            remembered: stamp.zip(identity),
+        });
+    }
     let input: Option<Input> = optional(crate::bounded_io::with_optional_read(|| {
         crate::bounded_io::run(path, Some(deadline), |path| checked(&path)?.prepare())
     }))?;
-    Ok(
-        match input.map(|input| input.resolve(cache, Mode::Read(deadline))) {
+    Ok(ReadOutcome {
+        answer: match input
+            .map(|input| input.resolve_with_saved_scans(cache, Mode::Read(deadline), scans))
+        {
             None => Outcome::NotDocument,
             Some(document::Outcome::Text(text)) => Outcome::Text(text),
             Some(document::Outcome::Pending) => Outcome::Pending,
             Some(document::Outcome::Error(reason)) => Outcome::Failed(reason),
         },
-    )
+        remembered: None,
+    })
 }
 
-pub(super) fn disclose(body: &mut Value, documents: &DocumentGrep, project: &Path) {
+pub(in crate::commands) fn disclose(body: &mut Value, documents: &DocumentReport, project: &Path) {
+    if aft_documents::SCANS_SUPPORTED && shows_scan_place(body) {
+        append(body, aft_documents::SCAN_TEXT_WARNING);
+    }
     if documents.pending > 0 {
         body["documents_pending"] = json!(documents.pending);
         let subject = if documents.pending == 1 {
@@ -152,7 +187,30 @@ pub(super) fn disclose(body: &mut Value, documents: &DocumentGrep, project: &Pat
     }
 }
 
-pub(super) fn append(body: &mut Value, note: &str) {
+fn shows_scan_place(value: &Value) -> bool {
+    let scan_place = value
+        .get("place")
+        .and_then(Value::as_str)
+        .is_some_and(|place| {
+            let Some(page) = place
+                .strip_prefix("page ")
+                .and_then(|page| page.strip_suffix(", scan"))
+            else {
+                return false;
+            };
+            // A numbered PDF page can also have a printed label in parentheses.
+            let number = page.split_once(" (").map_or(page, |(number, _)| number);
+            number.parse::<u32>().is_ok_and(|number| number > 0)
+        });
+    scan_place
+        || match value {
+            Value::Array(values) => values.iter().any(shows_scan_place),
+            Value::Object(fields) => fields.values().any(shows_scan_place),
+            _ => false,
+        }
+}
+
+pub(in crate::commands) fn append(body: &mut Value, note: &str) {
     let text = body["text"].as_str().unwrap_or_default();
     body["text"] = json!(format!("{text}\n\n{note}"));
 }
@@ -167,6 +225,51 @@ pub(super) fn row(row: &crate::search_index::GrepMatch, text: &str, file: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_scan_disclosure_follows_structured_places_not_matching_words() {
+        assert!(shows_scan_place(
+            &json!({"results":[{"place":"page 4 (iv), scan"}]})
+        ));
+        assert!(!shows_scan_place(
+            &json!({"results":[{"text":"[page 4, scan]","place":"page 4"}]})
+        ));
+    }
+
+    #[test]
+    fn document_grep_opens_unlisted_email_once_with_saved_text() {
+        use aft_documents::{read, DocumentReader, Limits};
+        use aft_store::ContentKey;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::policy_path::policy_path(dir.path());
+        let mail = root.join("receipt.eml");
+        let bytes = b"Subject: Invoice\n\nInvoice issued backlogitem.\n";
+        std::fs::write(&mail, bytes).unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = crate::test_context(
+            crate::context::default_language_provider_factory(),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                storage_dir: Some(storage.path().to_path_buf()),
+                ..Default::default()
+            },
+        );
+        DocumentReader::global().keep_for_test(
+            &crate::root_cache::cache_root(&ctx.config()),
+            ContentKey::of(bytes),
+            read(Format::Email, bytes, &Limits::default()).unwrap(),
+        );
+        let req = serde_json::from_value(json!({
+            "id": "unlisted-mail-grep", "command": "grep", "path": root, "pattern": "backlogitem"
+        }))
+        .unwrap();
+        let opens = crate::project_content::Probe::new(&root);
+        let result = super::super::handle_grep(&req, &ctx);
+        assert!(result.success, "{result:?}");
+        assert_eq!(result.data["total_matches"], 1, "{result:?}");
+        assert_eq!(opens.paths(), [mail]);
+    }
 
     #[test]
     fn document_grep_counts_but_never_opens_a_cloud_document_even_when_named() {

@@ -936,6 +936,9 @@ pub enum ReclaimOutcome {
     /// A live process's lease could not be read, so what it protects is
     /// unknown. Nothing was removed.
     UnreadableLeases(usize),
+    /// A live reader's manifest could not be verified. No publication files
+    /// were removed because the reader may still need them.
+    UnverifiedLeasedManifest(Generation),
 }
 
 impl<'f> WriteSession<'f> {
@@ -1468,6 +1471,7 @@ impl<'f> WriteSession<'f> {
         let mut keep_segments = BTreeSet::new();
         let mut keep_states = BTreeSet::new();
         let mut manifests_to_remove = Vec::new();
+        let mut unverified = rescan.live.iter().copied().collect::<BTreeSet<_>>();
         for (number, path) in numbered_desc(&layout.dir, MANIFEST_PREFIX)? {
             let generation = Generation::new(number);
             if generation > newest {
@@ -1482,13 +1486,18 @@ impl<'f> WriteSession<'f> {
                 .and_then(|payload| Manifest::decode(generation, &payload))
             {
                 Ok(manifest) => manifest,
-                // Never valid, so never read: a torn publication.
+                Err(_) if unverified.contains(&generation) => {
+                    report.outcome = unverified_leased_manifest(self.family, generation);
+                    return Ok(report);
+                }
+                // With no lease this may be an abandoned, torn publication.
                 Err(RecordError::Invalid(_)) => {
                     manifests_to_remove.push(path);
                     continue;
                 }
                 Err(error) => return Err(FamilyError::record(&path, error)),
             };
+            unverified.remove(&generation);
             keep_segments.extend(manifest.segments().iter().map(|entry| entry.id));
             keep_states.extend(
                 manifest
@@ -1496,6 +1505,12 @@ impl<'f> WriteSession<'f> {
                     .iter()
                     .map(|state| (state.checkout, state.number)),
             );
+        }
+        // A missing file never appeared in the listing. We cannot infer what
+        // an existing reader holds from any of the other manifests.
+        if let Some(generation) = unverified.first().copied() {
+            report.outcome = unverified_leased_manifest(self.family, generation);
+            return Ok(report);
         }
         keep_states.extend(self.staged_states.keys().copied());
 
@@ -1571,6 +1586,24 @@ fn next_horizon_number(layout: &super::Layout) -> Result<u64, FamilyError> {
     Ok(numbered_desc(&layout.dir, HORIZON_PREFIX)?
         .first()
         .map_or(1, |(number, _)| number + 1))
+}
+
+fn unverified_leased_manifest(family: &Family, generation: Generation) -> ReclaimOutcome {
+    static REPORTED: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
+    if REPORTED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .insert(family.dir().to_path_buf())
+    {
+        tracing::warn!(
+            family = %family.id(),
+            path = %family.dir().display(),
+            generation = %generation,
+            "index files stay: a generation in use could not be verified"
+        );
+    }
+    ReclaimOutcome::UnverifiedLeasedManifest(generation)
 }
 
 fn optional_horizon_slot(family: &Family) -> Option<u64> {
@@ -1700,7 +1733,7 @@ fn segment_id_of(path: &std::path::Path) -> Option<u64> {
         .and_then(super::canonical_number)
 }
 
-fn checkout_id_of(path: &std::path::Path) -> Option<CheckoutId> {
+pub(super) fn checkout_id_of(path: &std::path::Path) -> Option<CheckoutId> {
     Digest128::from_hex(path.file_name()?.to_str()?).map(CheckoutId::from_digest)
 }
 

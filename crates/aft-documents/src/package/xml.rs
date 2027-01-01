@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::io::{BufRead, Read};
 use std::ops::Deref;
 use std::rc::Rc;
@@ -21,6 +22,42 @@ pub(crate) struct Tree {
     root: Node,
     remaining: Rc<Cell<usize>>,
     cost: usize,
+    positions: Option<Positions>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Span {
+    pub start: u32,
+    pub open: u32,
+    pub close: u32,
+    pub end: u32,
+}
+
+impl Span {
+    pub(crate) fn whole(self) -> std::ops::Range<usize> {
+        self.start as usize..self.end as usize
+    }
+}
+
+pub(crate) struct Positions {
+    root: Span,
+    children: HashMap<*const Node, Span>,
+}
+
+impl Positions {
+    pub(crate) fn get(&self, node: &Node) -> Option<Span> {
+        self.children.get(&std::ptr::from_ref(node)).copied()
+    }
+}
+
+impl Tree {
+    pub(crate) fn positions(&self) -> Option<&Positions> {
+        self.positions.as_ref()
+    }
+
+    pub(crate) fn root_span(&self) -> Option<Span> {
+        self.positions.as_ref().map(|positions| positions.root)
+    }
 }
 
 impl Deref for Tree {
@@ -47,6 +84,9 @@ pub(crate) enum Ns {
     Rel,
     Dc,
     Word,
+    Word2010,
+    Math,
+    Sheet,
     Presentation,
     Drawing,
     Chart,
@@ -59,6 +99,16 @@ pub(crate) enum Ns {
     Html,
     Svg,
     Enc,
+    OdfOffice,
+    OdfText,
+    OdfTable,
+    OdfDraw,
+    OdfStyle,
+    OdfPresentation,
+    OdfManifest,
+    OdfSvg,
+    XLink,
+    Xml,
 }
 
 impl Ns {
@@ -79,6 +129,11 @@ impl Ns {
             b"http://purl.org/dc/elements/1.1/" => Self::Dc,
             b"http://schemas.openxmlformats.org/wordprocessingml/2006/main"
             | b"http://purl.oclc.org/ooxml/wordprocessingml/main" => Self::Word,
+            b"http://schemas.microsoft.com/office/word/2010/wordml" => Self::Word2010,
+            b"http://schemas.openxmlformats.org/officeDocument/2006/math"
+            | b"http://purl.oclc.org/ooxml/officeDocument/math" => Self::Math,
+            b"http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+            | b"http://purl.oclc.org/ooxml/spreadsheetml/main" => Self::Sheet,
             b"http://schemas.openxmlformats.org/presentationml/2006/main"
             | b"http://purl.oclc.org/ooxml/presentationml/main" => Self::Presentation,
             b"http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -94,6 +149,16 @@ impl Ns {
             b"http://www.w3.org/1999/xhtml" => Self::Html,
             b"http://www.w3.org/2000/svg" => Self::Svg,
             b"http://www.w3.org/2001/04/xmlenc#" => Self::Enc,
+            b"urn:oasis:names:tc:opendocument:xmlns:office:1.0" => Self::OdfOffice,
+            b"urn:oasis:names:tc:opendocument:xmlns:text:1.0" => Self::OdfText,
+            b"urn:oasis:names:tc:opendocument:xmlns:table:1.0" => Self::OdfTable,
+            b"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" => Self::OdfDraw,
+            b"urn:oasis:names:tc:opendocument:xmlns:style:1.0" => Self::OdfStyle,
+            b"urn:oasis:names:tc:opendocument:xmlns:presentation:1.0" => Self::OdfPresentation,
+            b"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" => Self::OdfManifest,
+            b"urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" => Self::OdfSvg,
+            b"http://www.w3.org/1999/xlink" => Self::XLink,
+            b"http://www.w3.org/XML/1998/namespace" => Self::Xml,
             _ => Self::Other,
         })
     }
@@ -113,6 +178,26 @@ pub(crate) enum Content {
 }
 
 impl Node {
+    pub(crate) fn same_properties(&self, other: &Self) -> bool {
+        self.ns == other.ns
+            && self.name == other.name
+            && self.attrs.len() == other.attrs.len()
+            && self
+                .attrs
+                .iter()
+                .all(|(ns, key, value)| other.attr(*ns, key) == Some(value))
+            && self
+                .content
+                .iter()
+                .filter_map(property_text)
+                .eq(other.content.iter().filter_map(property_text))
+            && self.elements().count() == other.elements().count()
+            && self
+                .elements()
+                .zip(other.elements())
+                .all(|(a, b)| a.same_properties(b))
+    }
+
     pub(crate) fn is(&self, ns: Ns, name: &str) -> bool {
         self.ns == ns && self.name == name
     }
@@ -172,6 +257,13 @@ impl Node {
     }
 }
 
+fn property_text(content: &Content) -> Option<&str> {
+    match content {
+        Content::Text(text) if !text.trim().is_empty() => Some(text),
+        _ => None,
+    }
+}
+
 fn element(item: &Content) -> Option<&Node> {
     match item {
         Content::Element(node) => Some(node),
@@ -180,6 +272,17 @@ fn element(item: &Content) -> Option<&Node> {
 }
 
 pub(super) fn parse(input: impl BufRead, remaining: &Rc<Cell<usize>>) -> Result<Tree> {
+    parse_inner::<false>(input, remaining)
+}
+
+pub(super) fn parse_positioned(input: impl BufRead, remaining: &Rc<Cell<usize>>) -> Result<Tree> {
+    parse_inner::<true>(input, remaining)
+}
+
+fn parse_inner<const POSITIONED: bool>(
+    input: impl BufRead,
+    remaining: &Rc<Cell<usize>>,
+) -> Result<Tree> {
     let mut reader = NsReader::from_reader(TokenInput {
         input,
         remaining: MAX_TOKEN,
@@ -190,10 +293,22 @@ pub(super) fn parse(input: impl BufRead, remaining: &Rc<Cell<usize>>) -> Result<
     let mut budget = remaining.get();
     let mut bindings = 0;
     let mut doctype = false;
+    let mut spans = Vec::new();
+    let mut active = Vec::new();
     loop {
         buf.clear();
         reader.get_mut().remaining = MAX_TOKEN;
+        let before = if POSITIONED {
+            reader.buffer_position() as u32
+        } else {
+            0
+        };
         let event = reader.read_event_into(&mut buf);
+        let after = if POSITIONED {
+            reader.buffer_position() as u32
+        } else {
+            0
+        };
         if reader.get_ref().remaining == 0 && event.is_err() {
             return Err(xml_limit("XML token"));
         }
@@ -203,6 +318,16 @@ pub(super) fn parse(input: impl BufRead, remaining: &Rc<Cell<usize>>) -> Result<
                     return Err(xml_limit("XML nesting"));
                 }
                 let node = node(&reader, &start, &mut budget, MAX_BINDINGS - bindings)?;
+                if POSITIONED {
+                    charge(&mut budget, 6 * std::mem::size_of::<Span>())?;
+                    active.push(spans.len());
+                    spans.push(Span {
+                        start: before,
+                        open: after,
+                        close: after,
+                        end: after,
+                    });
+                }
                 bindings += node.bindings;
                 stack.push(node);
             }
@@ -211,6 +336,15 @@ pub(super) fn parse(input: impl BufRead, remaining: &Rc<Cell<usize>>) -> Result<
                     return Err(xml_limit("XML nesting"));
                 }
                 let node = node(&reader, &start, &mut budget, MAX_BINDINGS - bindings)?;
+                if POSITIONED {
+                    charge(&mut budget, 6 * std::mem::size_of::<Span>())?;
+                    spans.push(Span {
+                        start: before,
+                        open: after,
+                        close: after,
+                        end: after,
+                    });
+                }
                 attach(node, &mut stack, &mut root)?;
             }
             Event::End(_) => {
@@ -218,6 +352,13 @@ pub(super) fn parse(input: impl BufRead, remaining: &Rc<Cell<usize>>) -> Result<
                     .pop()
                     .ok_or_else(|| damaged("unexpected XML end tag"))?;
                 bindings -= node.bindings;
+                if POSITIONED {
+                    let span = &mut spans[active
+                        .pop()
+                        .ok_or_else(|| damaged("unexpected XML end tag"))?];
+                    span.close = before;
+                    span.end = after;
+                }
                 attach(node, &mut stack, &mut root)?;
             }
             Event::Text(text) => {
@@ -254,15 +395,28 @@ pub(super) fn parse(input: impl BufRead, remaining: &Rc<Cell<usize>>) -> Result<
             }
             Event::Eof if stack.is_empty() => {
                 let root = root.ok_or_else(|| damaged("XML has no root element"))?;
+                // Child elements don't move when the tree is returned. Keep
+                // the root's byte range separately because its address changes.
+                let positions = POSITIONED.then(|| Positions {
+                    root: spans[0],
+                    children: root
+                        .descendants()
+                        .map(std::ptr::from_ref)
+                        .zip(spans.into_iter().skip(1))
+                        .collect(),
+                });
                 let cost = remaining.replace(budget) - budget;
                 return Ok(Tree {
                     root,
                     remaining: Rc::clone(remaining),
                     cost,
+                    positions,
                 });
             }
             Event::Eof => return Err(damaged("incomplete XML")),
-            Event::DocType(_) if stack.is_empty() && root.is_none() && !doctype => doctype = true,
+            Event::DocType(_) if !POSITIONED && stack.is_empty() && root.is_none() && !doctype => {
+                doctype = true
+            }
             Event::DocType(_) => return Err(damaged("misplaced XML doctype")),
             _ => {}
         }
@@ -405,6 +559,19 @@ impl<R: BufRead> Read for TokenInput<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn positioned_root_has_its_own_byte_range() {
+        let xml = b"<!--lead--><root><child/></root>".as_slice();
+        let remaining = Rc::new(Cell::new(TREE_BUDGET));
+        let tree = parse_positioned(xml, &remaining).unwrap();
+        let span = tree.root_span().unwrap();
+        assert_eq!(&xml[span.start as usize..span.open as usize], b"<root>");
+        assert_eq!(&xml[span.close as usize..span.end as usize], b"</root>");
+        let child = tree.elements().next().unwrap();
+        let span = tree.positions().unwrap().get(child).unwrap();
+        assert_eq!(&xml[span.start as usize..span.end as usize], b"<child/>");
+    }
 
     #[test]
     fn package_xml_budget_covers_all_live_trees() {

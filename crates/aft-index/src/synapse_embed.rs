@@ -386,6 +386,9 @@ pub enum SynapseEmbeddingError {
     MissingModel,
     /// None of the engine's embedding models that can run here suits code.
     NoCodeModel,
+    NoDocumentModel {
+        download_bytes: Option<u64>,
+    },
     /// This computer cannot search by meaning, and nothing is broken.
     Off(MeaningOff),
     DaemonUnavailable(String),
@@ -431,6 +434,7 @@ impl fmt::Display for SynapseEmbeddingError {
                 "The meaning-search service has no model selected. Use exact search or ask the person to select a model."
             ),
             Self::NoCodeModel => formatter.write_str(aft_base::semantic_status::BUILTIN_CODE_MODEL_NOTE),
+            Self::NoDocumentModel { .. } => formatter.write_str("synapse_document_model_missing"),
             Self::Off(off) => formatter.write_str(off.reason()),
             Self::DaemonUnavailable(error) => {
                 write!(formatter, "synapse_daemon_unavailable: {error}")
@@ -1065,6 +1069,12 @@ pub struct SynapseEmbeddingClient {
     state: SynapseState,
     metadata: SynapseModelMetadata,
     models_list_envelope: Vec<u8>,
+    document: Option<DocumentEmbedder>,
+}
+
+struct DocumentEmbedder {
+    query_template: Option<String>,
+    wait_on_battery: bool,
 }
 
 impl SynapseEmbeddingClient {
@@ -1075,6 +1085,20 @@ impl SynapseEmbeddingClient {
     pub(crate) fn from_config_with_pin(
         config: &SemanticBackendConfig,
         pin: Option<&SynapseIdentity>,
+    ) -> Result<Self, SynapseEmbeddingError> {
+        Self::connect(config, pin, false)
+    }
+
+    pub(crate) fn for_documents(
+        config: &SemanticBackendConfig,
+    ) -> Result<Self, SynapseEmbeddingError> {
+        Self::connect(config, None, true)
+    }
+
+    fn connect(
+        config: &SemanticBackendConfig,
+        pin: Option<&SynapseIdentity>,
+        documents: bool,
     ) -> Result<Self, SynapseEmbeddingError> {
         let connection_file = config
             .subc_connection_file
@@ -1109,14 +1133,27 @@ impl SynapseEmbeddingClient {
             consecutive_timeouts: 0,
             circuit_open_until: None,
         };
-        let (metadata, models_list_envelope) =
-            runtime.block_on(state.discover_model(pin, config.synapse_builtin_fallback))?;
+        let (metadata, models_list_envelope, document) = if documents {
+            let (metadata, raw, document) = runtime.block_on(state.discover_document_model())?;
+            (metadata, raw, Some(document))
+        } else {
+            let (metadata, raw) =
+                runtime.block_on(state.discover_model(pin, config.synapse_builtin_fallback))?;
+            (metadata, raw, None)
+        };
         Ok(Self {
             runtime,
             state,
             metadata,
             models_list_envelope,
+            document,
         })
+    }
+
+    pub(crate) fn document_fill_waits_on_battery(&self) -> bool {
+        self.document
+            .as_ref()
+            .is_some_and(|model| model.wait_on_battery)
     }
 
     pub fn metadata(&self) -> &SynapseModelMetadata {
@@ -1142,6 +1179,12 @@ impl SynapseEmbeddingClient {
         text: &str,
         timeout: Duration,
     ) -> Result<Vec<f32>, SynapseEmbeddingError> {
+        let templated = self
+            .document
+            .as_ref()
+            .and_then(|document| document.query_template.as_deref())
+            .and_then(|template| crate::document_models::embed_query(template, text));
+        let text = templated.as_deref().unwrap_or(text);
         let item = BatchItem {
             id: "query:0".to_string(),
             text: text.to_string(),
@@ -1162,7 +1205,9 @@ impl SynapseEmbeddingClient {
             params,
             Instant::now() + timeout,
         ))?;
-        capture_live_envelope(QUERY_OPERATION, &reply);
+        if self.document.is_none() {
+            capture_live_envelope(QUERY_OPERATION, &reply);
+        }
         let parsed = parse_embedding_page(&reply, &[item.clone()])?;
         self.validate_page_identity(&parsed)?;
         let vector = parsed
@@ -1380,7 +1425,9 @@ impl SynapseEmbeddingClient {
         let reply =
             self.runtime
                 .block_on(self.state.call_pinned(BATCH_OPERATION, submit, deadline))?;
-        capture_live_envelope(BATCH_OPERATION, &reply);
+        if self.document.is_none() {
+            capture_live_envelope(BATCH_OPERATION, &reply);
+        }
         let vectors = if let Some(job_id) = reply["job_id"].as_str() {
             self.read_embedding_job(job_id, items, deadline)?
         } else {
@@ -1417,7 +1464,9 @@ impl SynapseEmbeddingClient {
             let reply =
                 self.runtime
                     .block_on(self.state.call(RESULT_OPERATION, poll, remaining))?;
-            capture_live_envelope(RESULT_OPERATION, &reply);
+            if self.document.is_none() {
+                capture_live_envelope(RESULT_OPERATION, &reply);
+            }
             if reply["job_id"].as_str() != Some(job_id) {
                 return Err(invalid("returned a different job ID"));
             }
@@ -1610,6 +1659,62 @@ fn classify_attempt_failure(
 }
 
 impl SynapseState {
+    async fn discover_document_model(
+        &mut self,
+    ) -> Result<(SynapseModelMetadata, Vec<u8>, DocumentEmbedder), SynapseEmbeddingError> {
+        let timeout = self.call_timeout.min(Duration::from_secs(3));
+        let reply = self.call(MODELS_LIST_OPERATION, json!({}), timeout).await?;
+        let rows = models_list_entries(&reply).ok_or_else(|| {
+            SynapseEmbeddingError::InvalidEnvelope(
+                "models.list response has no models array".into(),
+            )
+        })?;
+        let Some(row) = crate::document_models::select(rows, "embed", true, |entry| {
+            matches!(model_servability(entry), ModelServability::Servable)
+        }) else {
+            let catalog = self
+                .call(
+                    MODELS_CATALOG_OPERATION,
+                    json!({"task":"embed", "runnable_here":true}),
+                    timeout,
+                )
+                .await
+                .ok();
+            let download_bytes = catalog
+                .as_ref()
+                .and_then(models_list_entries)
+                .and_then(|rows| crate::document_models::select(rows, "embed", true, |_| true))
+                .filter(|model| model["install_state"] != "installed")
+                .and_then(|model| model["download_bytes"].as_u64());
+            return Err(SynapseEmbeddingError::NoDocumentModel { download_bytes });
+        };
+        let raw = serde_json::to_vec(&reply)
+            .map_err(|error| SynapseEmbeddingError::InvalidEnvelope(error.to_string()))?;
+        let id = string_field(row, &["model", "model_id"]).ok_or_else(|| {
+            SynapseEmbeddingError::InvalidEnvelope("document model has no id".into())
+        })?;
+        let mut metadata = parse_models_list(&raw)?
+            .into_iter()
+            .find(|model| model.model == id)
+            .ok_or_else(|| {
+                SynapseEmbeddingError::InvalidEnvelope("document model not in models.list".into())
+            })?;
+        if metadata.recommended_rows == 0 || metadata.recommended_token_budget == 0 {
+            return Err(SynapseEmbeddingError::InvalidEnvelope(
+                "document model has no usable recommended_batch".into(),
+            ));
+        }
+        metadata.identity.equivalent_to.clear();
+        // The global default may be for code, so every request must name the selected row.
+        self.model = id;
+        let envelope = reply.get("result").unwrap_or(&reply);
+        let document = DocumentEmbedder {
+            query_template: row["query_template"].as_str().map(str::to_owned),
+            wait_on_battery: envelope["on_battery"] == true && row["device_class"] == "cpu",
+        };
+        Ok((metadata, raw, document))
+    }
+
     async fn discover_model(
         &mut self,
         pin: Option<&SynapseIdentity>,
@@ -2091,6 +2196,10 @@ pub(crate) fn is_code_model(entry: &Value, task: &str) -> bool {
     task_matches
         && suits_code(entry)
         && matches!(model_servability(entry), ModelServability::Servable)
+}
+
+pub(crate) fn model_is_servable(entry: &Value) -> bool {
+    matches!(model_servability(entry), ModelServability::Servable)
 }
 
 /// Without `suited_for` a model suits everything.
@@ -3254,6 +3363,7 @@ mod tests {
             state: transport.state,
             metadata,
             models_list_envelope: envelope.to_vec(),
+            document: None,
         };
         let outer = tokio::runtime::Builder::new_current_thread()
             .enable_all()

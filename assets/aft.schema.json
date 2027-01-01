@@ -92,6 +92,16 @@
       "description": "Let agents read a file as it was at a past Git revision, such as a branch, tag or commit.",
       "type": "boolean"
     },
+    "documents": {
+      "type": "object",
+      "properties": {
+        "scans": {
+          "description": "Read text in scans and photos.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
     "formatter_timeout_secs": {
       "description": "Stop a formatter that runs longer than this many seconds and report formatting as skipped.",
       "type": "integer",
@@ -916,6 +926,16 @@
             "synapse"
           ]
         },
+        "documents": {
+          "description": "Choose where to search documents by meaning. Notes already sent to your provider continue to use it until a document model is on this device.",
+          "type": "string",
+          "enum": [
+            "off",
+            "on_device",
+            "provider"
+          ],
+          "default": "on_device"
+        },
         "model": {
           "description": "Choose the embedding model; Local AI Engine uses its default model when none is set.",
           "type": "string"
@@ -1169,6 +1189,16 @@
           "revision_reads": {
             "description": "Let agents read a file as it was at a past Git revision, such as a branch, tag or commit.",
             "type": "boolean"
+          },
+          "documents": {
+            "type": "object",
+            "properties": {
+              "scans": {
+                "description": "Read text in scans and photos.",
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
           },
           "formatter_timeout_secs": {
             "description": "Stop a formatter that runs longer than this many seconds and report formatting as skipped.",
@@ -1908,6 +1938,16 @@
                   "ollama",
                   "synapse"
                 ]
+              },
+              "documents": {
+                "description": "Choose where to search documents by meaning. Notes already sent to your provider continue to use it until a document model is on this device.",
+                "type": "string",
+                "enum": [
+                  "off",
+                  "on_device",
+                  "provider"
+                ],
+                "default": "on_device"
               },
               "model": {
                 "description": "Choose the embedding model; Local AI Engine uses its default model when none is set.",

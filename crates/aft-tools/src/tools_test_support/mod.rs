@@ -103,6 +103,7 @@ pub fn ranked_oversized_first_response(
         hybrid_boosted: false,
         exact: true,
         textual_evidence: true,
+        document_place: None,
         fusion_score: 1.0,
         snippet: "first match".into(),
     };

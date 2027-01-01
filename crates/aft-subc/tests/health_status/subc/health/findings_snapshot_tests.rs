@@ -405,7 +405,20 @@ fn search_by_meaning_being_off_is_healthy_and_says_why() {
         *ctx.semantic_index_status().write().unwrap() = status;
         cache.clock_ms.store(at_ms, Ordering::Relaxed);
         cache.refresh_for_test(&executor, &app);
-        build_health_report(&cache, &executor, &HashMap::new(), &metrics, &app)
+        // A probe never waits for the scheduler. If it meets a worker that
+        // holds it, the report says so in the same sentence; ask again.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let health = build_health_report(&cache, &executor, &HashMap::new(), &metrics, &app);
+            let busy = health
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("without contention"));
+            if !busy || std::time::Instant::now() >= deadline {
+                break health;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     };
     let hour = 3_600_000;
     let mut now = 0;

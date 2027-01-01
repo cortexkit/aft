@@ -2,7 +2,12 @@
 
 use super::other_version::Met;
 use super::*;
+
+mod build_reports;
 use crate::data_layer::content::language_for;
+pub(super) use build_reports::BuildReports;
+#[cfg(test)]
+pub(super) use build_reports::BUILD_REPORT_LIMIT;
 
 /// The language a changed file is parsed as: the one its path and bytes
 /// choose, for a text file.
@@ -131,41 +136,59 @@ fn equivalent_graph(before: &Published, after: &Published) -> bool {
 }
 
 impl Checkout {
-    /// Gets the state to scan against, or queues the paths for the first publication.
-    pub(super) fn recording_base(&self, paths: &[Vec<u8>]) -> Option<(Arc<CheckoutState>, u64)> {
-        let current = |live: &Live| {
-            live.state
-                .clone()
-                .or_else(|| {
-                    live.published
-                        .as_ref()
-                        .map(|published| Arc::new(published.state.clone()))
-                })
-                .map(|base| (base, live.generation))
-        };
-        {
-            let live = self.live.read().expect("no panics while holding it");
-            if let Some(base) = current(&live) {
-                return Some(base);
+    /// An ignore file changes membership under its folder, not only its own
+    /// contents. None means the root or Git's exclude file changed.
+    pub(super) fn recording_scopes(&self, paths: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
+        let mut scopes = Vec::with_capacity(paths.len());
+        for path in paths {
+            match self.ignore_scope(path) {
+                IgnoreScope::None => scopes.push(path.clone()),
+                IgnoreScope::Folder(folder) => {
+                    scopes.push(path.clone());
+                    scopes.push(folder);
+                }
+                IgnoreScope::Whole => return None,
             }
         }
-        #[cfg(test)]
-        if let Some(publish) = tests::BEFORE_EARLY_INSERT.take() {
-            publish(self);
+        Some(scopes)
+    }
+
+    pub(super) fn scan_recording(
+        &self,
+        base: &CheckoutState,
+        scopes: Option<&[Vec<u8>]>,
+    ) -> Result<RecordingScan, DataError> {
+        let sink = ChangeSink::default();
+        let (state, changed, updated) = if let Some(scopes) = scopes {
+            let scanned = scan_paths(&self.root, &self.layer.policy, base, scopes, &sink)
+                .map_err(|error| DataError::Scan(error.to_string()))?;
+            (scanned.state, scanned.changed, Some(scanned.updated))
+        } else {
+            let scanned = scan(&self.root, &self.layer.policy, Some(base), &sink)
+                .map_err(|error| DataError::Scan(error.to_string()))?;
+            let changed = changed_members(base, &scanned.state);
+            (scanned.state, changed, None)
+        };
+        Ok((state, changed, updated, sink.finish()))
+    }
+
+    /// Gets the state served now. Before the first publication, the build's
+    /// report set is the only recording needed.
+    pub(super) fn recording_base(
+        &self,
+        reported: Option<&[Vec<u8>]>,
+    ) -> Option<(Arc<CheckoutState>, u64)> {
+        let read = || self.live.read().expect("no panics while holding it");
+        let mut live = read();
+        if let Some(paths) = reported.filter(|_| live.build_reports.is_some()) {
+            drop(live);
+            self.note_build_paths(paths);
+            live = read();
         }
-        let mut live = self.write_live();
-        // The first publication may have taken the early queue while we
-        // changed locks. In that case scan against its state instead.
-        if let Some(base) = current(&live) {
-            return Some(base);
-        }
-        live.sequence += 1;
-        let sequence = live.sequence;
-        for path in paths {
-            live.early.insert(path.clone(), sequence);
-        }
-        self.touch_memory();
-        None
+        live.state
+            .clone()
+            .or_else(|| live.current().cloned().map(Arc::new))
+            .map(|base| (base, live.generation))
     }
 
     /// Serves the newest publication for this checkout, if any, and records
@@ -420,7 +443,6 @@ impl Checkout {
             }
             live.unparsed = Arc::new(unparsed);
             live.published = Some(published);
-            live.early.clear();
             if kept.is_empty() {
                 live.text = Arc::default();
             } else {
@@ -491,16 +513,44 @@ impl Checkout {
     }
 }
 
+type RecordingScan = (
+    CheckoutState,
+    Vec<Vec<u8>>,
+    Option<Vec<Vec<u8>>>,
+    HashMap<Vec<u8>, Vec<u8>>,
+);
+
+impl Live {
+    pub(super) fn install_publication(&mut self, published: &Arc<Published>, covered: u64) {
+        self.changes.retain(|_, change| change.sequence > covered);
+        let kept = self.changes.keys().cloned().collect::<BTreeSet<_>>();
+        self.state =
+            (!kept.is_empty()).then(|| Arc::new(with_changes(&published.state, &self.changes)));
+        let mut unparsed = published.unparsed.clone();
+        for (path, change) in &self.changes {
+            if change.failed() {
+                unparsed.insert(path.clone());
+            } else {
+                unparsed.remove(path);
+            }
+        }
+        self.unparsed = Arc::new(unparsed);
+        self.published = Some(Arc::clone(published));
+        self.generation += 1;
+        // The new graph supersedes any refresh of the old one. The changes
+        // kept over the new publication need to be resolved against it.
+        self.graph = None;
+        self.refreshed = None;
+        Arc::make_mut(&mut self.text).retain(|path| kept.contains(path));
+        self.text_members = Arc::default();
+        self.callgraph_pending = Arc::new(kept);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::data_layer::checkout::composed_checks::{candidates_for, family, write};
-    use std::cell::Cell;
-
-    thread_local! {
-        pub(super) static BEFORE_EARLY_INSERT: Cell<Option<Box<dyn FnOnce(&Checkout)>>> =
-            const { Cell::new(None) };
-    }
 
     #[test]
     fn observed_delete_is_not_lost_when_first_publication_takes_early_paths() {
@@ -522,13 +572,10 @@ mod tests {
         let scanned = publishing.family.snapshot().unwrap();
         std::fs::remove_file(root.path().join("deleted.ts")).unwrap();
 
-        assert!(recording.view().is_none());
-        BEFORE_EARLY_INSERT.set(Some(Box::new(move |checkout| {
-            // The scan saw the file. Serve it after the recorder saw no base,
-            // but before the recorder can put the delete in the early queue.
-            checkout.serve_new(scanned, 0).unwrap();
-        })));
+        let (_reports, covered) = recording.track_build_reports();
         recording.record_paths(&[b"deleted.ts".to_vec()]).unwrap();
+        assert!(recording.view().is_none());
+        recording.serve_scanned(scanned, covered).unwrap();
 
         assert!(
             candidates_for(&recording.view().unwrap(), "deletionMarker").is_empty(),

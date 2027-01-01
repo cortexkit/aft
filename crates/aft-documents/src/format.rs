@@ -14,21 +14,34 @@ pub enum Format {
     /// `.xls`, the binary format before 2007.
     OldExcel,
     OpenSheet,
+    OpenText,
+    OpenPresentation,
     PowerPoint,
     Epub,
     Email,
     Mailbox,
     Pdf,
+    /// Signature probes for explicitly named files, never candidates for search.
+    Unsupported(crate::UnsupportedProbe),
 }
 
 impl Format {
     /// An ending can nominate a document for discovery but does not prove its format.
     pub fn from_extension(ending: &str) -> Option<Self> {
-        match ending.to_ascii_lowercase().as_str() {
+        let lower;
+        let ending = if ending.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            lower = ending.to_ascii_lowercase();
+            &lower
+        } else {
+            ending
+        };
+        match ending {
             "docx" | "docm" | "dotx" => Some(Self::Word),
             "xlsx" | "xlsm" | "xltx" => Some(Self::Excel),
             "xls" => Some(Self::OldExcel),
             "ods" => Some(Self::OpenSheet),
+            "odt" | "ott" => Some(Self::OpenText),
+            "odp" | "otp" => Some(Self::OpenPresentation),
             "pptx" | "pptm" | "ppsx" => Some(Self::PowerPoint),
             "epub" => Some(Self::Epub),
             "eml" => Some(Self::Email),
@@ -42,11 +55,14 @@ impl Format {
         Self::from_extension(name.extension()?.to_str()?)
     }
 
-    /// The format of a file by its name and its first bytes. Both must agree, except
-    /// for a PDF, which its first bytes prove.
+    /// The format of a file by its name and its first bytes. A PDF or a ZIP with
+    /// the standard OpenDocument mimetype header can identify itself by content.
     pub fn detect(name: &Path, head: &[u8]) -> Option<Self> {
         if head.starts_with(b"%PDF-") {
             return Some(Self::Pdf);
+        }
+        if let Some(format) = open_document_header(head) {
+            return Some(format);
         }
         let format = Self::from_name(name)?;
         let zip = head.starts_with(b"PK\x03\x04");
@@ -55,11 +71,11 @@ impl Format {
         let compound = head.starts_with(COMPOUND_MAGIC);
         let signature_matches = match format {
             Self::Word | Self::Excel | Self::PowerPoint => zip || compound,
-            Self::OpenSheet | Self::Epub => zip,
+            Self::OpenSheet | Self::OpenText | Self::OpenPresentation | Self::Epub => zip,
             Self::OldExcel => compound || bare_biff(head),
             Self::Email => is_header(email_headers(head)),
             Self::Mailbox => head.starts_with(b"From "),
-            Self::Pdf => false,
+            Self::Pdf | Self::Unsupported(_) => false,
         };
         signature_matches.then_some(format)
     }
@@ -68,8 +84,9 @@ impl Format {
     /// again whose text it has kept.
     pub fn version(self) -> u32 {
         match self {
-            Self::Pdf => 3,
-            _ => 2,
+            Self::OpenText | Self::OpenPresentation => 1,
+            Self::Word => 4,
+            _ => 3,
         }
     }
 
@@ -79,13 +96,47 @@ impl Format {
             Self::Word => "a Word file",
             Self::Excel | Self::OldExcel => "an Excel file",
             Self::OpenSheet => "an OpenDocument spreadsheet",
+            Self::OpenText => "an OpenDocument text file",
+            Self::OpenPresentation => "an OpenDocument presentation",
             Self::PowerPoint => "a PowerPoint file",
             Self::Epub => "an EPUB book",
             Self::Email => "an email",
             Self::Mailbox => "a mailbox file",
             Self::Pdf => "a PDF",
+            Self::Unsupported(_) => "an unsupported file",
         }
     }
+
+    pub fn is_mail(self) -> bool {
+        matches!(self, Self::Email | Self::Mailbox)
+    }
+}
+
+pub(crate) fn open_document_mimetype(bytes: &[u8]) -> Option<Format> {
+    match bytes.strip_prefix(b"application/vnd.oasis.opendocument.")? {
+        b"text" | b"text-template" => Some(Format::OpenText),
+        b"presentation" | b"presentation-template" => Some(Format::OpenPresentation),
+        _ => None,
+    }
+}
+
+fn open_document_header(head: &[u8]) -> Option<Format> {
+    // ODF stores `mimetype` first, uncompressed and without an extra field.
+    // This is only a probe; the reader checks the central directory and parts.
+    let header = head.get(..30)?;
+    if !header.starts_with(b"PK\x03\x04")
+        || header[6] & 0x09 != 0 // encrypted or using a data descriptor
+        || header[8..10] != [0, 0]
+        || header[26..30] != [8, 0, 0, 0]
+        || head.get(30..38)? != b"mimetype"
+    {
+        return None;
+    }
+    let length = usize::try_from(u32::from_le_bytes(header[18..22].try_into().ok()?)).ok()?;
+    if header[18..22] != header[22..26] {
+        return None;
+    }
+    open_document_mimetype(head.get(38..38usize.checked_add(length)?)?)
 }
 
 /// Some exports keep the envelope line before an otherwise standalone message.

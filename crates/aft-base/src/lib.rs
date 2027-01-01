@@ -118,9 +118,11 @@ pub mod large_read_counts;
 #[doc(hidden)]
 pub mod launch_fds;
 pub mod launch_nonce;
+pub mod line_changes;
 pub mod list_envelope;
 pub mod live_db_files;
 pub mod local_secret_types;
+pub mod local_time;
 pub mod lock_diagnostics;
 pub mod log_ctx;
 pub mod log_redact;
@@ -129,6 +131,7 @@ pub mod lsp_install_state;
 pub mod managed_lsp;
 pub mod memory;
 pub mod memory_profile;
+pub mod office_lock;
 pub mod registration;
 
 pub mod cortexkit_data;

@@ -1,0 +1,303 @@
+use std::cell::Cell;
+use std::collections::{HashSet, VecDeque};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use aft_documents::process::ScanInput;
+use aft_documents::{DocumentReader, DocumentText, Format, PartKind, PartSource};
+use aft_store::ContentKey;
+use serde_json::{json, Value};
+
+use super::{bounded_label, resolve_base, Input, Mode, Outcome};
+
+const PAGES_PER_OPEN: usize = 5;
+const MAX_DISPLAY_SCAN_NOTE_BYTES: usize = crate::tool_output::LIST_BODY_BYTES / 4;
+const LINES_CHANGED: &str =
+    "Scan text changed the line numbers. Use the line numbers in this answer.";
+const RECENT_LAYOUTS: usize = 256;
+static LAYOUTS: Mutex<VecDeque<(ContentKey, ContentKey, ContentKey)>> = Mutex::new(VecDeque::new());
+
+fn layout_changed(session: &str, content: ContentKey, text: &DocumentText) -> bool {
+    let session = ContentKey::of(session.as_bytes());
+    let layout = ContentKey::of(text.text.as_bytes());
+    let mut layouts = LAYOUTS.lock().unwrap();
+    let old = layouts
+        .iter()
+        .position(|&(owner, file, _)| owner == session && file == content)
+        .and_then(|index| layouts.remove(index));
+    if layouts.len() == RECENT_LAYOUTS {
+        layouts.pop_front();
+    }
+    // Keep only digests, not the document or any of its words. Idle work can
+    // advance the layout between calls without changing the opened file.
+    layouts.push_back((session, content, layout));
+    old.is_some_and(|(_, _, last)| last != layout)
+}
+
+thread_local! {
+    // A zoom with several files still has one page budget. Ordinary reads
+    // create their scope around the one document they opened.
+    static REMAINING: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(in crate::commands) fn with_budget<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REMAINING.set(self.0);
+        }
+    }
+    let _restore = Restore(REMAINING.replace(PAGES_PER_OPEN));
+    run()
+}
+
+#[derive(Default)]
+pub(in crate::commands) struct Notice {
+    changed: bool,
+    pending: HashSet<u32>,
+    inserted: Vec<(usize, usize)>,
+}
+
+impl Notice {
+    #[cfg(test)]
+    pub fn waiting_for(page: u32) -> Self {
+        Self {
+            pending: HashSet::from([page]),
+            ..Self::default()
+        }
+    }
+
+    /// Whether a page that was asked for isn't read yet.
+    pub fn waits(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub fn range(&self, mut start: usize, mut end: usize) -> (usize, usize) {
+        // A request for just the one-line placeholder on a scan should return
+        // its new text, not the same placeholder with a different label.
+        let (old_start, old_end) = (start, end);
+        for &(after, count) in &self.inserted {
+            if old_start > after {
+                start = start.saturating_add(count);
+            }
+            if old_end >= after {
+                end = end.saturating_add(count);
+            }
+        }
+        (start, end)
+    }
+
+    pub fn append(&self, value: &mut Value, field: &str, doc: &DocumentText) {
+        if self.changed {
+            value["document_scan_lines_changed"] = json!(true);
+            append(value, field, LINES_CHANGED);
+        }
+        if self.pending.is_empty() {
+            return;
+        }
+        let mut pending = String::new();
+        let mut pages = Vec::new();
+        for page in doc
+            .scan_candidates()
+            .filter(|p| self.pending.contains(&p.number))
+        {
+            let label = bounded_label(page.label, 128);
+            let row = format!("{label} (lines {}-{})", page.first_line, page.last_line);
+            if pending.len() + row.len() > MAX_DISPLAY_SCAN_NOTE_BYTES {
+                break;
+            }
+            if !pending.is_empty() {
+                pending.push_str("; ");
+            }
+            pending.push_str(&row);
+            pages.push(
+                json!({"page":page.number,"first_line":page.first_line,"end_line":page.last_line}),
+            );
+        }
+        let reported = pages.len();
+        if reported < self.pending.len() {
+            pending.push_str(&format!("; and {} more", self.pending.len() - reported));
+            value["document_scan_pages_list_envelope"] =
+                json!(aft_index::list_surfaces::read::scan_pages_envelope(
+                    reported,
+                    self.pending.len(),
+                    field != "content",
+                ));
+        }
+        append(value, field, &format!("Scans not read yet: {pending}."));
+        value["document_scan_pages_pending"] = json!(self.pending.len());
+        value["document_scan_pages"] = json!(pages);
+        value["complete"] = json!(false);
+    }
+}
+
+fn insertions(before: &DocumentText, after: &DocumentText) -> Vec<(usize, usize)> {
+    fn pages(doc: &DocumentText) -> impl Iterator<Item = (usize, bool)> + '_ {
+        doc.parts
+            .iter()
+            .filter(|part| part.kind == PartKind::Page)
+            .map(|part| {
+                (
+                    part.first_line as usize,
+                    part.source == Some(PartSource::Scan),
+                )
+            })
+            .chain(std::iter::once((doc.text.lines().count() + 1, false)))
+    }
+    let mut both = pages(before).zip(pages(after)).peekable();
+    let mut inserted = Vec::new();
+    while let Some(((old, was_scan), (new, is_scan))) = both.next() {
+        if !was_scan && is_scan {
+            if let Some(&((old_next, _), (new_next, _))) = both.peek() {
+                let count = (new_next - new).saturating_sub(old_next - old);
+                if count != 0 {
+                    inserted.push((old, count));
+                }
+            }
+        }
+    }
+    inserted
+}
+
+pub(in crate::commands) fn append(value: &mut Value, field: &str, note: &str) {
+    let existing = value[field].as_str().filter(|text| !text.is_empty());
+    value[field] = match existing {
+        Some(text) => format!("{text}\n{note}").into(),
+        None => note.into(),
+    };
+}
+
+pub(in crate::commands) fn first_source_line(
+    doc: &DocumentText,
+    start: usize,
+    end: usize,
+) -> Option<usize> {
+    if start > end {
+        return None;
+    }
+    let mut pages = doc
+        .parts
+        .iter()
+        .filter(|part| part.kind == PartKind::Page)
+        .peekable();
+    while let Some(page) = pages.next() {
+        let first = page.first_line as usize;
+        if first > end {
+            break;
+        }
+        if page.source == Some(PartSource::Scan)
+            && pages
+                .peek()
+                .is_none_or(|next| next.first_line as usize > start)
+        {
+            return Some(first.max(start));
+        }
+    }
+    None
+}
+
+impl Input {
+    pub(in crate::commands) fn resolve_open(
+        self,
+        cache: &Path,
+        deadline: Instant,
+        enabled: bool,
+        session: &str,
+        select: impl FnOnce(&DocumentText) -> Vec<u32>,
+    ) -> (Outcome, Notice) {
+        let mode = Mode::Read(deadline);
+        if !enabled
+            || !aft_documents::SCANS_SUPPORTED
+            || self.format != Format::Pdf
+            || self.oversized
+        {
+            return (self.resolve(cache, mode), Notice::default());
+        }
+        let content = ContentKey::of(&self.bytes);
+        let outcome = resolve_base(cache, self.format, content, mode, || self.bytes.clone());
+        let Outcome::Text(native) = outcome else {
+            return (outcome, Notice::default());
+        };
+        if native.scan_candidates().next().is_none() {
+            return (Outcome::Text(native), Notice::default());
+        }
+        let reader = DocumentReader::global();
+        let first = reader.with_saved_scans(cache, content, Arc::clone(&native));
+        let pages = select(&first);
+        let mut text = Arc::clone(&first);
+        for &page in &pages {
+            if Instant::now() >= deadline || REMAINING.get() == 0 {
+                break;
+            }
+            REMAINING.set(REMAINING.get() - 1);
+            if let Some(updated) = reader.read_scan(ScanInput {
+                root: cache,
+                content,
+                bytes: &self.bytes,
+                base: Arc::clone(&native),
+                page,
+                idle: false,
+                deadline,
+            }) {
+                text = updated;
+            }
+        }
+        let wanted: HashSet<_> = pages.into_iter().collect();
+        let pending = text
+            .scan_candidates()
+            .filter_map(|p| wanted.contains(&p.number).then_some(p.number))
+            .collect();
+        let changed_between_calls = layout_changed(session, content, &text);
+        let inserted = if Arc::ptr_eq(&text, &first) {
+            Vec::new()
+        } else {
+            insertions(&first, &text)
+        };
+        let changed = changed_between_calls || !inserted.is_empty();
+        (
+            Outcome::Text(text),
+            Notice {
+                changed,
+                pending,
+                inserted,
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aft_documents::{Locator, TextBuilder};
+
+    #[test]
+    fn document_scan_layout_changes_once_per_session_and_content() {
+        let content = ContentKey::of(b"unique scan layout fixture");
+        let mut builder = TextBuilder::new(1_000);
+        builder.begin(
+            PartKind::Page,
+            "page 1",
+            None,
+            1,
+            Locator::Page { number: 1 },
+        );
+        let before = builder.finish(Format::Pdf, None);
+        let mut after = before.clone();
+        after.parts[0].source = Some(PartSource::Scan);
+        after.text.push_str("Recognized words\n");
+
+        assert!(!layout_changed("a", content, &before));
+        assert!(layout_changed("a", content, &after));
+        assert!(!layout_changed("a", content, &after));
+        assert!(!layout_changed("b", content, &after));
+        assert_eq!(first_source_line(&after, 2, 2), Some(2));
+        assert_eq!(first_source_line(&before, 2, 2), None);
+        let notice = Notice {
+            inserted: insertions(&before, &after),
+            ..Notice::default()
+        };
+        assert_eq!(notice.range(1, 1), (1, 2));
+        assert_eq!(notice.range(2, 4), (3, 5));
+    }
+}

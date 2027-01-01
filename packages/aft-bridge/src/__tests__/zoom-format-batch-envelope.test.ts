@@ -84,3 +84,18 @@ test("document cells keep their table gutter and explain an incomplete range", (
     "costs.xlsx [Budget!B12]\n\n| Row | B |\n| --- | --- |\n| 12 | 42 |\nShown: B12. The sheet has no cells beyond that.",
   );
 });
+
+test("document scan warning sits under the page marker without shifting the gutter", () => {
+  expect(
+    formatZoomText("receipt.pdf", {
+      name: "page 4",
+      kind: "document",
+      range: { start_line: 20, end_line: 21 },
+      content: "── [page 4, read from a scan] ──\nAlder lanterns\n",
+      document_scan_warning_line: 20,
+      document_scan_warning: "Text from a scan can have wrong letters and numbers.",
+    }),
+  ).toBe(
+    "receipt.pdf:20-21 [document page 4]\n\n20: ── [page 4, read from a scan] ──\nText from a scan can have wrong letters and numbers.\n21: Alder lanterns",
+  );
+});

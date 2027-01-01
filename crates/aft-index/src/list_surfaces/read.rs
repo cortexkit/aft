@@ -2,6 +2,21 @@
 
 use aft_base::list_envelope::{ListEnvelope, Reason, Total, Unit};
 
+pub fn scan_pages_envelope(shown: usize, total: usize, zoom: bool) -> ListEnvelope {
+    let narrow: &'static [&'static str] = if zoom {
+        &["symbols", "startLine", "endLine"]
+    } else {
+        &["startLine", "endLine"]
+    };
+    ListEnvelope::new(
+        shown,
+        Total::Exact(total),
+        Unit::Items,
+        vec![Reason::Cap],
+        narrow,
+    )
+}
+
 /// Distinguish incomplete enumeration from selecting a page of counted entries.
 pub fn build_directory_envelope(
     shown: usize,

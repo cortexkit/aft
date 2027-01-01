@@ -2,11 +2,12 @@
 
 pub(super) mod cells;
 mod render;
+pub(super) mod scans;
 #[cfg(test)]
 mod tests;
 
 pub(super) use render::{
-    bounded_label, count_label, gaps_line, outline, zoom, zoom_lines, Summary,
+    bounded_label, count_label, gaps_line, outline, zoom, zoom_lines, zoom_range, Summary,
 };
 
 use std::fs::{File, Metadata};
@@ -16,7 +17,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aft_base::file_identity::FileIdentity;
-use aft_documents::{DocumentError, DocumentReader, DocumentText, Format, Limits, HEAD_BYTES};
+use aft_documents::{
+    DocumentError, DocumentReader, DocumentText, Format, Limits, UnsupportedProbe, HEAD_BYTES,
+};
 use aft_store::ContentKey;
 
 use crate::protocol::Response;
@@ -46,7 +49,7 @@ pub(crate) struct Input {
     pub format: Format,
     pub bytes: Vec<u8>,
     pub size: u64,
-    oversized: bool,
+    pub(super) oversized: bool,
 }
 
 impl Input {
@@ -62,28 +65,64 @@ impl Input {
         let Some(format) = Format::detect(path, &prefix[..prefix.len().min(HEAD_BYTES)]) else {
             return Ok(None);
         };
+        Self::collect(format, prefix, file, size).map(Some)
+    }
+
+    pub(super) fn prepare_unsupported(
+        path: &Path,
+        prefix: &[u8],
+        file: &mut impl Read,
+        size: Option<u64>,
+    ) -> io::Result<Option<Self>> {
+        let Some(probe) = UnsupportedProbe::from_head(path, prefix) else {
+            return Ok(None);
+        };
+        Self::collect(Format::Unsupported(probe), prefix, file, size).map(Some)
+    }
+
+    fn collect(
+        format: Format,
+        prefix: &[u8],
+        file: &mut impl Read,
+        size: Option<u64>,
+    ) -> io::Result<Self> {
         let limit = Limits::default().file_bytes;
         if let Some(size) = size.filter(|size| *size > limit) {
-            return Ok(Some(Self {
+            return Ok(Self {
                 format,
                 size,
                 bytes: Vec::new(),
                 oversized: true,
-            }));
+            });
         }
         let mut bytes = prefix.to_vec();
         file.take(limit.saturating_sub(bytes.len() as u64) + 1)
             .read_to_end(&mut bytes)?;
         let size = bytes.len() as u64;
-        Ok(Some(Self {
+        Ok(Self {
             format,
             bytes,
             size,
             oversized: size > limit,
-        }))
+        })
+    }
+
+    pub(super) fn conversion_response(self, cache: &Path, id: &str) -> Option<Response> {
+        match self.resolve(cache, Mode::Read(deadline())) {
+            Outcome::Error(error @ DocumentError::NeedsConversion { .. }) => Some(Response::error(
+                id,
+                "document_unreadable",
+                error.to_string(),
+            )),
+            _ => None,
+        }
     }
 
     pub(crate) fn resolve(self, root: &Path, mode: Mode) -> Outcome {
+        self.resolve_with_saved_scans(root, mode, false)
+    }
+
+    pub(crate) fn resolve_with_saved_scans(self, root: &Path, mode: Mode, scans: bool) -> Outcome {
         if self.oversized {
             return Outcome::Error(DocumentError::FileTooLarge {
                 limit: Limits::default().file_bytes,
@@ -91,20 +130,35 @@ impl Input {
         }
         let reader = DocumentReader::global();
         let content = ContentKey::of(&self.bytes);
-        match reader.known(root, self.format, &content) {
-            Some(Ok(text)) => Outcome::Text(text),
-            Some(Err(error)) => Outcome::Error(error),
-            None => match mode {
-                Mode::Known => Outcome::Pending,
-                Mode::Read(deadline) => {
-                    match reader.read(root, self.format, content, self.bytes, deadline) {
-                        Ok(Some(text)) => Outcome::Text(text),
-                        Ok(None) => Outcome::Pending,
-                        Err(error) => Outcome::Error(error),
-                    }
-                }
-            },
+        let outcome = resolve_base(root, self.format, content, mode, || self.bytes);
+        match outcome {
+            Outcome::Text(text) if scans => {
+                Outcome::Text(reader.with_saved_scans(root, content, text))
+            }
+            other => other,
         }
+    }
+}
+
+fn resolve_base(
+    root: &Path,
+    format: Format,
+    content: ContentKey,
+    mode: Mode,
+    bytes: impl FnOnce() -> Vec<u8>,
+) -> Outcome {
+    let reader = DocumentReader::global();
+    match reader.known(root, format, &content) {
+        Some(Ok(text)) => Outcome::Text(text),
+        Some(Err(error)) => Outcome::Error(error),
+        None => match mode {
+            Mode::Known => Outcome::Pending,
+            Mode::Read(deadline) => match reader.read(root, format, content, bytes(), deadline) {
+                Ok(Some(text)) => Outcome::Text(text),
+                Ok(None) => Outcome::Pending,
+                Err(error) => Outcome::Error(error),
+            },
+        },
     }
 }
 
@@ -209,15 +263,19 @@ impl Opened {
 
     /// Returns `Ok(None)` when the bytes and name don't identify a document,
     /// for example a `.pdf` file with no PDF signature.
-    pub(crate) fn prepare(self) -> io::Result<Option<Input>> {
+    pub(crate) fn prepare(&self) -> io::Result<Option<Input>> {
+        self.prepare_for(false)
+    }
+
+    fn prepare_for(&self, named: bool) -> io::Result<Option<Input>> {
         let mut file = self.file();
-        let signature = head(&mut file)?;
-        Input::prepare(
-            &self.path,
-            &signature,
-            &mut file,
-            Some(self.metadata().len()),
-        )
+        let prefix = head(&mut file)?;
+        let size = Some(self.metadata().len());
+        let input = Input::prepare(&self.path, &prefix, &mut file, size)?;
+        if named && input.is_none() {
+            return Input::prepare_unsupported(&self.path, &prefix, &mut file, size);
+        }
+        Ok(input)
     }
 }
 
@@ -225,9 +283,17 @@ impl Opened {
 /// If the probe fails before recognizing a format, the original tool still
 /// gets to handle that path, including any access or deadline refusal.
 pub(super) fn probe(path: &Path, allow_cloud: bool) -> Option<Input> {
+    probe_for(path, allow_cloud, false)
+}
+
+pub(super) fn probe_named(path: &Path, allow_cloud: bool) -> Option<Input> {
+    probe_for(path, allow_cloud, true)
+}
+
+fn probe_for(path: &Path, allow_cloud: bool, named: bool) -> Option<Input> {
     crate::bounded_io::with_optional_read(|| {
         crate::bounded_io::run(path, None, move |path| {
-            Opened::open(&path, allow_cloud, |_| Ok(()))?.prepare()
+            Opened::open(&path, allow_cloud, |_| Ok(()))?.prepare_for(named)
         })
     })?
     .ok()

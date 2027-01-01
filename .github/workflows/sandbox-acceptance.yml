@@ -15,7 +15,9 @@ jobs:
   linux:
     name: Sandbox acceptance (Linux bubblewrap)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Its builds take 31 to 45 minutes until main has stored the crates of a new
+    # lockfile or build profile.
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@v5
         with:

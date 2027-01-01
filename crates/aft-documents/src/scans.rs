@@ -1,0 +1,301 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{DocumentText, Format, GapKind, Limits, Locator, PartKind, PartSource};
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod order;
+#[cfg(target_os = "macos")]
+pub(crate) mod quality;
+#[cfg(target_os = "macos")]
+pub(crate) mod vision;
+
+pub const SCAN_TEXT_WARNING: &str = "Text from a scan can have wrong letters and numbers.";
+
+/// A new request revision or change to recognition/reading order gets a new
+/// sidecar. It must not invalidate the PDF's own extracted text.
+
+/// The document-list metadata for the merged view, published with its scan
+/// layer because several folder lists can refer to the same content hash.
+#[derive(Serialize, Deserialize)]
+pub struct ScanSummary {
+    pub trigrams: String,
+    pub totals: crate::passages::Totals,
+    pub leaves_out_words: bool,
+    pub pending_pages: usize,
+}
+
+impl ScanSummary {
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn new(text: &DocumentText) -> Self {
+        Self {
+            trigrams: crate::trigrams::of_document(text),
+            totals: crate::passages::totals(text),
+            leaves_out_words: text.leaves_out_words(),
+            pending_pages: text.scan_candidates().count(),
+        }
+    }
+}
+
+pub struct ScanCandidate<'a> {
+    pub number: u32,
+    pub label: &'a str,
+    pub first_line: u32,
+    pub last_line: u32,
+}
+
+impl DocumentText {
+    /// The base reader has not found usable text on these pages. Blank images
+    /// are still candidates until the reader has seen their pixels.
+    pub fn scan_candidates(&self) -> impl Iterator<Item = ScanCandidate<'_>> {
+        let gaps: HashSet<_> = self
+            .gaps
+            .iter()
+            .filter(|gap| gap.kind == GapKind::PageWithoutText)
+            .filter_map(|gap| gap.place.as_deref())
+            .collect();
+        let total = if gaps.is_empty() {
+            0
+        } else {
+            self.text.lines().count() as u32
+        };
+        let mut pages = self
+            .parts
+            .iter()
+            .filter(|part| part.kind == PartKind::Page)
+            .peekable();
+        std::iter::from_fn(move || {
+            if gaps.is_empty() || self.format != Format::Pdf {
+                return None;
+            }
+            while let Some(page) = pages.next() {
+                if !gaps.contains(page.label.as_str()) || page.first_line > total {
+                    continue;
+                }
+                if let Locator::Page { number } = page.locator {
+                    return Some(ScanCandidate {
+                        number,
+                        label: &page.label,
+                        first_line: page.first_line,
+                        last_line: pages.peek().map_or(total, |next| next.first_line - 1),
+                    });
+                }
+            }
+            None
+        })
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ScanPage {
+    Blank,
+    Unreadable,
+    Failed(ScanDiagnostic),
+    Rejected(ScanMetrics),
+    Text {
+        text: String,
+        partial: bool,
+        metrics: ScanMetrics,
+    },
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+pub(crate) struct ScanMetrics {
+    pub lines: usize,
+    pub lowest: Option<f32>,
+    pub covered: Option<f64>,
+}
+
+// NSError descriptions can include input. Keep only a fixed classification
+// of the domain and the numeric code, even within the private pipe.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub(crate) enum ScanDiagnostic {
+    Vision(i64),
+    TextRecognition(i64),
+    ObjectiveC(i64),
+    Other(i64),
+}
+
+#[cfg(target_os = "macos")]
+impl std::fmt::Display for ScanDiagnostic {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (domain, code) = match *self {
+            Self::Vision(code) => ("vision", code),
+            Self::TextRecognition(code) => ("text recognition", code),
+            Self::ObjectiveC(code) => ("objc", code),
+            Self::Other(code) => ("other", code),
+        };
+        write!(out, "{domain} {code}")
+    }
+}
+
+impl ScanPage {
+    pub(crate) fn text_cost(&self) -> usize {
+        match self {
+            Self::Text { text, .. } => text.len().saturating_add(64),
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(transparent)]
+pub(crate) struct ScanLayer(pub(crate) BTreeMap<u32, ScanPage>);
+
+impl ScanLayer {
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn text_cost(&self) -> usize {
+        self.0
+            .values()
+            .map(ScanPage::text_cost)
+            .fold(0, usize::saturating_add)
+    }
+
+    pub(crate) fn apply(&self, base: &DocumentText) -> Option<DocumentText> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let mut results = HashMap::new();
+        let unreadable = ScanPage::Unreadable;
+        let mut remaining = Limits::default().text_bytes.saturating_sub(base.text.len());
+        for page in base.scan_candidates() {
+            let Some(result) = self.0.get(&page.number) else {
+                continue;
+            };
+            if let ScanPage::Text { text, .. } = result {
+                // Never displace native text or partially fill a scan because
+                // the whole document hit its text budget.
+                let cost = result.text_cost();
+                if text.trim().is_empty() || cost > remaining {
+                    results.insert(page.label, &unreadable);
+                    continue;
+                }
+                remaining -= cost;
+            }
+            results.insert(page.label, result);
+        }
+        if results.is_empty() {
+            return None;
+        }
+
+        let mut merged = base.clone();
+        merged.gaps.retain_mut(|gap| {
+            if gap.kind != GapKind::PageWithoutText {
+                return true;
+            }
+            match gap.place.as_deref().and_then(|label| results.get(label)) {
+                Some(ScanPage::Text { .. } | ScanPage::Blank) => false,
+                Some(ScanPage::Unreadable | ScanPage::Failed(_) | ScanPage::Rejected(_)) => {
+                    gap.kind = GapKind::ScanUnreadable;
+                    true
+                }
+                None => true,
+            }
+        });
+
+        let mut extra = 0;
+        let mut text = String::with_capacity(base.text.len());
+        let mut parts = merged.parts.iter_mut().peekable();
+        for (index, line) in base.text.split_inclusive('\n').enumerate() {
+            let number = index as u32 + 1;
+            let mut insertion = None;
+            while let Some(part) = parts.next_if(|part| part.first_line == number) {
+                part.first_line += extra;
+                if part.kind == PartKind::Page {
+                    if let Some(ScanPage::Text { text, partial, .. }) =
+                        results.get(part.label.as_str())
+                    {
+                        part.source = Some(PartSource::Scan);
+                        insertion = Some((&part.label, text, *partial));
+                    }
+                }
+            }
+            if let Some((label, lines, partial)) = insertion {
+                let tail = if partial { ", parts unreadable" } else { "" };
+                text.push_str(&format!("── [{label}, read from a scan{tail}] ──\n"));
+                for line in lines.lines() {
+                    text.push_str(line);
+                    text.push('\n');
+                    extra += 1;
+                }
+            } else {
+                text.push_str(line);
+            }
+        }
+        for part in parts {
+            part.first_line += extra;
+        }
+        merged.text = text;
+        Some(merged)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Part, TextBuilder};
+
+    fn add_page(builder: &mut TextBuilder, number: u32) {
+        builder.begin(
+            PartKind::Page,
+            format!("page {number}"),
+            None,
+            1,
+            Locator::Page { number },
+        );
+    }
+
+    #[test]
+    fn scan_layer_fills_only_gaps_and_keeps_numbered_places_in_order() {
+        let mut builder = TextBuilder::new(1_000);
+        add_page(&mut builder, 1);
+        builder.gap(GapKind::PageWithoutText, Some("page 1".into()), 1);
+        builder.heading_on_previous_line("A bookmark".into(), 1, Locator::Page { number: 1 });
+        add_page(&mut builder, 2);
+        builder.line("Native letters");
+        add_page(&mut builder, 3);
+        builder.gap(GapKind::PageWithoutText, Some("page 3".into()), 1);
+        add_page(&mut builder, 4);
+        builder.gap(GapKind::PageWithoutText, Some("page 4".into()), 1);
+        let base = builder.finish(Format::Pdf, None);
+
+        let layer = ScanLayer(BTreeMap::from([
+            (
+                1,
+                ScanPage::Text {
+                    text: "Alder lanterns\n7352 coins".into(),
+                    partial: true,
+                    metrics: ScanMetrics::default(),
+                },
+            ),
+            (
+                2,
+                ScanPage::Text {
+                    text: "Should never replace native letters".into(),
+                    partial: false,
+                    metrics: ScanMetrics::default(),
+                },
+            ),
+            (3, ScanPage::Blank),
+            (4, ScanPage::Unreadable),
+        ]));
+        let merged = layer.apply(&base).unwrap();
+        assert_eq!(layer.apply(&base).unwrap(), merged);
+        assert!(!base.text.contains("Alder"));
+        assert_eq!(merged.text, "── [page 1, read from a scan, parts unreadable] ──\nAlder lanterns\n7352 coins\n\n── page 2 ──\nNative letters\n\n── page 3 ──\n\n── page 4 ──\n");
+        let markers: Vec<_> = merged.parts.iter().map(|part| part.first_line).collect();
+        assert_eq!(markers, [1, 1, 5, 8, 10]);
+        let page: &Part = &merged.parts[0];
+        assert_eq!(serde_json::to_value(page).unwrap()["source"], "scan");
+        assert!(serde_json::to_value(&merged.parts[2])
+            .unwrap()
+            .get("source")
+            .is_none());
+        assert_eq!(merged.gaps.len(), 1);
+        assert_eq!(merged.gaps[0].kind, GapKind::ScanUnreadable);
+        assert_eq!(merged.gaps[0].place.as_deref(), Some("page 4"));
+        assert_eq!(merged.scan_candidates().count(), 0);
+    }
+}

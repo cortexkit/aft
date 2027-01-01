@@ -14,15 +14,15 @@ use std::path::{Path, PathBuf};
 use aft_base::call_places;
 
 use crate::backup::{new_op_id, BackupStore};
-use crate::edit::guarded::{remove_seen, replace_text_seen, ReplaceError};
+use crate::edit::guarded::{remove_seen, replace_bytes_seen, replace_text_seen, ReplaceError};
 use crate::hashline::apply::{
     commit_registers_if_complete, plan_apply, ApplyPlan, FileClassification, FileResult,
     MutationState, PlannedFile, RegisterStore, SectionPlanInput, StagedRegisters,
 };
 use crate::hashline::scan::Snapshot;
 use crate::hashline::snapshot::{
-    invalidate_removed_source, publish_edit_response_snapshot, AffectedRegion,
-    EditResponseSnapshot, SnapshotStore,
+    invalidate_removed_source, publish_edit_response_snapshot, publish_edit_response_view,
+    AffectedRegion, EditResponseSnapshot, SnapshotStore,
 };
 use crate::hashline::syntax::{
     Baseline, HashlineRejection, MvOperation, Operation, ResolvedOperation,
@@ -460,6 +460,25 @@ pub fn execute_with_deferred_tags(
     ctx: &mut ExecuteContext<'_>,
     defer_tag: &dyn Fn(&Path) -> bool,
 ) -> TransactionEnvelope {
+    execute_with_replacements(plan, ctx, defer_tag, &|_| None)
+}
+
+/// A checked replacement for a file whose editable text differs from its bytes.
+/// The caller prepares every replacement before execution can touch history.
+pub struct BinaryReplacement<'a> {
+    pub original: &'a [u8],
+    pub observed: &'a crate::edit::mutation::Version,
+    pub replacement: &'a [u8],
+    pub text: &'a [u8],
+    pub check_ready: &'a dyn Fn(&Path) -> Result<(), crate::error::AftError>,
+}
+
+pub fn execute_with_replacements<'a>(
+    plan: TransactionPlan,
+    ctx: &mut ExecuteContext<'_>,
+    defer_tag: &dyn Fn(&Path) -> bool,
+    replacement: &dyn Fn(&Path) -> Option<BinaryReplacement<'a>>,
+) -> TransactionEnvelope {
     let TransactionPlan {
         steps,
         staged_registers,
@@ -477,7 +496,15 @@ pub fn execute_with_deferred_tags(
             continue;
         }
 
-        match execute_step(step_index, step, &op_id, &mut journaled, ctx, defer_tag) {
+        match execute_step(
+            step_index,
+            step,
+            &op_id,
+            &mut journaled,
+            ctx,
+            defer_tag,
+            replacement,
+        ) {
             StepExec::Applied(mut outcomes) => files.append(&mut outcomes),
             StepExec::Stopped {
                 mut outcomes,
@@ -645,18 +672,28 @@ enum StepExec {
     },
 }
 
-fn execute_step(
+fn execute_step<'a>(
     step_index: usize,
     step: PlannedStep,
     op_id: &str,
     journaled: &mut bool,
     ctx: &mut ExecuteContext<'_>,
     defer_tag: &dyn Fn(&Path) -> bool,
+    replacement: &dyn Fn(&Path) -> Option<BinaryReplacement<'a>>,
 ) -> StepExec {
     match step {
         PlannedStep::Mutate(file) => {
             let defer_tag = !file.remove_file && defer_tag(&file.canonical_path);
-            execute_mutate(step_index, file, op_id, journaled, ctx, defer_tag)
+            let replacement = replacement(&file.canonical_path);
+            execute_mutate(
+                step_index,
+                file,
+                op_id,
+                journaled,
+                ctx,
+                defer_tag,
+                replacement,
+            )
         }
         PlannedStep::Mv(mv) => {
             let defer_tag = defer_tag(&mv.dest_canonical);
@@ -672,6 +709,7 @@ fn execute_mutate(
     journaled: &mut bool,
     ctx: &mut ExecuteContext<'_>,
     defer_tag: bool,
+    replacement: Option<BinaryReplacement<'_>>,
 ) -> StepExec {
     if fault_is(ctx, ExecuteFault::Backup { step: step_index }) {
         return StepExec::Stopped {
@@ -687,6 +725,28 @@ fn execute_mutate(
         };
     }
 
+    let path = &file.canonical_path;
+    if let Some(replacement) = &replacement {
+        debug_assert!(!file.remove_file && !defer_tag);
+        let readiness = replacement
+            .observed
+            .check_exact_bytes(path)
+            .and_then(|()| (replacement.check_ready)(path));
+        if let Err(error) = readiness {
+            file.warnings.push(error.to_string());
+            return StepExec::Stopped {
+                outcomes: vec![failed_outcome(
+                    path,
+                    &file.requested_path,
+                    FileRole::Primary,
+                    FileClassification::FailedBaselineDrift,
+                    false,
+                    file.warnings,
+                )],
+                reason: "hashline_baseline_drift",
+            };
+        }
+    }
     // Journal before any destructive write.
     let mut journal = || {
         journal_existing_or_skip(
@@ -700,7 +760,10 @@ fn execute_mutate(
     let journal_result = if file.remove_file {
         journal()
     } else {
-        crate::backup::with_expected_content(&file.final_bytes, journal)
+        let expected = replacement
+            .as_ref()
+            .map_or(file.final_bytes.as_slice(), |binary| binary.replacement);
+        crate::backup::with_expected_content(expected, journal)
     };
     let backup_id = match journal_result {
         Ok(id) => id,
@@ -746,13 +809,15 @@ fn execute_mutate(
             reason: "hashline_baseline_drift",
         }
     };
-    let path = &file.canonical_path;
     let seen = if !path.exists() {
         crate::edit::mutation::Version::missing(path)
     } else {
         crate::edit::mutation::Version::existing(path, file.baseline_bytes.as_slice().into())
     };
-    if drift_fault || !baseline_matches(path, &file.baseline_bytes) {
+    let original = replacement
+        .as_ref()
+        .map_or(file.baseline_bytes.as_slice(), |binary| binary.original);
+    if drift_fault || !baseline_matches(path, original) {
         return drift(ctx, journaled);
     }
 
@@ -813,8 +878,12 @@ fn execute_mutate(
 
     let written = match ensure_parent_dirs(path)
         .map_err(ReplaceError::Failed)
-        .and_then(|()| replace_text_seen(path, &file.final_bytes, &seen))
-    {
+        .and_then(|()| match &replacement {
+            Some(binary) => replace_bytes_seen(path, binary.replacement, binary.observed, || {
+                (binary.check_ready)(path)
+            }),
+            None => replace_text_seen(path, &file.final_bytes, &seen),
+        }) {
         Ok(write) => Ok(write.warnings),
         Err(ReplaceError::Changed(_)) => return drift(ctx, journaled),
         Err(ReplaceError::Failed(error)) => Err(error),
@@ -857,7 +926,9 @@ fn execute_mutate(
     }
 
     // Authoritative post-barrier bytes.
-    let on_disk = if defer_tag {
+    let on_disk = if let Some(binary) = &replacement {
+        binary.text.to_vec()
+    } else if defer_tag {
         std::mem::take(&mut file.final_bytes)
     } else {
         match call_places::read(&file.canonical_path) {
@@ -897,12 +968,15 @@ fn execute_mutate(
         } else if defer_tag {
             (None, None, classification)
         } else {
-            let published = publish_edit_response_snapshot(
+            let published = publish_edit_response_view(
                 ctx.snapshots,
                 &file.canonical_path,
                 file.requested_path.clone(),
                 &on_disk,
                 &file.affected,
+                replacement
+                    .as_ref()
+                    .map(|binary| *blake3::hash(binary.replacement).as_bytes()),
             );
             tag_from_publish(published, classification)
         };
@@ -1063,7 +1137,11 @@ fn execute_mv(
                         fs::write(&mv.dest_canonical, b"partial")?;
                         return Err(io::Error::other("injected write and restore failure"));
                     }
-                    durable_write(&mv.dest_canonical, &mv.final_bytes)
+                    durable_write(
+                        &mv.dest_canonical,
+                        &mv.final_bytes,
+                        &mv.source_baseline_bytes,
+                    )
                 },
             )
         } else {
@@ -1081,7 +1159,14 @@ fn execute_mv(
             if case_only {
                 mv.warnings.push(error.to_string());
             }
-            if error.kind() == io::ErrorKind::AlreadyExists {
+            if error.kind() == io::ErrorKind::AlreadyExists
+                || error
+                    .get_ref()
+                    .and_then(|error| error.downcast_ref::<crate::error::AftError>())
+                    .is_some_and(|error| {
+                        matches!(error, crate::error::AftError::FileChangedSinceRead { .. })
+                    })
+            {
                 FileClassification::FailedBaselineDrift
             } else if error.to_string().contains("durability") {
                 FileClassification::FailedDurability
@@ -1110,6 +1195,7 @@ fn execute_mv(
             // Renaming back does not repair bytes left by a failed in-place write.
             if filename_restore_failed
                 || (renamed
+                    && classification != FileClassification::FailedBaselineDrift
                     && !call_places::read(&mv.source_canonical)
                         .is_ok_and(|bytes| bytes == mv.source_baseline_bytes))
             {
@@ -1340,8 +1426,8 @@ fn ensure_parent_dirs(path: &Path) -> io::Result<()> {
 /// Write the content of a file that a change of case just renamed to `path`,
 /// with the access checks, temporary file and recovery of an ordinary edit.
 /// Returns the write's warnings.
-fn durable_write(path: &Path, bytes: &[u8]) -> io::Result<Vec<String>> {
-    crate::edit::atomic_write_renamed(path, bytes).map(|outcome| outcome.warnings)
+fn durable_write(path: &Path, bytes: &[u8], original: &[u8]) -> io::Result<Vec<String>> {
+    crate::edit::atomic_write_renamed(path, bytes, original).map(|outcome| outcome.warnings)
 }
 
 // ── Outcome helpers ──────────────────────────────────────────────────────────
@@ -1523,6 +1609,7 @@ mod tests {
                     b"new\n".to_vec()
                 },
                 affected: AffectedRegion::default(),
+                line_changes: Vec::new(),
                 remove_file,
                 warnings: Vec::new(),
                 repair_layers: Vec::new(),
@@ -1542,6 +1629,7 @@ mod tests {
                 &mut journaled,
                 &mut execution,
                 false,
+                None,
             );
             set_before_last_look(&path, None);
             assert_eq!(fs::read_to_string(&path).unwrap(), "saved meanwhile\n");
@@ -1778,7 +1866,7 @@ mod tests {
         write_file(&sentinel, b"keep sentinel");
         symlink(&sentinel, &old_temp).unwrap();
 
-        durable_write(&target, b"new target").unwrap();
+        durable_write(&target, b"new target", b"old target").unwrap();
 
         assert_eq!(fs::read(&sentinel).unwrap(), b"keep sentinel");
         assert_eq!(fs::read(&target).unwrap(), b"new target");
@@ -3034,7 +3122,7 @@ mod audit11_regressions {
         let unrelated = dir.path().join(".aft-hashline-script.tmp");
         fs::write(&unrelated, b"unrelated").unwrap();
         let updated = b"\xef\xbb\xbfnew\r\n\xfflast";
-        durable_write(&path, updated).unwrap();
+        durable_write(&path, updated, b"old\r\n").unwrap();
         assert_eq!(fs::read(&path).unwrap(), updated);
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -3053,7 +3141,7 @@ mod audit11_regressions {
         fs::write(&path, b"old\n").unwrap();
         fs::hard_link(&path, &other_name).unwrap();
         let inode = fs::metadata(&path).unwrap().ino();
-        durable_write(&path, b"new\n").unwrap();
+        durable_write(&path, b"new\n", b"old\n").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new\n");
         assert_eq!(fs::read(&other_name).unwrap(), b"new\n");
         assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
@@ -3066,6 +3154,33 @@ mod audit11_regressions {
 #[cfg(test)]
 mod portable_durable_write_tests {
     use super::*;
+
+    #[test]
+    fn durable_write_keeps_a_save_after_the_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.txt");
+        let renamed = dir.path().join("renamed.txt");
+        fs::write(&original, b"old\n").unwrap();
+        fs::rename(&original, &renamed).unwrap();
+        let external = b"external save\n";
+        let path = renamed.clone();
+        crate::edit::mutation::set_before_last_look(
+            &renamed,
+            Some(std::sync::Arc::new(move || {
+                fs::write(&path, external).unwrap()
+            })),
+        );
+        let write = durable_write(&renamed, b"new\n", b"old\n");
+        crate::edit::mutation::set_before_last_look(&renamed, None);
+        let error = write.unwrap_err();
+        assert!(
+            error
+                .get_ref()
+                .is_some_and(|error| error.is::<crate::error::AftError>()),
+            "{error}"
+        );
+        assert_eq!(fs::read(&renamed).unwrap(), external);
+    }
 
     fn leftover_sidecars(dir: &Path) -> Vec<String> {
         fs::read_dir(dir)
@@ -3081,7 +3196,7 @@ mod portable_durable_write_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("single.txt");
         fs::write(&path, b"old\r\n").unwrap();
-        let warnings = durable_write(&path, b"\xef\xbb\xbfnew\r\n").unwrap();
+        let warnings = durable_write(&path, b"\xef\xbb\xbfnew\r\n", b"old\r\n").unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(fs::read(&path).unwrap(), b"\xef\xbb\xbfnew\r\n");
         assert_eq!(leftover_sidecars(dir.path()), Vec::<String>::new());
@@ -3094,7 +3209,7 @@ mod portable_durable_write_tests {
         let other_name = dir.path().join("other.txt");
         fs::write(&path, b"old\n").unwrap();
         fs::hard_link(&path, &other_name).unwrap();
-        let warnings = durable_write(&path, b"new\n").unwrap();
+        let warnings = durable_write(&path, b"new\n", b"old\n").unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(fs::read(&path).unwrap(), b"new\n");
         assert_eq!(fs::read(&other_name).unwrap(), b"new\n");

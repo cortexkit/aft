@@ -62,6 +62,8 @@ export interface ZoomResponseLike {
   range?: RangeShape;
   content?: string;
   document_notice?: string;
+  document_scan_warning?: string;
+  document_scan_warning_line?: number;
   document_pending?: boolean;
   context_before?: string[];
   context_after?: string[];
@@ -124,6 +126,9 @@ export function formatZoomText(targetLabel: string, response: ZoomResponseLike):
   }
   for (const text of contentLines) {
     out.push(fmt(lineNo, text));
+    if (lineNo === response.document_scan_warning_line && response.document_scan_warning) {
+      out.push(response.document_scan_warning);
+    }
     lineNo += 1;
   }
   for (const text of ctxAfter) {

@@ -143,7 +143,7 @@ pub fn warm_file(view: &CheckoutView, cache: &SharedSymbolCache, file: &Path) ->
         return false;
     };
     matches!(
-        load(view, relative.as_bytes(), &path, cache, generation),
+        load(view, &relative, &path, cache, generation),
         Ok(Outcome::Cached | Outcome::Loaded)
     )
 }
@@ -161,13 +161,13 @@ pub fn stored_symbols(view: &CheckoutView, file: &Path) -> Option<Arc<Vec<Symbol
     if path.file_name() != file.file_name() {
         return None;
     }
-    let table = stored_table(view, relative.as_bytes(), &path).ok()??;
+    let table = stored_table(view, &relative, &path).ok()??;
     Some(Arc::clone(&table.symbols))
 }
 
 /// The name of `file` in `view`, relative to the root with `/` separators, and
 /// its resolved location.
-fn member(view: &CheckoutView, file: &Path) -> Option<(String, PathBuf)> {
+fn member(view: &CheckoutView, file: &Path) -> Option<(Vec<u8>, PathBuf)> {
     let canonical =
         |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let root = canonical(view.root());
@@ -176,19 +176,14 @@ fn member(view: &CheckoutView, file: &Path) -> Option<(String, PathBuf)> {
     } else {
         file.to_path_buf()
     });
-    let relative = path.strip_prefix(&root).ok()?.to_str()?.replace('\\', "/");
+    let relative = aft_store::scan::path_bytes(path.strip_prefix(&root).ok()?).ok()?;
     Some((relative, path))
 }
 
 /// The absolute path of `relative`, a `/`-separated path under `root`,
 /// spelled with the platform's separators as the symbol cache's keys are.
 fn absolute(root: &Path, relative: &[u8]) -> Option<PathBuf> {
-    let relative = std::str::from_utf8(relative).ok()?;
-    Some(
-        relative
-            .split('/')
-            .fold(root.to_path_buf(), |path, part| path.join(part)),
-    )
+    Some(root.join(super::vectors::native_path(relative)?))
 }
 
 /// Loads the symbols of the file at `relative` (absolute `path`) into

@@ -282,6 +282,7 @@ export {
   type DescriptionNames,
   type DescriptionPart,
   type DescriptionParts,
+  DOCUMENT_EDIT_DESCRIPTION,
   deleteBackupParts,
   GREP_DOCUMENTS_DESCRIPTION,
   INSPECT_DESCRIPTION_PARTS,

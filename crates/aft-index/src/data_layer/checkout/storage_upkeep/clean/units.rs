@@ -1,10 +1,12 @@
-//! Unit reachability for the text, extracted-record and call-graph planes.
+//! Which units of the text, extracted-record and call-graph planes a
+//! cleaning has to keep.
 
 use super::*;
+use family_units::{plane, Holder, OpenSegments, Sections, UnitBits, Units, PLANES};
+use other_readers::{Asked, Known, Readers};
+use state_facts::{Fact, ReadFrom, StateFacts};
 
-type Holder = (usize, u32);
-
-pub(super) fn can_rewrite(segment: &Segment) -> bool {
+pub(in crate::data_layer::checkout::storage_upkeep) fn can_rewrite(segment: &Segment) -> bool {
     segment.has_only_sections(
         aft_store::text::KNOWN
             .into_iter()
@@ -12,196 +14,144 @@ pub(super) fn can_rewrite(segment: &Segment) -> bool {
     )
 }
 
-pub(super) struct Sections<'a> {
-    text: Option<TextSegment<'a>>,
-    content: Option<ContentSegment<'a>>,
-    graph: Option<GraphSegment<'a>>,
-    bytes: [u64; 3],
-}
-
-impl<'a> Sections<'a> {
-    pub(super) fn open(segment: &'a Segment) -> Result<Self, DataError> {
-        let mut bytes = [0; 3];
-        for (_, info) in segment.sections() {
-            let plane =
-                |known: &[KnownSection]| known.iter().any(|entry| entry.kind == info.id.kind);
-            if plane(&aft_store::text::KNOWN) {
-                bytes[0] += info.len;
-            } else if plane(&aft_store::content::KNOWN) {
-                bytes[1] += info.len;
-            } else if plane(&aft_store::graph::KNOWN) || plane(&aft_store::graph::KNOWN_OPTIONAL) {
-                bytes[2] += info.len;
+/// About how many bytes the units `live`, of each kind, take of a segment
+/// that holds `held` of each.
+pub(in crate::data_layer::checkout::storage_upkeep) fn estimate(
+    segment: &Segment,
+    held: [u32; PLANES],
+    live: [u32; PLANES],
+) -> u64 {
+    let mut bytes = [0; PLANES];
+    for (_, info) in segment.sections() {
+        let plane = |known: &[KnownSection]| known.iter().any(|entry| entry.kind == info.id.kind);
+        if plane(&aft_store::text::KNOWN) {
+            bytes[0] += info.len;
+        } else if plane(&aft_store::content::KNOWN) {
+            bytes[1] += info.len;
+        } else if plane(&aft_store::graph::KNOWN) || plane(&aft_store::graph::KNOWN_OPTIONAL) {
+            bytes[2] += info.len;
+        }
+    }
+    // Postings and tables are shared by all units in a section. Spread
+    // their cost over the plane, as the disk census does. The writer
+    // enforces the real limit independently of this estimate.
+    bytes
+        .into_iter()
+        .zip(live)
+        .zip(held)
+        .map(|((bytes, live), total)| {
+            if total == 0 {
+                0
+            } else {
+                (u128::from(bytes) * u128::from(live)).div_ceil(u128::from(total)) as u64
             }
-        }
-        Ok(Self {
-            text: TextSegment::open(segment).map_err(DataError::store)?,
-            content: ContentSegment::open(segment).map_err(DataError::store)?,
-            graph: GraphSegment::open(segment).map_err(DataError::store)?,
-            bytes,
         })
-    }
-
-    fn counts(&self) -> [u32; 3] {
-        [
-            self.text.as_ref().map_or(0, TextSegment::len),
-            self.content.as_ref().map_or(0, ContentSegment::len),
-            self.graph.as_ref().map_or(0, GraphSegment::len),
-        ]
-    }
-
-    pub(super) fn estimate(&self, live: [u32; 3]) -> u64 {
-        // Postings and tables are shared by all units in a section. Spread
-        // their cost over the plane, as the disk census does. The writer
-        // enforces the real limit independently of this estimate.
-        self.bytes
-            .into_iter()
-            .zip(live)
-            .zip(self.counts())
-            .map(|((bytes, live), total)| {
-                if total == 0 {
-                    0
-                } else {
-                    (u128::from(bytes) * u128::from(live)).div_ceil(u128::from(total)) as u64
-                }
-            })
-            .sum()
-    }
-
-    fn find(&self, unit: ReadUnit) -> Result<Option<u32>, DataError> {
-        match unit {
-            ReadUnit::Text(key) => self.text.as_ref().map(|text| text.find(key)),
-            ReadUnit::Record(key) => self.content.as_ref().map(|content| content.find(key)),
-            ReadUnit::Fragment(key) => self.graph.as_ref().map(|graph| graph.find(key)),
-        }
-        .transpose()
-        .map(Option::flatten)
-        .map_err(DataError::store)
-    }
+        .sum()
 }
 
-fn plane(unit: ReadUnit) -> usize {
-    match unit {
-        ReadUnit::Text(_) => 0,
-        ReadUnit::Record(_) => 1,
-        ReadUnit::Fragment(_) => 2,
-    }
-}
-
-#[derive(Debug)]
+/// The units that some checkout of a generation reads.
 pub(super) struct Needed {
-    holders: HashMap<ReadUnit, Option<Holder>>,
-    counts: Vec<[u32; 3]>,
+    /// By place in the manifest; `None` where nobody reads.
+    live: Vec<Option<UnitBits>>,
+    /// What each checkout reads, to be carried over to a replacement.
+    facts: Vec<(StateRef, Arc<StateFacts>)>,
 }
 
 impl Needed {
-    pub(super) fn read(
+    /// # Errors
+    ///
+    /// When a state cannot be read: it could need any unit.
+    pub(super) fn of(
+        layer: &DataLayer,
+        dir: &Path,
         snapshot: &Snapshot,
-        sections: &[Sections<'_>],
-        stop: &dyn Fn() -> bool,
-    ) -> Result<Option<Self>, DataError> {
-        let mut needed = Self {
-            holders: HashMap::new(),
-            counts: vec![[0; 3]; sections.len()],
-        };
-        let mut other_extractor = false;
-        for entry in snapshot.manifest().checkouts() {
-            let mut dependencies = crate::data_layer::content::GraphDependencies::default();
-            let state = snapshot
-                .checkout_state_with_paths(entry.checkout, |path| dependencies.observe(path))
-                .map_err(DataError::store)?
-                .ok_or_else(|| DataError::Store("a named checkout state is missing".into()))?;
-            let current = dependencies.validate(&state).is_some();
-            for (position, path) in state.paths().iter().enumerate() {
-                if stop() {
-                    return Ok(None);
-                }
-                needed.note(ReadUnit::Text(path.content), sections)?;
-                if !path.language.is_empty() {
-                    let key = crate::data_layer::content::record_key(path.content, &path.language);
-                    needed.note(ReadUnit::Record(key), sections)?;
-                }
-                if let Some(fragment) = state.fragment(position) {
-                    other_extractor |= !current;
-                    needed.note(
-                        ReadUnit::Fragment(FragmentKey::from_digest(fragment)),
-                        sections,
-                    )?;
-                }
+        segments: &OpenSegments,
+    ) -> Result<Self, DataError> {
+        let units = Units::open(segments)?;
+        let readers = Readers::of(
+            &layer.facts,
+            dir,
+            snapshot,
+            &units,
+            &Asked {
+                besides: &|_| false,
+                leave_out_gone: false,
+            },
+        )?;
+        if readers.known != Known::All {
+            return Err(DataError::Store(
+                "a checkout's state cannot be read".to_string(),
+            ));
+        }
+        let places = 0..segments.entries.len();
+        if places
+            .clone()
+            .any(|place| readers.reads(place) && readers.units(place).is_none())
+        {
+            return Err(DataError::Store(
+                "a checkout may read any unit of a segment".to_string(),
+            ));
+        }
+        let mut live = places
+            .map(|place| readers.units(place).cloned())
+            .collect::<Vec<_>>();
+        if readers.other_version {
+            // The state names text and fragments directly. Another
+            // extractor's records have names that cannot be worked out here,
+            // so keep them all: a process using that extractor may still read
+            // them. They are a small part of a family, and a checkout left
+            // alone can keep an old graph for weeks.
+            for (place, live) in live.iter_mut().enumerate() {
+                let held = units.held(place).expect("every segment is open");
+                live.get_or_insert_with(|| UnitBits::none_of(held))
+                    .insert_all(1);
             }
         }
-        // The state names text and fragments directly. Another extractor's records
-        // have names that cannot be worked out here, so keep them all: a process
-        // using that extractor may still read them. They are a small part of a
-        // family, and a checkout left alone can keep an old graph for weeks.
-        if other_extractor && !needed.note_every_record(sections, stop)? {
-            return Ok(None);
-        }
-        Ok(Some(needed))
+        let facts = snapshot
+            .manifest()
+            .checkouts()
+            .iter()
+            .map(|state| match layer.facts.get(dir, state) {
+                Some(Fact::Reads(facts)) => Ok((*state, facts)),
+                _ => Err(DataError::Store(
+                    "a checkout published meanwhile".to_string(),
+                )),
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self { live, facts })
     }
 
-    /// `false` when it was stopped.
-    fn note_every_record(
-        &mut self,
-        sections: &[Sections<'_>],
-        stop: &dyn Fn() -> bool,
-    ) -> Result<bool, DataError> {
-        // Newest first, because a lookup reads the newest holder.
-        for (place, sections) in sections.iter().enumerate().rev() {
-            let Some(content) = &sections.content else {
+    pub(super) fn counts(&self, place: usize) -> [u32; PLANES] {
+        self.live[place]
+            .as_ref()
+            .map_or([0; PLANES], UnitBits::counts)
+    }
+
+    /// The units read from the segments at `victims`, each once, from the
+    /// newest of them that holds it.
+    pub(super) fn moved(
+        &self,
+        segments: &[Arc<Segment>],
+        victims: &HashSet<usize>,
+    ) -> Result<HashMap<ReadUnit, Holder>, DataError> {
+        let mut moved = HashMap::new();
+        let mut places = victims.iter().copied().collect::<Vec<_>>();
+        places.sort_unstable();
+        for place in places {
+            let Some(live) = &self.live[place] else {
                 continue;
             };
-            for ordinal in 0..content.len() {
-                if stop() {
-                    return Ok(false);
-                }
-                let key = content.key(ordinal).map_err(DataError::store)?;
-                let unit = ReadUnit::Record(key);
-                if let std::collections::hash_map::Entry::Vacant(entry) = self.holders.entry(unit) {
-                    entry.insert(Some((place, ordinal)));
-                    self.counts[place][plane(unit)] += 1;
-                }
+            let sections = Sections::open(&segments[place])?;
+            for (plane, number) in live.iter() {
+                moved.insert(sections.unit(plane, number)?, (place, number));
             }
         }
-        Ok(true)
+        Ok(moved)
     }
 
-    fn note(&mut self, unit: ReadUnit, sections: &[Sections<'_>]) -> Result<(), DataError> {
-        let std::collections::hash_map::Entry::Vacant(entry) = self.holders.entry(unit) else {
-            return Ok(());
-        };
-        // The text locator, record lookup and fragment lookup read the newest
-        // holder. For text that includes an unindexed unit shadowing an older
-        // indexed unit, not just entries with postings.
-        for (place, sections) in sections.iter().enumerate().rev() {
-            if let Some(ordinal) = sections.find(unit)? {
-                self.counts[place][plane(unit)] += 1;
-                entry.insert(Some((place, ordinal)));
-                return Ok(());
-            }
-        }
-        entry.insert(None);
-        Ok(())
-    }
-
-    pub(super) fn counts(&self, place: usize) -> [u32; 3] {
-        self.counts[place]
-    }
-
-    pub(super) fn moved<'a>(
-        &'a self,
-        victims: &'a HashSet<usize>,
-    ) -> impl Iterator<Item = (ReadUnit, Holder)> + 'a {
-        self.holders.iter().filter_map(|(&unit, &holder)| {
-            holder
-                .filter(|(place, _)| victims.contains(place))
-                .map(|holder| (unit, holder))
-        })
-    }
-
-    /// A kept holder still answers with the same bytes; it cannot be
-    /// shadowed unless the replacement has an extra unit. Verify the whole
-    /// replacement's keys and counts, using the actual staged file rather
-    /// than the list passed to the writer.
+    /// Verifies the whole replacement's keys and counts, using the actual
+    /// staged file rather than the list passed to the writer. It must hold
+    /// no other unit, which would shadow what a kept segment holds.
     pub(super) fn verify_replacement(
         &self,
         replacement: &Segment,
@@ -210,7 +160,7 @@ impl Needed {
         stop: &dyn Fn() -> bool,
     ) -> Result<bool, DataError> {
         let next = Sections::open(replacement)?;
-        let mut copied = [0; 3];
+        let mut copied = [0; PLANES];
         let source_texts = sources
             .iter()
             .enumerate()
@@ -222,7 +172,7 @@ impl Needed {
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
-        for (unit, (place, ordinal)) in self.moved(victims) {
+        for (unit, (place, ordinal)) in self.moved(sources, victims)? {
             if stop() {
                 return Ok(false);
             }
@@ -244,11 +194,78 @@ impl Needed {
             }
             copied[plane(unit)] += 1;
         }
-        if next.counts() != copied {
+        if next.held() != copied {
             return Err(DataError::Store(
                 "the replacement holds an unexpected unit".into(),
             ));
         }
         Ok(true)
+    }
+
+    /// What each checkout that read from the segments at `victims` reads once
+    /// `replacement`, of `len` bytes, holds their units instead. Each unit
+    /// is looked up there by its key: the segments number their units
+    /// differently.
+    pub(super) fn carried_over(
+        &self,
+        replacement: &Segment,
+        len: u64,
+        sources: &[Arc<Segment>],
+        victims: &HashSet<usize>,
+    ) -> Result<Vec<(StateRef, Arc<StateFacts>)>, DataError> {
+        let next = Sections::open(replacement)?;
+        let held = next.held();
+        // By the segment a unit was in, its kind and its number there.
+        let mut numbers = HashMap::<SegmentId, HashMap<(usize, u32), u32>>::new();
+        for &place in victims {
+            let Some(live) = &self.live[place] else {
+                continue;
+            };
+            let sections = Sections::open(&sources[place])?;
+            let mut moved = HashMap::new();
+            for (plane, number) in live.iter() {
+                let to = next.find(sections.unit(plane, number)?)?.ok_or_else(|| {
+                    DataError::Store("the replacement misses a unit a checkout reads".into())
+                })?;
+                moved.insert((plane, number), to);
+            }
+            numbers.insert(sources[place].id(), moved);
+        }
+        let victims = victims
+            .iter()
+            .map(|&place| sources[place].id())
+            .collect::<HashSet<_>>();
+        let entry = aft_store::family::SegmentEntry {
+            id: replacement.id(),
+            len,
+        };
+        let mut carried = Vec::new();
+        for (state, facts) in &self.facts {
+            let mut units = UnitBits::none_of(held);
+            let mut moves = false;
+            let mut reads = Vec::with_capacity(facts.reads.len());
+            for read in &facts.reads {
+                if !victims.contains(&read.segment()) {
+                    reads.push(read.clone());
+                    continue;
+                }
+                moves = true;
+                let numbers = &numbers[&read.segment()];
+                for (plane, number) in read.units().iter() {
+                    units.insert(plane, numbers[&(plane, number)]);
+                }
+            }
+            if moves {
+                reads.push(ReadFrom::new(entry, units));
+                carried.push((
+                    *state,
+                    Arc::new(StateFacts {
+                        reads,
+                        ..(**facts).clone()
+                    }),
+                ));
+            }
+        }
+        Ok(carried)
     }
 }

@@ -430,9 +430,9 @@ async fn wait_for_json_result(path: &Path, home: &Path, context: &str) -> Value 
     feature = "test-timing-hooks"
 ))]
 #[tokio::test]
-#[ignore = "requires CK_SUBC_BIN pointing to a daemon that serves scope.watch"]
+#[ignore = "runs a real daemon with supervised AFT and scope-owner processes"]
 async fn scope_watch_real_daemon_confirms_end_after_route_close_without_polling() {
-    scope_watch_daemon_case("CK_SUBC_BIN", true).await;
+    scope_watch_daemon_case(true).await;
 }
 
 #[cfg(all(
@@ -443,7 +443,7 @@ async fn scope_watch_real_daemon_confirms_end_after_route_close_without_polling(
 #[tokio::test]
 #[ignore = "requires the pinned v0.21.3 archive via AFT_TEST_SUBC_CORE_BINARY"]
 async fn scope_watch_pinned_daemon_keeps_polling_and_confirms_end() {
-    scope_watch_daemon_case("AFT_TEST_SUBC_CORE_BINARY", false).await;
+    scope_watch_daemon_case(false).await;
 }
 
 #[cfg(all(
@@ -451,7 +451,7 @@ async fn scope_watch_pinned_daemon_keeps_polling_and_confirms_end() {
     feature = "test-scope-owner",
     feature = "test-timing-hooks"
 ))]
-async fn scope_watch_daemon_case(binary_env: &str, expect_watch: bool) {
+async fn scope_watch_daemon_case(expect_watch: bool) {
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     use subc_client_rs::CloseRouteOptions;
@@ -501,14 +501,51 @@ async fn scope_watch_daemon_case(binary_env: &str, expect_watch: bool) {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
-    let binary = PathBuf::from(
-        std::env::var_os(binary_env).unwrap_or_else(|| panic!("provide {binary_env}")),
-    );
-    let binary = crate::test_helpers::executable_cache::cached_executable_named(
-        &std::fs::read(binary).unwrap(),
-        "ckdev-subc",
-    )
-    .unwrap();
+    async fn start_pinned_daemon(home: &Path, connection: &Path) -> ChildDaemon {
+        let binary = std::env::var_os("AFT_TEST_SUBC_CORE_BINARY")
+            .expect("provide AFT_TEST_SUBC_CORE_BINARY");
+        let binary = crate::test_helpers::executable_cache::cached_executable_named(
+            &std::fs::read(binary).unwrap(),
+            "ckdev-subc",
+        )
+        .unwrap();
+        let mut daemon = ChildDaemon(
+            Command::new(binary)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .env("HOME", home.join("home"))
+                .env("XDG_RUNTIME_DIR", home.join("runtime"))
+                .env("XDG_CONFIG_HOME", home.join("config"))
+                .env("XDG_DATA_HOME", home.join("data"))
+                .env("XDG_STATE_HOME", home.join("state"))
+                .env("XDG_CACHE_HOME", home.join("cache"))
+                .env("TMPDIR", home.join("tmp"))
+                .env("SUBC_PORT", "0")
+                .process_group(0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(
+                    std::fs::File::create(home.join("daemon.stderr")).unwrap(),
+                ))
+                .spawn()
+                .expect("start isolated fixture daemon"),
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while !connection.exists() {
+            assert!(
+                daemon.0.try_wait().unwrap().is_none(),
+                "daemon exited: {}",
+                fixture_logs(home)
+            );
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "daemon startup deadline: {}",
+                fixture_logs(home)
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        daemon
+    }
     let (_temp, home, project) = hermetic_home();
     let health_file = home.join("watch-health.json");
     let config_path = home.join("config/cortexkit/subc.jsonc");
@@ -518,41 +555,13 @@ async fn scope_watch_daemon_case(binary_env: &str, expect_watch: bool) {
     config["modules"]["aft"]["env"]["AFT_TEST_SCOPE_WATCH_HEALTH_FILE"] = json!(health_file);
     config["modules"]["aft-test-scope-owner"]["env"]["AFT_TEST_SCOPE_WATCH_END"] = json!("1");
     std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
-    let mut daemon = ChildDaemon(
-        Command::new(binary)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("HOME", home.join("home"))
-            .env("XDG_RUNTIME_DIR", home.join("runtime"))
-            .env("XDG_CONFIG_HOME", home.join("config"))
-            .env("XDG_DATA_HOME", home.join("data"))
-            .env("XDG_STATE_HOME", home.join("state"))
-            .env("XDG_CACHE_HOME", home.join("cache"))
-            .env("TMPDIR", home.join("tmp"))
-            .env("SUBC_PORT", "0")
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(
-                std::fs::File::create(home.join("daemon.stderr")).unwrap(),
-            ))
-            .spawn()
-            .expect("start isolated fixture daemon"),
-    );
     let connection = home.join("runtime/subc-connection.json");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    while !connection.exists() {
-        assert!(
-            daemon.0.try_wait().unwrap().is_none(),
-            "daemon exited: {}",
-            fixture_logs(&home)
-        );
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "daemon startup deadline: {}",
-            fixture_logs(&home)
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
+    let _embedded_daemon;
+    let _pinned_daemon;
+    if expect_watch {
+        _embedded_daemon = HermeticDaemon::start(&home).await;
+    } else {
+        _pinned_daemon = start_pinned_daemon(&home, &connection).await;
     }
     let consumer = SubcConsumer::connect(&connection, ConsumerOptions::default())
         .await
@@ -582,9 +591,12 @@ async fn scope_watch_daemon_case(binary_env: &str, expect_watch: bool) {
         .unwrap_or_else(|error| panic!("background bash request: {error}; fixture logs:\n{}", fixture_logs(&home)));
     let reply: Value = serde_json::from_slice(&reply).unwrap();
     assert_ne!(reply["isError"], true, "bash launch refused: {reply}");
+    // A live watch snapshot already establishes liveness, so there is no
+    // initial describe. An Ended event is not proof on its own: confirm it
+    // with one describe before allowing cleanup to kill the task.
     let initial = health_at(&health_file, |health| {
         if expect_watch {
-            health["descriptions"] == 1 && health["watched"] == 1 && health["polled"] == 0
+            health["descriptions"] == 0 && health["watched"] == 1 && health["polled"] == 0
         } else {
             health["opens"] == 0
                 && health["polled"] == 1
@@ -603,7 +615,7 @@ async fn scope_watch_daemon_case(binary_env: &str, expect_watch: bool) {
     tokio::time::sleep(Duration::from_millis(5500)).await;
     let before_end = health_at(&health_file, |health| {
         if expect_watch {
-            health["descriptions"] == 1 && health["watched"] == 1
+            health["descriptions"] == 0 && health["watched"] == 1
         } else {
             health["opens"] == 0
                 && health["polled"] == 1
@@ -614,7 +626,7 @@ async fn scope_watch_daemon_case(binary_env: &str, expect_watch: bool) {
     let before_end_descriptions = before_end["descriptions"].as_u64().unwrap();
     if expect_watch {
         assert_eq!(
-            before_end_descriptions, 1,
+            before_end_descriptions, 0,
             "route close and 55 fallback intervals must not poll a healthy watch"
         );
     }
@@ -627,7 +639,7 @@ async fn scope_watch_daemon_case(binary_env: &str, expect_watch: bool) {
         health["watched"] == 0
             && health["polled"] == 0
             && if expect_watch {
-                health["descriptions"] == 2
+                health["descriptions"] == 1
             } else {
                 health["descriptions"].as_u64().unwrap_or(0) > before_end_descriptions
             }
@@ -648,8 +660,8 @@ async fn scope_watch_daemon_case(binary_env: &str, expect_watch: bool) {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     if expect_watch {
-        assert_eq!(final_health["descriptions"], 2);
-        println!("real daemon scope.watch: 1 initial describe; 0 describes across route close and 55 fallback intervals; 1 confirming describe for the end; killed (scope revoked)");
+        assert_eq!(final_health["descriptions"], 1);
+        println!("real daemon scope.watch: no initial describe; 0 describes across route close and 55 fallback intervals; 1 confirming describe for the end; killed (scope revoked)");
     } else {
         println!("pinned daemon scope.watch fallback: initial describes={initial_descriptions}; describes after route close and 55 intervals={before_end_descriptions}; after confirmed end={}; watches opened=0; killed (scope revoked)", final_health["descriptions"]);
     }

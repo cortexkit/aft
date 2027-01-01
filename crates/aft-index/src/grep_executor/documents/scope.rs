@@ -5,8 +5,8 @@ use std::time::{Instant, SystemTime};
 use aft_documents::Format;
 
 use super::super::{
-    explicit_file_matches, fallback_walk_budget, fallback_walk_limit,
-    for_each_bounded_fallback_walk_file_with_limits, GrepParams, GrepScope, PathFilters,
+    collect_fallback_walk, explicit_file_matches, fallback_walk_budget, fallback_walk_limit,
+    GrepParams, GrepScope, PathFilters,
 };
 use crate::data_layer::host::{IndexHost, TextSource, TextView};
 use crate::data_layer::text_scope::{self, ViewScope};
@@ -15,6 +15,7 @@ use crate::pattern_compile::{compile, CompileOpts, CompileResult, CompiledPatter
 
 pub(super) struct Candidate {
     pub(super) path: PathBuf,
+    pub(super) list_root: PathBuf,
     modified: SystemTime,
 }
 
@@ -22,9 +23,11 @@ pub(super) struct Candidates {
     pub(super) files: Vec<Candidate>,
     pub(super) excess: usize,
     pub(super) incomplete: bool,
+    pub(super) omitted: Omitted,
+    pub(super) excess_mail: Vec<PathBuf>,
 }
 
-fn is_plain(root: &Path) -> bool {
+pub fn is_plain(root: &Path) -> bool {
     // At a checkout root, the marker answers the ordinary code-grep question
     // without setting up a repository absence probe or visiting any parents.
     if root.join(".git").symlink_metadata().is_ok() {
@@ -44,32 +47,33 @@ fn view(ctx: &impl IndexHost) -> Option<TextSource> {
 
 pub(super) fn candidates(
     ctx: &impl IndexHost,
-    scope: &GrepScope,
+    scope: &mut GrepScope,
     project: &Path,
     filters: &PathFilters,
     params: &GrepParams,
     named_files: &[PathBuf],
     named_formats: &[Format],
+    notes: bool,
     deadline: Instant,
+    reuse_walk: bool,
 ) -> Option<Candidates> {
-    let active = scope
-        .roots
-        .iter()
-        .filter_map(|root| {
-            if named_files.contains(&root.search_root) {
-                return Format::from_name(&root.search_root).map(|_| (root, true, true));
-            }
-            let plain = is_plain(&root.search_root);
-            (plain || !named_formats.is_empty()).then_some((root, false, plain))
-        })
-        .collect::<Vec<_>>();
-    if active.is_empty() {
-        return None;
-    }
     let mut files = HashMap::new();
+    let mut note_folders = HashMap::new();
+    let mut omitted = Omitted::default();
     let mut incomplete = false;
     let current = view(ctx);
-    for (root, named_file, plain) in active {
+    let canonical_root = ctx
+        .canonical_cache_root_opt()
+        .unwrap_or_else(|| project.to_path_buf());
+    for root in &mut scope.roots {
+        let named_file = named_files.contains(&root.search_root);
+        if named_file
+            && Format::from_name(&root.search_root).is_none()
+            && !(notes && crate::document_plane::is_note(&root.search_root))
+        {
+            continue;
+        }
+        let plain = named_file || is_plain(&root.search_root);
         if !crate::data_layer::read_fence::admits_walk_root(&root.search_root) {
             continue;
         }
@@ -80,27 +84,59 @@ pub(super) fn candidates(
             .map(|(request, session, resolved)| {
                 ctx.external_grep_member_check(request, session, resolved.as_deref())
             });
-        let mut consider = |path: &Path, time: Option<SystemTime>, single_name| {
-            if !Format::from_name(path)
-                .is_some_and(|format| plain || named_formats.contains(&format))
-                || params
+        let mut consider =
+            |path: &Path, time: Option<SystemTime>, single_name, can_note_omission| {
+                let format = Format::from_name(path);
+                if format.is_none() && !(notes && plain && crate::document_plane::is_note(path)) {
+                    return;
+                }
+                if params
                     .path_exclusion
                     .is_some_and(|exclude| exclude(path, project))
-                || crate::data_layer::read_fence::refuses(path)
-                || check
-                    .as_ref()
-                    .is_some_and(|check| !check(path, single_name))
-            {
-                return;
-            }
-            files.entry(path.to_path_buf()).or_insert_with(|| {
-                time.or_else(|| crate::bounded_io::metadata(path).ok()?.modified().ok())
-                    .unwrap_or(SystemTime::UNIX_EPOCH)
-            });
-        };
+                    || crate::data_layer::read_fence::refuses(path)
+                    || aft_base::read_deny::holds(path)
+                    || check
+                        .as_ref()
+                        .is_some_and(|check| !check(path, single_name))
+                {
+                    return;
+                }
+                if let Some(format) = format {
+                    if !plain && !format.is_mail() && !named_formats.contains(&format) {
+                        if can_note_omission {
+                            omitted.add(path, format);
+                        }
+                        return;
+                    }
+                } else if !crate::document_plane::plain_parent(path, &mut note_folders) {
+                    return;
+                }
+                files
+                    .entry(path.to_path_buf())
+                    .or_insert_with(|| Candidate {
+                        path: path.to_path_buf(),
+                        modified: time
+                            .or_else(|| crate::bounded_io::metadata(path).ok()?.modified().ok())
+                            .unwrap_or(SystemTime::UNIX_EPOCH),
+                        list_root: if path.starts_with(&canonical_root) {
+                            canonical_root.clone()
+                        } else if let Some(source) = &root.held_source {
+                            source.0.view.root().to_path_buf()
+                        } else if named_file {
+                            path.parent().unwrap_or(path).to_path_buf()
+                        } else {
+                            root.search_root.clone()
+                        },
+                    });
+            };
         if named_file {
             if explicit_file_matches(&root.filter_root, &root.search_root, &filters) {
-                consider(&root.search_root, Some(SystemTime::UNIX_EPOCH), false);
+                consider(
+                    &root.search_root,
+                    Some(SystemTime::UNIX_EPOCH),
+                    false,
+                    false,
+                );
             }
             continue;
         }
@@ -113,20 +149,34 @@ pub(super) fn candidates(
                 .as_ref()
                 .map(|source| &source.0)
                 .or(current.as_ref().filter(|_| root.use_index));
-            if let Some(listing) =
-                source.and_then(|source| ViewScope::for_source(source, &root.search_root))
+            // The view keeps a list of its documents. Notes are ordinary files of
+            // it, and only a plain folder is asked for them.
+            if let Some(listing) = source
+                .filter(|_| notes && plain)
+                .and_then(|source| ViewScope::for_source(source, &root.search_root))
             {
                 if listing.is_whole_checkout() || listing.has_files() {
                     for (path, modified) in listing.listing_rows() {
                         if filters.matches(&root.filter_root, &path) {
-                            consider(&path, Some(modified), false);
+                            consider(&path, Some(modified), false, true);
+                        }
+                    }
+                    continue;
+                }
+            } else if let Some(listing) = source
+                .and_then(|source| ViewScope::for_documents(source.view.clone(), &root.search_root))
+            {
+                if listing.covers_directory() {
+                    for (path, modified) in listing.document_rows() {
+                        if filters.matches(&root.filter_root, &path) {
+                            consider(&path, Some(modified), false, true);
                         }
                     }
                     continue;
                 }
             }
         }
-        let progress = for_each_bounded_fallback_walk_file_with_limits(
+        let walk = collect_fallback_walk(
             &root.filter_root,
             &root.search_root,
             &filters,
@@ -136,91 +186,80 @@ pub(super) fn candidates(
             deadline
                 .saturating_duration_since(Instant::now())
                 .min(fallback_walk_budget()),
-            &mut |path, single_name| consider(path, None, single_name),
             root.ignored_target,
             check.is_some(),
             true,
         );
-        incomplete |= progress.bound.is_some()
-            || progress.error.is_some()
-            || progress.skipped_foreign_mounts > 0;
+        let complete = walk.progress.bound.is_none()
+            && walk.progress.error.is_none()
+            && walk.progress.skipped_foreign_mounts == 0;
+        for (path, single_name, entry) in &walk.files {
+            // When search needs a separate walk to discover mail, use only a
+            // small name sample for the omission note. Grep reuses a complete
+            // walk, so it can already account for every name in it.
+            let can_note_omission = (reuse_walk && complete) || *entry <= 200;
+            consider(path, None, *single_name, can_note_omission);
+        }
+        if reuse_walk && complete {
+            root.document_walk = Some(std::sync::Arc::new(walk));
+        }
+        incomplete |= !complete;
     }
-    let mut files = files
-        .into_iter()
-        .map(|(path, modified)| Candidate { path, modified })
-        .collect::<Vec<_>>();
+    if files.is_empty() && omitted.paths.is_empty() {
+        return None;
+    }
+    let mut files = files.into_values().collect::<Vec<_>>();
     files.sort_unstable_by(|a, b| {
         b.modified
             .cmp(&a.modified)
             .then_with(|| a.path.cmp(&b.path))
     });
     let excess = files.len().saturating_sub(MAX_DOCUMENTS);
+    let excess_mail = files
+        .get(MAX_DOCUMENTS..)
+        .unwrap_or_default()
+        .iter()
+        .filter(|file| Format::from_name(&file.path).is_some_and(Format::is_mail))
+        .map(|file| file.path.clone())
+        .collect();
     files.truncate(MAX_DOCUMENTS);
     Some(Candidates {
         files,
         excess,
         incomplete,
+        omitted,
+        excess_mail,
     })
 }
 
-/// A Git miss can name omitted document formats from a view already in hand.
-/// It must not walk or open anything to produce the note.
-pub fn omitted(
-    ctx: &impl IndexHost,
-    scope: &GrepScope,
-    filters: &PathFilters,
-    project: &Path,
-    params: &GrepParams,
-    searched: &[Format],
-) -> Option<String> {
-    let current = view(ctx);
-    let mut paths = BTreeSet::new();
-    let mut formats = BTreeSet::new();
-    for root in &scope.roots {
-        if root.ignored_target
-            || is_plain(&root.search_root)
-            || root.is_external
-            || crate::data_layer::read_fence::active()
-        {
-            continue;
-        }
-        let source = root
-            .held_source
-            .as_ref()
-            .map(|source| &source.0)
-            .or(current.as_ref().filter(|_| root.use_index));
-        let Some(listing) =
-            source.and_then(|source| ViewScope::for_source(source, &root.search_root))
-        else {
-            continue;
-        };
-        let filters = root.path_filters(filters, false);
-        for (file, _) in listing.listing_rows() {
-            if let Some(format) = Format::from_name(&file) {
-                if !searched.contains(&format)
-                    && filters.matches(&root.filter_root, &file)
-                    && !params
-                        .path_exclusion
-                        .is_some_and(|exclude| exclude(&file, project))
-                    && !aft_base::read_deny::holds(&file)
-                {
-                    formats.insert(format_name(format));
-                    paths.insert(file);
-                }
-            }
-        }
+/// Document names already seen while looking for searchable documents.
+#[derive(Default)]
+pub struct Omitted {
+    paths: BTreeSet<PathBuf>,
+    formats: BTreeSet<&'static str>,
+}
+
+impl Omitted {
+    fn add(&mut self, path: &Path, format: Format) {
+        self.formats.insert(format_name(format));
+        self.paths.insert(path.to_path_buf());
     }
-    (!paths.is_empty()).then(|| {
-        let count = paths.len();
-        let noun = if count == 1 { "document" } else { "documents" };
-        let verb = if count == 1 { "wasn't" } else { "weren't" };
-        format!(
-            "{count} {noun} ({}) {verb} searched; name {} with `include` to search {}.",
-            formats.into_iter().collect::<Vec<_>>().join(", "),
-            if count == 1 { "it" } else { "them" },
-            if count == 1 { "it" } else { "them" }
-        )
-    })
+
+    pub fn note(&self, include: bool) -> Option<String> {
+        (!self.paths.is_empty()).then(|| {
+            let count = self.paths.len();
+            let noun = if count == 1 { "document" } else { "documents" };
+            let verb = if count == 1 { "wasn't" } else { "weren't" };
+            let pronoun = if count == 1 { "it" } else { "them" };
+            let advice = if include {
+                format!("name {pronoun} with `include` to search {pronoun}.")
+            } else {
+                "name a document file in `path` to search it.".into()
+            };
+            let formats = self.formats.iter().copied().collect::<Vec<_>>().join(", ");
+            format!("{count} {noun} ({formats}) {verb} searched; {advice}")
+        })
+    }
 }
 
 fn format_name(format: Format) -> &'static str {
@@ -228,10 +267,29 @@ fn format_name(format: Format) -> &'static str {
         Format::Word => "Word",
         Format::Excel | Format::OldExcel => "Excel",
         Format::OpenSheet => "ODS",
+        Format::OpenText => "ODT",
+        Format::OpenPresentation => "ODP",
         Format::PowerPoint => "PowerPoint",
         Format::Epub => "EPUB",
         Format::Email | Format::Mailbox => "email",
         Format::Pdf => "PDF",
+        Format::Unsupported(_) => "unsupported document",
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn odf_hint_names_templates_with_their_document_family() {
+    for (extension, label) in [
+        ("odt", "ODT"),
+        ("ott", "ODT"),
+        ("odp", "ODP"),
+        ("otp", "ODP"),
+    ] {
+        assert_eq!(
+            format_name(Format::from_extension(extension).unwrap()),
+            label
+        );
     }
 }
 

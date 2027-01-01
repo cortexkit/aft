@@ -188,6 +188,24 @@ impl WatchRegistry {
         }
         found
     }
+    /// The active watch that a second call with the same arguments means. A call
+    /// is repeated when a restart cut its answer, and must not notify twice.
+    pub fn same_active(
+        &self,
+        task_id: &str,
+        pattern: &WatchPattern,
+        once: bool,
+        each_line: bool,
+    ) -> Option<&str> {
+        let watch = self.watches.get(task_id)?.iter().find(|watch| {
+            watch.once == once
+                && self.is_each_line(&watch.watch_id) == each_line
+                && watch.pattern.kind_name() == pattern.kind_name()
+                && watch.pattern.pattern_text() == pattern.pattern_text()
+        })?;
+        Some(&watch.watch_id)
+    }
+
     pub fn register(
         &mut self,
         task_id: String,

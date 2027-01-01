@@ -1921,9 +1921,8 @@ impl BackupStore {
         keys: &[PathBuf],
         save_external: &mut ExternalChangeSaver<'_>,
     ) -> Result<(Vec<RestoredFile>, Vec<String>, Option<String>), AftError> {
-        for key in keys {
-            refuse_storage_path(key)?;
-        }
+        keys.iter()
+            .try_for_each(|key| undo_write::check_undo_target(key))?;
         let mut directory_targets = Vec::new();
         let mut content_targets = Vec::new();
         let mut link_targets = Vec::new();
@@ -1982,7 +1981,7 @@ impl BackupStore {
                     });
             }
         }
-        check_linked_contents(&content_targets)?;
+        let linked_targets = check_linked_contents(&content_targets)?;
 
         // Preserve content changed outside AFT before anything is
         // overwritten: one checkpoint covers every such path of the
@@ -1997,7 +1996,7 @@ impl BackupStore {
             Some(save_external(&capture_targets)?)
         };
 
-        let mut undo = UndoTransaction::default();
+        let mut undo = UndoTransaction::with_linked_targets(linked_targets);
         directory_targets.sort_by_key(|(key, ..)| key.components().count());
         for (key, entry, before) in directory_targets
             .iter()

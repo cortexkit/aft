@@ -1736,7 +1736,7 @@ describe("source-of-truth derivation", () => {
   test("every list surface and its route requirements come from the Rust registry", async () => {
     const repo = join(import.meta.dir, "../../../..");
     const surfaces = await deriveListSurfaces(repo);
-    expect(surfaces).toHaveLength(22);
+    expect(surfaces).toHaveLength(25);
     expect(surfaces.find((surface) => surface.id === "ast_search.matches.payload.matches"))
       .toMatchObject({
         owner: "ast_search",

@@ -221,6 +221,7 @@ impl BackupStore {
             .ok_or_else(|| AftError::NoUndoHistory {
                 path: path.display().to_string(),
             })?;
+        super::undo_write::check_undo_target(path)?;
 
         // Ask the checkpoint saver even if undo couldn't read the file. Undo
         // still needs its own copy of what to put back if a later step fails.

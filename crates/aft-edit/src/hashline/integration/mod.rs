@@ -197,7 +197,7 @@ mod tests {
         }
         assert_eq!(
             LEGACY_EDIT_DESCRIPTION,
-            "Edit a file by finding and replacing text, or by targeting named symbols. To write or overwrite a whole file, use the `write` tool — `edit` requires an explicit edit mode and will not silently overwrite a file from `content` alone."
+            "Edit a file by finding and replacing text, or by targeting named symbols. To write or overwrite a whole file, use the `write` tool — `edit` requires an explicit edit mode and will not silently overwrite a file from `content` alone. Word (.docx) and Excel (.xlsx) files are edited by the text you read in them: a paragraph, or a cell in its table row. The rest of the file stays as it is."
         );
     }
 

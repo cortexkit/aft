@@ -9,6 +9,15 @@ use super::helpers::AftProcess;
 #[cfg(target_os = "linux")]
 #[path = "document_grep_measure.rs"]
 mod measure;
+#[path = "document_search_test.rs"]
+mod search;
+
+#[path = "document_diagnostics_test.rs"]
+mod diagnostics;
+#[path = "document_edit_tools_test.rs"]
+mod edit_tools;
+#[path = "document_open_document_test.rs"]
+mod open_document;
 
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const RELS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
@@ -83,6 +92,13 @@ fn grep(aft: &mut AftProcess, pattern: &str, extra: serde_json::Value) -> serde_
     let response = aft.send(&request.to_string());
     assert_eq!(response["success"], true, "{response}");
     response
+}
+
+fn tool(aft: &mut AftProcess, name: &str, arguments: serde_json::Value) -> serde_json::Value {
+    aft.send(
+        &json!({"id":"document-tool", "command":"tool_call", "name":name, "arguments":arguments})
+            .to_string(),
+    )
 }
 
 #[test]
@@ -278,8 +294,13 @@ fn document_grep_finds_places_in_spreadsheets_and_mail() {
     assert_eq!(mail["total_matches"], 1, "{mail}");
     assert!(mail["matches"][0]["place"].is_string(), "{mail}");
     let sheet = grep(&mut aft, "Budget", json!({"include":"*.ods"}));
-    // “Budget” names the sheet; its generated marker isn't searchable.
-    assert_eq!(sheet["total_matches"], 0, "{sheet}");
+    assert_eq!(sheet["total_matches"], 1, "{sheet}");
+    assert_eq!(sheet["matches"][0]["line"], 1, "{sheet}");
+    assert_eq!(sheet["matches"][0]["place"], "Budget", "{sheet}");
+    for synthetic in ["sheet Budget", "Budget:"] {
+        let reply = grep(&mut aft, synthetic, json!({"include":"*.ods"}));
+        assert_eq!(reply["total_matches"], 0, "{reply}");
+    }
     let cell = grep(&mut aft, r"1\.234,56 €", json!({"include":"*.ods"}));
     assert_eq!(cell["matches"][0]["place"], "Budget!B2", "{cell}");
 }
@@ -382,12 +403,6 @@ fn document_tools_extract_real_word_powerpoint_and_epub_files() {
         assert!(zoom["content"].as_str().unwrap().contains(body), "{zoom}");
         assert!(zoom["range"]["start_line"].as_u64().unwrap() <= line as u64);
         assert!(zoom["range"]["end_line"].as_u64().unwrap() >= line as u64);
-        if format == "word" {
-            let edit = send(json!({"id":"edit-doc", "command":"edit_match", "file":file,
-                "match":body, "replacement":"Updated notes."}));
-            assert_eq!(edit["code"], "not_a_text_file", "{edit}");
-            assert_eq!(std::fs::read(&file).unwrap(), bytes);
-        }
     }
     let folder = send(json!({"id":"folder-doc", "command":"outline", "directory":dir.path()}));
     let text = folder["text"].as_str().unwrap();
@@ -463,15 +478,16 @@ fn xlsx() -> Vec<u8> {
 }
 
 fn xlsx_with_rows(rows: &str) -> Vec<u8> {
-    let sheet = format!("<worksheet><sheetData>{rows}</sheetData></worksheet>");
+    const S: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let sheet = format!("<worksheet xmlns='{S}'><sheetData>{rows}</sheetData></worksheet>");
     let book = format!(
-        r#"<workbook xmlns:r="{R}"><sheets><sheet name="Budget" sheetId="1" r:id="tab" state="hidden"/></sheets></workbook>"#
+        r#"<workbook xmlns="{S}" xmlns:r="{R}"><sheets><sheet name="Budget" sheetId="1" r:id="tab" state="hidden"/></sheets></workbook>"#
     );
     let rels = format!(
-        r#"<Relationships><Relationship Id="tab" Type="{R}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#
+        r#"<Relationships xmlns="{RELS}"><Relationship Id="tab" Type="{R}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#
     );
     let root = format!(
-        r#"<Relationships><Relationship Id="book" Type="{R}/officeDocument" Target="xl/workbook.xml"/></Relationships>"#
+        r#"<Relationships xmlns="{RELS}"><Relationship Id="book" Type="{R}/officeDocument" Target="xl/workbook.xml"/></Relationships>"#
     );
     zip(&[
         ("_rels/.rels", &root),
@@ -481,11 +497,7 @@ fn xlsx_with_rows(rows: &str) -> Vec<u8> {
     ])
 }
 
-/// AFT keeps the first 20,000 rows of a sheet. A search has to say so, also when
-/// the document list alone answers that the kept ones don't have the words.
-#[test]
-fn document_grep_says_when_words_of_a_document_are_missing() {
-    let dir = tempfile::tempdir().unwrap();
+fn xlsx_with_omitted_tail() -> Vec<u8> {
     let mut rows = String::new();
     for row in 1..=20_001 {
         let word = if row == 20_001 { "violet" } else { "grey" };
@@ -493,7 +505,15 @@ fn document_grep_says_when_words_of_a_document_are_missing() {
             r#"<row r="{row}"><c r="A{row}" t="inlineStr"><is><t>{word}</t></is></c></row>"#
         ));
     }
-    std::fs::write(dir.path().join("long.xlsx"), xlsx_with_rows(&rows)).unwrap();
+    xlsx_with_rows(&rows)
+}
+
+/// AFT keeps the first 20,000 rows of a sheet. A search has to say so, also when
+/// the document list alone answers that the kept ones don't have the words.
+#[test]
+fn document_grep_says_when_words_of_a_document_are_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("long.xlsx"), xlsx_with_omitted_tail()).unwrap();
     std::fs::write(dir.path().join("short.xlsx"), xlsx()).unwrap();
     for indexed in [false, true] {
         let mut aft = AftProcess::spawn();

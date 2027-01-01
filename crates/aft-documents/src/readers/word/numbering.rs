@@ -145,6 +145,7 @@ impl Numbering {
         if level.format == "none" {
             return Ok(());
         }
+        let prefix_at = out.text().len();
         out.push(&"    ".repeat(depth));
         if level.format == "bullet" {
             let bullet = level.template.as_deref().map(|bullet| match bullet {
@@ -189,6 +190,16 @@ impl Numbering {
             out.push(".");
         }
         out.push(level.suffix);
+        if out.recording() {
+            out.mark_from(
+                prefix_at,
+                crate::package::Origin::List {
+                    id,
+                    level: depth as u8,
+                    numbered: level.format != "bullet",
+                },
+            );
+        }
         Ok(())
     }
 }
@@ -236,7 +247,7 @@ fn depth(node: &Node) -> Result<usize> {
     }
 }
 
-fn formatted(number: i64, format: &str) -> String {
+pub(in crate::readers) fn formatted(number: i64, format: &str) -> String {
     match format {
         "decimalZero" => format!("{number:02}"),
         "upperLetter" | "lowerLetter" if (1..=702).contains(&number) => {

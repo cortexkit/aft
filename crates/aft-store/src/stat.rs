@@ -56,26 +56,25 @@ pub fn now_ns() -> i64 {
 ///
 /// When the path cannot be described.
 pub fn observe(path: &Path) -> io::Result<Option<StatEvidence>> {
-    Ok(observe_with_metadata(path)?.map(|(evidence, _, _)| evidence))
+    Ok(observe_with_metadata(path)?.map(|(evidence, _, _, _)| evidence))
 }
 
-/// Keeps the metadata alongside the evidence for callers that also need the
-/// file's mode from the same observation.
+/// Keeps the metadata and hard-link count from the same observation.
 pub(crate) fn observe_with_metadata(
     path: &Path,
-) -> io::Result<Option<(StatEvidence, std::fs::Metadata, bool)>> {
+) -> io::Result<Option<(StatEvidence, std::fs::Metadata, bool, u64)>> {
     let metadata = symlink_metadata(path)?;
     if !metadata.file_type().is_file() {
         return Ok(None);
     }
     let observed_ns = now_ns();
     let local = crate::cloud_files::content_is_local(path, &metadata);
-    let evidence = if cfg!(windows) && !local {
-        cloud_evidence(&metadata)
+    let (evidence, links) = if cfg!(windows) && !local {
+        (cloud_evidence(&metadata), 0)
     } else {
         platform::evidence(path, &metadata, observed_ns)?
     };
-    Ok(Some((evidence, metadata, local)))
+    Ok(Some((evidence, metadata, local, links)))
 }
 
 // Cloud files don't need a full reuse proof. On Windows, building one
@@ -137,29 +136,32 @@ mod platform {
         _path: &Path,
         metadata: &std::fs::Metadata,
         observed_ns: i64,
-    ) -> io::Result<StatEvidence> {
+    ) -> io::Result<(StatEvidence, u64)> {
         let birth_ns = metadata
             .created()
             .ok()
             .and_then(|created| created.duration_since(UNIX_EPOCH).ok())
             .and_then(|since| i64::try_from(since.as_nanos()).ok());
-        Ok(StatEvidence {
-            size: metadata.size(),
-            mtime_ns: metadata
-                .mtime()
-                .saturating_mul(1_000_000_000)
-                .saturating_add(metadata.mtime_nsec()),
-            ctime_ns: metadata
-                .ctime()
-                .saturating_mul(1_000_000_000)
-                .saturating_add(metadata.ctime_nsec()),
-            birth_ns,
-            file_id: metadata.ino(),
-            device: metadata.dev(),
-            usn: None,
-            journal: None,
-            observed_ns,
-        })
+        Ok((
+            StatEvidence {
+                size: metadata.size(),
+                mtime_ns: metadata
+                    .mtime()
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(metadata.mtime_nsec()),
+                ctime_ns: metadata
+                    .ctime()
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(metadata.ctime_nsec()),
+                birth_ns,
+                file_id: metadata.ino(),
+                device: metadata.dev(),
+                usn: None,
+                journal: None,
+                observed_ns,
+            },
+            metadata.nlink(),
+        ))
     }
 }
 
@@ -200,7 +202,7 @@ mod platform {
         path: &Path,
         metadata: &std::fs::Metadata,
         observed_ns: i64,
-    ) -> io::Result<StatEvidence> {
+    ) -> io::Result<(StatEvidence, u64)> {
         // A handle that reads attributes only: it neither blocks writers nor
         // deleters, and opening it does not change the file's times.
         let file = OpenOptions::new()
@@ -233,17 +235,20 @@ mod platform {
             (Ok(usn), Ok(journal)) => (Some(usn), Some(journal)),
             _ => (None, None),
         };
-        Ok(StatEvidence {
-            size: metadata.len(),
-            mtime_ns: ticks_to_ns(basic.LastWriteTime),
-            ctime_ns: ticks_to_ns(basic.ChangeTime),
-            birth_ns: Some(ticks_to_ns(basic.CreationTime)),
-            file_id: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-            device: u64::from(info.dwVolumeSerialNumber),
-            usn,
-            journal,
-            observed_ns,
-        })
+        Ok((
+            StatEvidence {
+                size: metadata.len(),
+                mtime_ns: ticks_to_ns(basic.LastWriteTime),
+                ctime_ns: ticks_to_ns(basic.ChangeTime),
+                birth_ns: Some(ticks_to_ns(basic.CreationTime)),
+                file_id: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+                device: u64::from(info.dwVolumeSerialNumber),
+                usn,
+                journal,
+                observed_ns,
+            },
+            u64::from(info.nNumberOfLinks),
+        ))
     }
 
     /// The file's update sequence number (USN) and its volume's journal id,
@@ -341,12 +346,15 @@ mod platform {
         _path: &Path,
         metadata: &std::fs::Metadata,
         observed_ns: i64,
-    ) -> io::Result<StatEvidence> {
-        Ok(StatEvidence {
-            size: metadata.len(),
-            observed_ns,
-            ..StatEvidence::default()
-        })
+    ) -> io::Result<(StatEvidence, u64)> {
+        Ok((
+            StatEvidence {
+                size: metadata.len(),
+                observed_ns,
+                ..StatEvidence::default()
+            },
+            0,
+        ))
     }
 }
 

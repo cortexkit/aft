@@ -12,6 +12,7 @@
 //! call that met it is refused.
 
 use std::collections::BTreeMap;
+use std::io;
 use std::os::raw::c_int;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,7 +35,7 @@ pub const PART_REFUSAL: &str = "Agent Foundational Toolkit's database is damaged
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Damage {
     pub path: PathBuf,
-    /// SQLite's own words.
+    /// What AFT or SQLite found.
     pub error: String,
     /// The database is open, and only a part of it is damaged.
     pub opened: bool,
@@ -226,6 +227,57 @@ fn look(conn: &TrackedConnection) -> rusqlite::Result<Option<String>> {
     Ok(None)
 }
 
+/// Explain why a database and its surviving write-ahead log cannot be opened.
+/// Only inspect metadata: closing a second descriptor would release SQLite's
+/// POSIX locks on that file.
+pub fn orphaned_wal(path: &Path) -> io::Result<Option<String>> {
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let wal = PathBuf::from(wal);
+    // Stat the log first. SQLite writes the main database header before it
+    // can put bytes in the WAL. Checking the database first could see it missing
+    // and then see the log written by a healthy concurrent first opener.
+    // Windows can refuse this while another process is deleting the log, which
+    // is no reason to keep a healthy database closed.
+    let unknown = match std::fs::metadata(&wal) {
+        Ok(file) if file.is_file() && file.len() > 0 => None,
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => Some(error),
+    };
+    let state = match std::fs::metadata(path) {
+        Ok(file) if file.is_file() && file.len() == 0 => "empty",
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => "missing",
+        Err(error) => return Err(error),
+    };
+    if let Some(error) = unknown {
+        return Err(error);
+    }
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    Ok(Some(format!(
+        "{} is {state}, but its log {} still holds data",
+        name.to_string_lossy(),
+        wal.file_name().unwrap_or(wal.as_os_str()).to_string_lossy()
+    )))
+}
+
+pub(super) fn before_open(path: &Path) -> rusqlite::Result<()> {
+    let damage = match unusable(path) {
+        Some(damage) => damage,
+        None => match orphaned_wal(path)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?
+        {
+            Some(cause) => record(path, &cause),
+            None => return Ok(()),
+        },
+    };
+    Err(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+        Some(damage.error.clone()),
+    ))
+}
+
 /// Overwrite the root page of a table or index with rubbish.
 #[cfg(any(test, feature = "test-support"))]
 pub fn overwrite_root_page_for_test(path: &Path, object: &str) {
@@ -246,9 +298,125 @@ pub fn overwrite_root_page_for_test(path: &Path, object: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{open, DbMutex, OpenError};
+    use crate::db::{open, open_readonly, open_with_mode, DbMutex, OpenError, OpenMode};
 
     use super::overwrite_root_page_for_test as damage;
+
+    #[test]
+    fn orphaned_wal_refuses_all_open_modes_before_sqlite_opens_any_file() {
+        use crate::db::lifecycle::thread_counts::total_opens_on_this_thread;
+
+        for state in ["missing", "empty"] {
+            for attempt in 0..4 {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("aft.db");
+                if state == "empty" {
+                    std::fs::write(&path, b"").unwrap();
+                }
+                let sidecars: [(_, &[u8]); 3] = [
+                    (dir.path().join("aft.db-wal"), b"remaining log bytes"),
+                    (dir.path().join("aft.db-shm"), b"shared memory bytes"),
+                    (dir.path().join("aft.db-journal"), b"rollback journal bytes"),
+                ];
+                for (file, bytes) in &sidecars {
+                    std::fs::write(file, bytes).unwrap();
+                }
+
+                let before = total_opens_on_this_thread(SqliteStore::AftDb);
+                let (error, lines) = crate::logging::capture_log_lines(|| {
+                    match attempt {
+                        0 => open(&path),
+                        1 => open_with_mode(&path, OpenMode::SingleAttempt),
+                        2 => open_readonly(&path),
+                        // The gh shim uses a writable opener without CREATE.
+                        _ => super::super::gh_speech::connect(&path)
+                            .map_err(OpenError::from)
+                            .map_err(|error| error.recorded_at(&path)),
+                    }
+                    .unwrap_err()
+                });
+                let cause = format!("aft.db is {state}, but its log aft.db-wal still holds data");
+                let OpenError::Damaged(damage) = error else {
+                    panic!("expected damage: {error}");
+                };
+                assert_eq!(damage.error, cause);
+                assert!(!damage.opened);
+                assert!(
+                    lines.iter().any(|line| {
+                        line.contains("the database is damaged; edits and commands are refused")
+                            && line.contains(&cause)
+                    }),
+                    "{lines:?}"
+                );
+                assert_eq!(total_opens_on_this_thread(SqliteStore::AftDb), before);
+                assert!(matches!(open(&path), Err(OpenError::Damaged(_))));
+
+                if state == "empty" {
+                    assert_eq!(std::fs::read(&path).unwrap(), b"");
+                } else {
+                    assert!(!path.exists());
+                }
+                for (file, bytes) in sidecars {
+                    assert_eq!(std::fs::read(file).unwrap(), bytes);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn orphaned_wal_check_allows_first_start_without_a_filled_log() {
+        for empty_log in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("aft.db");
+            if empty_log {
+                std::fs::write(dir.path().join("aft.db-wal"), b"").unwrap();
+            }
+            assert!(open_readonly(&path).is_err());
+            assert!(!path.exists());
+            let conn = open(&path).unwrap();
+            assert_eq!(
+                super::super::current_schema_version(&conn).unwrap(),
+                super::super::CURRENT_SCHEMA_VERSION
+            );
+            assert!(known(&path).is_none());
+        }
+    }
+
+    #[test]
+    fn orphaned_wal_check_does_not_apply_to_rebuildable_stores() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aft.db");
+        std::fs::write(dir.path().join("aft.db-wal"), b"old cache log").unwrap();
+        let conn = TrackedConnection::open(&path, SqliteStore::InspectScopeCache).unwrap();
+        conn.execute("CREATE TABLE fixture (id INTEGER)", [])
+            .unwrap();
+        assert!(known(&path).is_none());
+    }
+
+    #[test]
+    fn orphaned_wal_check_allows_two_concurrent_first_openers() {
+        use std::{sync::Barrier, thread};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aft.db");
+        let start = Barrier::new(2);
+        thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                start.wait();
+                open(&path)
+            });
+            start.wait();
+            let second = open(&path);
+            for result in [first.join().unwrap(), second] {
+                let conn = result.expect("a concurrent first opener must not see damage");
+                assert_eq!(
+                    super::super::current_schema_version(&conn).unwrap(),
+                    super::super::CURRENT_SCHEMA_VERSION
+                );
+            }
+        });
+        assert!(known(&path).is_none());
+    }
 
     #[test]
     fn a_damaged_page_behind_an_ignored_error_is_known_and_the_rest_goes_on() {

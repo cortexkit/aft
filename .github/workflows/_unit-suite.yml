@@ -579,8 +579,17 @@ jobs:
         with:
           folder: linux-dev
       - uses: ./.github/actions/setup-nextest
+      - name: Fetch pinned daemon for the scope-watch fallback test
+        id: pinned_daemon
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          path="$(./scripts/fetch-subc-core.sh)"
+          echo "path=$path" >> "$GITHUB_OUTPUT"
       - name: Run ignored real-daemon tool-provider tests
         run: bash scripts/ci-real-daemon-tests.sh
+        env:
+          AFT_TEST_SUBC_CORE_BINARY: ${{ steps.pinned_daemon.outputs.path }}
       - name: Upload real-daemon diagnostics on failure
         if: failure()
         uses: ./.github/actions/upload-artifact-retry
@@ -825,22 +834,8 @@ jobs:
           AFT_REQUIRE_LANDLOCK: "1"
           AFT_TEST_REQUIRE_PEER_BIRTH: "1"
 
-      - name: Bash reply timeout contract (test-timing-hooks)
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo --version
-          test_name="bash_reply_timing_contract_test::subc_promoted_foreground_is_killed_at_its_timeout"
-          if ! listing="$(cargo test --features wasm-grammars --features test-hooks --locked -p agent-file-tools --features test-timing-hooks --test integration "$test_name" -- --list 2>&1)"; then
-            printf '%s\n' "$listing" >&2
-            exit 1
-          fi
-          printf '%s\n' "$listing"
-          if [[ "$listing" != *"$test_name: test"* ]]; then
-            printf 'expected test missing from integration inventory: %s\n' "$test_name" >&2
-            exit 1
-          fi
-          cargo test --features wasm-grammars --features test-hooks --locked -p agent-file-tools --features test-timing-hooks --test integration "$test_name" -- --exact
+      - name: Cover timing-only integration and rest tests
+        run: python3 scripts/ci-timing-tests.py --check-rest
 
   # ---------------------------------------------------------------------------
   # Release-calibrated storm latency on a dedicated free Linux runner. The
@@ -1768,23 +1763,11 @@ jobs:
           AFT_GATE_PHASES: conformance
           AFT_GATE_SKIP_RELEASE_STORM: "1"
 
-      - name: Bash reply timeout contract (test-timing-hooks)
+      - name: Run timing-only integration tests
         shell: bash
         run: |
           unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
-          set -euo pipefail
-          cargo --version
-          test_name="bash_reply_timing_contract_test::subc_promoted_foreground_is_killed_at_its_timeout"
-          if ! listing="$(cargo test --features wasm-grammars --features test-hooks --locked -p agent-file-tools --features test-timing-hooks --test integration "$test_name" -- --list 2>&1)"; then
-            printf '%s\n' "$listing" >&2
-            exit 1
-          fi
-          printf '%s\n' "$listing"
-          if [[ "$listing" != *"$test_name: test"* ]]; then
-            printf 'expected test missing from integration inventory: %s\n' "$test_name" >&2
-            exit 1
-          fi
-          cargo test --features wasm-grammars --features test-hooks --locked -p agent-file-tools --features test-timing-hooks --test integration "$test_name" -- --exact
+          python3 scripts/ci-timing-tests.py
 
       - name: Install GitHub CLI for pinned helper downloads
         shell: bash

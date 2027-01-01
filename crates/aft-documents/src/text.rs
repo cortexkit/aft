@@ -27,6 +27,44 @@ pub struct Part {
     /// 1 for the highest. Parts without a hierarchy have 1.
     pub level: u8,
     pub locator: Locator,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PartSource>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    authored_marker: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartSource {
+    Scan,
+}
+
+impl Part {
+    pub fn search_place(&self) -> String {
+        if self.source == Some(PartSource::Scan) {
+            format!("{}, scan", self.label)
+        } else {
+            self.label.clone()
+        }
+    }
+
+    /// The authored name inside a part marker, not its generated framing or
+    /// detail. Chapter labels copied from a body heading don't need a second hit.
+    pub fn marker_label<'a>(&self, line: &'a str) -> Option<&'a str> {
+        let prefix = match self.kind {
+            PartKind::Sheet => "── sheet ",
+            PartKind::Chapter if self.authored_marker => "── ",
+            _ => return None,
+        };
+        if self.label.is_empty() {
+            return None;
+        }
+        let label = line.strip_prefix(prefix)?.get(..self.label.len())?;
+        (label == self.label
+            || (self.label.contains(['\n', '\r'])
+                && label == self.label.replace(['\n', '\r'], " ")))
+        .then_some(label)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +76,8 @@ pub enum PartKind {
     Slide,
     Chapter,
     Message,
+    Header,
+    Footer,
 }
 
 /// The place in the file's own terms. Editing a document starts from it.
@@ -52,6 +92,10 @@ pub enum Locator {
     Paragraph {
         entry: String,
         index: u32,
+    },
+    /// The XML entry for a Word header or footer.
+    WordPart {
+        entry: String,
     },
     /// The first row and column of the sheet's used range, from 1.
     Sheet {
@@ -92,10 +136,14 @@ pub enum GapKind {
     DeletedText,
     /// A page that shows something but has no text to take.
     PageWithoutText,
+    /// There is ink on the page, but the recogniser couldn't read its text.
+    ScanUnreadable,
     /// An email's attachment. Its name and size are in the text.
     Attachment,
     /// Rows that a very long sheet has beyond the ones in the text.
     RowsLeftOut,
+    /// Columns that a very wide sheet has beyond the ones in the text.
+    ColumnsLeftOut,
     /// A named file or section could not be read; the rest is still present.
     UnreadPart,
     /// The text reached its limit here.
@@ -107,7 +155,12 @@ impl GapKind {
     /// that a search can't find them. A picture or a deleted word isn't that.
     pub fn leaves_out_words(self) -> bool {
         match self {
-            Self::PageWithoutText | Self::RowsLeftOut | Self::UnreadPart | Self::TextCut => true,
+            Self::PageWithoutText
+            | Self::ScanUnreadable
+            | Self::RowsLeftOut
+            | Self::ColumnsLeftOut
+            | Self::UnreadPart
+            | Self::TextCut => true,
             Self::Picture
             | Self::Chart
             | Self::Animation
@@ -172,6 +225,8 @@ impl TextBuilder {
             label: label.clone(),
             level,
             locator,
+            source: None,
+            authored_marker: false,
         });
         if kind != PartKind::Heading {
             let shown = if kind == PartKind::Sheet {
@@ -183,6 +238,16 @@ impl TextBuilder {
                 Some(detail) => self.line(&format!("── {shown}: {detail} ──")),
                 None => self.line(&format!("── {shown} ──")),
             };
+        }
+    }
+
+    pub(crate) fn mark_chapter_label_searchable(&mut self) {
+        if let Some(part) = self
+            .parts
+            .last_mut()
+            .filter(|part| part.kind == PartKind::Chapter)
+        {
+            part.authored_marker = true;
         }
     }
 
@@ -242,12 +307,18 @@ impl TextBuilder {
                 label,
                 level,
                 locator,
+                source: None,
+                authored_marker: false,
             });
         }
     }
 
     pub fn is_full(&self) -> bool {
         self.full
+    }
+
+    pub(crate) fn line_index(&self) -> usize {
+        self.lines as usize
     }
 
     pub(crate) fn remaining(&self) -> usize {

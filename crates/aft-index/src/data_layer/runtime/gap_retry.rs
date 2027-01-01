@@ -103,6 +103,7 @@ impl Work {
 
     /// As [`Self::start_rescan`], for a watcher that lost events.
     pub(super) fn start_rescan_after_loss(self: &Arc<Self>) {
+        self.checkout.note_unscoped_build_change();
         {
             // Under the lock that ends a comparison, so that one which began
             // before this loss does not take the mark back.

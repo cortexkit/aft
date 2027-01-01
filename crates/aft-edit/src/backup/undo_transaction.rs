@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use aft_base::file_identity::FileIdentity;
 use aft_base::held_entry::{EntryKind, HeldEntry};
+use aft_base::office_lock::{check_office_lock, OfficeWrite};
 
 use super::undo_versions::{changed, io_error, read_file, Capture, State, Version};
 use super::undo_write::{put_back, restore_entry, Installed, Write};
@@ -12,7 +13,9 @@ use crate::edit::{guarded, mutation};
 
 pub(super) type Target = (PathBuf, BackupEntry, Capture);
 
-pub(super) fn check_linked_contents(targets: &[Target]) -> Result<(), AftError> {
+pub(super) fn check_linked_contents(
+    targets: &[Target],
+) -> Result<HashMap<FileIdentity, Vec<&Path>>, AftError> {
     let mut groups = HashMap::<_, Vec<_>>::new();
     for (path, backup, before) in targets {
         if let Some(version) = &before.version {
@@ -24,7 +27,8 @@ pub(super) fn check_linked_contents(targets: &[Target]) -> Result<(), AftError> 
             }
         }
     }
-    for group in groups.into_values().filter(|group| group.len() > 1) {
+    let mut linked_targets = HashMap::new();
+    for (identity, group) in groups.into_iter().filter(|(_, group)| group.len() > 1) {
         let bytes = |path: &Path, backup: &BackupEntry| {
             backup
                 .content_bytes()
@@ -43,8 +47,12 @@ pub(super) fn check_linked_contents(targets: &[Target]) -> Result<(), AftError> 
                 });
             }
         }
+        linked_targets.insert(
+            identity,
+            group.into_iter().map(|(path, _)| path.as_path()).collect(),
+        );
     }
-    Ok(())
+    Ok(linked_targets)
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -68,10 +76,20 @@ pub(super) struct UndoTransaction<'a> {
     // When two backups restore the same bytes and mode to one inode, the
     // first write restores both names. Remember its version for the next check.
     written_inodes: HashMap<FileIdentity, usize>,
+    linked_targets: HashMap<FileIdentity, Vec<&'a Path>>,
     created_dirs: Vec<(PathBuf, Option<Version>)>,
 }
 
 impl<'a> UndoTransaction<'a> {
+    pub(super) fn with_linked_targets(
+        linked_targets: HashMap<FileIdentity, Vec<&'a Path>>,
+    ) -> Self {
+        Self {
+            linked_targets,
+            ..Self::default()
+        }
+    }
+
     fn links(&self, version: Option<&Version>) -> Links {
         version
             .and_then(|version| self.altered_links.get(&version.identity))
@@ -187,8 +205,22 @@ impl<'a> UndoTransaction<'a> {
             return guarded::last_look(path, look);
         }
 
+        let check_ready = || {
+            check_office_lock(path, OfficeWrite::Restore)?;
+            // An in-place write to a hard link also changes its other names.
+            if let Some(paths) = before
+                .version
+                .as_ref()
+                .and_then(|seen| self.linked_targets.get(&seen.identity))
+            {
+                for other in paths.iter().copied().filter(|other| *other != path) {
+                    check_office_lock(other, OfficeWrite::Restore)?;
+                }
+            }
+            Ok(())
+        };
         let mut write = Write::default();
-        let outcome = restore_entry(&entry, backup, &look, &mut write);
+        let outcome = restore_entry(&entry, backup, &look, &check_ready, &mut write);
         self.note_links(&write);
         if let Some((after, installed)) = write.after {
             let links = self.links(after.as_ref());

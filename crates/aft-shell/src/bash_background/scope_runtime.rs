@@ -57,7 +57,7 @@ impl BgTaskRegistry {
         terminal_only: bool,
         pending_records: &mut Option<HashMap<String, super::super::persistence::TaskRecordRef>>,
     ) -> Result<usize, String> {
-        let mut records = if let Some(records) = pending_records.take() {
+        let records = if let Some(records) = pending_records.take() {
             records
         } else {
             let mut cursor =
@@ -102,6 +102,7 @@ impl BgTaskRegistry {
         return Ok(0);
         #[cfg(target_os = "linux")]
         {
+            let mut records = records;
             let scope_records = records
                 .values()
                 .map(|record| super::super::task_scope::ScopeRecord {

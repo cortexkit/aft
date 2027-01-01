@@ -14,15 +14,15 @@ use serde_json::{Map, Value};
 
 use crate::config::{
     expand_index_root_path, normalize_git_co_author, ApiKeyReference, BackupConfig, Config,
-    GhShimConfig, GitConfig, GithubConfig, IdleConfig, IndexConfig, IndexKind, IndexRootConfig,
-    IndexesConfig, InspectCategories, InspectConfig, OutsideProject, ProjectFilters,
-    RemoteExecConfig, RerankBackendKind, RerankConfig, SandboxConfig, SandboxProgramPolicy,
-    SearchConfig, SemanticBackend, SemanticBackendConfig, UserServerDef, VaultApiKey,
-    DEFAULT_BASH_WATCH_SYNC_MAX_MS, DEFAULT_BASH_WORKER_WAIT_MAX_MS, DEFAULT_IDLE_ROOT_TTL_MINUTES,
-    DEFAULT_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MAX_BASH_WATCH_SYNC_MAX_MS, MAX_IDLE_ROOT_TTL_MINUTES,
-    MAX_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MAX_SEMANTIC_QUERY_TIMEOUT_MS, MIN_BASH_WATCH_SYNC_MAX_MS,
-    MIN_BASH_WORKER_WAIT_MAX_MS, MIN_IDLE_ROOT_TTL_MINUTES, MIN_INSPECT_DIAGNOSTICS_TIMEOUT_MS,
-    MIN_SEMANTIC_QUERY_TIMEOUT_MS,
+    DocumentMeaning, GhShimConfig, GitConfig, GithubConfig, IdleConfig, IndexConfig, IndexKind,
+    IndexRootConfig, IndexesConfig, InspectCategories, InspectConfig, OutsideProject,
+    ProjectFilters, RemoteExecConfig, RerankBackendKind, RerankConfig, SandboxConfig,
+    SandboxProgramPolicy, SearchConfig, SemanticBackend, SemanticBackendConfig, UserServerDef,
+    VaultApiKey, DEFAULT_BASH_WATCH_SYNC_MAX_MS, DEFAULT_BASH_WORKER_WAIT_MAX_MS,
+    DEFAULT_IDLE_ROOT_TTL_MINUTES, DEFAULT_INSPECT_DIAGNOSTICS_TIMEOUT_MS,
+    MAX_BASH_WATCH_SYNC_MAX_MS, MAX_IDLE_ROOT_TTL_MINUTES, MAX_INSPECT_DIAGNOSTICS_TIMEOUT_MS,
+    MAX_SEMANTIC_QUERY_TIMEOUT_MS, MIN_BASH_WATCH_SYNC_MAX_MS, MIN_BASH_WORKER_WAIT_MAX_MS,
+    MIN_IDLE_ROOT_TTL_MINUTES, MIN_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MIN_SEMANTIC_QUERY_TIMEOUT_MS,
 };
 use crate::feature_config;
 use crate::harness::Harness;
@@ -157,6 +157,7 @@ pub struct RawAftConfig {
         description = "Let agents read a file as it was at a past Git revision, such as a branch, tag or commit."
     )]
     pub revision_reads: Option<bool>,
+    pub documents: Option<RawDocuments>,
     #[serde(deserialize_with = "deserialize_opt_timeout_secs")]
     #[schemars(range(min = 1, max = 600))]
     #[schemars(
@@ -260,6 +261,13 @@ pub struct RawAftConfig {
     /// configure harness. Unknown harness names are intentionally ignored.
     #[schemars(description = "Override settings for one agent app only, such as OpenCode or Pi.")]
     pub harnesses: Option<BTreeMap<String, Value>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawDocuments {
+    #[schemars(description = "Read text in scans and photos.")]
+    pub scans: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, schemars::JsonSchema)]
@@ -439,6 +447,10 @@ pub struct RawSemantic {
         description = "Choose the embedding provider for meaning search; the default is Local AI Engine."
     )]
     pub backend: Option<SemanticBackend>,
+    #[schemars(
+        description = "Choose where to search documents by meaning. Notes already sent to your provider continue to use it until a document model is on this device."
+    )]
+    pub documents: Option<DocumentMeaning>,
     #[serde(default, deserialize_with = "deserialize_opt_trimmed_non_empty_string")]
     #[schemars(
         description = "Choose the embedding model; Local AI Engine uses its default model when none is set."
@@ -488,6 +500,7 @@ pub struct RawSemantic {
 impl RawSemantic {
     fn is_empty(&self) -> bool {
         self.backend.is_none()
+            && self.documents.is_none()
             && self.model.is_none()
             && self.base_url.is_none()
             && self.api_key.is_none()
@@ -2482,6 +2495,9 @@ fn apply_harness_override(
             // A project harness block, like the project base, may only turn an
             // index off; a user harness block overrides the user base.
             let override_indexes = override_config.indexes.take();
+            if !trusted && override_config.documents.as_ref().and_then(|d| d.scans) == Some(true) {
+                override_config.documents = None;
+            }
             // Refuse bad nixfmt pairs inside the block before it folds into
             // this file's map, so the block's other formatter entries (and
             // the rest of the block) survive and the warning names where the
@@ -2572,6 +2588,12 @@ fn merge_trusted_config(base: &mut RawAftConfig, override_config: RawAftConfig) 
     }
     if override_config.format_on_edit.is_some() {
         base.format_on_edit = override_config.format_on_edit;
+    }
+    if let Some(scans) = override_config
+        .documents
+        .and_then(|documents| documents.scans)
+    {
+        base.documents = Some(RawDocuments { scans: Some(scans) });
     }
     if override_config.revision_reads.is_some() {
         base.revision_reads = override_config.revision_reads;
@@ -2728,6 +2750,11 @@ fn merge_project_config(base: &mut RawAftConfig, project: RawAftConfig) {
     }
     // A project may switch an index off but never back on.
     base.indexes = merge_indexes(base.indexes, project.indexes, true);
+    // Like index fill, scan recognition can be declined by a project but a
+    // project cannot turn it back on for someone who switched it off.
+    if project.documents.and_then(|documents| documents.scans) == Some(false) {
+        base.documents = Some(RawDocuments { scans: Some(false) });
+    }
 
     merge_formatter_map(&mut base.formatter, project.formatter);
     merge_checker_map(&mut base.checker, project.checker);
@@ -3003,6 +3030,7 @@ fn merge_semantic_config(
 ) -> Option<RawSemantic> {
     let mut semantic = base.unwrap_or(RawSemantic {
         backend: None,
+        documents: None,
         model: None,
         base_url: None,
         api_key: None,
@@ -3015,6 +3043,9 @@ fn merge_semantic_config(
     });
 
     if let Some(project) = override_semantic {
+        if let Some(documents) = project.documents {
+            semantic.documents = Some(documents.min(semantic.documents.unwrap_or_default()));
+        }
         if project.model.is_some() {
             semantic.model = project.model;
         }
@@ -3867,6 +3898,9 @@ fn apply_resolved_config(
     if let Some(value) = raw.revision_reads {
         config.revision_reads = value;
     }
+    if let Some(value) = raw.documents.as_ref().and_then(|documents| documents.scans) {
+        config.documents_scans = value;
+    }
     if let Some(value) = raw.formatter_timeout_secs {
         config.formatter_timeout_secs = value;
     }
@@ -4073,6 +4107,7 @@ fn resolve_semantic_config(
         return semantic;
     };
 
+    semantic.documents = raw.documents.unwrap_or_default();
     if let Some(value) = &raw.model {
         semantic.model = value.clone();
     }
@@ -7193,6 +7228,27 @@ mod tests {
     }
 
     #[test]
+    fn document_meaning_project_can_only_choose_a_stricter_setting() {
+        for (person, project, expected) in [
+            ("on_device", "provider", DocumentMeaning::OnDevice),
+            ("off", "on_device", DocumentMeaning::Off),
+            ("off", "provider", DocumentMeaning::Off),
+            ("provider", "on_device", DocumentMeaning::OnDevice),
+            ("provider", "off", DocumentMeaning::Off),
+        ] {
+            let document =
+                |choice| serde_json::json!({"semantic":{"documents":choice}}).to_string();
+            let config = resolve_config(&[
+                tier("user", &document(person)),
+                tier("project", &document(project)),
+            ]);
+            assert_eq!(config.config.semantic.documents, expected);
+        }
+        let config = resolve_config(&[tier("project", r#"{"semantic":{"documents":"provider"}}"#)]);
+        assert_eq!(config.config.semantic.documents, DocumentMeaning::OnDevice);
+    }
+
+    #[test]
     fn semantic_query_instruction_resolves_at_user_and_project_tiers() {
         let result = resolve_config(&[
             tier(
@@ -7570,6 +7626,25 @@ mod tests {
             ),
         ]);
         assert_eq!(higher.config.inspect.diagnostics_timeout_ms, 240_000);
+    }
+
+    #[test]
+    fn document_scans_defaults_on_but_project_cannot_reenable_it() {
+        assert!(resolve_config(&[]).config.documents_scans);
+        let tiers = [
+            tier("user", r#"{"documents":{"scans":false}}"#),
+            tier("project", r#"{"documents":{"scans":true}}"#),
+        ];
+        assert!(!resolve_config(&tiers).config.documents_scans);
+        let tier = tier(
+            "project",
+            r#"{"documents":{"scans":false},"harnesses":{"pi":{"documents":{"scans":true}}}}"#,
+        );
+        assert!(
+            !resolve_config_for_harness(&[tier], Some(&Harness::Pi))
+                .config
+                .documents_scans
+        );
     }
 
     #[test]

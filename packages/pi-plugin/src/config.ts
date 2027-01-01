@@ -224,6 +224,7 @@ export interface SemanticConfig {
   timeout_ms?: number;
   query_timeout_ms?: number;
   query_instruction?: string;
+  documents?: "off" | "on_device" | "provider";
   max_batch_size?: number;
   max_input_tokens?: number;
   max_files?: number;
@@ -495,6 +496,7 @@ export interface AftConfig {
   edit_mode?: "default" | "hashline";
   format_on_edit?: boolean;
   revision_reads?: boolean;
+  documents?: { scans?: boolean };
   /** Maximum formatter subprocess wallclock seconds. Bounded 1..=600. Default 10. */
   formatter_timeout_secs?: number;
   validate_on_edit?: "syntax" | "full";
@@ -791,6 +793,7 @@ const SemanticConfigSchema = z.object({
   timeout_ms: z.number().int().positive().optional(),
   query_timeout_ms: z.number().int().positive().optional(),
   query_instruction: z.string().trim().min(1).optional(),
+  documents: z.enum(["off", "on_device", "provider"]).optional(),
   max_batch_size: z.number().int().positive().optional(),
   max_input_tokens: z.number().int().positive().optional(),
   max_files: z.number().int().positive().optional(),
@@ -1174,6 +1177,7 @@ const AftConfigFieldsSchema = z.object({
    * Default: false — the argument is not offered and a call passing it is refused.
    */
   revision_reads: z.boolean().optional(),
+  documents: z.object({ scans: z.boolean().optional() }).strict().optional(),
   formatter_timeout_secs: z.number().int().min(1).max(600).optional(),
   validate_on_edit: z.enum(["syntax", "full"]).optional(),
   formatter: z
@@ -1311,6 +1315,12 @@ function applyActiveHarnessOverride(config: AftConfig, trusted: boolean): AftCon
   const indexes = mergeIndexes(base.indexes, override.indexes, !trusted);
   if (indexes === undefined) delete merged.indexes;
   else merged.indexes = indexes;
+  if (override.documents?.scans === false || (trusted && override.documents?.scans === true)) {
+    merged.documents = override.documents;
+  } else {
+    merged.documents = base.documents;
+    if (merged.documents === undefined) delete merged.documents;
+  }
   const idle = mergeIdleConfig(base.idle, override.idle);
   if (idle === undefined) delete merged.idle;
   else merged.idle = idle;
@@ -1687,6 +1697,9 @@ function mergeSemanticConfig(
   // SECURITY: Only safe fields from project override are merged.
   // Only user config may choose the provider, endpoint, or credential.
   const projectSafe: SemanticConfig = {};
+  const documents = override?.documents;
+  if (documents === "off" || (documents === "on_device" && base?.documents !== "off"))
+    projectSafe.documents = documents;
   if (override?.model !== undefined) projectSafe.model = override.model;
   if (override?.timeout_ms !== undefined) projectSafe.timeout_ms = override.timeout_ms;
   if (override?.max_batch_size !== undefined) projectSafe.max_batch_size = override.max_batch_size;
@@ -1947,6 +1960,7 @@ const PROJECT_SAFE_TOP_LEVEL_FIELDS = new Set<keyof AftConfig>([
   "format_on_edit",
   // Reads git objects of the session's own repository under the same read rules.
   "revision_reads",
+  "documents",
   "validate_on_edit",
   "configure_warnings_delivery",
   // "indexes" handled separately — a project can only switch an index off.
@@ -2146,6 +2160,7 @@ function mergeConfigs(base: AftConfig, override: AftConfig): AftConfig {
   // would wipe out user's `bash: { rewrite: true }`.
   const safeOverride = pickProjectSafeFields(override);
   delete safeOverride.indexes;
+  delete safeOverride.documents;
   delete safeOverride.bash;
   delete safeOverride.inspect;
   delete safeOverride.idle;
@@ -2154,6 +2169,7 @@ function mergeConfigs(base: AftConfig, override: AftConfig): AftConfig {
   return {
     ...base,
     ...safeOverride,
+    ...(override.documents?.scans === false ? { documents: { scans: false } } : {}),
     ...(Object.keys(formatter).length > 0 ? { formatter } : {}),
     ...(Object.keys(checker).length > 0 ? { checker } : {}),
     ...(lsp ? { lsp } : {}),

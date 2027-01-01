@@ -487,6 +487,9 @@ impl Checkout {
     /// Returns false when an installed text view makes the scan unnecessary.
     #[doc(hidden)]
     pub fn publish_text_first(&self) -> Result<bool, DataError> {
+        let Some(reservation) = self.reserve_build() else {
+            return Ok(false);
+        };
         let result = self.disk_write_attempt(WriteClass::Large, |write| {
             if write.adopt_installed()? {
                 return Ok(false);
@@ -496,6 +499,8 @@ impl Checkout {
         if matches!(result, Err(DataError::DiskFull)) {
             self.note_outcome("build", &result);
         }
+        drop(reservation);
+        self.notify_readiness_change();
         result
     }
 
