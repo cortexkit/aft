@@ -7,7 +7,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 
@@ -17,9 +17,13 @@ use notify::event::{
 use notify::{Event, EventKind, RecursiveMode};
 use parking_lot::Mutex;
 
+#[cfg(test)]
+mod tests;
+
 pub(super) const READ_BYTES: usize = 4096;
 const READY_FDS: usize = 64;
-static READER: Mutex<Option<Arc<Reader>>> = parking_lot::const_mutex(None);
+type ReaderSlot = Mutex<Option<Arc<Reader>>>;
+static READER: ReaderSlot = parking_lot::const_mutex(None);
 const MASK: u32 = libc::IN_ATTRIB
     | libc::IN_CREATE
     | libc::IN_DELETE
@@ -35,6 +39,8 @@ struct Source {
     fd: OwnedFd,
     watches: Mutex<Watches>,
     deliver: Handler,
+    failure: Box<dyn Fn(notify::Error) + Send + Sync>,
+    failed: AtomicBool,
     #[cfg(test)]
     paused: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
@@ -52,11 +58,20 @@ struct Reader {
     epoll: OwnedFd,
     stop: OwnedFd,
     join: Mutex<Option<JoinHandle<()>>>,
-    sources: Mutex<BTreeMap<u64, Weak<Source>>>,
+    registry: Mutex<Registry>,
     next_id: AtomicU64,
+    #[cfg(test)]
+    force_wait_error: AtomicBool,
+}
+
+#[derive(Default)]
+struct Registry {
+    sources: BTreeMap<u64, Weak<Source>>,
+    ended: bool,
 }
 
 pub(super) struct NativeWatcher {
+    slot: &'static ReaderSlot,
     reader: Arc<Reader>,
     source: Arc<Source>,
     id: u64,
@@ -65,6 +80,15 @@ pub(super) struct NativeWatcher {
 impl NativeWatcher {
     pub(super) fn new(
         deliver: impl Fn(notify::Result<Event>) + Send + Sync + 'static,
+        failure: impl Fn(notify::Error) + Send + Sync + 'static,
+    ) -> notify::Result<Self> {
+        Self::new_in(&READER, deliver, failure)
+    }
+
+    fn new_in(
+        slot: &'static ReaderSlot,
+        deliver: impl Fn(notify::Result<Event>) + Send + Sync + 'static,
+        failure: impl Fn(notify::Error) + Send + Sync + 'static,
     ) -> notify::Result<Self> {
         // SAFETY: inotify_init1 has no pointer arguments and returns a new descriptor.
         let fd = owned(unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) })?;
@@ -72,27 +96,46 @@ impl NativeWatcher {
             fd,
             watches: Mutex::default(),
             deliver: Box::new(deliver),
+            failure: Box::new(failure),
+            failed: AtomicBool::new(false),
             #[cfg(test)]
             paused: Arc::default(),
             #[cfg(test)]
             overflows: Arc::default(),
         });
-        let mut active = READER.lock();
-        if active.is_none() {
-            *active = Some(Reader::start()?);
-        }
-        let reader = active.as_ref().unwrap().clone();
-        let id = reader.next_id.fetch_add(1, Ordering::Relaxed);
-        reader.sources.lock().insert(id, Arc::downgrade(&source));
-        if let Err(error) = reader.add(source.fd.as_raw_fd(), id) {
-            reader.sources.lock().remove(&id);
-            if reader.sources.lock().is_empty() {
-                *active = None;
-                reader.stop();
+        let mut active = slot.lock();
+        loop {
+            if active.is_none() {
+                *active = Some(Reader::start()?);
             }
-            return Err(error);
+            let reader = active.as_ref().unwrap().clone();
+            let mut registry = reader.registry.lock();
+            // Register under the same lock as the exit notification. A root
+            // either joins a live reader or gets an error from its exit.
+            if registry.ended {
+                *active = None;
+                continue;
+            }
+            let id = reader.next_id.fetch_add(1, Ordering::Relaxed);
+            if let Err(error) = reader.add(source.fd.as_raw_fd(), id) {
+                if registry.sources.is_empty() {
+                    *active = None;
+                    drop(registry);
+                    reader.stop();
+                }
+                return Err(error);
+            }
+            // The epoll event may already be ready, but the reader cannot
+            // look up this registration until the registry lock is released.
+            registry.sources.insert(id, Arc::downgrade(&source));
+            drop(registry);
+            return Ok(Self {
+                slot,
+                reader,
+                source,
+                id,
+            });
         }
-        Ok(Self { reader, source, id })
     }
 
     pub(super) fn watch(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
@@ -158,19 +201,19 @@ impl Drop for ReadPause {
 
 impl Drop for NativeWatcher {
     fn drop(&mut self) {
-        let mut active = READER.lock();
-        self.reader.sources.lock().remove(&self.id);
-        // SAFETY: both descriptors are still live; EPOLL_CTL_DEL ignores the pointer.
-        unsafe {
-            libc::epoll_ctl(
-                self.reader.epoll.as_raw_fd(),
-                libc::EPOLL_CTL_DEL,
-                self.source.fd.as_raw_fd(),
-                std::ptr::null_mut(),
-            );
-        }
-        if self.reader.sources.lock().is_empty() {
-            *active = None;
+        let mut active = self.slot.lock();
+        let mut registry = self.reader.registry.lock();
+        registry.sources.remove(&self.id);
+        let last = registry.sources.is_empty();
+        drop(registry);
+        self.reader.remove(self.source.fd.as_raw_fd());
+        if last {
+            if active
+                .as_ref()
+                .is_some_and(|reader| Arc::ptr_eq(reader, &self.reader))
+            {
+                *active = None;
+            }
             self.reader.stop();
         }
     }
@@ -185,14 +228,16 @@ impl Reader {
             epoll,
             stop,
             join: Mutex::default(),
-            sources: Mutex::default(),
+            registry: Mutex::default(),
             next_id: AtomicU64::new(1),
+            #[cfg(test)]
+            force_wait_error: AtomicBool::new(false),
         });
         reader.add(reader.stop.as_raw_fd(), 0)?;
         let worker = reader.clone();
         let join = thread::Builder::new()
             .name("aft-inotify-read".into())
-            .spawn(move || worker.run())
+            .spawn(move || worker.run_and_report())
             .map_err(notify::Error::io)?;
         *reader.join.lock() = Some(join);
         Ok(reader)
@@ -212,7 +257,19 @@ impl Reader {
         Ok(())
     }
 
-    fn stop(&self) {
+    fn remove(&self, fd: RawFd) {
+        // SAFETY: both descriptors are still live; EPOLL_CTL_DEL ignores the pointer.
+        unsafe {
+            libc::epoll_ctl(
+                self.epoll.as_raw_fd(),
+                libc::EPOLL_CTL_DEL,
+                fd,
+                std::ptr::null_mut(),
+            );
+        }
+    }
+
+    fn wake(&self) {
         let value = 1u64.to_ne_bytes();
         loop {
             // SAFETY: the live eventfd expects a write of exactly eight bytes.
@@ -222,12 +279,37 @@ impl Reader {
                 break;
             }
         }
+    }
+
+    fn stop(&self) {
+        self.wake();
         if let Some(join) = self.join.lock().take() {
             let _ = join.join();
         }
     }
 
-    fn run(&self) {
+    fn run_and_report(&self) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run()))
+            .unwrap_or_else(|_| Err(io::Error::other("inotify reader panicked")));
+        let mut registry = self.registry.lock();
+        registry.ended = true;
+        let Err(error) = result else { return };
+        let sources = registry
+            .sources
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect::<Vec<_>>();
+        drop(registry);
+        for source in sources {
+            let error = error.raw_os_error().map_or_else(
+                || io::Error::new(error.kind(), error.to_string()),
+                io::Error::from_raw_os_error,
+            );
+            source.fail(notify::Error::io(error));
+        }
+    }
+
+    fn run(&self) -> io::Result<()> {
         let mut ready = [libc::epoll_event { events: 0, u64: 0 }; READY_FDS];
         let mut bytes = [0u8; READ_BYTES];
         loop {
@@ -245,31 +327,41 @@ impl Reader {
                 if error.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
-                let sources = self
-                    .sources
-                    .lock()
-                    .values()
-                    .filter_map(Weak::upgrade)
-                    .collect::<Vec<_>>();
-                for source in sources {
-                    (source.deliver)(Err(notify::Error::io(io::Error::from_raw_os_error(
-                        error.raw_os_error().unwrap_or(libc::EIO),
-                    ))));
-                }
-                return;
+                return Err(error);
             }
             let mut progressed = false;
             for event in &ready[..count as usize] {
                 let id = event.u64;
                 if id == 0 {
-                    return;
+                    #[cfg(test)]
+                    if self.force_wait_error.load(Ordering::Acquire) {
+                        return Err(io::Error::from_raw_os_error(libc::EIO));
+                    }
+                    return Ok(());
                 }
-                let source = self.sources.lock().get(&id).and_then(Weak::upgrade);
+                let source = self
+                    .registry
+                    .lock()
+                    .sources
+                    .get(&id)
+                    .and_then(Weak::upgrade);
                 if let Some(source) = source {
                     // Level-triggered epoll keeps the remainder ready for the
                     // next round; it rotates through ready descriptors even if
                     // there are more than fit in the returned array.
-                    progressed |= source.read_once(&mut bytes);
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        source.read_once(&mut bytes)
+                    })) {
+                        Ok(Ok(read)) => progressed |= read,
+                        Ok(Err(error)) => {
+                            self.remove(source.fd.as_raw_fd());
+                            source.fail(notify::Error::io(error));
+                        }
+                        Err(_) => {
+                            self.remove(source.fd.as_raw_fd());
+                            source.fail(notify::Error::generic("inotify event delivery panicked"));
+                        }
+                    }
                 }
             }
             if !progressed {
@@ -282,13 +374,22 @@ impl Reader {
 }
 
 impl Source {
-    fn read_once(&self, bytes: &mut [u8]) -> bool {
+    fn fail(&self, error: notify::Error) {
+        if !self.failed.swap(true, Ordering::AcqRel) {
+            // Report independently of the event callback that may have
+            // panicked, and don't let a failure callback stop other roots.
+            let _ =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.failure)(error)));
+        }
+    }
+
+    fn read_once(&self, bytes: &mut [u8]) -> io::Result<bool> {
         #[cfg(test)]
         if self.paused.load(Ordering::Acquire) {
-            return false;
+            return Ok(false);
         }
         let Some(mut watches) = self.watches.try_lock() else {
-            return false;
+            return Ok(false);
         };
         // SAFETY: fd is live, and bytes is writable for the requested length.
         let count =
@@ -300,10 +401,9 @@ impl Source {
                 error.kind(),
                 io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
             ) {
-                (self.deliver)(Err(notify::Error::io(error)));
-                return true;
+                return Err(error);
             }
-            return false;
+            return Ok(false);
         }
         let events = watches.decode(&bytes[..count as usize]);
         drop(watches);
@@ -314,7 +414,7 @@ impl Source {
             }
             (self.deliver)(Ok(event));
         }
-        true
+        Ok(true)
     }
 }
 

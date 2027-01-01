@@ -142,18 +142,21 @@ impl ProjectWatcher {
         let native_sender = backend_tx.clone();
         #[cfg(test)]
         let repair_started = tests::REPAIR_STARTED.take();
-        let mut watcher = NativeWatcher::new(move |event: notify::Result<Event>| {
-            #[cfg(test)]
-            if allow_native_path
-                .as_ref()
-                .is_some_and(|path| !event.as_ref().is_ok_and(|event| event.paths.contains(path)))
-            {
-                return;
-            }
-            #[cfg(test)]
-            let event = tests::replace_create_with_overflow(event, drop_create.as_deref());
-            let _ = backend_tx.send(event);
-        })?;
+        let failure = backend_tx.clone();
+        let mut watcher = NativeWatcher::new(
+            move |event: notify::Result<Event>| {
+                #[cfg(test)]
+                if allow_native_path.as_ref().is_some_and(|path| {
+                    !event.as_ref().is_ok_and(|event| event.paths.contains(path))
+                }) {
+                    return;
+                }
+                #[cfg(test)]
+                let event = tests::replace_create_with_overflow(event, drop_create.as_deref());
+                let _ = backend_tx.send(event);
+            },
+            move |error| failure.fail(error),
+        )?;
         counters.set_backend_exclusions(
             observed_generation.unwrap_or(0),
             exclusion_paths.clone(),
@@ -767,6 +770,11 @@ impl ProjectWatcher {
                             if tx.send(Err(error)).is_err() {
                                 return Turn::Done;
                             }
+                        }
+                        Ok(Message::Failed(error)) => {
+                            repair.note_loss(crate::watcher_filter::RescanReason::Unknown);
+                            tx.send_terminal_error(error);
+                            return Turn::Done;
                         }
                         Ok(Message::Loss) => {
                             // Report loss immediately, but apply the finite queue

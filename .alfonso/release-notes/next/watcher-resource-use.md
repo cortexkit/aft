@@ -1,1 +1,1 @@
-- **Open projects on Linux** use fewer background threads, even when you keep hundreds of checkouts open.
+- **Open projects on Linux** use fewer background threads, and a stalled checkout is less likely to hold up updates in others.

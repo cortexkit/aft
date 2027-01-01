@@ -56,6 +56,8 @@ impl InboxState {
 
 struct Queue {
     events: VecDeque<RawEvent>,
+    #[cfg(target_os = "linux")]
+    terminal_error: Option<notify::Error>,
     sender_count: usize,
     receiver_alive: bool,
     overflowed: bool,
@@ -64,7 +66,12 @@ struct Queue {
 
 impl Queue {
     fn pop_event(&mut self, max_events: usize) -> Option<RawEvent> {
-        let event = self.events.pop_front()?;
+        let Some(event) = self.events.pop_front() else {
+            #[cfg(target_os = "linux")]
+            return self.terminal_error.take().map(Err);
+            #[cfg(not(target_os = "linux"))]
+            return None;
+        };
         // Retain a small buffer after a burst without reserving any slots at startup.
         if self.events.is_empty() {
             let idle_slots = max_events.min(IDLE_INBOX_SLOTS);
@@ -76,6 +83,10 @@ impl Queue {
     }
 
     fn waiting_for_event(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.terminal_error.is_some() {
+            return false;
+        }
         self.events.is_empty() && self.sender_count != 0
     }
 }
@@ -113,6 +124,25 @@ impl From<mpsc::Sender<RawEvent>> for RawEventSender {
 }
 
 impl RawEventSender {
+    /// Report a backend that will not send again, even if ordinary events
+    /// have filled the queue. The filter still sees retained events first.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn send_terminal_error(&self, error: notify::Error) {
+        match &self.0 {
+            SenderKind::Inbox(state) => {
+                let mut queue = state.queue.lock();
+                if queue.receiver_alive {
+                    queue.terminal_error = Some(error);
+                    state.ready.notify_one();
+                    state.kick_worker();
+                }
+            }
+            SenderKind::Channel(sender) => {
+                let _ = sender.send(Err(error));
+            }
+        }
+    }
+
     /// Drop unwanted events before they occupy an inbox slot or flag overflow.
     #[must_use]
     pub fn filtered(mut self, accept: fn(&RawEvent) -> bool) -> Self {
@@ -162,6 +192,20 @@ impl RawEventSender {
 /// The filter thread's end of the inbox.
 pub struct RawEventReceiver {
     state: Arc<InboxState>,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn terminal_error_follows_retained_events_even_when_the_raw_inbox_is_full() {
+    let (sender, receiver) = raw_event_channel_with_capacity(1);
+    sender
+        .send(Ok(notify::Event::new(notify::EventKind::Other)))
+        .unwrap();
+    sender.send_terminal_error(notify::Error::generic("inotify reader stopped"));
+    assert!(matches!(receiver.try_recv(), Ok(Ok(_))));
+    assert!(
+        matches!(receiver.try_recv(), Ok(Err(error)) if error.to_string() == "inotify reader stopped")
+    );
 }
 
 impl Drop for RawEventReceiver {
@@ -219,6 +263,8 @@ pub fn raw_event_channel_with_capacity(capacity: usize) -> (RawEventSender, RawE
         attachment_root: OnceLock::new(),
         queue: Mutex::new(Queue {
             events: VecDeque::new(),
+            #[cfg(target_os = "linux")]
+            terminal_error: None,
             sender_count: 1,
             receiver_alive: true,
             overflowed: false,

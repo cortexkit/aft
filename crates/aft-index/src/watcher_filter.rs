@@ -2915,8 +2915,11 @@ fn run_watcher<W, E, F>(
                 let pool = match workers::filter() {
                     Ok(pool) => pool,
                     Err(error) => {
-                        let _ = filter
-                            .send_dispatch_final(WatcherDispatchEvent::Error(error.to_string()));
+                        filter.queue_final_dispatch(WatcherDispatchEvent::Error(error.to_string()));
+                        while matches!(
+                            filter.finish_dispatch(&FilterDrive::Thread),
+                            FilterTurn::Ready
+                        ) {}
                         return;
                     }
                 };
@@ -2998,6 +3001,7 @@ struct WatcherFilterThread {
     /// Events the dispatch channel had no room for, oldest first. Changed
     /// paths are merged into one event while they wait; see `hold_event`.
     backlog: VecDeque<WatcherDispatchEvent>,
+    finishing_dispatch: bool,
     overflow_burst: Option<OverflowSummary>,
     loss_burst: loss_burst::LossBurst,
     #[cfg(test)]
@@ -3056,6 +3060,7 @@ impl WatcherFilterThread {
             next_root_check: Instant::now(),
             root_check_requested: Arc::new(AtomicBool::new(false)),
             backlog: VecDeque::new(),
+            finishing_dispatch: false,
             overflow_burst: None,
             loss_burst: loss_burst::LossBurst::default(),
             #[cfg(test)]
@@ -3094,6 +3099,16 @@ impl WatcherFilterThread {
     }
 
     fn step(&mut self, raw_rx: &RawEventReceiver, drive: &mut FilterDrive) -> FilterTurn {
+        if !self.finishing_dispatch {
+            let turn = self.step_live(raw_rx, drive);
+            if !self.finishing_dispatch {
+                return turn;
+            }
+        }
+        self.finish_dispatch(drive)
+    }
+
+    fn step_live(&mut self, raw_rx: &RawEventReceiver, drive: &mut FilterDrive) -> FilterTurn {
         if self
             .overflow_burst
             .as_ref()
@@ -3303,7 +3318,7 @@ impl WatcherFilterThread {
                     }
                     return FilterTurn::Ready;
                 }
-                let _ = self.send_dispatch_final(WatcherDispatchEvent::Error(error.to_string()));
+                self.queue_final_dispatch(WatcherDispatchEvent::Error(error.to_string()));
                 return FilterTurn::Stopped;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -3319,7 +3334,7 @@ impl WatcherFilterThread {
                     if !self.finish_loss_burst() {
                         return FilterTurn::Stopped;
                     }
-                    let _ = self.send_dispatch_final(WatcherDispatchEvent::Error(
+                    self.queue_final_dispatch(WatcherDispatchEvent::Error(
                         "watcher channel disconnected".to_string(),
                     ));
                 }
@@ -3388,7 +3403,7 @@ impl WatcherFilterThread {
         self.raw_paths.clear();
         self.content_only_paths.clear();
         self.removed_paths.clear();
-        let _ = self.send_dispatch_final(WatcherDispatchEvent::RootDeleted);
+        self.queue_final_dispatch(WatcherDispatchEvent::RootDeleted);
         true
     }
 
@@ -3908,24 +3923,27 @@ impl WatcherFilterThread {
         Dispatch::Held
     }
 
-    /// Delivers the backlog and then `event`, waiting for room. Used for the
-    /// last event before the thread stops (root deleted, watcher failure),
-    /// which must not be left in a backlog nobody will retry. Waits by
-    /// sleeping, never in the channel's spinning send. Returns false if
-    /// shutdown was requested or the consumer is gone first.
-    fn send_dispatch_final(&mut self, event: WatcherDispatchEvent) -> bool {
+    /// Once the terminal event is queued, do not consume later native events.
+    /// Finish dispatching the existing ordered backlog before exiting.
+    fn queue_final_dispatch(&mut self, event: WatcherDispatchEvent) {
+        self.finishing_dispatch = true;
         self.backlog.push_back(event);
-        loop {
-            if !self.retry_backlog() {
-                return false;
+    }
+
+    fn finish_dispatch(&mut self, drive: &FilterDrive) -> FilterTurn {
+        if !self.retry_backlog() || self.backlog.is_empty() || self.shutdown.load(Ordering::SeqCst)
+        {
+            return FilterTurn::Stopped;
+        }
+        match drive {
+            FilterDrive::Thread => {
+                thread::sleep(DISPATCH_SEND_POLL_INTERVAL);
+                FilterTurn::Ready
             }
-            if self.backlog.is_empty() {
-                return true;
+            #[cfg(target_os = "linux")]
+            FilterDrive::Shared(_) => {
+                FilterTurn::Idle(Instant::now() + DISPATCH_SEND_POLL_INTERVAL)
             }
-            if self.shutdown.load(Ordering::SeqCst) {
-                return false;
-            }
-            thread::sleep(DISPATCH_SEND_POLL_INTERVAL);
         }
     }
 
@@ -4198,6 +4216,52 @@ pub fn take_watcher_overflow_logs_for_test() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::test_helpers::filter_with_full_dispatch_channel;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shared_filter_parks_a_full_final_dispatch_and_preserves_its_order() {
+        use super::*;
+
+        let root = tempfile::tempdir().unwrap();
+        let (dispatch, events) = crossbeam_channel::bounded(1);
+        let (raw, inbox) = raw_event_channel();
+        let first = WatcherDispatchEvent::Paths(vec![root.path().join("first")]);
+        let second = WatcherDispatchEvent::Paths(vec![root.path().join("second")]);
+        let terminal = WatcherDispatchEvent::Error("stopped".into());
+        dispatch.send(first.clone()).unwrap();
+        let mut filter = WatcherFilterThread::new(
+            WatcherFilterConfig::new(root.path().to_path_buf(), None),
+            Arc::default(),
+            Arc::default(),
+            dispatch,
+            Arc::default(),
+        );
+        filter.backlog.push_back(second.clone());
+        filter.queue_final_dispatch(terminal.clone());
+        raw.send(Ok(notify::Event::new(notify::EventKind::Other)))
+            .unwrap();
+
+        let mut drive = FilterDrive::Shared(None);
+        assert!(matches!(
+            filter.step(&inbox, &mut drive),
+            FilterTurn::Idle(_)
+        ));
+        assert_eq!(events.try_recv().unwrap(), first);
+        assert!(matches!(
+            filter.step(&inbox, &mut drive),
+            FilterTurn::Idle(_)
+        ));
+        assert_eq!(events.try_recv().unwrap(), second);
+        assert!(matches!(
+            filter.step(&inbox, &mut drive),
+            FilterTurn::Stopped
+        ));
+        assert_eq!(events.try_recv().unwrap(), terminal);
+        assert!(
+            inbox.try_recv().is_ok(),
+            "a final dispatch must not consume later events"
+        );
+    }
 
     fn take_overflow_logs_for_root(root: &std::path::Path) -> Vec<String> {
         let label = format!(" root={} exclusions=[", root.display());
