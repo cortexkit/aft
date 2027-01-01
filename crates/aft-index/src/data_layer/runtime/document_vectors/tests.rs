@@ -81,6 +81,7 @@ fn document_fill_timer_does_not_read_finished_files_or_membership() {
                 search: SearchConfig::default(),
                 checkout_retention: Duration::from_secs(3600),
                 read_deny: Vec::new(),
+                scans: false,
             }));
             checkout.configure_document_text(super::super::documents::Settings {
                 cache: cache.to_path_buf(),
