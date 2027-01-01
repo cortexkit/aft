@@ -237,7 +237,7 @@ fn clean_root(
     if root.join(aft_index::document_plane::DIRECTORY).is_dir() {
         report.keep(
             "vectors",
-            "Document vectors use the Local AI Engine or your provider.".into(),
+            "Document vectors use the Local AI Engine or your provider.",
         );
     }
 }

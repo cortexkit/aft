@@ -203,6 +203,8 @@ impl Scope {
         );
         if let Some(report) = report {
             let mut hits = corpus.into_inner().ranked();
+            // A named document in a Git checkout keeps the word-only order.
+            let strict_tier = meaning.is_some() && exact_before_diversity(question, &query);
             if let Some(meaning) = meaning {
                 (hits, scope.meaning) =
                     meaning.rank(ctx, question, hits, &report, deadline, started);
@@ -211,7 +213,7 @@ impl Scope {
                 hits,
                 pattern,
                 query.is_empty(),
-                exact_before_diversity(question, &query),
+                strict_tier,
                 report,
             )));
         }
