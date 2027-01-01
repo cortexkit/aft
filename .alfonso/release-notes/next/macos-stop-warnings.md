@@ -1,1 +1,0 @@
-- **Stop and time limits on Mac** no longer warn about child processes that AFT can confirm have already exited.

@@ -1,1 +1,0 @@
-- **Track Changes in Word** shows which Fonso made each edit, instead of listing every edit under CortexKit.
