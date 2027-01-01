@@ -48,12 +48,19 @@ struct Slot;
 
 impl Slot {
     fn acquire() -> Option<Self> {
-        PENDING
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
-                (pending < 2).then_some(pending + 1)
-            })
-            .ok()?;
-        Some(Self)
+        let mut pending = PENDING.load(Ordering::Acquire);
+        while pending < 2 {
+            match PENDING.compare_exchange_weak(
+                pending,
+                pending + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(current) => pending = current,
+            }
+        }
+        None
     }
 }
 
