@@ -1,1 +1,0 @@
-- When you say no to the cost of a run that would tell a Fonso about a finished command, AFT doesn't ask for it again. The command's result stays readable.

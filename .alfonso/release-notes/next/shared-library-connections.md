@@ -1,1 +1,0 @@
-- AFT finds CortexKit in a Remote Desktop session on Windows Server, too.

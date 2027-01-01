@@ -1,1 +1,0 @@
-- On Linux, projects share file watchers when no more watchers can be opened. If AFT still can't watch a folder, indexed answers warn that outside edits may be missing.

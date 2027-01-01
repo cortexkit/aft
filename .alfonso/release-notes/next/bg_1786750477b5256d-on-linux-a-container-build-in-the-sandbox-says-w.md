@@ -1,1 +1,0 @@
-- On Linux, **Bash** explains when the sandbox blocks a rootless container build, instead of leaving you with only “No space left on device.”
