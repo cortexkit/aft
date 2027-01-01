@@ -1518,7 +1518,7 @@ fn each_line_terminal_rate_exemption_is_one_summary_line() {
     assert!(frame.batch.as_ref().unwrap().lines.is_empty());
     assert_eq!(frame.context.lines().count(), 1);
     assert!(frame.context.contains("7 matching lines dropped"));
-    assert!(frame.context.contains("stderr_offset: 123"));
+    assert!(frame.context.contains("stderrOffset: 123"));
     assert!(!frame.context.contains("ERROR a"));
 }
 

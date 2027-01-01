@@ -15,13 +15,29 @@ pub(super) fn install(conn: &Connection) -> rusqlite::Result<()> {
             PRIMARY KEY (harness, session_id, task_id, started_at),
             FOREIGN KEY (harness, session_id, task_id)
                 REFERENCES bash_tasks (harness, session_id, task_id) ON DELETE CASCADE
-        ) WITHOUT ROWID;
-        DELETE FROM personal_bash_task_claims AS claim WHERE NOT EXISTS (
+        ) WITHOUT ROWID;",
+    )?;
+    const LEFT_OVER: &str = "NOT EXISTS (
             SELECT 1 FROM bash_tasks AS task
              WHERE task.harness = claim.harness AND task.session_id = claim.session_id
                AND task.task_id = claim.task_id AND task.started_at = claim.started_at
-        );",
-    )
+        )";
+    // A DELETE takes the write lock even when it deletes nothing, and every
+    // opening would then wait for whoever is writing.
+    let any: bool = conn.query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM personal_bash_task_claims AS claim WHERE {LEFT_OVER})"
+        ),
+        [],
+        |row| row.get(0),
+    )?;
+    if any {
+        conn.execute(
+            &format!("DELETE FROM personal_bash_task_claims AS claim WHERE {LEFT_OVER}"),
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 pub fn claim(

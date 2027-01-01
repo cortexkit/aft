@@ -619,7 +619,7 @@ impl BgTaskRegistry {
     pub fn notice_metadata(&self, task_id: &str) -> Option<PersistedTask> {
         let task = self.task(task_id)?;
         let mut metadata = task.lock_state().ok()?.metadata.clone();
-        metadata.launching_identity = self.task_effective_owner(&task);
+        metadata.launching_identity = self.metadata_effective_owner(&metadata);
         metadata.completion_delivered |= task
             .db_write_order
             .recovered_reply_delivered

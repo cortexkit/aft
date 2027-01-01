@@ -5,7 +5,7 @@
   "watch_id": "watch-ready",
   "match_text": "matching lines",
   "match_offset": 123,
-  "context": "7 matching lines dropped. Read them with bash_status({ task_id: \"bash-running\", stderr_offset: 123 }).",
+  "context": "7 matching lines dropped. Read them with bash_status({ taskId: \"bash-running\", stderrOffset: 123 }).",
   "once": false,
   "reason": "pattern_match",
   "batch": {

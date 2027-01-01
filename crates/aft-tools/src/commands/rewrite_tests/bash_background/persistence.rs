@@ -34,6 +34,7 @@ mod tests {
             "kill_state.rs",
             "launch.rs",
             "launch_reply.rs",
+            "legacy_adoption.rs",
             "live_delivery.rs",
             "live_process_count.rs",
             "mod.rs",
