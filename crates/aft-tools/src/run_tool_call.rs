@@ -1305,7 +1305,7 @@ fn run_tool_call_with_origin(
             // Keep these clocks on the diagnostic path, not in response text.
             let outline_started =
                 (prepared.request.command == "outline" && phase_trace.is_some()).then(Instant::now);
-            let (watcher_pending, callgraph_pending) =
+            let (watcher_gap, callgraph_pending) =
                 crate::response_finalize::query_pending(app_ctx, &prepared.request.command);
             let requester = callgraph_pending.as_ref().map(|_| {
                 (
@@ -1327,7 +1327,7 @@ fn run_tool_call_with_origin(
                 crate::commands::inspect::attach_tool_call_watcher_gap(
                     &prepared.request,
                     &mut response,
-                    watcher_pending,
+                    watcher_gap,
                 );
                 response
             } else {
@@ -1345,7 +1345,7 @@ fn run_tool_call_with_origin(
             glob_summary = glob_phases.and_then(|scope| scope.finish());
             response = crate::bounded_io::finish_response(response);
             if !is_inspect {
-                crate::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
+                crate::response_finalize::attach_watcher_gap(&mut response, watcher_gap);
             }
             if let Some((req_id, session)) = &requester {
                 crate::response_finalize::attach_request_callgraph_pending_gaps(
@@ -1678,6 +1678,8 @@ mod tests {
         config.inspect.categories.todos = false;
         let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
         ctx.set_harness(crate::harness::Harness::Opencode);
+        let (_event_tx, event_rx) = crate::watcher_filter::watcher_dispatch_channel();
+        let live = install_synthetic_live_watcher(&ctx, event_rx);
         let inspect = |request_id: &str| {
             let args = json!({"scope":"note.rs", "sections":["todos"]});
             let tool_ctx = ToolCallContext {
@@ -1720,6 +1722,37 @@ mod tests {
             "{}",
             pending.text
         );
+
+        drop(_arrival);
+        drop(live);
+        ctx.stop_watcher_runtime();
+        let unwatched = inspect("watcher-unavailable");
+        let notice = crate::response_finalize::WATCHER_UNAVAILABLE_NOTICE;
+        assert_eq!(
+            unwatched.response.data["gaps"][0]["kind"],
+            "watcher_unavailable"
+        );
+        assert_eq!(unwatched.response.data["inspect_terminal"], "partial");
+        assert_eq!(
+            unwatched.text.lines().next(),
+            Some(format!("PARTIAL: {notice}").as_str())
+        );
+    }
+
+    fn install_synthetic_live_watcher(
+        ctx: &AppContext,
+        rx: crossbeam_channel::Receiver<crate::watcher_filter::WatcherDispatchEvent>,
+    ) -> std::sync::mpsc::Sender<()> {
+        let (live, release) = std::sync::mpsc::channel::<()>();
+        let join = std::thread::spawn(move || {
+            let _ = release.recv();
+        });
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        ctx.install_watcher_runtime(
+            rx,
+            crate::watcher_filter::WatcherThreadHandle::new(stop, join),
+        );
+        live
     }
 
     /// Between the first lost event and the recovery that follows the burst,
@@ -1738,6 +1771,10 @@ mod tests {
             },
         );
         ctx.set_harness(crate::harness::Harness::Opencode);
+        // Keep a live synthetic watcher installed so this checks loss recovery,
+        // not the separate case of a project that has no watcher at all.
+        let (_event_tx, event_rx) = crate::watcher_filter::watcher_dispatch_channel();
+        let _live = install_synthetic_live_watcher(&ctx, event_rx);
         let ask = |tool: &str| {
             let args = json!({"pattern": "needle", "query": "needle"});
             let tool_ctx = ToolCallContext {
@@ -2336,7 +2373,7 @@ mod tests {
             },
         );
         let (tx, rx) = crate::watcher_filter::watcher_dispatch_channel();
-        *ctx.watcher_rx().lock() = Some(rx);
+        let _live = install_synthetic_live_watcher(&ctx, rx);
         tx.send(crate::watcher_filter::WatcherDispatchEvent::Paths(vec![
             file,
         ]))

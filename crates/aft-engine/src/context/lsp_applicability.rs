@@ -223,9 +223,11 @@ impl Drop for ProjectApplicabilityHold {
     }
 }
 
-/// Tells the applicability walks how the start of one project file watcher
-/// goes. A root's first walk waits for it, because only a walk that starts once
-/// the watcher reports changes stays valid.
+pub use super::watcher_slice::WatcherStartup;
+
+/// Reports one watcher's startup to readers and applicability walks. A root's
+/// first walk waits for it, because only a walk that starts once the watcher
+/// reports changes stays valid.
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct ProjectWatcherStart {
@@ -234,6 +236,7 @@ pub struct ProjectWatcherStart {
     applicability: Weak<ProjectApplicability>,
     root: PathBuf,
     attached: Arc<AtomicBool>,
+    startup: Arc<WatcherStartup>,
 }
 
 impl ProjectWatcherStart {
@@ -249,6 +252,7 @@ impl ProjectWatcherStart {
 
     /// The watcher is installed, which discarded every earlier walk.
     pub fn installed(&self) {
+        self.startup.installed(&self.attached);
         if self.attached.load(Ordering::SeqCst) {
             if let Some(applicability) = self.applicability.upgrade() {
                 applicability.watcher_reports_changes();
@@ -259,6 +263,7 @@ impl ProjectWatcherStart {
     /// The operating system reports changes from now on.
     pub fn attached(&self) {
         self.attached.store(true, Ordering::SeqCst);
+        self.startup.attached();
         let Some(applicability) = self.applicability.upgrade() else {
             return;
         };
@@ -283,6 +288,7 @@ impl ProjectWatcherStart {
 
     /// The watcher could not attach, so nothing will report changes.
     pub fn failed(&self) {
+        self.startup.failed();
         if let Some(applicability) = self.applicability.upgrade() {
             applicability
                 .progress
@@ -294,11 +300,16 @@ impl ProjectWatcherStart {
 impl AppContext {
     /// Start reporting a file watcher for `root` to the applicability walks.
     #[doc(hidden)]
-    pub fn project_watcher_start(&self, root: &Path) -> ProjectWatcherStart {
+    pub fn project_watcher_start(
+        &self,
+        root: &Path,
+        startup: Arc<WatcherStartup>,
+    ) -> ProjectWatcherStart {
         ProjectWatcherStart {
             applicability: Arc::downgrade(&self.project_applicability),
             root: root.to_path_buf(),
             attached: Arc::new(AtomicBool::new(false)),
+            startup,
         }
     }
 

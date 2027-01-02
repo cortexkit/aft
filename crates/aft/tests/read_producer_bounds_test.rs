@@ -6,6 +6,9 @@ use serde_json::{json, Value};
 use std::{fs, path::Path};
 
 fn read_response(root: &Path, file: &Path, extra: Value) -> Response {
+    aft_documents::DocumentReader::set_executable_for_test(
+        crate::test_helpers::aft_binary::source_binary(),
+    );
     let ctx = AppContext::new(
         default_language_provider_factory(),
         crate::context_storage::isolate(Config {
@@ -145,6 +148,129 @@ fn concurrent_image_reads_all_attach() {
         let attachments = response.data["attachments"].as_array().unwrap();
         assert_eq!(attachments.len(), 1, "{}", response.data);
         assert_eq!(attachments[0]["kind"], "image");
+    }
+}
+
+#[test]
+fn read_picture_reader_rejects_bad_inputs_and_recovers() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("picture.png");
+    fs::write(&path, b"\x89PNG\r\n\x1a\nnot a png").unwrap();
+    let broken = read_response(temp.path(), &path, json!({}));
+    assert!(broken.success, "{}", broken.data);
+    assert_eq!(broken.data["attachments"], json!([]));
+    assert!(broken.data["attachment_omitted_reason"]
+        .as_str()
+        .unwrap()
+        .starts_with("image decode failed:"));
+
+    // The compressed file is small; only a reader that inspects the image
+    // header can detect that a side exceeds the decode limit.
+    image::DynamicImage::new_rgb8(16_385, 1)
+        .save(&path)
+        .unwrap();
+    let oversized = read_response(temp.path(), &path, json!({}));
+    assert!(oversized.success, "{}", oversized.data);
+    assert_eq!(oversized.data["attachments"], json!([]));
+    assert!(oversized.data["attachment_omitted_reason"]
+        .as_str()
+        .unwrap()
+        .starts_with("image exceeds processing limits:"));
+
+    use base64::Engine as _;
+    image::DynamicImage::new_rgb8(5, 6).save(&path).unwrap();
+    let reply = read_response(temp.path(), &path, json!({}));
+    let attachment = &reply.data["attachments"][0];
+    assert_eq!(attachment["width"], 5, "{}", reply.data);
+    assert_eq!(attachment["height"], 6);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(attachment["data"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(bytes, fs::read(&path).unwrap());
+}
+
+#[test]
+fn read_picture_does_not_decode_locally_without_a_reader() {
+    const ISOLATED: &str = "AFT_TEST_PICTURE_WITHOUT_READER";
+    let temp = tempfile::tempdir().unwrap();
+    if std::env::var_os(ISOLATED).is_none() {
+        // The reader executable override is process-wide. Set it in an isolated
+        // harness invocation, leaving every other test on the real reader.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "read_producer_bounds_test::read_picture_does_not_decode_locally_without_a_reader",
+            ])
+            .env(ISOLATED, "1")
+            .env(
+                "AFT_TEST_AFT_BINARY",
+                temp.path().join("reader-does-not-exist"),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+
+    let path = temp.path().join("valid.png");
+    image::DynamicImage::new_rgb8(5, 6).save(&path).unwrap();
+    let reply = read_response(temp.path(), &path, json!({}));
+    assert!(reply.success, "{}", reply.data);
+    assert_eq!(reply.data["attachments"], json!([]));
+    assert!(reply.data["attachment_omitted_reason"]
+        .as_str()
+        .unwrap()
+        .starts_with("image decode failed: could not launch document reader:"));
+}
+
+#[test]
+fn read_picture_preserves_alpha_and_applies_orientation_through_pipe() {
+    use base64::Engine as _;
+    use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("rotated.png");
+    let image = RgbaImage::from_fn(1600, 400, |_, y| {
+        if y < 200 {
+            Rgba([200, 30, 40, 128])
+        } else {
+            Rgba([40, 100, 180, 255])
+        }
+    });
+    let mut encoder = PngEncoder::new(fs::File::create(&path).unwrap());
+    // Little-endian TIFF image directory with one Orientation entry (6 = rotate 90°).
+    encoder
+        .set_exif_metadata(
+            b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0".to_vec(),
+        )
+        .unwrap();
+    encoder
+        .write_image(image.as_raw(), 1600, 400, ExtendedColorType::Rgba8)
+        .unwrap();
+
+    let reply = read_response(temp.path(), &path, json!({}));
+    let attachment = &reply.data["attachments"][0];
+    assert_eq!(attachment["orientation_applied"], true, "{}", reply.data);
+    assert_eq!(attachment["source_width"], 400);
+    assert_eq!(attachment["source_height"], 1600);
+    assert_eq!(attachment["mime"], "image/png");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(attachment["data"].as_str().unwrap())
+        .unwrap();
+    let image = image::load_from_memory(&bytes).unwrap().into_rgba8();
+    assert_eq!(image.dimensions(), (256, 1024));
+    assert_eq!(*image.get_pixel(30, 100), Rgba([40, 100, 180, 255]));
+    let pixel = image.get_pixel(220, 100);
+    // The alpha-aware resizer can round color channels by one sample.
+    assert_eq!(pixel[3], 128);
+    for (actual, expected) in pixel.0.into_iter().zip([200, 30, 40]) {
+        assert!(actual.abs_diff(expected) <= 1, "{pixel:?}");
     }
 }
 

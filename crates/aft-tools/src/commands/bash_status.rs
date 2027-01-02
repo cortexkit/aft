@@ -647,6 +647,7 @@ pub(crate) fn append_ending_notices(
         snapshot.saved_key_write_refused,
         snapshot.macos_exec_refusal,
         snapshot.windows_msys_refusal,
+        snapshot.linux_namespace_refusal.as_ref(),
         snapshot.secret_restart_notice_at,
         trailer.as_deref(),
     );

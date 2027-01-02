@@ -33,7 +33,7 @@ mod callgraph_store_for_ops_tests {
         let _hook = install_pending_capture_hook_for_test(hook);
         let (watcher, callgraph) = crate::response_finalize::query_pending(ctx, "call_tree");
         let mut response = crate::protocol::Response::success("cg", json!({"children": ["stale"]}));
-        crate::response_finalize::attach_watcher_query_gap(&mut response, watcher);
+        crate::response_finalize::attach_watcher_gap(&mut response, watcher);
         crate::response_finalize::attach_callgraph_pending_gaps(&mut response, callgraph.as_ref());
         response
     }

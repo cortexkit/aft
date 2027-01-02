@@ -83,6 +83,10 @@ pub(super) const PODMAN: EnvRules = env!(
     pointing: &[endpoint("CONTAINER_HOST"), path("REGISTRY_AUTH_FILE"), path("CONTAINER_SSHKEY")],
     choosing: &["CONTAINER_CONNECTION"],
 );
+pub(super) const BUILDAH: EnvRules = env!(
+    pointing: &[path("REGISTRY_AUTH_FILE")],
+    choosing: &["BUILDAH_ISOLATION", "STORAGE_DRIVER"],
+);
 pub(super) const NODE: EnvRules = env!(
     carrying: &[
         N("NPM_TOKEN"), N("NODE_AUTH_TOKEN"), N("NPM_AUTH_TOKEN"), N("BUN_AUTH_TOKEN"),

@@ -2115,7 +2115,7 @@ pub struct AppContext {
     semantic_refresh_circuit: Arc<SemanticRefreshCircuit>,
     semantic_embedding_model:
         Arc<parking_lot::Mutex<Option<crate::semantic_index::EmbeddingModel>>>,
-    watcher_runtime_lock: parking_lot::Mutex<()>,
+    watcher_runtime_lock: parking_lot::Mutex<watcher_slice::WatcherRuntimeState>,
     watcher: parking_lot::Mutex<Option<RecommendedWatcher>>,
     watcher_rx: parking_lot::Mutex<Option<crossbeam_channel::Receiver<WatcherDispatchEvent>>>,
     watcher_drain_slice: parking_lot::Mutex<Option<WatcherDrainSliceState>>,
@@ -2406,7 +2406,7 @@ pub fn callgraph_cold_build_spawn_count_for_test() -> usize {
 
 mod lsp_access;
 mod lsp_applicability;
-pub use lsp_applicability::{ProjectApplicabilityHold, ProjectWatcherStart};
+pub use lsp_applicability::{ProjectApplicabilityHold, ProjectWatcherStart, WatcherStartup};
 mod post_edit_diagnostics;
 mod revoke_policy;
 mod route_lifetime;
@@ -2628,7 +2628,7 @@ impl AppContext {
             semantic_refresh_retry_attempts: parking_lot::Mutex::new(BTreeMap::new()),
             semantic_refresh_circuit: Arc::new(SemanticRefreshCircuit::default()),
             semantic_embedding_model: Arc::new(parking_lot::Mutex::new(None)),
-            watcher_runtime_lock: parking_lot::Mutex::new(()),
+            watcher_runtime_lock: parking_lot::Mutex::default(),
             watcher: parking_lot::Mutex::new(None),
             watcher_rx: parking_lot::Mutex::new(None),
             watcher_drain_slice: parking_lot::Mutex::new(None),

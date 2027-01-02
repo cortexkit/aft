@@ -83,10 +83,17 @@ fn doctor_conformance_kit() {
         .filter_map(|rule| matches!(rule.outcome, Outcome::Skipped { .. }).then_some(rule.name))
         .collect();
     // The quick and full checks have the same findings, and the config repair
-    // does not need to stop the daemon. The other rules must run and pass.
+    // does not need to stop the daemon. It also sends no sentence and no progress
+    // of its own. The other rules must run and pass.
     assert_eq!(
         skipped,
-        ["fix.module_running", "fix.full_recheck"],
+        [
+            "fix.module_running",
+            "fix.full_recheck",
+            "fix.unasked_sentence",
+            "fix.unasked_progress",
+            "fix.progress_stderr_only",
+        ],
         "{results:?}"
     );
     assert!(

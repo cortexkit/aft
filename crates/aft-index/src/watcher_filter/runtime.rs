@@ -14,6 +14,7 @@ pub struct WatcherThreadHandle {
     attachment_reconcile: Option<Arc<AtomicBool>>,
     /// Set by the thread once its backend reports the root's events.
     attached: Option<Arc<AtomicBool>>,
+    started_at: Instant,
     /// Set with `attached`, when the index still has to be compared with the
     /// files for what changed before.
     attached_at: Option<Arc<OnceLock<Instant>>>,
@@ -38,6 +39,7 @@ impl WatcherThreadHandle {
             repair: Default::default(),
             attachment_reconcile: None,
             attached: None,
+            started_at: Instant::now(),
             attached_at: None,
         }
     }
@@ -60,6 +62,13 @@ impl WatcherThreadHandle {
         self.attached
             .as_ref()
             .filter(|attached| attached.load(Ordering::Acquire))
+    }
+
+    #[doc(hidden)]
+    pub fn attachment_timed_out(&self, now: Instant) -> bool {
+        self.attached.is_some()
+            && self.attached_flag().is_none()
+            && now.duration_since(self.started_at) >= WATCHER_STARTUP_GRACE
     }
 
     #[doc(hidden)]

@@ -508,6 +508,9 @@ macro_rules! skip_if_landlock_absent {
 #[cfg(all(feature = "test-hooks", any(target_os = "linux", target_os = "macos")))]
 #[path = "sandbox_launch_probe/door_shims.rs"]
 mod door_shims;
+#[cfg(target_os = "linux")]
+#[path = "sandbox_launch_probe/linux_namespace.rs"]
+mod linux_namespace;
 #[cfg(all(feature = "test-hooks", any(target_os = "linux", target_os = "macos")))]
 #[path = "sandbox_launch_probe/program_door.rs"]
 mod program_door;

@@ -94,8 +94,7 @@ fn dispatch_on_route_inner(req: RawRequest, ctx: &AppContext) -> Response {
     let _config_pin = ctx.pin_config();
     #[cfg(test)]
     dispatch_config_probe_for_test(ctx);
-    let (watcher_pending, callgraph_pending) =
-        aft::response_finalize::query_pending(ctx, &req.command);
+    let (watcher_gap, callgraph_pending) = aft::response_finalize::query_pending(ctx, &req.command);
     let requester = (req.id.clone(), req.session().to_owned());
     let _finish_undo_steps = (req.command != "configure"
         && !aft::run_tool_call::is_read_only_request(&req))
@@ -130,7 +129,7 @@ fn dispatch_on_route_inner(req: RawRequest, ctx: &AppContext) -> Response {
     if !wraps_tool {
         aft::context::confinement::count_denied(&mut response);
     }
-    aft::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
+    aft::response_finalize::attach_watcher_gap(&mut response, watcher_gap);
     aft::response_finalize::attach_request_callgraph_pending_gaps(
         &mut response,
         callgraph_pending.as_ref(),

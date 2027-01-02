@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
+use aft_documents::process::picture_is_opaque as image_is_opaque;
 use image::codecs::gif::GifEncoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
@@ -34,17 +35,6 @@ pub(super) fn caller_is_broca() -> bool {
         .and_then(|identity| identity.principal)
         .as_deref()
         == Some(BROCA_PRINCIPAL)
-}
-
-pub(super) fn image_is_opaque(image: &DynamicImage) -> bool {
-    match image {
-        DynamicImage::ImageLumaA8(image) => image.pixels().all(|pixel| pixel.0[1] == u8::MAX),
-        DynamicImage::ImageRgba8(image) => image.pixels().all(|pixel| pixel.0[3] == u8::MAX),
-        DynamicImage::ImageLumaA16(image) => image.pixels().all(|pixel| pixel.0[1] == u16::MAX),
-        DynamicImage::ImageRgba16(image) => image.pixels().all(|pixel| pixel.0[3] == u16::MAX),
-        DynamicImage::ImageRgba32F(image) => image.pixels().all(|pixel| pixel.0[3] == 1.0),
-        _ => !image.color().has_alpha(),
-    }
 }
 
 /// Pixel bytes, dimensions and color type for a lossless encoder. An 8-bit
@@ -251,8 +241,10 @@ pub(super) fn encode_resized_image(
             if let Ok(bytes) = encode_png(image) {
                 candidates.push((bytes, ImageKind::Png.mime()));
             }
-            if let Ok(bytes) = encode_jpeg(image) {
-                candidates.push((bytes, ImageKind::Jpeg.mime()));
+            if image_is_opaque(image) {
+                if let Ok(bytes) = encode_jpeg(image) {
+                    candidates.push((bytes, ImageKind::Jpeg.mime()));
+                }
             }
             candidates
                 .into_iter()
@@ -284,7 +276,7 @@ pub(super) fn encode_gif(image: &DynamicImage) -> Result<Vec<u8>, String> {
 }
 
 /// Lossless WebP over RGBA8, used for the WebP candidate when a non-Broca caller
-/// reads a WebP input and keeps its smallest-of-three format choice.
+/// reads a WebP input and chooses the smallest compatible output format.
 pub(super) fn encode_webp_lossless(image: &DynamicImage) -> Result<Vec<u8>, String> {
     let rgba = image.to_rgba8();
     let (width, height) = rgba.dimensions();
@@ -1306,6 +1298,39 @@ mod tests {
 
     fn decoded_attachment_bytes(attachment: &serde_json::Map<String, Value>) -> Vec<u8> {
         attachment_bytes(attachment)
+    }
+
+    #[test]
+    fn scaled_webp_with_transparency_excludes_smaller_jpeg() {
+        let image = noisy_rgb_fixture(128, 128, 0x1234_5678, true);
+        let png = encode_png(&image).unwrap();
+        let webp = encode_webp_lossless(&image).unwrap();
+        assert!(encode_jpeg(&image).unwrap().len() < png.len().min(webp.len()));
+        let (bytes, mime) =
+            encode_resized_image(&image, ImageKind::WebP, false, Instant::now()).unwrap();
+        assert!(matches!(mime, "image/png" | "image/webp"));
+        assert_eq!(
+            image::load_from_memory(&bytes).unwrap().to_rgba8(),
+            image.to_rgba8()
+        );
+    }
+
+    #[test]
+    fn scaled_webp_with_opaque_alpha_keeps_smaller_jpeg() {
+        let image = noisy_rgb_fixture(128, 128, 0x1234_5678, false);
+        assert!(image.color().has_alpha());
+        let jpeg = encode_jpeg(&image).unwrap();
+        assert!(
+            jpeg.len()
+                < encode_png(&image)
+                    .unwrap()
+                    .len()
+                    .min(encode_webp_lossless(&image).unwrap().len())
+        );
+        assert_eq!(
+            encode_resized_image(&image, ImageKind::WebP, false, Instant::now()).unwrap(),
+            (jpeg, "image/jpeg")
+        );
     }
 
     #[test]

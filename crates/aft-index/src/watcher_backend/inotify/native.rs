@@ -1,21 +1,19 @@
-//! One reader for independent kernel queues. Each root keeps its own queue so
-//! an inotify overflow never invalidates another root's watches.
+//! One reader for the kernel queues. Projects get independent queues unless
+//! the kernel refuses another instance.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{CString, OsStr};
+use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 
-use notify::event::{
-    CreateKind, DataChange, Flag, MetadataKind, ModifyKind, RemoveKind, RenameMode,
-};
-use notify::{Event, EventKind, RecursiveMode};
+use notify::{Event, RecursiveMode};
 use parking_lot::Mutex;
+
+mod watches;
+use watches::Watches;
 
 #[cfg(test)]
 mod tests;
@@ -24,22 +22,12 @@ pub(super) const READ_BYTES: usize = 4096;
 const READY_FDS: usize = 64;
 type ReaderSlot = Mutex<Option<Arc<Reader>>>;
 static READER: ReaderSlot = parking_lot::const_mutex(None);
-const MASK: u32 = libc::IN_ATTRIB
-    | libc::IN_CREATE
-    | libc::IN_DELETE
-    | libc::IN_DELETE_SELF
-    | libc::IN_MODIFY
-    | libc::IN_MOVE_SELF
-    | libc::IN_MOVED_FROM
-    | libc::IN_MOVED_TO;
-
 type Handler = Box<dyn Fn(notify::Result<Event>) + Send + Sync>;
 
 struct Source {
     fd: OwnedFd,
     watches: Mutex<Watches>,
-    deliver: Handler,
-    failure: Box<dyn Fn(notify::Error) + Send + Sync>,
+    projects: Mutex<Arc<BTreeMap<u64, Arc<Project>>>>,
     failed: AtomicBool,
     #[cfg(test)]
     paused: Arc<std::sync::atomic::AtomicBool>,
@@ -47,11 +35,10 @@ struct Source {
     overflows: Arc<AtomicU64>,
 }
 
-#[derive(Default)]
-struct Watches {
-    descriptors: BTreeMap<PathBuf, i32>,
-    paths: BTreeMap<i32, BTreeSet<PathBuf>>,
-    rename: Option<(u32, Vec<PathBuf>)>,
+struct Project {
+    deliver: Handler,
+    failure: Box<dyn Fn(notify::Error) + Send + Sync>,
+    failed: AtomicBool,
 }
 
 struct Reader {
@@ -74,6 +61,7 @@ pub(super) struct NativeWatcher {
     slot: &'static ReaderSlot,
     reader: Arc<Reader>,
     source: Arc<Source>,
+    source_id: u64,
     id: u64,
 }
 
@@ -82,30 +70,27 @@ impl NativeWatcher {
         deliver: impl Fn(notify::Result<Event>) + Send + Sync + 'static,
         failure: impl Fn(notify::Error) + Send + Sync + 'static,
     ) -> notify::Result<Self> {
-        Self::new_in(&READER, deliver, failure)
+        Self::new_with_init(&READER, deliver, failure, open_inotify)
     }
 
-    fn new_in(
+    fn new_with_init(
         slot: &'static ReaderSlot,
         deliver: impl Fn(notify::Result<Event>) + Send + Sync + 'static,
         failure: impl Fn(notify::Error) + Send + Sync + 'static,
+        init: impl FnOnce() -> io::Result<OwnedFd>,
     ) -> notify::Result<Self> {
-        // SAFETY: inotify_init1 has no pointer arguments and returns a new descriptor.
-        let fd = owned(unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) })?;
-        let source = Arc::new(Source {
-            fd,
-            watches: Mutex::default(),
-            deliver: Box::new(deliver),
-            failure: Box::new(failure),
-            failed: AtomicBool::new(false),
-            #[cfg(test)]
-            paused: Arc::default(),
-            #[cfg(test)]
-            overflows: Arc::default(),
-        });
         let mut active = slot.lock();
+        let fd = match init() {
+            Ok(fd) => Some(fd),
+            Err(error) if error.raw_os_error() == Some(libc::EMFILE) => None,
+            Err(error) => return Err(notify::Error::io(error)),
+        };
+        let exhausted = || notify::Error::io(io::Error::from_raw_os_error(libc::EMFILE));
         loop {
             if active.is_none() {
+                if fd.is_none() {
+                    return Err(exhausted());
+                }
                 *active = Some(Reader::start()?);
             }
             let reader = active.as_ref().unwrap().clone();
@@ -117,22 +102,32 @@ impl NativeWatcher {
                 continue;
             }
             let id = reader.next_id.fetch_add(1, Ordering::Relaxed);
-            if let Err(error) = reader.add(source.fd.as_raw_fd(), id) {
-                if registry.sources.is_empty() {
-                    *active = None;
-                    drop(registry);
-                    reader.stop();
+            let project = Arc::new(Project {
+                deliver: Box::new(deliver),
+                failure: Box::new(failure),
+                failed: AtomicBool::new(false),
+            });
+            let (source_id, source) = if let Some(fd) = fd {
+                let source = Arc::new(Source::new(fd, id, project));
+                if let Err(error) = reader.add(source.fd.as_raw_fd(), id) {
+                    if registry.sources.is_empty() {
+                        *active = None;
+                        drop(registry);
+                        reader.stop();
+                    }
+                    return Err(error);
                 }
-                return Err(error);
-            }
-            // The epoll event may already be ready, but the reader cannot
-            // look up this registration until the registry lock is released.
-            registry.sources.insert(id, Arc::downgrade(&source));
+                registry.sources.insert(id, Arc::downgrade(&source));
+                (id, source)
+            } else {
+                registry.share(id, project).ok_or_else(exhausted)?
+            };
             drop(registry);
             return Ok(Self {
                 slot,
                 reader,
                 source,
+                source_id,
                 id,
             });
         }
@@ -140,43 +135,17 @@ impl NativeWatcher {
 
     pub(super) fn watch(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
         debug_assert!(matches!(mode, RecursiveMode::NonRecursive));
-        let name = CString::new(path.as_os_str().as_bytes()).map_err(|error| {
-            notify::Error::io(io::Error::new(io::ErrorKind::InvalidInput, error))
-                .add_path(path.to_path_buf())
-        })?;
-        let mut watches = self.source.watches.lock();
-        // SAFETY: source keeps the descriptor open, and name is NUL terminated.
-        let descriptor =
-            unsafe { libc::inotify_add_watch(self.source.fd.as_raw_fd(), name.as_ptr(), MASK) };
-        if descriptor == -1 {
-            let error = io::Error::last_os_error();
-            return Err(if error.raw_os_error() == Some(libc::ENOSPC) {
-                notify::Error::new(notify::ErrorKind::MaxFilesWatch)
-            } else {
-                notify::Error::io(error)
-            }
-            .add_path(path.to_path_buf()));
-        }
-        if let Some(old) = watches.descriptors.insert(path.to_path_buf(), descriptor) {
-            if old != descriptor {
-                detach(self.source.fd.as_raw_fd(), &mut watches, old, path);
-            }
-        }
-        watches
-            .paths
-            .entry(descriptor)
-            .or_default()
-            .insert(path.to_path_buf());
-        Ok(())
+        self.source
+            .watches
+            .lock()
+            .add(&self.source.fd, self.id, path)
     }
 
     pub(super) fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
-        let mut watches = self.source.watches.lock();
-        let Some(descriptor) = watches.descriptors.remove(path) else {
-            return Err(notify::Error::watch_not_found().add_path(path.to_path_buf()));
-        };
-        detach(self.source.fd.as_raw_fd(), &mut watches, descriptor, path);
-        Ok(())
+        self.source
+            .watches
+            .lock()
+            .remove(&self.source.fd, self.id, path)
     }
 
     #[cfg(test)]
@@ -203,11 +172,17 @@ impl Drop for NativeWatcher {
     fn drop(&mut self) {
         let mut active = self.slot.lock();
         let mut registry = self.reader.registry.lock();
-        registry.sources.remove(&self.id);
-        let last = registry.sources.is_empty();
-        drop(registry);
-        self.reader.remove(self.source.fd.as_raw_fd());
-        if last {
+        let last_project = {
+            let mut projects = self.source.projects.lock();
+            Arc::make_mut(&mut projects).remove(&self.id);
+            projects.is_empty()
+        };
+        if last_project {
+            registry.sources.remove(&self.source_id);
+            self.reader.remove(self.source.fd.as_raw_fd());
+        }
+        if registry.sources.is_empty() {
+            drop(registry);
             if active
                 .as_ref()
                 .is_some_and(|reader| Arc::ptr_eq(reader, &self.reader))
@@ -215,6 +190,37 @@ impl Drop for NativeWatcher {
                 *active = None;
             }
             self.reader.stop();
+        } else if !last_project {
+            // Removing watches can contend with a slow filesystem, so don't
+            // hold the reader registry or block other projects from joining.
+            drop(registry);
+            drop(active);
+            self.source
+                .watches
+                .lock()
+                .remove_project(&self.source.fd, self.id);
+        }
+    }
+}
+
+impl Registry {
+    fn share(&self, id: u64, project: Arc<Project>) -> Option<(u64, Arc<Source>)> {
+        loop {
+            let (source_id, source) = self
+                .sources
+                .iter()
+                .filter_map(|(&source_id, source)| Some((source_id, source.upgrade()?)))
+                .filter(|(_, source)| !source.failed.load(Ordering::Acquire))
+                .min_by_key(|(_, source)| source.projects.lock().len())?;
+            {
+                let mut projects = source.projects.lock();
+                if source.failed.load(Ordering::Acquire) {
+                    // The reader can report a failed queue while we select one.
+                    continue;
+                }
+                Arc::make_mut(&mut projects).insert(id, project);
+            }
+            return Some((source_id, source));
         }
     }
 }
@@ -222,8 +228,10 @@ impl Drop for NativeWatcher {
 impl Reader {
     fn start() -> notify::Result<Arc<Self>> {
         // SAFETY: these calls take only flags and return new descriptors.
-        let epoll = owned(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) })?;
-        let stop = owned(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) })?;
+        let epoll = owned(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) })
+            .map_err(notify::Error::io)?;
+        let stop = owned(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) })
+            .map_err(notify::Error::io)?;
         let reader = Arc::new(Self {
             epoll,
             stop,
@@ -301,11 +309,7 @@ impl Reader {
             .collect::<Vec<_>>();
         drop(registry);
         for source in sources {
-            let error = error.raw_os_error().map_or_else(
-                || io::Error::new(error.kind(), error.to_string()),
-                io::Error::from_raw_os_error,
-            );
-            source.fail(notify::Error::io(error));
+            source.fail_io(&error);
         }
     }
 
@@ -355,11 +359,11 @@ impl Reader {
                         Ok(Ok(read)) => progressed |= read,
                         Ok(Err(error)) => {
                             self.remove(source.fd.as_raw_fd());
-                            source.fail(notify::Error::io(error));
+                            source.fail_io(&error);
                         }
                         Err(_) => {
                             self.remove(source.fd.as_raw_fd());
-                            source.fail(notify::Error::generic("inotify event delivery panicked"));
+                            source.fail(|| notify::Error::generic("inotify queue reader panicked"));
                         }
                     }
                 }
@@ -374,13 +378,37 @@ impl Reader {
 }
 
 impl Source {
-    fn fail(&self, error: notify::Error) {
-        if !self.failed.swap(true, Ordering::AcqRel) {
-            // Report independently of the event callback that may have
-            // panicked, and don't let a failure callback stop other roots.
-            let _ =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.failure)(error)));
+    fn new(fd: OwnedFd, id: u64, project: Arc<Project>) -> Self {
+        Self {
+            fd,
+            watches: Mutex::default(),
+            projects: Mutex::new(Arc::new(BTreeMap::from([(id, project)]))),
+            failed: AtomicBool::new(false),
+            #[cfg(test)]
+            paused: Arc::default(),
+            #[cfg(test)]
+            overflows: Arc::default(),
         }
+    }
+
+    fn fail(&self, error: impl Fn() -> notify::Error) {
+        let projects = {
+            let projects = self.projects.lock();
+            self.failed.store(true, Ordering::Release);
+            projects.clone()
+        };
+        for project in projects.values() {
+            project.fail(error());
+        }
+    }
+
+    fn fail_io(&self, error: &io::Error) {
+        self.fail(|| {
+            notify::Error::io(error.raw_os_error().map_or_else(
+                || io::Error::new(error.kind(), error.to_string()),
+                io::Error::from_raw_os_error,
+            ))
+        });
     }
 
     fn read_once(&self, bytes: &mut [u8]) -> io::Result<bool> {
@@ -388,7 +416,7 @@ impl Source {
         if self.paused.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let Some(mut watches) = self.watches.try_lock() else {
+        let Some(watches) = self.watches.try_lock() else {
             return Ok(false);
         };
         // SAFETY: fd is live, and bytes is writable for the requested length.
@@ -405,169 +433,63 @@ impl Source {
             }
             return Ok(false);
         }
-        let events = watches.decode(&bytes[..count as usize]);
-        drop(watches);
-        for event in events {
-            #[cfg(test)]
-            if event.need_rescan() {
-                self.overflows.fetch_add(1, Ordering::Relaxed);
-            }
-            (self.deliver)(Ok(event));
-        }
+        self.dispatch(watches, &bytes[..count as usize]);
         Ok(true)
     }
-}
 
-impl Watches {
-    fn decode(&mut self, mut bytes: &[u8]) -> Vec<Event> {
-        let mut events = Vec::new();
-        let header = std::mem::size_of::<libc::inotify_event>();
-        while bytes.len() >= header {
-            // SAFETY: there are at least header bytes. The buffer need not be aligned.
-            let record = unsafe {
-                bytes
-                    .as_ptr()
-                    .cast::<libc::inotify_event>()
-                    .read_unaligned()
-            };
-            let Some(name) = bytes.get(header..header + record.len as usize) else {
-                events.push(loss());
-                break;
-            };
-            bytes = &bytes[header + name.len()..];
-            let name = &name[..name
-                .iter()
-                .position(|byte| *byte == 0)
-                .unwrap_or(name.len())];
-            self.translate(record, name, &mut events);
-        }
-        events
-    }
-
-    fn translate(&mut self, record: libc::inotify_event, name: &[u8], events: &mut Vec<Event>) {
-        let is = |bit| record.mask & bit != 0;
-        if is(libc::IN_Q_OVERFLOW) || is(libc::IN_UNMOUNT) {
-            self.rename = None;
-            events.push(loss());
-        }
-        let Some(watched) = self.paths.get(&record.wd) else {
+    fn dispatch(&self, mut watches: parking_lot::MutexGuard<'_, Watches>, bytes: &[u8]) {
+        let events = watches.decode(bytes);
+        if events.is_empty() {
             return;
-        };
-        if is(libc::IN_IGNORED | libc::IN_DELETE_SELF) {
-            if is(libc::IN_DELETE_SELF) {
-                events.push(with_paths(
-                    EventKind::Remove(RemoveKind::Any),
-                    watched.iter().cloned(),
-                ));
+        }
+        let projects = self.projects.lock().clone();
+        // Callbacks must not hold up registration on this or another queue.
+        drop(watches);
+        for (target, event) in events {
+            #[cfg(test)]
+            if target.is_none() {
+                self.overflows.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(target) = target {
+                if let Some(project) = projects.get(&target) {
+                    project.deliver(event);
+                }
             } else {
-                // Explicit removals already erased this descriptor. A watch
-                // the kernel dropped on its own must be repaired.
-                events.push(loss());
-            }
-            for path in self.paths.remove(&record.wd).unwrap() {
-                self.descriptors.remove(&path);
-            }
-            return;
-        }
-        let paths = || {
-            watched.iter().map(|path| {
-                if name.is_empty() {
-                    path.clone()
-                } else {
-                    path.join(OsStr::from_bytes(name))
+                for project in projects.values() {
+                    project.deliver(event.clone());
                 }
-            })
-        };
-        let rename = |mode| EventKind::Modify(ModifyKind::Name(mode));
-        if is(libc::IN_MOVED_FROM) {
-            let from =
-                with_paths(rename(RenameMode::From), paths()).set_tracker(record.cookie as usize);
-            self.rename = Some((record.cookie, from.paths.clone()));
-            events.push(from);
-        }
-        if is(libc::IN_MOVED_TO) {
-            events.push(
-                with_paths(rename(RenameMode::To), paths()).set_tracker(record.cookie as usize),
-            );
-            if self
-                .rename
-                .as_ref()
-                .is_some_and(|(cookie, _)| *cookie == record.cookie)
-            {
-                let (_, from) = self.rename.take().unwrap();
-                // Both carries one source and one destination. The individual
-                // events above already reported every alias of each inode.
-                if let Some((from, to)) = from.into_iter().next().zip(paths().next()) {
-                    events.push(
-                        with_paths(rename(RenameMode::Both), [from, to])
-                            .set_tracker(record.cookie as usize),
-                    );
-                }
-            }
-        }
-        if is(libc::IN_MOVE_SELF) {
-            events.push(with_paths(rename(RenameMode::From), paths()));
-        }
-        let directory = is(libc::IN_ISDIR);
-        for (flag, kind) in [
-            (
-                libc::IN_CREATE,
-                EventKind::Create(if directory {
-                    CreateKind::Folder
-                } else {
-                    CreateKind::File
-                }),
-            ),
-            (
-                libc::IN_DELETE,
-                EventKind::Remove(if directory {
-                    RemoveKind::Folder
-                } else {
-                    RemoveKind::File
-                }),
-            ),
-            (
-                libc::IN_MODIFY,
-                EventKind::Modify(ModifyKind::Data(DataChange::Any)),
-            ),
-            (
-                libc::IN_ATTRIB,
-                EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
-            ),
-        ] {
-            if is(flag) {
-                events.push(with_paths(kind, paths()));
             }
         }
     }
 }
 
-fn with_paths(kind: EventKind, paths: impl IntoIterator<Item = PathBuf>) -> Event {
-    let mut event = Event::new(kind);
-    event.paths.extend(paths);
-    event
-}
+impl Project {
+    fn deliver(&self, event: Event) {
+        if !self.failed.load(Ordering::Acquire)
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.deliver)(Ok(event))))
+                .is_err()
+        {
+            self.fail(notify::Error::generic("inotify event delivery panicked"));
+        }
+    }
 
-fn loss() -> Event {
-    Event::new(EventKind::Other).set_flag(Flag::Rescan)
-}
-
-fn detach(fd: RawFd, watches: &mut Watches, descriptor: i32, path: &Path) {
-    if let Some(paths) = watches.paths.get_mut(&descriptor) {
-        paths.remove(path);
-        if paths.is_empty() {
-            watches.paths.remove(&descriptor);
-            // SAFETY: the owner keeps fd open; descriptor is an integer watch ID.
-            unsafe {
-                libc::inotify_rm_watch(fd, descriptor);
-            }
+    fn fail(&self, error: notify::Error) {
+        if !self.failed.swap(true, Ordering::AcqRel) {
+            // Report independently of the event callback that may have panicked.
+            let _ =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.failure)(error)));
         }
     }
 }
 
-fn owned(fd: RawFd) -> notify::Result<OwnedFd> {
+fn open_inotify() -> io::Result<OwnedFd> {
+    // SAFETY: inotify_init1 has no pointer arguments and returns a new descriptor.
+    owned(unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) })
+}
+
+fn owned(fd: RawFd) -> io::Result<OwnedFd> {
     if fd == -1 {
-        return Err(notify::Error::io(io::Error::last_os_error()));
+        return Err(io::Error::last_os_error());
     }
     // SAFETY: the call returning this descriptor succeeded and transferred ownership.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })

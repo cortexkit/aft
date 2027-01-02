@@ -16,6 +16,15 @@ use super::{
 
 #[path = "watcher_coverage.rs"]
 mod watcher_coverage;
+pub use watcher_coverage::WatcherStartup;
+
+#[derive(Default)]
+pub(super) struct WatcherRuntimeState {
+    startup: Option<Arc<WatcherStartup>>,
+    /// Whether this project was ever meant to have a watcher. One that nobody
+    /// has asked for yet isn't missing.
+    wanted: bool,
+}
 
 pub(crate) struct WatcherDrainSource {
     pub(crate) receiver: Option<crossbeam_channel::Receiver<WatcherDispatchEvent>>,
@@ -289,7 +298,8 @@ impl AppContext {
         initial_attachment: Option<Arc<AtomicBool>>,
     ) -> bool {
         let root = self.watcher_root_path();
-        let _runtime = self.watcher_runtime_lock.lock();
+        let mut state = self.watcher_runtime_lock.lock();
+        state.wanted = true;
         // The retiring drain records a watcher gap under this lock.
         // Do not replace its receiver if it just opened a newer gap.
         if expected_gap_epoch.is_some_and(|epoch| self.watcher_gap_epoch() != epoch) {

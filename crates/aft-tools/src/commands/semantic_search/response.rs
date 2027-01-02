@@ -74,7 +74,7 @@ pub(super) fn external_fallback_response(
     if let Some(summary) = body.exact_sweep {
         extras.insert("exact_sweep".to_string(), summary);
     }
-    search_response(
+    let mut response = search_response(
         req,
         SearchResponseParts {
             query: &params.query,
@@ -91,7 +91,10 @@ pub(super) fn external_fallback_response(
             warnings,
             extras,
         },
-    )
+    );
+    // The project's watcher says nothing about a folder outside the project.
+    response.notices.read_from_disk = true;
+    response
 }
 
 pub(super) fn search_response(req: &RawRequest, mut parts: SearchResponseParts<'_>) -> Response {
