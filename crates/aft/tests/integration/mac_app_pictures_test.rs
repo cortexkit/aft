@@ -32,6 +32,15 @@ fn program_in_an_app(folder: &Path) -> PathBuf {
     program
 }
 
+/// GitHub's Macs are virtual. Apple's text recognition needs a real one.
+fn on_a_virtual_mac() -> bool {
+    let answer = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "kern.hv_vmm_present"])
+        .output()
+        .unwrap();
+    answer.stdout.trim_ascii() == b"1"
+}
+
 fn read(aft: &mut AftProcess, file: &Path) -> Value {
     let request =
         json!({"id": "read", "command": "read", "file": file, "vision_capability": false});
@@ -62,6 +71,12 @@ fn an_app_reads_scanned_pages_and_iphone_pictures() {
         Some(1),
         "{picture:#}"
     );
+
+    if on_a_virtual_mac() {
+        eprintln!("scanned pages not tried: Apple's text recognition can't run on a virtual Mac");
+        assert!(aft.shutdown().success());
+        return;
+    }
 
     // A call returns the pages that it got to read. Loading Apple's model for
     // the first time can take longer than one call.

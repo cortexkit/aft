@@ -5,6 +5,9 @@ Apple's picture and text libraries behave differently in an app than in a
 program of its own: AFT's closed reader once crashed only there, so every scanned
 page came back empty from a signed app whose tests had all passed.
 
+Apple's text recognition can't run on a virtual Mac, such as GitHub's, so scanned pages
+are only tried on a real one. Run this by hand on a real Mac before a release.
+
 Usage: check-mac-app-pictures.py <app>/Contents/MacOS/ck-aft
 """
 
@@ -76,6 +79,11 @@ def main():
             picture = ask("read", file=str(project / "card.heic"), vision_capability=False)
             if len(picture.get("attachments", [])) != 1:
                 sys.exit(f"The app can't read an iPhone picture: {picture}")
+            asked = ["/usr/sbin/sysctl", "-n", "kern.hv_vmm_present"]
+            if subprocess.check_output(asked, text=True).strip() == "1":
+                print("The app reads iPhone pictures.")
+                print("Scanned pages not tried: a virtual Mac can't recognise text.")
+                return
             end = time.monotonic() + SECONDS
             while True:
                 pages = ask("read", file=str(project / "scans.pdf"), vision_capability=False)
