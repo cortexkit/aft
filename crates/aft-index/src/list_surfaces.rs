@@ -1883,6 +1883,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "a not-found answer suggests a few nearest names: the scan reads a bounded number of files and keeps the most similar names; these are suggestions for a name that occurs nowhere, not a cut of matching results",
     },
     ExclusionEntry {
+        file: "commands/semantic_search/large_files.rs",
+        enclosing_item: "check, disclosure",
+        location_or_primitive: "regex examination limits, GAP_FILE_PREVIEW",
+        reason: "bounds direct scan work with the pattern route's file and time limits; the coverage notice names a few skipped files and counts the rest, rather than truncating a result list",
+    },
+    ExclusionEntry {
         file: "commands/semantic_search/external_pattern.rs",
         enclosing_item: "semantic_results",
         location_or_primitive: "commands::semantic_search::external_pattern::Corpus semantic enumeration",

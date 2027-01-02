@@ -378,6 +378,39 @@ fn wait_for_search_text_indexes(ctx: &AppContext, params: Value) -> Response {
     )
 }
 
+#[test]
+fn large_file_name_search_in_a_parent_of_repositories() {
+    let parent = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let first = parent.path().join("first");
+    let second = parent.path().join("second");
+    init_repo(&first, "first");
+    init_repo(&second, "second");
+    let mut source = b"RosettaPuzzleX()\ndef RosettaPuzzleX(): pass\n".to_vec();
+    source.resize((1 << 20) + 1, b' ');
+    std::fs::write(second.join("large.py"), source).unwrap();
+    git(&second, &["add", "large.py"]);
+    git(&second, &["commit", "-qm", "large source"]);
+
+    let ctx = configure(parent.path(), storage.path(), false);
+    wait_for_search_text_indexes(&ctx, json!({"pattern": "RosettaPuzzleX"}));
+    let reply = search(&ctx, json!({"query": "RosettaPuzzleX"}));
+    assert!(reply.success, "{reply:?}");
+    let row = &reply.data["results"][0];
+    assert_eq!(
+        row["file"].as_str().unwrap().replace('\\', "/"),
+        "second/large.py",
+        "{reply:?}"
+    );
+    assert_eq!(row["lines"][0]["line"], 2, "{reply:?}");
+    assert_eq!(row["lines"][1]["line"], 1, "{reply:?}");
+    let text = reply.data["text"].as_str().unwrap();
+    assert!(
+        text.contains("2: def RosettaPuzzleX(): pass\n1: RosettaPuzzleX()"),
+        "{text}"
+    );
+}
+
 fn assert_pattern_coverage_footer(reply: &Response, complete: bool) {
     assert!(reply.success, "{reply:?}");
     assert_eq!(reply.data["interpreted_as"], "split", "{reply:?}");

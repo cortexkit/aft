@@ -502,7 +502,7 @@ fn absolute(root: &Path, path: &[u8]) -> Option<PathBuf> {
 }
 
 /// A recorded modification time, in nanoseconds from the Unix epoch.
-fn modified_at(mtime_ns: i64) -> SystemTime {
+pub(super) fn modified_at(mtime_ns: i64) -> SystemTime {
     let offset = Duration::from_nanos(mtime_ns.unsigned_abs());
     if mtime_ns >= 0 {
         UNIX_EPOCH.checked_add(offset)

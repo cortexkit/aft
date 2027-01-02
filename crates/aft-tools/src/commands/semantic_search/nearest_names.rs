@@ -4,7 +4,7 @@
 //! a function renamed since it last looked) gets nothing useful from a fuzzy
 //! ranking: every result is a file that merely shares some letters with the
 //! guess, and nothing says the name itself is absent. When the whole query is
-//! one code identifier and the index proves it occurs nowhere, the reply says
+//! one code identifier and the exact search rules out a match, the reply says
 //! so and lists the closest names that do exist, each with the file and line
 //! where it is declared or first used.
 //!

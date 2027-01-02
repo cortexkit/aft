@@ -14,6 +14,7 @@ mod external_exact;
 mod external_pattern;
 mod first_text_wait;
 mod folder_scope;
+mod large_files;
 pub use crate::search_state::generation_token;
 pub(crate) use folder_scope::path_allowed_by_include_tests;
 use folder_scope::{
@@ -2818,6 +2819,7 @@ struct EngineRanking {
     /// as the reply names it. The results are then only similar, and are
     /// rendered as such.
     literal_absent: Option<String>,
+    direct_exact: Option<regex_route::RankedFiles>,
 }
 
 /// `source` of a result that is a nearest name in a not-found answer.
@@ -4232,75 +4234,24 @@ fn run_engine_ranking(
     let mut seen_exact = HashSet::new();
     exact_candidates.retain(|candidate| seen_exact.insert(candidate.path.clone()));
     let exact_match_files = exact_candidates.len();
-    let not_found = (plan.shape == SearchShape::Identifier
-        && exact_candidates.is_empty()
-        && exact_disclosures.is_empty()
-        && index_disclosures.is_empty()
-        && index_ready)
-        .then(|| nearest_names::looked_up_identifiers(exact_input))
-        .flatten()
-        .filter(|identifiers| {
-            // Absence is checked over every indexed file, tests included: a name
-            // that only a test uses still exists, and the ordinary ranking says
-            // more about it than a not-found answer would.
-            identifiers.iter().all(|identifier| {
-                let in_folder = folder_scope::predicate();
-                let filter = folder_scope::folder().map(|_| &in_folder as &dyn Fn(&Path) -> bool);
-                text_index
-                    .whole_corpus_exact_pass(identifier, project_root, filter)
-                    .map(|matches| matches.is_empty())
-                    .unwrap_or_else(|error| {
-                        index_disclosures.push(error.to_string());
-                        false
-                    })
-            })
-        })
-        .map(|identifiers| {
-            let target = identifiers.last().expect("at least one identifier");
-            nearest_names::NotFoundAnswer {
-                query: exact_lane::exact_phrase(exact_input).to_string(),
-                names: nearest_names::nearest_names(
-                    target,
-                    lexical_candidates
-                        .iter()
-                        .map(|candidate| candidate.path.as_path()),
-                ),
-            }
-        });
-    // A code literal that no indexed file contains (tests included) gets the
-    // same kind of answer: the reply says so first, and the files that only
-    // share its words are labelled similar rather than presented as matches.
-    // Phrases shorter than a trigram cannot be checked, so they get no claim.
-    //
-    // Exact evidence alone does not show the literal is present: a
-    // declaration or mention of one of its words (`bash_wait_detach = true`
-    // for `bash_wait_detach(`) is exact evidence too. A file counts only when
-    // its text holds the whole literal, punctuation included, compared the way
-    // the exact lane compares phrases (case and runs of whitespace ignored).
-    // Only a settled absence makes the claim; see `literal_presence`.
-    let literal_absent = (not_found.is_none()
-        && plan.shape == SearchShape::CodeLiteral
-        && exact_disclosures.is_empty()
-        && index_ready)
-        .then(|| exact_lane::exact_phrase(exact_input))
-        .filter(|phrase| phrase.len() >= 3)
-        .filter(|phrase| {
-            match literal_presence(
+    let (not_found, literal_absent, direct_exact) =
+        if index_ready && exact_disclosures.is_empty() && index_disclosures.is_empty() {
+            large_files::settle_absence(
                 ctx,
                 text_index,
                 project_root,
                 &generation,
-                phrase,
+                plan.shape,
+                exact_input,
                 &exact_candidates,
-            ) {
-                Ok(presence) => presence == memo::LiteralPresence::Absent,
-                Err(error) => {
-                    index_disclosures.push(error.to_string());
-                    false
-                }
-            }
-        })
-        .map(str::to_string);
+                &lexical_candidates,
+                &candidate_filter,
+                &mut exact_disclosures,
+                &mut index_disclosures,
+            )
+        } else {
+            (None, None, None)
+        };
 
     let excluded_test_name_match = Cell::new(false);
     let path_lookup_candidates = if plan.contains(SearchLaneKind::PathLookup) {
@@ -5098,6 +5049,7 @@ fn run_engine_ranking(
             split_placements,
             not_found: not_found.clone(),
             literal_absent: None,
+            direct_exact: None,
         });
     }
     Ok(EngineRanking {
@@ -5127,6 +5079,7 @@ fn run_engine_ranking(
         split_placements,
         not_found: None,
         literal_absent: literal_absent.filter(|_| document_page.is_none()),
+        direct_exact,
     })
 }
 
@@ -5173,6 +5126,17 @@ fn handle_engine_only_search(
         ranked.exact_match_files,
     );
     let semantic_status = lane_state.semantic_status;
+    if let Some(reply) = large_files::reply(
+        req,
+        &ranked,
+        page_request,
+        &params.query,
+        shape,
+        project_root,
+        semantic_status,
+    ) {
+        return reply;
+    }
     if !matches!(semantic_status, "ready" | meaning_off::STATUS) {
         warnings.push("Semantic search unavailable; using lexical-only fallback.".to_string());
     }
@@ -5555,6 +5519,17 @@ fn handle_semantic_or_hybrid_search(
         Ok(ranking) => ranking,
         Err(error) => return Response::error(&req.id, "search_engine_failed", error),
     };
+    if let Some(reply) = large_files::reply(
+        req,
+        &engine_ranking,
+        page_request,
+        &params.query,
+        &shape,
+        project_root,
+        semantic_status,
+    ) {
+        return reply;
+    }
     if ctx.shared_artifacts_read_only() {
         engine_ranking
             .results

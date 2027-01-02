@@ -172,6 +172,19 @@ pub fn scan_files(
     limits: GrepExaminationLimits,
     keep_past_limit: &(dyn Fn(&GrepMatch) -> bool + Sync),
 ) -> FileScan {
+    scan_files_with_skips(pattern, files, limits, keep_past_limit, &|_| {})
+}
+
+/// Report each candidate the scan could not verify, other than binary files,
+/// which are outside the text corpus. Called from the scan's workers.
+#[doc(hidden)]
+pub fn scan_files_with_skips(
+    pattern: &CompiledPattern,
+    files: &[(&Path, SystemTime)],
+    limits: GrepExaminationLimits,
+    keep_past_limit: &(dyn Fn(&GrepMatch) -> bool + Sync),
+    skipped: &(dyn Fn(&Path) + Sync),
+) -> FileScan {
     let matcher = match pattern {
         CompiledPattern::Literal(literal) => SearchMatcher::Literal(literal.clone()),
         CompiledPattern::Regex { compiled, .. } => SearchMatcher::Regex(compiled.clone()),
@@ -205,6 +218,7 @@ pub fn scan_files(
                         .is_some_and(|token| token.cancel_requested_before_commit())
                 {
                     stopped_early.store(true, Ordering::Relaxed);
+                    skipped(path);
                     return None;
                 }
                 let deadline = started.checked_add(limits.budget);
@@ -251,10 +265,11 @@ pub fn scan_files(
                         }
                         Ok(crate::large_read::ScanEnd::Interrupted(_)) => {
                             stopped_early.store(true, Ordering::Relaxed);
+                            skipped(path);
                             return None;
                         }
-                        Ok(_) => {}
-                        Err(error) if crate::large_read::is_ceiling_error(&error) => {}
+                        Ok(_) => skipped(path),
+                        Err(error) if crate::large_read::is_ceiling_error(&error) => skipped(path),
                         Err(error) => {
                             if error.kind() == std::io::ErrorKind::TimedOut {
                                 stopped_early.store(true, Ordering::Relaxed);
@@ -262,6 +277,7 @@ pub fn scan_files(
                             if io_error_means_missing_on_disk(&error) {
                                 missing_on_disk.fetch_add(1, Ordering::Relaxed);
                             }
+                            skipped(path);
                             return None;
                         }
                     }
@@ -275,6 +291,7 @@ pub fn scan_files(
                 let fetched = match fetched {
                     Err(error) if aft_base::cloud_files::is_cloud_only_error(&error) => {
                         aft_base::cloud_files::note_omission(path);
+                        skipped(path);
                         return None;
                     }
                     Ok(fetched) => fetched,
@@ -287,6 +304,8 @@ pub fn scan_files(
                         }
                         if is_binary_grep_input(&error) {
                             binary_files.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            skipped(path);
                         }
                         files_examined.fetch_add(1, Ordering::Relaxed);
                         return None;

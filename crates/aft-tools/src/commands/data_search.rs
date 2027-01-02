@@ -459,6 +459,28 @@ fn unique_trigrams(query_trigrams: &[u32]) -> Vec<u32> {
 }
 
 impl TextIndex<'_> {
+    pub(crate) fn size_skipped_files(
+        &self,
+        include: impl Fn(&Path) -> bool,
+    ) -> io::Result<Vec<(PathBuf, std::time::SystemTime)>> {
+        Ok(match self {
+            Self::Data(text) => text
+                .view
+                .size_skipped_paths(text.max_file_size)
+                .map_err(store_error)?
+                .into_iter()
+                .filter(|(relative, _)| text.admits(relative))
+                .map(|(relative, modified)| (text.absolute(relative), modified))
+                .filter(|(path, _)| include(path))
+                .collect(),
+            Self::Snapshot(snapshot) => snapshot
+                .size_skipped_files()
+                .filter(|file| include(&file.path))
+                .map(|file| (file.path.clone(), file.modified))
+                .collect(),
+        })
+    }
+
     /// The lexical lane's pool, scored: the files holding one of the three
     /// rarest query trigrams that some file holds, each with its lexical
     /// score, best first. Ties on rarity go to the smaller trigram. A

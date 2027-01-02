@@ -258,6 +258,14 @@ pub struct TextMembers {
     unchecked: Vec<usize>,
 }
 
+impl TextMembers {
+    /// Positions in the published path list whose text has no postings and
+    /// which the overlay does not replace.
+    pub fn unchecked_positions(&self) -> impl Iterator<Item = usize> + '_ {
+        self.unchecked.iter().copied()
+    }
+}
+
 /// One segment's members among a checkout's paths.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct SegmentMembers {
