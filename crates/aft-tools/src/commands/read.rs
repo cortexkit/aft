@@ -697,7 +697,7 @@ fn process_image_with_budget_timeout(
                     raw_bytes,
                     budget,
                     deadline,
-                    image_types.is_some(),
+                    heic::as_png(image_types),
                 ));
                 return;
             }

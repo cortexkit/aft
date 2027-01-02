@@ -4,6 +4,7 @@ use aft_documents::process::DecodedHeic;
 use image::{DynamicImage, RgbImage};
 
 use super::{image_encode, ImageKind, ProcessedImage};
+use crate::call_image_types::ImageTypes;
 
 pub(super) fn process(
     bytes: Vec<u8>,
@@ -14,6 +15,12 @@ pub(super) fn process(
     let decoded = aft_documents::process::decode_media(bytes, deadline)
         .map_err(|error| format!("image decode failed: {error}"))?;
     encode(decoded, budget, deadline, convert_to_png)
+}
+
+/// A photo is several times larger as PNG, so it gets that only for a model that
+/// doesn't take JPEG.
+pub(super) fn as_png(types: Option<ImageTypes>) -> bool {
+    types.is_some_and(|types| !types.accepts("image/jpeg"))
 }
 
 fn encode(
@@ -115,7 +122,20 @@ mod tests {
     }
 
     #[test]
-    fn heic_media_keeps_png_when_fitting_for_a_model_without_heic() {
+    fn heic_media_is_png_only_for_a_model_without_jpeg() {
+        let types = |list: serde_json::Value| {
+            ImageTypes::from_call(&serde_json::json!({ "image_types": list }))
+        };
+        assert!(!as_png(None));
+        assert!(!as_png(types(serde_json::json!([
+            "image/png",
+            "image/jpeg"
+        ]))));
+        assert!(as_png(types(serde_json::json!(["image/png"]))));
+    }
+
+    #[test]
+    fn heic_media_keeps_png_when_fitting_for_a_model_without_jpeg() {
         let image = encode(
             DecodedHeic {
                 width: 192,
