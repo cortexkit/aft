@@ -7,6 +7,33 @@ use aft_base::held_entry::{EntryKind, HeldEntry};
 
 use super::{refuse_storage_path, AftError};
 
+use crate::edit::mutation::RestoreVersion;
+pub type ApprovedLiveVersions = Arc<std::collections::BTreeMap<PathBuf, RestoreVersion>>;
+
+thread_local! {
+    static LIVE_APPROVAL: std::cell::RefCell<Option<ApprovedLiveVersions>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn with_approved_live<T>(versions: ApprovedLiveVersions, run: impl FnOnce() -> T) -> T {
+    struct Reset(Option<ApprovedLiveVersions>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LIVE_APPROVAL.replace(self.0.take());
+        }
+    }
+    let _reset = Reset(LIVE_APPROVAL.replace(Some(versions)));
+    run()
+}
+
+fn check_approved_live(path: &Path) -> Result<(), AftError> {
+    LIVE_APPROVAL.with_borrow(|versions| {
+        if let Some(version) = versions.as_ref().and_then(|versions| versions.get(path)) {
+            version.check(path)?;
+        }
+        Ok(())
+    })
+}
+
 pub(super) fn changed(path: &Path) -> AftError {
     AftError::FileChangedSinceRead {
         path: path.display().to_string(),
@@ -153,14 +180,17 @@ pub(super) enum State {
 impl Capture {
     pub(super) fn read(path: &Path) -> Result<Self, AftError> {
         refuse_storage_path(path)?;
-        match HeldEntry::of(path) {
+        check_approved_live(path)?;
+        let captured = match HeldEntry::of(path) {
             Ok(entry) => Self::read_held(&entry),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self {
                 version: None,
                 state: State::Missing,
             }),
             Err(error) => Err(io_error(path, error)),
-        }
+        }?;
+        check_approved_live(path)?;
+        Ok(captured)
     }
 
     fn read_held(entry: &HeldEntry) -> Result<Self, AftError> {

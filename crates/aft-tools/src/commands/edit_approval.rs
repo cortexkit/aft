@@ -9,6 +9,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(super) mod history;
+pub use history::HistoryApproval;
+
 const DIFF_LIMIT: usize = 256 * 1024;
 // Leave space for the marker, including the decimal file count. Appending it
 // must not cut a preceding file that the omitted count did not include.
@@ -27,11 +30,16 @@ pub enum Baseline {
     Files {
         versions: BTreeMap<PathBuf, Version>,
         named_paths: Vec<NamedTarget>,
+        planned_content: Option<Vec<blake3::Hash>>,
     },
     Paths(Vec<PathBuf>),
     Delete(super::delete_file::DeleteApproval),
-    Undo(Vec<PathBuf>, UndoSelection),
-    Restore(Vec<PathBuf>, crate::checkpoint::CheckpointApproval),
+    Undo(Vec<PathBuf>, UndoSelection, HistoryApproval),
+    Restore(
+        Vec<PathBuf>,
+        crate::checkpoint::CheckpointApproval,
+        HistoryApproval,
+    ),
     Comment(String, String),
 }
 
@@ -76,7 +84,7 @@ impl Baseline {
     pub fn paths(&self) -> Vec<&Path> {
         match self {
             Self::Files { versions, .. } => versions.keys().map(PathBuf::as_path).collect(),
-            Self::Paths(paths) | Self::Undo(paths, _) | Self::Restore(paths, _) => {
+            Self::Paths(paths) | Self::Undo(paths, _, _) | Self::Restore(paths, _, _) => {
                 paths.iter().map(PathBuf::as_path).collect()
             }
             Self::Delete(_) | Self::Comment(_, _) => Vec::new(),
@@ -99,17 +107,23 @@ pub(super) fn record_history(baseline: Baseline) {
     });
 }
 
-pub(super) fn approved_undo() -> Option<UndoSelection> {
+pub(super) fn approved_undo() -> Option<(UndoSelection, HistoryApproval)> {
     STAGE.with_borrow(|stage| match stage {
-        Some(Stage::Approved(Baseline::Undo(_, selection))) => Some(selection.clone()),
+        Some(Stage::Approved(Baseline::Undo(_, selection, approval))) => {
+            Some((selection.clone(), approval.clone()))
+        }
         _ => None,
     })
 }
 
-pub(super) fn approved_restore() -> Option<(Vec<PathBuf>, crate::checkpoint::CheckpointApproval)> {
+pub(super) fn approved_restore() -> Option<(
+    Vec<PathBuf>,
+    crate::checkpoint::CheckpointApproval,
+    HistoryApproval,
+)> {
     STAGE.with_borrow(|stage| match stage {
-        Some(Stage::Approved(Baseline::Restore(paths, approval))) => {
-            Some((paths.clone(), approval.clone()))
+        Some(Stage::Approved(Baseline::Restore(paths, checkpoint, approval))) => {
+            Some((paths.clone(), checkpoint.clone(), approval.clone()))
         }
         _ => None,
     })
@@ -184,6 +198,28 @@ pub(super) fn previewing() -> bool {
     STAGE.with_borrow(|stage| matches!(stage, Some(Stage::Preview(_))))
 }
 
+/// A patch can paste text that an earlier edit copied into the session. That
+/// text may change while the question is open even if the files do not.
+pub(super) fn planned_content(
+    request_id: &str,
+    content: Vec<blake3::Hash>,
+) -> Result<(), Response> {
+    STAGE.with_borrow_mut(|stage| match stage {
+        Some(Stage::Preview(Some(Baseline::Files {
+            planned_content, ..
+        }))) => {
+            *planned_content = Some(content);
+            Ok(())
+        }
+        Some(Stage::Approved(Baseline::Files {
+            planned_content: Some(expected),
+            ..
+        })) if expected == &content => Ok(()),
+        Some(_) => Err(stale(request_id)),
+        None => Ok(()),
+    })
+}
+
 /// Capture or compare all the file observations made by one edit plan before
 /// it touches any file. The writer still checks the same versions under lock.
 pub(super) fn versions<'a>(
@@ -202,6 +238,7 @@ pub(super) fn versions<'a>(
                 *saved = Some(Baseline::Files {
                     versions: files(),
                     named_paths: Vec::new(),
+                    planned_content: None,
                 });
                 Ok(())
             }
@@ -267,6 +304,14 @@ pub(super) struct QuestionDiff {
 }
 
 impl QuestionDiff {
+    pub(super) fn has_room(&self) -> bool {
+        self.omitted == 0
+    }
+
+    pub(super) fn omit_file(&mut self) {
+        self.omitted += 1;
+    }
+
     pub(super) fn text(&mut self, file: &str, old: &str, new: &str, before: &str, after: &str) {
         self.file(|sink| {
             write!(
@@ -287,8 +332,64 @@ impl QuestionDiff {
         });
     }
 
+    pub(super) fn bytes(
+        &mut self,
+        old: &Path,
+        new: &Path,
+        before: Option<&[u8]>,
+        after: Option<&[u8]>,
+        document_text: bool,
+    ) {
+        let file = if after.is_some() { new } else { old }.to_string_lossy();
+        let old_name = old.to_string_lossy();
+        let new_name = new.to_string_lossy();
+        let old: &str = if before.is_some() {
+            &old_name
+        } else {
+            "/dev/null"
+        };
+        let new: &str = if after.is_some() {
+            &new_name
+        } else {
+            "/dev/null"
+        };
+        let (left, right) = (before.unwrap_or_default(), after.unwrap_or_default());
+        if document_text
+            || (crate::edit::text_target::require_text(Path::new(old), left).is_ok()
+                && crate::edit::text_target::require_text(Path::new(new), right).is_ok())
+        {
+            if let (Ok(left), Ok(right)) = (std::str::from_utf8(left), std::str::from_utf8(right)) {
+                self.text(&file, old, new, left, right);
+                return;
+            }
+        }
+        self.binary(
+            old,
+            new,
+            before.map(|b| b.len() as u64),
+            after.map(|b| b.len() as u64),
+        );
+    }
+
+    pub(super) fn binary(&mut self, old: &str, new: &str, before: Option<u64>, after: Option<u64>) {
+        self.file(|sink| {
+            writeln!(sink, "--- {old}\n+++ {new}")?;
+            match (before, after) {
+                (Some(before), Some(after)) => {
+                    writeln!(sink, "Binary file ({before} bytes → {after} bytes)")
+                }
+                (Some(size), None) => writeln!(sink, "Binary file deleted ({size} bytes)"),
+                (None, Some(size)) => writeln!(sink, "Binary file added ({size} bytes)"),
+                (None, None) => Ok(()),
+            }
+        });
+    }
+
     pub(super) fn file(&mut self, render: impl FnOnce(&mut dyn Write) -> fmt::Result) {
-        if self.omitted != 0 || render(&mut self.prefix).is_err() {
+        if self.omitted != 0
+            || (!self.prefix.0.is_empty() && self.prefix.write_char('\n').is_err())
+            || render(&mut self.prefix).is_err()
+        {
             self.omitted += 1;
         }
     }

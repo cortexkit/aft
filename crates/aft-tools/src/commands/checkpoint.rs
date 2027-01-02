@@ -631,20 +631,33 @@ fn checkpoint_paths(req: &RawRequest, ctx: &AppContext) -> Response {
                 }
                 None => paths,
             };
-            if let Some(approval) = approval {
-                super::edit_approval::record_history(super::edit_approval::Baseline::Restore(
-                    paths.clone(),
-                    approval,
-                ));
-            }
-            Response::success(
-                &req.id,
-                serde_json::json!({
+            let mut result = serde_json::json!({
                     "name": name,
                     "paths": paths.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
                     "file_count": paths.len(),
-                }),
-            )
+            });
+            if let Some(approval) = approval {
+                for path in &paths {
+                    if let Err(refusal) = ctx.validate_write_location(&req.id, path) {
+                        return refusal;
+                    }
+                }
+                let files = ctx.checkpoint().lock().preview_restore_files(
+                    req.session(),
+                    name,
+                    &approval,
+                    &paths,
+                );
+                let Some(files) = files else {
+                    return super::edit_approval::stale(&req.id);
+                };
+                let shown =
+                    super::edit_approval::history::restore(req, ctx, &paths, files, &mut result);
+                super::edit_approval::record_history(super::edit_approval::Baseline::Restore(
+                    paths, approval, shown,
+                ));
+            }
+            Response::success(&req.id, result)
         }
         Err(e) => Response::error(&req.id, e.code(), e.to_string()),
     }

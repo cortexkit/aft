@@ -510,6 +510,7 @@ fn prepare(
                             &command,
                             &params,
                             subject,
+                            response.data["preview_diff"].as_str(),
                             &baseline,
                         )
                     });
@@ -520,7 +521,9 @@ fn prepare(
                         });
                     }
                 }
-                response
+                // Only the permission question sent to the host carries the
+                // preview text. The executor reply only reports completion.
+                Response::success(&run.request_id, json!({}))
             },
             |result| {
                 let mut response = result.unwrap_or_else(|error| error);

@@ -607,6 +607,69 @@ fn personal_trial_patch_asks_with_a_cut_diff_when_the_patch_is_large() {
     );
 }
 
+#[test]
+fn personal_trial_patch_with_a_failed_preview_cannot_write() {
+    run_subc_bridge_test(
+        "personal_trial_patch_with_a_failed_preview_cannot_write",
+        Duration::from_secs(60),
+        |input| async move {
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            bind(&mut stream, &root1).await;
+            let untouched = root1.join("untouched.txt");
+            std::fs::write(&untouched, "actual\n").unwrap();
+            let patch = "*** Begin Patch\n*** Add File: not-added.txt\n+new file\n*** Update File: untouched.txt\n@@\n-absent\n+replacement\n*** End Patch";
+            send(&mut stream, 411, "patch", json!({"patchText":patch}), None).await;
+            let reply = terminal(&mut stream, 411).await;
+            assert!(tool_result_is_error(&reply), "{}", tool_result_text(&reply));
+            assert!(!root1.join("not-added.txt").exists());
+            assert_eq!(std::fs::read_to_string(untouched).unwrap(), "actual\n");
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
+}
+
+#[test]
+fn personal_trial_glob_edit_asks_with_the_same_cut_diff_budget_as_patch() {
+    run_subc_bridge_test(
+        "personal_trial_glob_edit_asks_with_the_same_cut_diff_budget_as_patch",
+        Duration::from_secs(60),
+        |input| async move {
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            bind(&mut stream, &root1).await;
+            let large = root1.join("large.txt");
+            let tail = root1.join("tail.txt");
+            let original = format!("draft {}\n", "é".repeat(150_000));
+            std::fs::write(&large, &original).unwrap();
+            std::fs::write(&tail, "draft\n").unwrap();
+            send(&mut stream, 411, "edit", json!({"path":"*.txt","edits":[{"oldString":"draft","newString":"final","replaceAll":true}]}), None).await;
+            let (approval, request) = question(&mut stream).await;
+            assert_eq!(request["patterns"], json!(["large.txt", "tail.txt"]));
+            let diff = request["metadata"]["diff"].as_str().unwrap();
+            assert!((250 * 1024..=256 * 1024).contains(&diff.len()));
+            assert!(diff.ends_with("2 files not shown in full (diff truncated)"));
+            assert!(std::fs::read_to_string(&large).unwrap() == original);
+            allow(&mut stream, approval).await;
+            let reply = terminal(&mut stream, 411).await;
+            assert!(
+                !tool_result_is_error(&reply),
+                "{}",
+                tool_result_text(&reply)
+            );
+            assert!(std::fs::read_to_string(large)
+                .unwrap()
+                .starts_with("final "));
+            assert_eq!(std::fs::read_to_string(tail).unwrap(), "final\n");
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
+}
+
 fn shell_rule_denial_for_harness(name: &'static str, harness: &'static str) {
     run_subc_bridge_test(
         name,

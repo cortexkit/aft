@@ -307,6 +307,14 @@ impl Edit {
         if matches!(self, Self::Tags) {
             assert_path(ask, doc);
             assert_eq!(ask["metadata"]["surface"], "hashline", "{ask}");
+            assert_diff(
+                ask,
+                doc,
+                &[
+                    &format!("-{}", doc.line(BEFORE)),
+                    &format!("+{}", doc.line(AFTER)),
+                ],
+            );
         } else if matches!(self, Self::Append) {
             assert_diff(ask, doc, &[&format!("+{}", doc.appended())]);
         } else {
@@ -443,6 +451,42 @@ async fn personal_document_one_edit() {
 #[tokio::test]
 async fn personal_document_many_edits() {
     exercise_edit(Edit::Batch, "pi").await;
+}
+
+#[tokio::test]
+async fn personal_document_tags_previews_more_than_one_file() {
+    let mut config = minimal_bind_doc();
+    config["edit_mode"] = json!("hashline");
+    let mut session = Session::start("opencode", config, |_| {}).await;
+    let mut patch = String::new();
+    for doc in DOCUMENTS {
+        fs::write(
+            session.root.path().join(doc.name()),
+            doc.bytes(BEFORE, false),
+        )
+        .unwrap();
+        let (_, args) = Edit::Tags.arguments(&mut session, doc).await;
+        patch.push_str(args["patch"].as_str().unwrap());
+    }
+    let corr = session.send("edit", json!({"patch":patch})).await;
+    let (reverse, ask) = session.ask(corr, "edit").await;
+    for doc in DOCUMENTS {
+        assert_diff(
+            &ask,
+            doc,
+            &[
+                &format!("-{}", doc.line(BEFORE)),
+                &format!("+{}", doc.line(AFTER)),
+            ],
+        );
+        assert_eq!(
+            fs::read(session.root.path().join(doc.name())).unwrap(),
+            doc.bytes(BEFORE, false)
+        );
+    }
+    allow(&mut session.stream, reverse).await;
+    session.reply(corr, true).await;
+    session.finish().await;
 }
 
 #[tokio::test]
@@ -678,12 +722,30 @@ async fn history_operation(op: &str) {
             } else {
                 assert_eq!(ask["metadata"]["operation"], "undo", "{ask}");
             }
+            let diff = ask["metadata"]["diff"]
+                .as_str()
+                .expect("history edit preview");
+            assert!(
+                diff.lines()
+                    .any(|line| line.starts_with('-') && line.contains("golden")),
+                "{op} {name}: {diff}"
+            );
+            assert!(
+                diff.lines()
+                    .any(|line| line.starts_with('+') && line.contains("violet")),
+                "{op} {name}: {diff}"
+            );
             assert!(fs::read(&path).unwrap() == edited);
             match action {
                 "stop" => mutations::stop_pending(&mut session.stream, corr, reverse, false).await,
                 "accept" => {
                     fs::write(&path, &saved).unwrap();
                     allow(&mut session.stream, reverse).await;
+                    let (again, request) = session.ask(corr, "edit").await;
+                    assert_ne!(again, reverse);
+                    assert!(request["metadata"]["diff"].is_string());
+                    assert_eq!(fs::read(&path).unwrap(), saved);
+                    allow(&mut session.stream, again).await;
                     let reply = session.reply(corr, true).await;
                     let text = tool_result_text(&reply);
                     history_checkpoint = text

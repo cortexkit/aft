@@ -112,7 +112,7 @@ pub(super) fn read_checked(
     })
 }
 
-fn load(ctx: &AppContext, input: Input) -> Result<Arc<DocumentText>, AftError> {
+pub(super) fn load(ctx: &AppContext, input: Input) -> Result<Arc<DocumentText>, AftError> {
     let root = crate::root_cache::cache_root(&ctx.config());
     match input.resolve(&root, Mode::Read(document::deadline())) {
         Outcome::Text(text) => Ok(text),

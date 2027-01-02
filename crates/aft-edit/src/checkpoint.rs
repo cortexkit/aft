@@ -18,7 +18,7 @@ use crate::backup::{hash_session, BackupStore, CapturedRegularFile, DiskFileVers
 mod approval;
 use crate::error::AftError;
 use crate::fs_lock;
-pub use approval::CheckpointApproval;
+pub use approval::{CheckpointApproval, RestorePreviewFile};
 
 use crate::backup::namespace;
 
@@ -1257,7 +1257,7 @@ impl CheckpointStore {
         let mut paths = checkpoint.file_contents.keys().cloned().collect::<Vec<_>>();
         paths.sort();
 
-        self.restore_loaded(session, name, paths)
+        self.restore_loaded(session, name, paths, None)
     }
 
     /// Restore a checkpoint using a caller-validated path list.
@@ -1276,7 +1276,7 @@ impl CheckpointStore {
         session: &str,
         name: &str,
         validated_paths: &[PathBuf],
-        expected: Option<&CheckpointApproval>,
+        expected: Option<(&CheckpointApproval, &dyn Fn() -> Result<(), AftError>)>,
     ) -> Result<Option<CheckpointInfo>, AftError> {
         self.history_admission().require_named()?;
         let session = &*crate::backup::namespace::request_session(session)?;
@@ -1287,7 +1287,7 @@ impl CheckpointStore {
             Err(AftError::CheckpointNotFound { .. }) if expected.is_some() => return Ok(None),
             other => other?,
         };
-        if expected.is_some_and(|expected| &CheckpointApproval::of(checkpoint) != expected) {
+        if expected.is_some_and(|(expected, _)| &CheckpointApproval::of(checkpoint) != expected) {
             return Ok(None);
         }
 
@@ -1307,8 +1307,13 @@ impl CheckpointStore {
                 message: "imported checkpoint must restore as a complete group".into(),
             });
         }
-        self.restore_loaded(session, name, validated_paths.to_vec())
-            .map(Some)
+        self.restore_loaded(
+            session,
+            name,
+            validated_paths.to_vec(),
+            expected.map(|(_, check)| check),
+        )
+        .map(Some)
     }
 
     fn restore_loaded(
@@ -1316,6 +1321,7 @@ impl CheckpointStore {
         session: &str,
         name: &str,
         paths: Vec<PathBuf>,
+        still_current: Option<&dyn Fn() -> Result<(), AftError>>,
     ) -> Result<CheckpointInfo, AftError> {
         let storage_path = self.durable_checkpoint_dir(session, name);
         let checkpoint = self.get(session, name)?.clone();
@@ -1324,6 +1330,9 @@ impl CheckpointStore {
         }
         let mut pre_restore_checkpoint = None;
         let unchanged = restore_paths_atomically(&checkpoint, &paths, |preimages| {
+            if let Some(check) = still_current {
+                check()?;
+            }
             if checkpoint.imported_guards.is_empty() {
                 pre_restore_checkpoint =
                     self.save_before_restore_locked(session, name, &paths, preimages)?;
