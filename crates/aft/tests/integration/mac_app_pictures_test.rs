@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::helpers::{aft_binary, user_config, AftProcess};
+use crate::helpers::{user_config, AftProcess};
+use crate::test_helpers::aft_binary::source_binary;
 
 const SCANS: &[u8] = include_bytes!("../../../aft-documents/tests/files/scans.pdf");
 const IPHONE_PICTURE: &[u8] =
@@ -27,7 +28,7 @@ fn program_in_an_app(folder: &Path) -> PathBuf {
     std::fs::create_dir_all(contents.join("MacOS")).unwrap();
     std::fs::write(contents.join("Info.plist"), INFO).unwrap();
     let program = contents.join("MacOS/ck-aft");
-    std::fs::copy(aft_binary(), &program).unwrap();
+    std::fs::copy(source_binary(), &program).unwrap();
     program
 }
 
