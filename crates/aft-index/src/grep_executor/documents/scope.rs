@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use aft_documents::Format;
@@ -10,12 +11,13 @@ use super::super::{
 };
 use crate::data_layer::host::{IndexHost, TextSource, TextView};
 use crate::data_layer::text_scope::{self, ViewScope};
-use crate::document_list::MAX_DOCUMENTS;
+use crate::document_list::document_limit;
 use crate::pattern_compile::{compile, CompileOpts, CompileResult, CompiledPattern, LiteralSearch};
 
 pub(super) struct Candidate {
     pub(super) path: PathBuf,
-    pub(super) list_root: PathBuf,
+    pub(super) list_root: Arc<Path>,
+    pub(super) listed_name: bool,
     modified: SystemTime,
     pub(super) picture: bool,
     pub(super) recognize_picture: bool,
@@ -76,9 +78,10 @@ pub(super) fn candidates(
     let mut omitted = Omitted::default();
     let mut incomplete = false;
     let current = view(ctx);
-    let canonical_root = ctx
+    let canonical_root: Arc<Path> = ctx
         .canonical_cache_root_opt()
-        .unwrap_or_else(|| project.to_path_buf());
+        .unwrap_or_else(|| project.to_path_buf())
+        .into();
     for root in &mut scope.roots {
         let named_file = named_files.contains(&root.search_root);
         if named_file
@@ -99,6 +102,10 @@ pub(super) fn candidates(
             .map(|(request, session, resolved)| {
                 ctx.external_grep_member_check(request, session, resolved.as_deref())
             });
+        let list_root: Arc<Path> = root.held_source.as_ref().map_or_else(
+            || Arc::from(root.search_root.as_path()),
+            |source| Arc::from(source.0.view.root()),
+        );
         let mut consider =
             |path: &Path, time: Option<SystemTime>, single_name, can_note_omission| {
                 let format = Format::candidate(path, scans);
@@ -111,6 +118,13 @@ pub(super) fn candidates(
                             .as_ref()
                             .is_some_and(|paths| paths.matches(&root.filter_root, path)));
                 if format.is_none() && !(notes && plain && crate::document_plane::is_note(path)) {
+                    return;
+                }
+                // The first document counts even when the time is up. Without
+                // one, a late search would blame the index instead of saying
+                // that documents are still being read.
+                if !files.is_empty() && Instant::now() >= deadline {
+                    incomplete = true;
                     return;
                 }
                 if params
@@ -140,12 +154,10 @@ pub(super) fn candidates(
                 let recognize_picture = named_picture && (named_file || pictures.only);
                 let list_root = if path.starts_with(&canonical_root) {
                     canonical_root.clone()
-                } else if let Some(source) = &root.held_source {
-                    source.0.view.root().to_path_buf()
-                } else if named_file {
-                    path.parent().unwrap_or(path).to_path_buf()
+                } else if root.held_source.is_none() && named_file {
+                    Arc::from(path.parent().unwrap_or(path))
                 } else {
-                    root.search_root.clone()
+                    list_root.clone()
                 };
                 let omit_picture = outside_picture_scope
                     || (picture && !recognize_picture && {
@@ -163,17 +175,29 @@ pub(super) fn candidates(
                     .and_modify(|candidate: &mut Candidate| {
                         candidate.recognize_picture |= recognize_picture;
                         candidate.omit_picture &= omit_picture;
+                        candidate.listed_name &= !named_file;
                     })
                     .or_insert_with(|| Candidate {
-                        path: path.to_path_buf(),
+                        path: PathBuf::new(),
+                        listed_name: !named_file,
                         picture,
                         recognize_picture,
                         omit_picture,
                         modified: if picture && !recognize_picture {
                             SystemTime::UNIX_EPOCH
                         } else {
-                            time.or_else(|| crate::bounded_io::metadata(path).ok()?.modified().ok())
-                                .unwrap_or(SystemTime::UNIX_EPOCH)
+                            time.or_else(|| {
+                                // A timestamp used to order the candidates is not
+                                // a required file read. Preserve the partial search
+                                // when looking one up reaches the request deadline.
+                                let read = crate::bounded_io::with_optional_read(|| {
+                                    crate::bounded_io::metadata(path)
+                                        .and_then(|metadata| metadata.modified())
+                                });
+                                incomplete |= read.is_none();
+                                read.and_then(Result::ok)
+                            })
+                            .unwrap_or(SystemTime::UNIX_EPOCH)
                         },
                         list_root,
                     });
@@ -225,20 +249,25 @@ pub(super) fn candidates(
                 }
             }
         }
-        let walk = collect_fallback_walk(
-            &root.filter_root,
-            &root.search_root,
-            &filters,
-            project,
-            params.path_exclusion,
-            fallback_walk_limit(),
-            deadline
-                .saturating_duration_since(Instant::now())
-                .min(fallback_walk_budget()),
-            root.ignored_target,
-            check.is_some(),
-            true,
-        );
+        let Some(walk) = crate::bounded_io::with_optional_read(|| {
+            collect_fallback_walk(
+                &root.filter_root,
+                &root.search_root,
+                &filters,
+                project,
+                params.path_exclusion,
+                fallback_walk_limit(),
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(fallback_walk_budget()),
+                root.ignored_target,
+                check.is_some(),
+                true,
+            )
+        }) else {
+            incomplete = true;
+            continue;
+        };
         let complete = walk.progress.bound.is_none()
             && walk.progress.error.is_none()
             && walk.progress.skipped_foreign_mounts == 0;
@@ -254,23 +283,40 @@ pub(super) fn candidates(
         }
         incomplete |= !complete;
     }
-    if files.is_empty() && omitted.paths.is_empty() {
+    if files.is_empty() && omitted.paths.is_empty() && !incomplete {
         return None;
     }
-    let mut files = files.into_values().collect::<Vec<_>>();
+    // The map key already owns the path; move it into the candidate for reading.
+    let mut files = files
+        .into_iter()
+        .map(|(path, mut candidate)| {
+            candidate.path = path;
+            candidate
+        })
+        .collect::<Vec<_>>();
+    #[cfg(feature = "test-support")]
+    let sort_started = Instant::now();
     files.sort_unstable_by(|a, b| {
         b.modified
             .cmp(&a.modified)
             .then_with(|| a.path.cmp(&b.path))
     });
+    #[cfg(feature = "test-support")]
+    if std::env::var_os("AFT_BENCH_DOCUMENT_PHASES").is_some() {
+        eprintln!(
+            "document_phase candidate_sort_ms={:.3}",
+            sort_started.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     let mut documents = 0;
+    let admission_limit = document_limit();
     let mut excess_mail = Vec::new();
     files.retain(|file| {
         if file.picture {
             return true;
         }
         documents += 1;
-        if documents <= MAX_DOCUMENTS {
+        if documents <= admission_limit {
             return true;
         }
         if Format::from_name(&file.path).is_some_and(Format::is_mail) {
@@ -278,7 +324,7 @@ pub(super) fn candidates(
         }
         false
     });
-    let excess = documents.saturating_sub(MAX_DOCUMENTS);
+    let excess = documents.saturating_sub(admission_limit);
     Some(Candidates {
         files,
         excess,

@@ -1,0 +1,11 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "crates/aft-tools/src/commands/semantic_search/document_lane.rs",
+    "crates/aft-tools/src/commands/semantic_search/document_question.rs"
+  ],
+  "note": "Word search in documents reads a compact saved list of up to 100,000 documents of a folder (20,000 before), and answers from saved text when a file is unchanged. Rows, their order and the ranking of passages stay the same; the three search files only pass the new list on."
+}

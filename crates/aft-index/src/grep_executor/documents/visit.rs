@@ -3,12 +3,51 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use aft_base::native_stat::NativeStat;
+use aft_documents::passages::Totals;
 use aft_documents::{DocumentText, Format, PartSource};
 use rayon::prelude::*;
 
-use super::{scope, GrepParams, GrepScope, PathFilters, PictureSelection};
+use super::{scope, FileOrder, GrepParams, GrepScope, PathFilters, PictureSelection};
 use crate::data_layer::host::IndexHost;
-use crate::document_list::{source, DocumentIdentity, DocumentList};
+use crate::document_list::{
+    source, DocumentFilter, DocumentIdentity, DocumentList, DocumentSnapshot,
+};
+
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+struct Work(std::sync::atomic::AtomicU64);
+
+#[cfg(feature = "test-support")]
+impl Work {
+    fn time<T>(&self, enabled: bool, action: impl FnOnce() -> T) -> T {
+        if !enabled {
+            return action();
+        }
+        let start = Instant::now();
+        let value = action();
+        self.0.fetch_add(
+            start.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        value
+    }
+
+    fn ms(&self) -> f64 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6
+    }
+}
+
+#[cfg(not(feature = "test-support"))]
+#[derive(Default)]
+struct Work;
+
+#[cfg(not(feature = "test-support"))]
+impl Work {
+    #[inline]
+    fn time<T>(&self, _: bool, action: impl FnOnce() -> T) -> T {
+        action()
+    }
+}
 
 #[derive(Default)]
 pub struct DocumentReport {
@@ -23,6 +62,7 @@ pub struct DocumentReport {
     pub incomplete_walk: bool,
     pub omitted: scope::Omitted,
     pub(super) filtered: usize,
+    pub filtered_passages: Totals,
 }
 
 impl DocumentReport {
@@ -34,6 +74,23 @@ impl DocumentReport {
 pub struct PictureRead<'a> {
     pub model_storage: &'a Path,
     pub remaining: &'a mut usize,
+}
+
+pub struct CheckedStat {
+    pub stamp: NativeStat,
+    pub regular_leaf: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MatchEvidence<'a> {
+    pub(super) order: FileOrder,
+    pub(super) deferred: Option<&'a NativeStat>,
+}
+
+#[derive(Clone, Copy)]
+pub enum FilterDecision {
+    Read,
+    Reject(Totals),
 }
 
 const PICTURES_PER_CALL: usize = 20;
@@ -52,7 +109,8 @@ pub fn scan(
     pictures: &PictureSelection,
     deadline: Instant,
     reuse_walk: bool,
-    open: impl Fn(&Path, Instant) -> std::io::Result<Option<NativeStat>> + Sync,
+    probe: impl Fn(&Path, Instant) -> std::io::Result<Option<NativeStat>> + Sync,
+    open: impl Fn(&Path, Instant) -> std::io::Result<Option<CheckedStat>> + Sync,
     read: impl Fn(
             &Path,
             &Path,
@@ -61,7 +119,7 @@ pub fn scan(
             Option<PictureRead<'_>>,
         ) -> std::io::Result<source::ReadOutcome>
         + Sync,
-    may_match: impl Fn(&Path, &DocumentIdentity) -> bool + Sync,
+    filter_match: impl Fn(&Path, DocumentFilter<'_>) -> FilterDecision + Sync,
     visit: impl Fn(&Path, &DocumentText) + Sync,
 ) -> Option<DocumentReport> {
     scan_with_notes(
@@ -75,9 +133,10 @@ pub fn scan(
         pictures,
         deadline,
         reuse_walk,
+        probe,
         open,
         read,
-        may_match,
+        filter_match,
         visit,
         None::<fn(&Path, &str)>,
     )
@@ -95,7 +154,8 @@ pub fn scan_with_notes(
     pictures: &PictureSelection,
     deadline: Instant,
     reuse_walk: bool,
-    open: impl Fn(&Path, Instant) -> std::io::Result<Option<NativeStat>> + Sync,
+    probe: impl Fn(&Path, Instant) -> std::io::Result<Option<NativeStat>> + Sync,
+    open: impl Fn(&Path, Instant) -> std::io::Result<Option<CheckedStat>> + Sync,
     read: impl Fn(
             &Path,
             &Path,
@@ -104,7 +164,7 @@ pub fn scan_with_notes(
             Option<PictureRead<'_>>,
         ) -> std::io::Result<source::ReadOutcome>
         + Sync,
-    may_match: impl Fn(&Path, &DocumentIdentity) -> bool + Sync,
+    filter_match: impl Fn(&Path, DocumentFilter<'_>) -> FilterDecision + Sync,
     visit: impl Fn(&Path, &DocumentText) + Sync,
     note: Option<impl Fn(&Path, &str) + Sync>,
 ) -> Option<DocumentReport> {
@@ -119,10 +179,11 @@ pub fn scan_with_notes(
         pictures,
         deadline,
         reuse_walk,
+        probe,
         open,
         |path, cache, at, scans, _, picture| read(path, cache, at, scans, picture),
-        may_match,
-        visit,
+        filter_match,
+        |path, text, _| visit(path, text),
         note,
         false,
     )
@@ -140,7 +201,8 @@ pub(super) fn scan_documents(
     pictures: &PictureSelection,
     deadline: Instant,
     reuse_walk: bool,
-    open: impl Fn(&Path, Instant) -> std::io::Result<Option<NativeStat>> + Sync,
+    probe: impl Fn(&Path, Instant) -> std::io::Result<Option<NativeStat>> + Sync,
+    open: impl Fn(&Path, Instant) -> std::io::Result<Option<CheckedStat>> + Sync,
     read: impl Fn(
             &Path,
             &Path,
@@ -150,33 +212,54 @@ pub(super) fn scan_documents(
             Option<PictureRead<'_>>,
         ) -> std::io::Result<source::ReadOutcome>
         + Sync,
-    may_match: impl Fn(&Path, &DocumentIdentity) -> bool + Sync,
-    visit: impl Fn(&Path, &DocumentText) + Sync,
+    filter_match: impl Fn(&Path, DocumentFilter<'_>) -> FilterDecision + Sync,
+    visit: impl Fn(&Path, &DocumentText, Option<MatchEvidence<'_>>) + Sync,
     note: Option<impl Fn(&Path, &str) + Sync>,
     parallel_mail: bool,
 ) -> Option<DocumentReport> {
     let scans = aft_documents::SCANS_SUPPORTED && ctx.config().documents_scans;
-    let candidates = scope::candidates(
-        ctx,
-        scope,
-        project,
-        filters,
-        params,
-        named_files,
-        named_formats,
-        pictures,
-        scans,
-        note.is_some(),
-        deadline,
-        reuse_walk,
-    )?;
+    let profile =
+        cfg!(feature = "test-support") && std::env::var_os("AFT_BENCH_DOCUMENT_PHASES").is_some();
+    let (discover, load, stat, filter, cached, matching) = (
+        Work::default(),
+        Work::default(),
+        Work::default(),
+        Work::default(),
+        Work::default(),
+        Work::default(),
+    );
+    let path_stat = Work::default();
+    let candidates = discover.time(profile, || {
+        scope::candidates(
+            ctx,
+            scope,
+            project,
+            filters,
+            params,
+            named_files,
+            named_formats,
+            pictures,
+            scans,
+            note.is_some(),
+            deadline,
+            reuse_walk,
+        )
+    })?;
     let cache = ctx.cache_dir();
     let mut lists = HashMap::new();
-    for candidate in &candidates.files {
-        lists
-            .entry(candidate.list_root.clone())
-            .or_insert_with(|| (DocumentList::load(&cache, &candidate.list_root), false));
-    }
+    load.time(profile, || {
+        for candidate in &candidates.files {
+            if !lists.contains_key(&candidate.list_root) {
+                lists.insert(
+                    candidate.list_root.clone(),
+                    (
+                        DocumentSnapshot::load(&cache, &candidate.list_root),
+                        DocumentList::default(),
+                    ),
+                );
+            }
+        }
+    });
     let io = crate::bounded_io::capture();
     let fence = crate::data_layer::read_fence::capture();
     let cancellation = crate::executor::current_job_cancellation();
@@ -184,6 +267,8 @@ pub(super) fn scan_documents(
         Instant::now() >= deadline
             || crate::search_index::cancelled(cancellation.as_ref()).is_some()
     };
+    #[cfg(feature = "test-support")]
+    let warm_started = Instant::now();
     let warm: Vec<_> = candidates
         .files
         .par_iter()
@@ -199,11 +284,11 @@ pub(super) fn scan_documents(
                 .as_ref()
                 .filter(|_| crate::document_plane::is_note(path));
             let (list, _) = &lists[&candidate.list_root];
-            let relative = path
+            let entry = path
                 .strip_prefix(&candidate.list_root)
                 .ok()
-                .filter(|relative| list.has_path(relative));
-            if relative.is_none() && note.is_none() {
+                .and_then(|relative| list.entry(relative));
+            if entry.is_none() && note.is_none() {
                 return missed(candidate);
             }
             let _io = crate::bounded_io::enter(io.clone());
@@ -220,9 +305,54 @@ pub(super) fn scan_documents(
                         Err(error) => Lookup::Error(error),
                     };
                 }
-                let Some(relative) = relative else {
+                let Some(entry) = entry else {
                     return missed(candidate);
                 };
+                // A complete filter may only count an unchanged regular file;
+                // it exposes neither its name nor text. The probe preserves read
+                // exclusions (such as read_deny) and omits cloud placeholders.
+                // Links, replacements, and size or time changes still need the
+                // checked open.
+                let prechecked = (!candidate.picture)
+                    .then(|| entry.complete_filter())
+                    .flatten()
+                    .map(|identity| filter.time(profile, || filter_match(path, identity)));
+                // Grep can count from the admitted cached text. Passage search
+                // uses a different renderer and still checks every matching file.
+                let can_defer = parallel_mail && candidate.listed_name && prechecked.is_some();
+                if can_defer || matches!(prechecked, Some(FilterDecision::Reject(_))) {
+                    match path_stat.time(profile, || probe(path, deadline)) {
+                        Ok(Some(observed)) if entry.matches(&observed) => {
+                            if let Some(FilterDecision::Reject(totals)) = prechecked {
+                                return Lookup::Filtered(false, totals);
+                            }
+                            let known = cached.time(profile, || {
+                                source::known(&cache, &entry.identity(false), scans)
+                            });
+                            if let Some(source::Outcome::Text(text)) = known {
+                                if !text.leaves_out_words() {
+                                    let evidence = MatchEvidence {
+                                        order: FileOrder::from_stamp(&observed, true),
+                                        deferred: Some(&observed),
+                                    };
+                                    return looked_up(
+                                        source::Outcome::Text(text),
+                                        path,
+                                        &stopped,
+                                        &|path, text| {
+                                            matching
+                                                .time(profile, || visit(path, text, Some(evidence)))
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        Err(error) if aft_base::cloud_files::is_cloud_only_error(&error) => {
+                            return Lookup::Error(error);
+                        }
+                        _ => {}
+                    }
+                }
                 // A missing or changed photo has no searchable text in this
                 // call. Check its stamp before opening even a known path.
                 let saved = if candidate.picture && !candidate.recognize_picture {
@@ -231,10 +361,10 @@ pub(super) fn scan_documents(
                     }) else {
                         return missed(candidate);
                     };
-                    let Some(identity) = list.known(relative, &observed) else {
+                    if !entry.matches(&observed) {
                         return missed(candidate);
-                    };
-                    match source::known(&cache, identity, scans) {
+                    }
+                    match source::known(&cache, &entry.identity(false), scans) {
                         Some(source::Outcome::Text(text))
                             if text.scan_candidates().next().is_some()
                                 && !text
@@ -250,43 +380,69 @@ pub(super) fn scan_documents(
                 } else {
                     None
                 };
-                let stamp = match open(path, deadline) {
+                let stamp = match stat.time(profile, || open(path, deadline)) {
                     Ok(stamp) => stamp,
                     Err(error) => return Lookup::Error(error),
                 };
-                if saved
-                    .as_ref()
-                    .is_some_and(|(observed, _)| Some(observed) != stamp.as_ref())
-                {
+                let stamp = stamp.as_ref();
+                if saved.as_ref().is_some_and(|(observed, _)| {
+                    Some(observed) != stamp.map(|checked| &checked.stamp)
+                }) {
                     return missed(candidate);
                 }
-                let identity = stamp.as_ref().and_then(|stamp| list.known(relative, stamp));
+                let Some(entry) = stamp
+                    .filter(|checked| entry.matches(&checked.stamp))
+                    .map(|_| entry)
+                else {
+                    return missed(candidate);
+                };
+                let updated = scans.then(|| entry.scan_summary(&cache)).flatten();
                 let picture_pending = candidate.picture
-                    && identity.is_some_and(|identity| identity.might_have_scans(&cache));
+                    && entry.might_have_scans()
+                    && updated
+                        .as_ref()
+                        .is_none_or(|summary| summary.pending_pages > 0);
                 if picture_pending && candidate.recognize_picture {
                     return Lookup::Cold;
                 }
-                let updated = if scans {
-                    identity.and_then(|identity| identity.with_scan_metadata(&cache))
-                } else {
-                    None
-                };
-                let identity = updated.as_ref().or(identity);
-                if let Some(identity) =
-                    identity.filter(|identity| !picture_pending && !may_match(path, identity))
-                {
-                    return Lookup::Filtered(identity.leaves_out_words());
+                if !picture_pending {
+                    let identity = updated
+                        .as_ref()
+                        .map_or_else(|| entry.filter(), DocumentFilter::from);
+                    let decision = prechecked
+                        .unwrap_or_else(|| filter.time(profile, || filter_match(path, identity)));
+                    if let FilterDecision::Reject(totals) = decision {
+                        let incomplete = updated
+                            .as_ref()
+                            .map_or_else(|| entry.incomplete(), |summary| summary.leaves_out_words);
+                        return Lookup::Filtered(incomplete, totals);
+                    }
                 }
                 let known = saved.map(|(_, answer)| answer).or_else(|| {
-                    identity.and_then(|identity| source::known(&cache, identity, scans))
+                    cached.time(profile, || {
+                        source::known(&cache, &entry.identity(false), scans)
+                    })
                 });
                 match known {
-                    Some(answer) => looked_up(answer, path, &stopped, &visit),
+                    Some(answer) => looked_up(answer, path, &stopped, &|path, text| {
+                        let evidence = stamp.map(|checked| MatchEvidence {
+                            order: FileOrder::from_stamp(
+                                &checked.stamp,
+                                candidate.listed_name && checked.regular_leaf,
+                            ),
+                            deferred: None,
+                        });
+                        matching.time(profile, || visit(path, text, evidence))
+                    }),
                     None => missed(candidate),
                 }
             })
         })
         .collect();
+    #[cfg(feature = "test-support")]
+    if profile {
+        eprintln!("document_phase lane={} candidates={} discover_ms={:.3} list_ms={:.3} warm_ms={:.3} stat_work_ms={:.3} path_stat_work_ms={:.3} filter_work_ms={:.3} cache_work_ms={:.3} match_work_ms={:.3}", if reuse_walk { "grep" } else { "search" }, candidates.files.len(), discover.ms(), load.ms(), warm_started.elapsed().as_secs_f64()*1000.0, stat.ms(), path_stat.ms(), filter.ms(), cached.ms(), matching.ms());
+    }
     let read_cold =
         |path: &Path, batch: Option<&source::SearchBatch>, picture: Option<PictureRead<'_>>| {
             if stopped() {
@@ -294,11 +450,22 @@ pub(super) fn scan_documents(
             }
             match read(path, &cache, deadline, scans, batch, picture) {
                 Ok(source::ReadOutcome { answer, remembered }) => {
-                    (looked_up(answer, path, &stopped, &visit), remembered)
+                    let evidence = remembered.as_ref().map(|(stamp, _)| MatchEvidence {
+                        order: FileOrder::from_stamp(stamp, false),
+                        deferred: None,
+                    });
+                    (
+                        looked_up(answer, path, &stopped, &|path, text| {
+                            visit(path, text, evidence)
+                        }),
+                        remembered,
+                    )
                 }
                 Err(error) => (Lookup::Error(error), None),
             }
         };
+    #[cfg(feature = "test-support")]
+    let cold_started = Instant::now();
     let mut parallel = if parallel_mail && !stopped() {
         read_email_batch(
             candidates
@@ -314,6 +481,7 @@ pub(super) fn scan_documents(
             },
             cancellation.clone(),
             email_workers(),
+            || !stopped(),
         )
     } else {
         Vec::new()
@@ -331,6 +499,7 @@ pub(super) fn scan_documents(
         incomplete_walk: candidates.incomplete,
         omitted: candidates.omitted,
         filtered: 0,
+        filtered_passages: Totals::default(),
     };
     let storage = ctx.storage_dir();
     let mut remaining = PICTURES_PER_CALL;
@@ -357,9 +526,8 @@ pub(super) fn scan_documents(
         };
         if let Some((stamp, identity)) = remembered {
             if let Ok(relative) = path.strip_prefix(&candidate.list_root) {
-                let (list, changed) = lists.get_mut(&candidate.list_root).unwrap();
-                list.insert(relative.to_path_buf(), stamp, identity);
-                *changed = true;
+                let (_, changed) = lists.get_mut(&candidate.list_root).unwrap();
+                changed.insert(relative.to_path_buf(), stamp, identity);
             }
         }
         let mut note_pending = || {
@@ -384,8 +552,14 @@ pub(super) fn scan_documents(
                     result.partly_searched.push(path.clone());
                 }
             }
-            Lookup::Filtered(leaves_out_words) => {
+            Lookup::Filtered(leaves_out_words, totals) => {
                 result.filtered += 1;
+                result.filtered_passages.passages = result
+                    .filtered_passages
+                    .passages
+                    .saturating_add(totals.passages);
+                result.filtered_passages.words =
+                    result.filtered_passages.words.saturating_add(totals.words);
                 if leaves_out_words {
                     result.partly_searched.push(path.clone());
                 }
@@ -410,9 +584,15 @@ pub(super) fn scan_documents(
         result.handled_paths.insert(path);
     }
     for (root, (list, changed)) in lists {
-        if changed {
-            let _ = list.publish(&cache, &root);
-        }
+        let _ = list.publish_updates(&cache, &root, &changed);
+    }
+    #[cfg(feature = "test-support")]
+    if profile {
+        eprintln!(
+            "document_phase cold_and_publish_ms={:.3} pending={}",
+            cold_started.elapsed().as_secs_f64() * 1000.0,
+            result.pending
+        );
     }
     Some(result)
 }
@@ -429,7 +609,11 @@ fn read_email_batch<'a>(
     read: impl Fn(&Path, &source::SearchBatch) -> CheckedLookup + Sync,
     cancellation: Option<crate::executor::JobCancellation>,
     workers: usize,
+    should_continue: impl Fn() -> bool + Sync,
 ) -> Vec<(usize, CheckedLookup)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::OnceLock;
+
     if workers < 2 {
         return Vec::new();
     }
@@ -438,7 +622,7 @@ fn read_email_batch<'a>(
         .enumerate()
         .filter_map(|(index, (path, lookup))| {
             (matches!(lookup, Lookup::Cold) && Format::from_name(path) == Some(Format::Email))
-                .then_some((index, path))
+                .then(|| (index, path, OnceLock::new()))
         })
         .collect();
     // A few checked opens finish sooner than creating a pool for them. Do not
@@ -454,11 +638,22 @@ fn read_email_batch<'a>(
         return Vec::new();
     };
     let batch = source::SearchBatch::new(cancellation);
+    let next = AtomicUsize::new(0);
+    // Pull mail in newest-first order. Rayon splitting the whole slice starts
+    // readers at positions well beyond the first group when the folder is cold.
     pool.install(|| {
-        mail.par_iter()
-            .map(|&(index, path)| (index, read(path, &batch)))
-            .collect()
-    })
+        (0..workers).into_par_iter().for_each(|_| {
+            while should_continue() {
+                let Some((_, path, answer)) = mail.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    break;
+                };
+                let _ = answer.set(read(path, &batch));
+            }
+        });
+    });
+    mail.into_iter()
+        .filter_map(|(index, _, answer)| Some((index, answer.into_inner()?)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -473,7 +668,7 @@ mod tests {
         let warm = (0..40)
             .map(|i| {
                 if i == 20 {
-                    Lookup::Filtered(false)
+                    Lookup::Filtered(false, Totals::default())
                 } else {
                     Lookup::Cold
                 }
@@ -488,10 +683,11 @@ mod tests {
                     .name()
                     .unwrap()
                     .starts_with("grep-mail-"));
-                (Lookup::Filtered(false), None)
+                (Lookup::Filtered(false, Totals::default()), None)
             },
             None,
             2,
+            || true,
         );
         assert_eq!(
             results
@@ -512,7 +708,7 @@ enum Lookup {
     Searched(bool),
     PicturePending { unreadable: bool },
     OmittedPicture,
-    Filtered(bool),
+    Filtered(bool, Totals),
 }
 
 fn missed(candidate: &scope::Candidate) -> Lookup {

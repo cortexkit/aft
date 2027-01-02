@@ -187,6 +187,7 @@ impl Scope {
             &Default::default(),
             deadline,
             false,
+            grep::documents::stamp_path,
             grep::documents::stamp,
             grep::documents::read,
             |path, identity| {
@@ -194,13 +195,16 @@ impl Scope {
                     .as_ref()
                     .is_some_and(|pattern| pattern.may_match(identity))
                 {
-                    return true;
+                    return documents::FilterDecision::Read;
                 }
                 if let Some(totals) = query.absent_totals(path, identity) {
-                    corpus.lock().add_absent(totals);
-                    return false;
+                    return documents::FilterDecision::Reject(totals);
                 }
-                !query.is_empty()
+                if query.is_empty() {
+                    documents::FilterDecision::Reject(Default::default())
+                } else {
+                    documents::FilterDecision::Read
+                }
             },
             |path, text| {
                 if let Some(pattern) = &pattern {
@@ -217,7 +221,9 @@ impl Scope {
             }),
         );
         if let Some(report) = report {
-            let mut hits = corpus.into_inner().ranked();
+            let mut corpus = corpus.into_inner();
+            corpus.add_absent(report.filtered_passages);
+            let mut hits = corpus.ranked();
             // A named document in a Git checkout keeps the word-only order.
             let strict_tier = meaning.is_some() && exact_before_diversity(question, &query);
             if let Some(meaning) = meaning {

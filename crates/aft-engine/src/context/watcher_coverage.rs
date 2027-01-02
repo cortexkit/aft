@@ -187,6 +187,34 @@ impl AppContext {
         }
     }
 
+    /// Ask only checkouts already bound to this project. In particular, do
+    /// not open a checkout or probe the disk while finishing a query.
+    #[doc(hidden)]
+    pub fn compare_unwatched_after_query(&self, expected_generation: u64) {
+        if self.configure_generation() != expected_generation
+            || !self.watcher_unavailable_for_query()
+        {
+            return;
+        }
+        for checkout in self.watcher_gap_checkouts() {
+            let generation = Arc::clone(&self.configure_generation);
+            let watcher = Arc::downgrade(&self.watcher_thread);
+            checkout.compare_without_watcher(
+                Instant::now,
+                move || {
+                    // A watcher that recovered in the queue has its own
+                    // comparison, covering the time before it attached.
+                    watcher.upgrade().is_some_and(|thread| {
+                        !thread.lock().as_ref().is_some_and(|runtime| {
+                            !runtime.is_finished() && !runtime.attachment_timed_out(Instant::now())
+                        })
+                    })
+                },
+                move || generation.load(Ordering::Acquire) != expected_generation,
+            );
+        }
+    }
+
     /// How the watcher covers the root now, or `None` when a change can go
     /// unreported: file watching is off or has not started yet, events were
     /// lost and the disk has not been compared since, or no route holds the

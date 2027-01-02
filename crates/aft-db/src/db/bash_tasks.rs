@@ -601,7 +601,7 @@ pub(crate) fn terminal_retention_due(conn: &Connection, now_ms: i64) -> rusqlite
     let cutoff = now_ms.saturating_sub(TERMINAL_ROW_RETENTION_AGE_MS);
     conn.prepare_cached(&format!(
         "SELECT EXISTS (SELECT 1 FROM bash_tasks INDEXED BY idx_bash_tasks_terminal_retention
-         WHERE {TERMINAL_ROW_PREDICATE})"
+         WHERE {TERMINAL_PRUNE_PREDICATE})"
     ))?
     .query_row([cutoff], |row| row.get(0))
 }
@@ -1327,6 +1327,34 @@ mod tests {
             !plan.contains("TEMP B-TREE"),
             "session history must not spill task rows: {plan}"
         );
+    }
+
+    #[test]
+    fn terminal_retention_due_ignores_saved_watches() {
+        let storage = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&storage.path().join("aft.db")).unwrap();
+        let now = 2 * TERMINAL_ROW_RETENTION_AGE_MS;
+        conn.execute(
+            "INSERT INTO bash_tasks
+                (harness, session_id, task_id, project_key, command, cwd, status,
+                 started_at, completed_at, completion_delivered)
+             VALUES ('opencode', 'session', 'task', 'project', 'true', '.', 'completed', 0, 1, 1)",
+            [],
+        )
+        .unwrap();
+        assert!(terminal_retention_due(&conn, now).unwrap());
+        conn.execute(
+            "INSERT INTO bash_pattern_watches
+                (harness, session_id, task_id, watch_id, pattern_kind, pattern, created_at)
+             VALUES ('opencode', 'session', 'task', 'watch', 'literal', 'x', 0)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(terminal_rows_eligible_count(&conn, now).unwrap(), 0);
+        assert!(!terminal_retention_due(&conn, now).unwrap());
+        conn.execute("DELETE FROM bash_pattern_watches", [])
+            .unwrap();
+        assert!(terminal_retention_due(&conn, now).unwrap());
     }
 
     #[test]

@@ -2,28 +2,55 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::SystemTime;
 
 use aft_base::native_stat::NativeStat;
+use aft_documents::list_storage::Publication;
 use aft_documents::Format;
 
 use super::{ClearOnDrop, DataCheckout, Pool, Work};
 use crate::data_layer::host::IndexHost;
 use crate::data_layer::text_scope::ViewScope;
-use crate::document_list::{source, DocumentList, MAX_DOCUMENTS};
+use crate::document_list::{document_limit, source, DocumentList};
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(super) mod scans;
 
+#[cfg(test)]
+mod tests;
+
 const REQUEST: &str = "data-layer-document-fill";
 const SLICE_FILES: usize = 32;
 const CHECKPOINT_FILES: usize = 256;
+const CHECKPOINT_AGE: Duration = Duration::from_secs(60);
+const EXIT_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 pub(super) struct Fill {
     running: Arc<AtomicBool>,
     state: parking_lot::Mutex<State>,
+    slice: parking_lot::Mutex<()>,
+    checkpoint_requested: AtomicBool,
+}
+
+impl Fill {
+    #[cfg(test)]
+    pub(super) fn idle_for_test(&self) -> bool {
+        let state = self.state.lock();
+        !self.running.load(Ordering::Acquire) && !state.dirty && state.round.is_none()
+    }
+
+    fn publish_outside_state<'a, T>(
+        &'a self,
+        state: parking_lot::MutexGuard<'a, State>,
+        write: impl FnOnce() -> T,
+    ) -> (parking_lot::MutexGuard<'a, State>, T) {
+        drop(state);
+        let result = write();
+        (self.state.lock(), result)
+    }
 }
 
 #[derive(Default)]
@@ -46,8 +73,7 @@ pub(super) struct Settings {
 struct Round {
     remaining: VecDeque<(PathBuf, SystemTime)>,
     list: DocumentList,
-    changed: bool,
-    since_write: usize,
+    checkpoint: Checkpoint,
     started: Instant,
     total: usize,
     cloud: usize,
@@ -55,7 +81,123 @@ struct Round {
     scans: VecDeque<PathBuf>,
 }
 
+struct Checkpoint {
+    pending: usize,
+    attempted_at: Instant,
+    failed: bool,
+}
+
+impl Checkpoint {
+    fn new(now: Instant) -> Self {
+        Self {
+            pending: 0,
+            attempted_at: now,
+            failed: false,
+        }
+    }
+
+    fn due(&self, entries: usize, now: Instant, force: bool) -> bool {
+        self.pending != 0
+            && (force
+                || now.saturating_duration_since(self.attempted_at) >= CHECKPOINT_AGE
+                || (!self.failed && self.pending >= CHECKPOINT_FILES.max(entries / 8)))
+    }
+
+    fn write(&mut self, list: &DocumentList, publication: Publication, now: Instant) {
+        self.attempted_at = now;
+        self.failed = match list.publish_reserved(&publication) {
+            Ok(()) => {
+                self.pending = 0;
+                false
+            }
+            Err(error) => {
+                tracing::debug!(%error, "the list of documents couldn't be saved");
+                true
+            }
+        };
+    }
+}
+
+fn saved_identity(list: &DocumentList, path: &std::path::Path, relative: &std::path::Path) -> bool {
+    NativeStat::read(path)
+        .ok()
+        .and_then(|stamp| list.known(relative, &stamp))
+        .is_some_and(|identity| !identity.lacks_trigrams())
+}
+
 impl DataCheckout {
+    /// Save a project's partial document list when its last session closes,
+    /// without waiting on the reader or writing from the route dispatch thread.
+    #[doc(hidden)]
+    pub fn checkpoint_documents_in_background(&self) {
+        if !self.work.documents.running.load(Ordering::Acquire) {
+            let state = self.work.documents.state.lock();
+            if state.round.is_none() && state.scans.is_none() {
+                return;
+            }
+        }
+        if self
+            .work
+            .documents
+            .checkpoint_requested
+            .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let work = self.work.clone();
+        if std::thread::Builder::new()
+            .name("document-checkpoint".into())
+            .spawn(move || work.checkpoint_parked_documents(work.documents.slice.lock()))
+            .is_err()
+        {
+            self.work
+                .documents
+                .checkpoint_requested
+                .store(false, Ordering::Release);
+        }
+    }
+
+    /// Start saving a project's partial document list at AFT's end. A document
+    /// that is being read can take twenty seconds, and a stalled volume can hold
+    /// the write for good, so this waits for neither. Pass what it returns to
+    /// [`Self::wait_for_document_lists`], once for all projects.
+    #[doc(hidden)]
+    pub fn checkpoint_documents_on_exit(&self) -> Option<Receiver<()>> {
+        self.work.stopped.store(true, Ordering::Release);
+        let documents = &self.work.documents;
+        if !documents.running.load(Ordering::Acquire) {
+            let state = documents.state.lock();
+            if state.round.is_none() && state.scans.is_none() {
+                return None;
+            }
+        }
+        documents
+            .checkpoint_requested
+            .store(true, Ordering::Release);
+        let work = self.work.clone();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("document-checkpoint".into())
+            .spawn(move || {
+                if let Some(slice) = work.documents.slice.try_lock_for(EXIT_WAIT) {
+                    work.checkpoint_parked_documents(slice);
+                }
+                drop(done);
+            })
+            .ok()?;
+        Some(finished)
+    }
+
+    /// Give all projects' lists the same half second. What isn't written by then
+    /// costs the next start at most a minute's files again.
+    #[doc(hidden)]
+    pub fn wait_for_document_lists(lists: Vec<Receiver<()>>) {
+        let until = Instant::now() + EXIT_WAIT;
+        for list in lists {
+            let _ = list.recv_timeout(until.saturating_duration_since(Instant::now()));
+        }
+    }
+
     pub(super) fn configure_documents(&self, ctx: &dyn IndexHost) {
         let text = self.checkout().planes().text;
         let plain = text && aft_base::git_probe::repository_absence_confirmed(self.root());
@@ -102,6 +244,39 @@ impl DataCheckout {
 }
 
 impl Work {
+    fn checkpoint_parked_documents(&self, _slice: parking_lot::MutexGuard<'_, ()>) {
+        let mut state = self.documents.state.lock();
+        if let Some(settings) = state.settings.clone() {
+            let mut round = state.round.take();
+            let mut scans = state.scans.take();
+            let list = round
+                .as_mut()
+                .map(|round| (&round.list, &mut round.checkpoint))
+                .or_else(|| {
+                    scans
+                        .as_mut()
+                        .map(|round| (&round.list, &mut round.checkpoint))
+                });
+            if let Some((list, checkpoint)) = list.filter(|(_, entry)| entry.pending != 0) {
+                let publication = Publication::reserve(&settings.cache, self.checkout.root());
+                (state, ()) = self.documents.publish_outside_state(state, || {
+                    checkpoint.write(list, publication, Instant::now());
+                });
+            }
+            if state
+                .settings
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &settings))
+            {
+                state.round = round;
+                state.scans = scans;
+            }
+        }
+        self.documents
+            .checkpoint_requested
+            .store(false, Ordering::Release);
+    }
+
     pub(super) fn documents_changed(self: &Arc<Self>) {
         {
             let mut state = self.documents.state.lock();
@@ -122,6 +297,7 @@ impl Work {
         let flag = ClearOnDrop(Arc::clone(&self.documents.running));
         let work = Arc::clone(self);
         self.runner.run_deferred(REQUEST, Pool::Documents, move || {
+            let slice = work.documents.slice.lock();
             if work.documents_stopped() {
                 return;
             }
@@ -134,6 +310,7 @@ impl Work {
             } else {
                 work.scan_round()
             };
+            drop(slice);
             drop(flag);
             let more = {
                 let state = work.documents.state.lock();
@@ -179,19 +356,34 @@ impl Work {
         let Some(mut round) = round.or_else(|| self.survey_documents(&settings)) else {
             return false;
         };
+        let current = |state: &State| {
+            state
+                .settings
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &settings))
+        };
         for _ in 0..SLICE_FILES {
-            if self.documents_stopped()
-                || self
-                    .documents
-                    .state
-                    .lock()
-                    .settings
-                    .as_ref()
-                    .is_none_or(|current| !Arc::ptr_eq(current, &settings))
-            {
+            let mut state = self.documents.state.lock();
+            if !current(&state) {
                 return false;
             }
-            let Some((path, _)) = round.remaining.pop_front() else {
+            let closing = self.documents_stopped()
+                || self.documents.checkpoint_requested.load(Ordering::Acquire);
+            if closing || round.remaining.is_empty() {
+                break;
+            }
+            let now = Instant::now();
+            if round.checkpoint.due(round.list.len(), now, false) {
+                let publication = Publication::reserve(&settings.cache, root);
+                (state, ()) = self.documents.publish_outside_state(state, || {
+                    round.checkpoint.write(&round.list, publication, now);
+                });
+                if !current(&state) {
+                    return false;
+                }
+            }
+            drop(state);
+            let Some((path, modified)) = round.remaining.pop_front() else {
                 break;
             };
             if aft_base::read_deny::holds_target(&path) {
@@ -202,17 +394,14 @@ impl Work {
             };
             if let Err(error) = aft_base::cloud_files::require_local(&path) {
                 round.cloud += usize::from(aft_base::cloud_files::is_cloud_only_error(&error));
-                round.changed |= round.list.remove(relative);
+                round.checkpoint.pending += usize::from(round.list.remove(relative));
                 continue;
             }
-            if NativeStat::read(&path)
-                .ok()
-                .and_then(|stamp| round.list.known(relative, &stamp))
-                .is_some_and(|identity| !identity.lacks_trigrams())
-            {
+            if saved_identity(&round.list, &path, relative) {
                 continue;
             }
-            round.changed |= round.list.remove(relative);
+            let removed = round.list.remove(relative);
+            round.checkpoint.pending += usize::from(removed);
             let deadline = Instant::now() + Duration::from_secs(21);
             let Ok(open) = source::OpenDocument::open_search(&path, deadline) else {
                 continue;
@@ -221,35 +410,36 @@ impl Work {
             let Ok(input) = open.prepare(&path, &settings.cache, deadline) else {
                 continue;
             };
-            if self.documents_stopped() {
-                return false;
+            if self.documents_stopped()
+                || self.documents.checkpoint_requested.load(Ordering::Acquire)
+            {
+                round.remaining.push_front((path, modified));
+                break;
             }
             let identity = input.extract(&settings.cache, deadline);
             if let Some((stamp, identity)) = stamp.zip(identity) {
                 round.list.insert(relative.to_path_buf(), stamp, identity);
-                round.changed = true;
-                round.since_write += 1;
+                round.checkpoint.pending += usize::from(!removed);
             }
         }
         let mut state = self.documents.state.lock();
-        if state
-            .settings
-            .as_ref()
-            .is_none_or(|current| !Arc::ptr_eq(current, &settings))
-        {
+        if !current(&state) {
             return true;
         }
         let done = round.remaining.is_empty();
-        if round.changed && (done || state.dirty || round.since_write >= CHECKPOINT_FILES) {
-            if let Err(error) = round.list.publish(&settings.cache, root) {
-                tracing::debug!(
-                    root = %root.display(),
-                    %error,
-                    "the list of documents couldn't be saved"
-                );
+        let force = done
+            || state.dirty
+            || self.documents_stopped()
+            || self.documents.checkpoint_requested.load(Ordering::Acquire);
+        let now = Instant::now();
+        if round.checkpoint.due(round.list.len(), now, force) {
+            let publication = Publication::reserve(&settings.cache, root);
+            (state, ()) = self.documents.publish_outside_state(state, || {
+                round.checkpoint.write(&round.list, publication, now);
+            });
+            if !current(&state) {
+                return true;
             }
-            round.since_write = 0;
-            round.changed = false;
         }
         if done {
             tracing::info!(
@@ -264,7 +454,7 @@ impl Work {
                 state.scans = Some(scans::Round {
                     remaining: round.scans,
                     list: round.list,
-                    since_write: 0,
+                    checkpoint: Checkpoint::new(now),
                 });
             }
         } else {
@@ -307,14 +497,19 @@ impl Work {
             return None;
         }
         files.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let excess = files.len().saturating_sub(MAX_DOCUMENTS);
-        files.truncate(MAX_DOCUMENTS);
+        let admission_limit = document_limit();
+        let excess = files.len().saturating_sub(admission_limit);
+        files.truncate(admission_limit);
         let members: HashSet<_> = files
             .iter()
             .filter_map(|(path, _)| path.strip_prefix(root).ok())
             .collect();
         let mut list = DocumentList::load(&settings.cache, root);
-        let changed = list.retain(|path| members.contains(path) || photo_members.contains(path));
+        let before = list.len();
+        list.retain(|path| members.contains(path) || photo_members.contains(path));
+        let started = Instant::now();
+        let mut checkpoint = Checkpoint::new(started);
+        checkpoint.pending = before - list.len();
         let mut scans: VecDeque<_> = if settings.scans {
             files
                 .iter()
@@ -333,9 +528,8 @@ impl Work {
             total: files.len(),
             remaining: files.into(),
             list,
-            changed,
-            since_write: 0,
-            started: Instant::now(),
+            checkpoint,
+            started,
             cloud: 0,
             excess,
             scans,

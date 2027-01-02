@@ -55,9 +55,18 @@ async fn late_results_requests_are_answered_beside_a_long_read_and_hold_no_reads
     // A job queued on the mutating lane would hold back new reads from here on.
     tokio::time::sleep(Duration::from_secs(7)).await;
     daemon.send(FrameType::Request, 2, 20, read).await;
-    tokio::time::timeout(Duration::from_secs(20), daemon.reply(2, 20))
+    let late = tokio::time::timeout(Duration::from_secs(20), daemon.reply(2, 20))
         .await
-        .expect("another session reads beside the long read");
+        .is_err();
+    // Once on a Mac with three cores this read waited until the long one ended.
+    // Name what held it, so that the next time explains itself.
+    assert!(
+        !late,
+        "another session reads beside the long read; running: {:?}; writers: {:?}; workers: {:?}",
+        daemon.executor.try_root_job_snapshots(&root, None),
+        daemon.executor.try_mutating_lane_snapshots(),
+        daemon.executor.try_dispatch_liveness_snapshot(),
+    );
     release.send(()).unwrap();
     daemon.finish().await;
 }

@@ -2,16 +2,22 @@ pub mod rank;
 mod scope;
 mod visit;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use aft_base::native_stat::NativeStat;
 use aft_documents::{DocumentText, Format, Part, PartKind, PartSource};
 use parking_lot::Mutex;
+use visit::MatchEvidence;
 
-use super::{empty_grep_result, merge::GrepMerge, GrepParams, GrepScope, PathFilters};
+use super::{
+    empty_grep_result,
+    merge::{FileOrder, GrepMerge},
+    GrepParams, GrepScope, PathFilters,
+};
 use crate::data_layer::host::IndexHost;
-use crate::document_list::{source, DocumentIdentity};
+use crate::document_list::{source, DocumentFilter};
 use crate::large_read::{MatchTextKept, ScanLines, WholeLines};
 use crate::pattern_compile::CompiledPattern;
 use crate::search_index::{GrepMatch, GrepResult};
@@ -22,22 +28,162 @@ pub struct DocumentGrep {
 }
 
 impl DocumentGrep {
+    pub fn needs_check(&self, path: &Path) -> bool {
+        self.matches.deferred.contains_key(path)
+    }
+
+    pub fn has_deferred_matches(&self) -> bool {
+        !self.matches.deferred.is_empty()
+    }
+
     pub fn merge(&mut self, text: GrepResult, project: &Path, max_results: usize) -> GrepResult {
         let files_searched = self.matches.files_searched + self.report.filtered;
         if files_searched == 0 {
             return text;
         }
+        #[cfg(feature = "test-support")]
+        let started = Instant::now();
         let mut documents = empty_grep_result(text.index_status, false);
         documents.total_matches = self.matches.total;
-        documents.matches = std::mem::take(&mut self.matches.rows)
-            .into_values()
-            .collect();
+        documents.matches = if self.has_deferred_matches() {
+            self.matches.rows.values().cloned().collect()
+        } else {
+            std::mem::take(&mut self.matches.rows)
+                .into_values()
+                .collect()
+        };
         documents.files_searched = files_searched;
         documents.files_with_matches = self.matches.files_with_matches;
         let mut merge = GrepMerge::new(project, max_results);
         merge.add(text);
-        merge.add(documents);
-        merge.finish()
+        merge.add_ranked(documents, &self.matches.order);
+        let merged = merge.finish();
+        #[cfg(feature = "test-support")]
+        if std::env::var_os("AFT_BENCH_DOCUMENT_PHASES").is_some() {
+            eprintln!(
+                "document_phase grep_merge_ms={:.3}",
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        merged
+    }
+
+    /// Validate every tentative file whose name or text the page would expose.
+    /// A mismatch discards the old count and rows, then reads a still-regular
+    /// file by the usual checked route. The caller must lay out the page again
+    /// after a change, since a different file may move into the answer.
+    pub fn check_page(
+        &mut self,
+        paths: Vec<PathBuf>,
+        pattern: &CompiledPattern,
+        cap: usize,
+        deadline: Instant,
+        mut open: impl FnMut(&Path) -> std::io::Result<Option<CheckedStat>>,
+        mut read: impl FnMut(&Path) -> std::io::Result<source::ReadOutcome>,
+    ) -> bool {
+        let fresh = PatternMatches::new(pattern, deadline, cap);
+        let mut removed = HashSet::new();
+        let mut ran_out = false;
+        for path in paths {
+            if self.needs_check(&path) && Instant::now() >= deadline {
+                ran_out = true;
+                break;
+            }
+            let Some(saved) = self.matches.deferred.remove(&path) else {
+                continue;
+            };
+            let checked = open(&path);
+            if matches!(&checked, Ok(Some(checked)) if checked.regular_leaf && checked.stamp == saved.stamp)
+            {
+                continue;
+            }
+            self.matches.remove_count(saved.count);
+            if let Ok(Some(checked)) = checked {
+                // A link installed since counting is not the regular file that
+                // was counted. Do not include even a match from its target.
+                if checked.regular_leaf {
+                    match read(&path) {
+                        Ok(source::ReadOutcome {
+                            answer: source::Outcome::Text(text),
+                            ..
+                        }) => {
+                            if text.leaves_out_words() {
+                                self.report.partly_searched.push(path.clone());
+                            }
+                            fresh.visit_ordered(
+                                &path,
+                                &text,
+                                Some(MatchEvidence {
+                                    order: FileOrder::from_stamp(&checked.stamp, false),
+                                    deferred: None,
+                                }),
+                            );
+                        }
+                        Ok(source::ReadOutcome {
+                            answer: source::Outcome::Failed(error),
+                            ..
+                        }) => {
+                            self.report.failed.push((path.clone(), error.to_string()));
+                        }
+                        Ok(source::ReadOutcome {
+                            answer: source::Outcome::Pending,
+                            ..
+                        }) => self.report.pending += 1,
+                        Ok(source::ReadOutcome {
+                            answer: source::Outcome::NotDocument,
+                            ..
+                        }) => {}
+                        Err(error) => note_lost_read(&mut self.report, &path, &error, deadline),
+                    }
+                }
+            } else if let Err(error) = checked {
+                note_lost_read(&mut self.report, &path, &error, deadline);
+            }
+            removed.insert(path);
+        }
+        if ran_out {
+            for (path, saved) in std::mem::take(&mut self.matches.deferred) {
+                self.matches.remove_count(saved.count);
+                self.report.pending += 1;
+                removed.insert(path);
+            }
+        }
+        if removed.is_empty() {
+            return false;
+        }
+        self.matches
+            .rows
+            .retain(|(path, _), _| !removed.contains(path));
+        self.matches.order.retain(|path, _| !removed.contains(path));
+        let mut fresh = fresh.matches.into_inner();
+        self.matches.total += fresh.total;
+        self.matches.files_searched += fresh.files_searched;
+        self.matches.files_with_matches += fresh.files_with_matches;
+        self.matches.order.extend(fresh.order);
+        self.matches.rows.append(&mut fresh.rows);
+        while self.matches.rows.len() > cap {
+            self.matches.rows.pop_last();
+        }
+        true
+    }
+}
+
+/// A counted document that can't be read again leaves the answer, so the
+/// answer has to say what is missing. One that is gone or closed by now is
+/// treated as if the search had never met it.
+fn note_lost_read(
+    report: &mut DocumentReport,
+    path: &Path,
+    error: &std::io::Error,
+    deadline: Instant,
+) {
+    use std::io::ErrorKind::{NotFound, PermissionDenied, TimedOut};
+    if aft_base::cloud_files::is_cloud_only_error(error) {
+        aft_base::cloud_files::note_omission(path);
+    } else if error.kind() == TimedOut || Instant::now() >= deadline {
+        report.pending += 1;
+    } else if !matches!(error.kind(), NotFound | PermissionDenied) {
+        crate::bounded_io::note_skipped_file(path, &error.to_string());
     }
 }
 
@@ -47,11 +193,26 @@ struct Accumulator {
     files_searched: usize,
     files_with_matches: usize,
     rows: BTreeMap<(PathBuf, u32), GrepMatch>,
+    order: HashMap<PathBuf, FileOrder>,
+    deferred: HashMap<PathBuf, DeferredMatch>,
+}
+
+struct DeferredMatch {
+    stamp: NativeStat,
+    count: usize,
+}
+
+impl Accumulator {
+    fn remove_count(&mut self, count: usize) {
+        self.total -= count;
+        self.files_searched -= 1;
+        self.files_with_matches -= 1;
+    }
 }
 
 pub use scope::PictureSelection;
 pub use scope::{is_plain, Omitted};
-pub use visit::{scan, scan_with_notes, DocumentReport, PictureRead};
+pub use visit::{scan, scan_with_notes, CheckedStat, DocumentReport, FilterDecision, PictureRead};
 
 /// A grep matcher that shares the original-file access check and text read
 /// with passage ranking.
@@ -76,11 +237,15 @@ impl<'a> PatternMatches<'a> {
         }
     }
 
-    pub fn may_match(&self, identity: &DocumentIdentity) -> bool {
+    pub fn may_match(&self, identity: DocumentFilter<'_>) -> bool {
         identity.may_match(&self.required)
     }
 
     pub fn visit(&self, path: &Path, text: &DocumentText) {
+        self.visit_ordered(path, text, None);
+    }
+
+    fn visit_ordered(&self, path: &Path, text: &DocumentText, evidence: Option<MatchEvidence<'_>>) {
         let count = match_document(
             path,
             &text.text,
@@ -91,7 +256,7 @@ impl<'a> PatternMatches<'a> {
             self.deadline,
             &self.matches,
         );
-        self.note_counts(count);
+        self.note_counts(count, path, evidence);
     }
 
     pub fn visit_note(&self, path: &Path, text: &str) {
@@ -105,14 +270,26 @@ impl<'a> PatternMatches<'a> {
             self.deadline,
             &self.matches,
         );
-        self.note_counts(count);
+        self.note_counts(count, path, None);
     }
 
-    fn note_counts(&self, count: usize) {
+    fn note_counts(&self, count: usize, path: &Path, evidence: Option<MatchEvidence<'_>>) {
         let mut matches = self.matches.lock();
         matches.total += count;
         matches.files_searched += 1;
         matches.files_with_matches += usize::from(count > 0);
+        if let Some(evidence) = evidence.filter(|_| count > 0) {
+            matches.order.insert(path.to_path_buf(), evidence.order);
+            if let Some(stamp) = evidence.deferred {
+                matches.deferred.insert(
+                    path.to_path_buf(),
+                    DeferredMatch {
+                        stamp: stamp.clone(),
+                        count,
+                    },
+                );
+            }
+        }
     }
 
     pub fn into_rows(self) -> (Vec<GrepMatch>, usize, usize) {
@@ -138,7 +315,8 @@ pub fn search(
     pictures: &PictureSelection,
     pattern: &CompiledPattern,
     deadline: Instant,
-    open: impl Fn(&Path, Instant) -> std::io::Result<Option<aft_base::native_stat::NativeStat>> + Sync,
+    probe: impl Fn(&Path, Instant) -> std::io::Result<Option<aft_base::native_stat::NativeStat>> + Sync,
+    open: impl Fn(&Path, Instant) -> std::io::Result<Option<CheckedStat>> + Sync,
     read: impl Fn(
             &Path,
             &Path,
@@ -161,10 +339,17 @@ pub fn search(
         pictures,
         deadline,
         true,
+        probe,
         open,
         read,
-        |_, identity| matches.may_match(identity),
-        |path, text| matches.visit(path, text),
+        |_, identity| {
+            if matches.may_match(identity) {
+                FilterDecision::Read
+            } else {
+                FilterDecision::Reject(Default::default())
+            }
+        },
+        |path, text, order| matches.visit_ordered(path, text, order),
         None::<fn(&Path, &str)>,
         true,
     )?;
@@ -550,5 +735,65 @@ mod tests {
             saved.text
         );
         assert_eq!(rows[0].place.as_deref(), Some("page 4, scan"));
+    }
+}
+
+#[cfg(test)]
+mod page_check_tests {
+    use super::*;
+    use crate::pattern_compile::{compile, CompileOpts, CompileResult};
+    use std::io::{Error, ErrorKind};
+
+    fn counted(path: &Path, pattern: &CompiledPattern, deadline: Instant) -> DocumentGrep {
+        let mail = b"Subject: Invoice\n\nbacklogitem\n";
+        let text = aft_documents::read(Format::Email, mail, &Default::default()).unwrap();
+        std::fs::write(path, mail).unwrap();
+        let stamp = NativeStat::read(path).unwrap();
+        let matches = PatternMatches::new(pattern, deadline, 10);
+        matches.visit_ordered(
+            path,
+            &text,
+            Some(MatchEvidence {
+                order: FileOrder::from_stamp(&stamp, true),
+                deferred: Some(&stamp),
+            }),
+        );
+        let result = DocumentGrep {
+            matches: matches.matches.into_inner(),
+            report: DocumentReport::default(),
+        };
+        assert_eq!(result.matches.total, 1);
+        result
+    }
+
+    #[test]
+    fn a_counted_document_whose_second_read_fails_is_reported_as_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.eml");
+        let CompileResult::Ok(pattern) = compile("backlogitem", CompileOpts::default()) else {
+            panic!("pattern");
+        };
+        let deadline = Instant::now() + std::time::Duration::from_secs(600);
+        for (kind, pending) in [(ErrorKind::TimedOut, 1), (ErrorKind::NotFound, 0)] {
+            let mut result = counted(&path, &pattern, deadline);
+            std::fs::write(&path, b"Subject: Changed meanwhile\n\nbacklogitem again\n").unwrap();
+            let now = NativeStat::read(&path).unwrap();
+            let changed = result.check_page(
+                vec![path.clone()],
+                &pattern,
+                10,
+                deadline,
+                |_| {
+                    Ok(Some(CheckedStat {
+                        stamp: now.clone(),
+                        regular_leaf: true,
+                    }))
+                },
+                |_| Err(Error::from(kind)),
+            );
+            assert!(changed, "{kind:?}");
+            assert_eq!(result.matches.total, 0, "{kind:?}");
+            assert_eq!(result.report.pending, pending, "{kind:?}");
+        }
     }
 }

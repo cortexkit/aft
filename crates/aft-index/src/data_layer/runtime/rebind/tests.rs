@@ -3,6 +3,103 @@ use super::*;
 use crate::data_layer::checkout::source_work_for_test;
 use crate::watcher_backend::counters::WatcherCounters;
 
+#[test]
+fn unwatched_comparison_deduplicates_and_backs_off_from_completion() {
+    let bound = Bound::new();
+    let checkout = &bound.fixture.handle;
+    let start = Instant::now();
+    let clock = Arc::new(parking_lot::Mutex::new(start));
+    let compare = || {
+        let clock = Arc::clone(&clock);
+        checkout.compare_without_watcher(move || *clock.lock(), || true, || false);
+    };
+    checkout.set_unwatched_comparison_end_for_test(start);
+    let count = bound.comparisons();
+    *clock.lock() = start + UNWATCHED_PAUSE;
+    compare();
+    assert!(!checkout.unwatched_comparison_in_flight_for_test());
+
+    let (walk, release) = checkout.hold_unwatched_walk_for_test();
+    *clock.lock() += Duration::from_secs(1);
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            barrier.wait();
+            compare();
+        });
+        barrier.wait();
+        compare();
+    });
+    walk.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(bound.comparisons(), count + 1);
+    let duration = Duration::from_secs(30);
+    *clock.lock() += duration;
+    release.send(()).unwrap();
+    wait_until(|| !checkout.unwatched_comparison_in_flight_for_test());
+
+    *clock.lock() += UNWATCHED_PAUSE;
+    compare();
+    assert!(!checkout.unwatched_comparison_in_flight_for_test());
+    *clock.lock() += duration * 10 - UNWATCHED_PAUSE + Duration::from_secs(1);
+    compare();
+    wait_until(|| !checkout.unwatched_comparison_in_flight_for_test());
+    assert_eq!(bound.comparisons(), count + 2);
+    assert!(bound.work().rebind.lock().proven.is_none());
+    assert!(!bound.work().lost_changes.load(Ordering::Acquire));
+}
+
+#[test]
+fn unwatched_comparison_is_skipped_when_the_watcher_has_recovered() {
+    let bound = Bound::new();
+    let checkout = &bound.fixture.handle;
+    let then = Instant::now();
+    checkout.set_unwatched_comparison_end_for_test(then);
+    let count = bound.comparisons();
+    checkout.compare_without_watcher(
+        move || then + UNWATCHED_PAUSE + Duration::from_secs(1),
+        || false,
+        || false,
+    );
+    wait_until(|| !checkout.unwatched_comparison_in_flight_for_test());
+    assert_eq!(bound.comparisons(), count);
+}
+
+#[test]
+fn a_document_found_by_a_comparison_is_prepared() {
+    use crate::document_list::DocumentList;
+    use aft_documents::{DocumentReader, Format, Limits};
+    let bound = Bound::new();
+    let work = bound.work();
+    let cache = tempfile::tempdir().unwrap();
+    let mail = "From: test@example.invalid\nSubject: Found later\n\ncommon marker";
+    DocumentReader::global().keep(
+        cache.path(),
+        aft_store::ContentKey::of(mail.as_bytes()),
+        aft_documents::read(Format::Email, mail.as_bytes(), &Limits::default()).unwrap(),
+    );
+    let checkout = &bound.fixture.handle;
+    checkout.configure_document_text(super::super::documents::Settings {
+        cache: cache.path().into(),
+        model_storage: cache.path().into(),
+        read_deny: Vec::new(),
+        scans: false,
+    });
+    wait_until(|| work.documents.idle_for_test());
+
+    bound.write("later.eml", mail);
+    let then = Instant::now();
+    checkout.set_unwatched_comparison_end_for_test(then);
+    checkout.compare_without_watcher(
+        move || then + UNWATCHED_PAUSE + Duration::from_secs(1),
+        || true,
+        || false,
+    );
+    wait_until(|| {
+        DocumentList::load(cache.path(), work.checkout.root())
+            .has_path_for_test(Path::new("later.eml"))
+    });
+}
+
 /// A bound root, its watcher played by the test: nothing is reported unless
 /// the test reports it.
 struct Bound {

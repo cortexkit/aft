@@ -119,8 +119,10 @@ pub(super) fn run_subc_mode_on_runtime_thread(
     log::info!("subc exit phase=drain_done elapsed_ms=0");
     runtime.block_on(super::rich_ui::display::stop());
     let mut clients = Vec::new();
+    let mut document_lists = Vec::new();
     for actor_ctx in &actor_contexts {
         actor_ctx.provisional_identity_retry().shutdown();
+        document_lists.extend(actor_ctx.checkpoint_documents_on_exit());
         // Connection teardown left every root's running servers in its
         // manager (`QuiescedLsp::LeaveForExitSweep`), so they are all stopped
         // here under the one shared budget below.
@@ -141,6 +143,7 @@ pub(super) fn run_subc_mode_on_runtime_thread(
         crate::lsp::manager::LspManager::shutdown_at_process_exit(clients, registry);
     }
     record_exit_phase_event("lsp_shutdown", "end");
+    AppContext::wait_for_document_lists(document_lists);
     log::info!(
         "subc exit phase=lsp_done elapsed_ms={}",
         exit_started.elapsed().as_millis()

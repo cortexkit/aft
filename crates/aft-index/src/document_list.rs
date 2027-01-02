@@ -14,7 +14,29 @@ use aft_documents::{DocumentError, DocumentText, Format};
 use aft_store::{ContentKey, Digest128};
 use serde::{Deserialize, Serialize};
 
-pub const MAX_DOCUMENTS: usize = 20_000;
+pub use disk::DocumentSnapshot;
+
+pub const MAX_DOCUMENTS: usize = 100_000;
+
+/// Document admission is fixed in production. Benchmark binaries may raise
+/// the ceiling to measure unchanged discovery and extraction at larger sizes.
+pub fn document_limit() -> usize {
+    #[cfg(feature = "test-support")]
+    {
+        static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *LIMIT.get_or_init(|| {
+            std::env::var("AFT_BENCH_DOCUMENT_LIMIT")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .filter(|value| *value >= MAX_DOCUMENTS)
+                .unwrap_or(MAX_DOCUMENTS)
+        })
+    }
+    #[cfg(not(feature = "test-support"))]
+    {
+        MAX_DOCUMENTS
+    }
+}
 
 #[derive(Default, Deserialize, Serialize)]
 pub struct DocumentList {
@@ -22,10 +44,66 @@ pub struct DocumentList {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Entry {
+pub(crate) struct Entry {
     stamp: NativeStat,
     observed_ns: u128,
     identity: DocumentIdentity,
+}
+
+impl Entry {
+    pub(crate) fn known(&self, current: &NativeStat) -> Option<&DocumentIdentity> {
+        if let DocumentIdentity::Document {
+            format, version, ..
+        } = self.identity
+        {
+            if version != format.version() {
+                return None;
+            }
+        }
+        self.stamp
+            .reusable(current, self.observed_ns)
+            .then_some(&self.identity)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct DocumentFilter<'a> {
+    trigrams: Option<trigrams::Filter<'a>>,
+    totals: Option<aft_documents::passages::Totals>,
+}
+
+impl DocumentFilter<'_> {
+    pub(crate) fn may_match(self, required: &[usize]) -> bool {
+        self.trigrams.is_none_or(|saved| saved.may_match(required))
+    }
+
+    pub(crate) fn passage_totals(self) -> Option<aft_documents::passages::Totals> {
+        self.totals
+    }
+}
+
+impl<'a> From<&'a aft_documents::ScanSummary> for DocumentFilter<'a> {
+    fn from(summary: &'a aft_documents::ScanSummary) -> Self {
+        Self {
+            trigrams: Some(trigrams::Filter::Hex(&summary.trigrams)),
+            totals: Some(summary.totals),
+        }
+    }
+}
+
+impl<'a> From<&'a DocumentIdentity> for DocumentFilter<'a> {
+    fn from(identity: &'a DocumentIdentity) -> Self {
+        let trigrams = match identity {
+            DocumentIdentity::Document { trigrams, .. } => {
+                trigrams.as_deref().map(trigrams::Filter::Hex)
+            }
+            DocumentIdentity::NotDocument => None,
+        };
+        Self {
+            trigrams,
+            totals: identity.passage_totals(),
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -155,16 +233,6 @@ impl DocumentIdentity {
         }
     }
 
-    pub(crate) fn leaves_out_words(&self) -> bool {
-        matches!(
-            self,
-            Self::Document {
-                leaves_out_words: true,
-                ..
-            }
-        )
-    }
-
     pub(crate) fn lacks_trigrams(&self) -> bool {
         matches!(
             self,
@@ -175,16 +243,6 @@ impl DocumentIdentity {
                 ..
             }
         )
-    }
-
-    pub(crate) fn may_match(&self, required: &[usize]) -> bool {
-        match self {
-            Self::Document {
-                trigrams: Some(saved),
-                ..
-            } => trigrams::may_match(saved, required),
-            _ => true,
-        }
     }
 }
 
@@ -202,12 +260,13 @@ impl DocumentList {
         let Ok(relative) = path.strip_prefix(root) else {
             return;
         };
-        let mut list = Self::load(cache, root);
+        let list = DocumentSnapshot::load(cache, root);
         if list.known(relative, &stamp).is_none() {
             let identity =
                 DocumentIdentity::from_content(base.format, content, None).with_text(base);
-            list.insert(relative.to_path_buf(), stamp, identity);
-            let _ = list.publish(cache, root);
+            let mut changes = Self::default();
+            changes.insert(relative.to_path_buf(), stamp, identity);
+            let _ = list.publish_updates(cache, root, &changes);
         }
     }
 
@@ -217,35 +276,45 @@ impl DocumentList {
     }
 
     pub fn publish(&self, cache: &Path, root: &Path) -> std::io::Result<()> {
-        disk::publish(self, cache, root)
+        self.publish_reserved(&aft_documents::list_storage::Publication::reserve(
+            cache, root,
+        ))
     }
 
-    pub(crate) fn has_path(&self, relative: &Path) -> bool {
-        self.entries.contains_key(relative)
+    pub(crate) fn publish_reserved(
+        &self,
+        publication: &aft_documents::list_storage::Publication,
+    ) -> std::io::Result<()> {
+        publication.publish(|output| disk::encode(self, output))
+    }
+
+    pub(crate) fn entry(&self, relative: &Path) -> Option<&Entry> {
+        self.entries.get(relative)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_path_for_test(&self, relative: &Path) -> bool {
+        self.entry(relative).is_some()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
     }
 
     pub fn known(&self, relative: &Path, current: &NativeStat) -> Option<&DocumentIdentity> {
-        let entry = self.entries.get(relative)?;
-        if let DocumentIdentity::Document {
-            format, version, ..
-        } = entry.identity
-        {
-            if version != format.version() {
-                return None;
-            }
-        }
-        entry
-            .stamp
-            .reusable(current, entry.observed_ns)
-            .then_some(&entry.identity)
+        self.entry(relative)?.known(current)
     }
 
     /// Record the path stamp of the opened file, not a fresh stat of the name
     /// after extraction. The caller must discard the entry if the file changed
     /// during the read.
     pub fn insert(&mut self, relative: PathBuf, stamp: NativeStat, identity: DocumentIdentity) {
-        if relative_path(&relative)
-            && (self.entries.len() < MAX_DOCUMENTS || self.entries.contains_key(&relative))
+        // The list on disk holds paths as text. One name that isn't valid text
+        // would keep the whole list from being saved; that file is read anew
+        // each time instead.
+        if relative.to_str().is_some()
+            && relative_path(&relative)
+            && (self.entries.len() < document_limit() || self.entries.contains_key(&relative))
         {
             self.entries.insert(
                 relative,
@@ -282,6 +351,29 @@ pub(crate) fn relative_path(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn document_list_is_saved_beside_a_name_that_is_not_valid_text() {
+        use std::os::unix::ffi::OsStrExt;
+        let cache = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut list = DocumentList::default();
+        let names = [&b"caf\xe9.eml"[..], b"plain.eml"].map(std::ffi::OsStr::from_bytes);
+        for name in names {
+            let path = root.path().join(name);
+            std::fs::write(&path, b"Subject: a\n\nb\n").unwrap();
+            list.insert(
+                name.into(),
+                NativeStat::read(&path).unwrap(),
+                DocumentIdentity::NotDocument,
+            );
+        }
+        list.publish(cache.path(), root.path()).unwrap();
+        let saved = DocumentList::load(cache.path(), root.path());
+        assert_eq!(saved.len(), 1);
+        assert!(saved.entry(Path::new("plain.eml")).is_some());
+    }
 
     #[test]
     fn document_search_rejects_0870s_unfolded_filter_and_never_writes_its_header() {
@@ -320,7 +412,7 @@ mod tests {
 
         list.publish(temp.path(), &root).unwrap();
         let bytes = std::fs::read(&path).unwrap();
-        let frame = bytes.strip_prefix(b"AFT Document List 3\n").unwrap();
+        let frame = bytes.strip_prefix(b"AFT Document List 4\n").unwrap();
         // The 0.87.0 reader checks the old prefix before checking the root or
         // any entry, so the new list is as unusable to it as an absent list.
         assert!(!bytes.starts_with(OLD_MAGIC));

@@ -210,6 +210,10 @@ impl Reader {
         deadline: Instant,
         keep_running: impl Fn() -> bool,
     ) -> Result<Option<super::scan::pixels::Picture>, DocumentError> {
+        #[cfg(target_os = "linux")]
+        if request.scan.as_ref().is_some_and(|scan| scan.idle) {
+            platform::lower_priority(&self.child);
+        }
         let (tx, rx) = mpsc::channel();
         self.tx
             .as_ref()

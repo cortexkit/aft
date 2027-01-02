@@ -2981,6 +2981,7 @@ pub(crate) struct GrepScanDeadline {
     pub(crate) read_at: Option<Instant>,
     now: fn() -> Instant,
     reached: AtomicBool,
+    read_any: AtomicBool,
 }
 
 impl GrepScanDeadline {
@@ -3001,6 +3002,7 @@ impl GrepScanDeadline {
             read_at: at,
             now,
             reached: AtomicBool::new(false),
+            read_any: AtomicBool::new(false),
         }
     }
 
@@ -3023,6 +3025,14 @@ impl GrepScanDeadline {
 
     pub(crate) fn mark_reached(&self) {
         self.reached.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn mark_read(&self) {
+        self.read_any.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn read_any(&self) -> bool {
+        self.read_any.load(Ordering::Relaxed)
     }
 }
 

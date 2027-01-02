@@ -2351,7 +2351,8 @@ fn delete_task_bundle_at_root(paths: &TaskPaths) -> io::Result<()> {
     }
     #[cfg(windows)]
     if paths.layout == TaskLayout::Directory {
-        return delete_windows_directory_bundle(paths);
+        return delete_windows_directory_bundle(paths)
+            .inspect(|_| retention::forget_removed_layout(&paths.task_id));
     }
     let resolved = resolve_task_for_bundle_delete(&paths.session_dir, paths)?;
     if resolved.paths.layout != paths.layout {
@@ -2474,6 +2475,7 @@ fn delete_pinned_task_tombstone(
     if result != 0 {
         return Err(io::Error::last_os_error());
     }
+    retention::forget_removed_layout(task_id);
     Ok(())
 }
 
@@ -2646,7 +2648,7 @@ fn open_optional_windows_directory(dir: &PinnedDir, name: &OsStr) -> io::Result<
 
 pub fn delete_resolved_task(task: &ResolvedTask) -> io::Result<()> {
     validate_task_id(&task.paths.task_id)?;
-    match task.paths.layout {
+    let result = match task.paths.layout {
         TaskLayout::Flat => {
             for path in task_bundle_files(&task.paths) {
                 let Some(name) = path.file_name() else {
@@ -2661,7 +2663,8 @@ pub fn delete_resolved_task(task: &ResolvedTask) -> io::Result<()> {
             Ok(())
         }
         TaskLayout::Directory => remove_directory_task(task),
-    }
+    };
+    result.inspect(|_| retention::forget_removed_layout(&task.paths.task_id))
 }
 
 #[cfg(unix)]

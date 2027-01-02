@@ -133,7 +133,13 @@ pub(super) fn version() -> &'static str {
     {
         macos::version()
     }
-    #[cfg(any(target_os = "linux", windows))]
+    // Until 0.91.0 the Linux reader saved every page that it read in the
+    // background as unreadable, so those pages are read again.
+    #[cfg(target_os = "linux")]
+    {
+        "pp-ocrv6-small-28fe5895-b8f84f0b-7330ab7-4"
+    }
+    #[cfg(windows)]
     {
         "pp-ocrv6-small-28fe5895-b8f84f0b-7330ab7-3"
     }

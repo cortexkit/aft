@@ -201,7 +201,8 @@ impl Checkout {
         base: &CheckoutState,
         scopes: Option<&[Vec<u8>]>,
     ) -> Result<PreparedScan, DataError> {
-        let (state, changed, updated, read) = self.scan_recording(base, scopes)?;
+        let (state, changed, updated, read) =
+            self.scan_recording(base, scopes, &self.layer.policy)?;
         Ok(PreparedScan::new(
             base,
             state,

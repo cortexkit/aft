@@ -165,9 +165,11 @@ fn document_search_in_git_uses_the_same_mail_lines_as_read() {
                 .all(|hit| hit["lane"] == "document"),
             "{ranked}"
         );
-        let saved = aft_documents::list_storage::load(&aft.cache_dir().join("aft"), &root)
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .unwrap();
+        let saved = serde_json::to_value(aft_index::document_list::DocumentList::load(
+            &aft.cache_dir().join("aft"),
+            &root,
+        ))
+        .unwrap();
         for name in ["receipt.eml", "saved.mbox"] {
             let identity = &saved["entries"][name]["identity"]["Document"];
             assert!(
@@ -567,8 +569,8 @@ fn document_search_discloses_missing_words_even_when_a_saved_filter_rules_out_th
     let cache = warm.cache_dir().join("aft");
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let saved = aft_documents::list_storage::load(&cache, &root)
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        let saved =
+            serde_json::to_value(aft_index::document_list::DocumentList::load(&cache, &root)).ok();
         if saved.is_some_and(|list| {
             let identity = &list["entries"]["long.xlsx"]["identity"]["Document"];
             identity["trigrams"].is_string() && identity["leaves_out_words"] == true
@@ -614,16 +616,17 @@ fn document_search_measure_saved_corpus() {
     configure_grep(&mut aft, &root, true, &[]);
     let cache = aft.cache_dir().join("aft");
     loop {
-        let ready = aft_documents::list_storage::load(&cache, &root)
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .is_some_and(|list| {
-                list["entries"].as_object().is_some_and(|entries| {
-                    entries.len() == COUNT
-                        && entries.values().all(|entry| {
-                            entry["identity"]["Document"]["passage_totals"].is_object()
-                        })
-                })
-            });
+        let ready =
+            serde_json::to_value(aft_index::document_list::DocumentList::load(&cache, &root))
+                .ok()
+                .is_some_and(|list| {
+                    list["entries"].as_object().is_some_and(|entries| {
+                        entries.len() == COUNT
+                            && entries.values().all(|entry| {
+                                entry["identity"]["Document"]["passage_totals"].is_object()
+                            })
+                    })
+                });
         if ready {
             break;
         }

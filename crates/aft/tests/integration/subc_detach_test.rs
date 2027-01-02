@@ -202,9 +202,17 @@ fn subc_foreground_drain_preserves_route_harness_across_restart() {
         assert_eq!(completed["exit_code"], 0);
         assert!(completed["output_preview"].as_str().unwrap().contains("sentinel-stopped"));
         assert!(std::fs::read_to_string(&stdout).unwrap().contains("sentinel-stopped"));
-        send_tool_call(&mut stream, ROUTE_CHANNEL, 100, "bash_drain_completions", json!({})).await;
-        let completions = read_tool_response(&mut stream, 100, "restarted completion delivery").await;
-        assert!(tool_response_json(&completions)["bg_completions"].as_array().unwrap().iter().any(|item| item["task_id"] == task_id), "{}", frame_body(&completions));
+        // A command counts as completed a moment before its notice is queued.
+        let mut drains = 90..110;
+        loop {
+            let corr = drains.next().expect("the completed command's notice never came");
+            send_tool_call(&mut stream, ROUTE_CHANNEL, corr, "bash_drain_completions", json!({})).await;
+            let completions = read_tool_response(&mut stream, corr, "restarted completion delivery").await;
+            if tool_response_json(&completions)["bg_completions"].as_array().unwrap().iter().any(|item| item["task_id"] == task_id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
         send_tool_call(&mut stream, ROUTE_CHANNEL, 110, "bash_watch", json!({ "taskId": task_id })).await;
         let watch = read_tool_response(&mut stream, 110, "terminal watch delivery").await;
         assert!(!tool_result_is_error(&watch), "{}", frame_body(&watch));

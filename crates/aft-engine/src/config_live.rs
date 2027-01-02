@@ -1967,12 +1967,16 @@ impl Drop for ConfigFileWatch {
     }
 }
 
-const CONFIG_WATCH_POLL: Duration = Duration::from_millis(200);
+const CONFIG_WATCH_POLL: Duration = Duration::from_secs(1);
 const CONFIG_WATCH_PENDING_EVENTS: usize = 16;
 // Ancestor replacement (for example ~/.config becoming a symlink) may send no
 // event to the watched folder, so discovering it can take up to two seconds.
 // Avoid walking every config's ancestors on each attachment-maintenance tick.
 const CONFIG_TARGET_RECHECK: Duration = Duration::from_secs(2);
+
+fn config_watch_wait(now: Instant, next_target_check: Instant) -> Duration {
+    CONFIG_WATCH_POLL.min(next_target_check.saturating_duration_since(now))
+}
 
 fn config_watch_event_channel() -> (
     crate::watcher_filter::RawEventSender,
@@ -2261,6 +2265,7 @@ fn run_config_file_watch(
     while !shutdown.load(Ordering::Acquire) {
         let Some(mut refresh_target) = receive_config_watch_change(
             &rx,
+            config_watch_wait(Instant::now(), next_target_check),
             &file,
             &mut attachment,
             target.as_mut(),
@@ -2300,12 +2305,13 @@ fn run_config_file_watch(
 
 fn receive_config_watch_change(
     rx: &crate::watcher_filter::RawEventReceiver,
+    wait: Duration,
     file: &Path,
     attachment: &mut DirAttachment,
     target: Option<&mut ConfigTargetWatch>,
     on_change: &dyn Fn(),
 ) -> Option<bool> {
-    let received = rx.recv_timeout(CONFIG_WATCH_POLL);
+    let received = rx.recv_timeout(wait);
     // The full inbox dropped paths. Reload the latest on-disk file and
     // reattach both directories in case a dropped event replaced one of them.
     match (rx.take_overflow(), received) {
@@ -2429,20 +2435,28 @@ impl DirAttachment {
     /// require. Returns true when it (re)attached to the file's own directory,
     /// so the caller should check the file.
     pub(crate) fn attach(&mut self, op: &mut dyn FnMut(WatchOp<'_>) -> Result<(), String>) -> bool {
-        let target = if self.dir.is_dir() {
-            self.dir.clone()
-        } else {
-            match self.dir.parent().filter(|parent| parent.is_dir()) {
-                Some(parent) => parent.to_path_buf(),
-                None => return false,
-            }
+        self.attach_with_observation(op, existing_dir_identity)
+    }
+
+    fn attach_with_observation(
+        &mut self,
+        op: &mut dyn FnMut(WatchOp<'_>) -> Result<(), String>,
+        mut observe: impl FnMut(&Path) -> Option<Option<DirIdentity>>,
+    ) -> bool {
+        let observed = observe(&self.dir)
+            .map(|identity| (self.dir.as_path(), identity))
+            .or_else(|| {
+                let parent = self.dir.parent()?;
+                observe(parent).map(|identity| (parent, identity))
+            });
+        let Some((target, identity)) = observed else {
+            return false;
         };
-        let identity = dir_identity(&target);
         if !self.stale
             && self
                 .watching
                 .as_ref()
-                .is_some_and(|(path, seen)| *path == target && *seen == identity)
+                .is_some_and(|(path, seen)| path == target && *seen == identity)
         {
             return false;
         }
@@ -2450,16 +2464,16 @@ impl DirAttachment {
         if let Some((previous, _)) = self.watching.take() {
             let _ = op(WatchOp::Unwatch(&previous));
         }
-        match op(WatchOp::Watch(&target)) {
+        match op(WatchOp::Watch(target)) {
             Ok(()) => {
                 // The directory may have been replaced between the identity
                 // read and the watch; the next tick then attaches again.
-                if dir_identity(&target) != identity {
-                    let _ = op(WatchOp::Unwatch(&target));
+                if observe(target) != Some(identity) {
+                    let _ = op(WatchOp::Unwatch(target));
                     return false;
                 }
                 let moved_to_dir = target == self.dir;
-                self.watching = Some((target, identity));
+                self.watching = Some((target.to_path_buf(), identity));
                 moved_to_dir
             }
             Err(error) => {
@@ -2470,7 +2484,7 @@ impl DirAttachment {
     }
 }
 
-use crate::dir_identity::{dir_identity, DirIdentity};
+use crate::dir_identity::{existing_dir_identity, DirIdentity};
 
 /// Process-level watch on the user config file for the daemon. On a change it
 /// asks every live root to reload; roots that are not bound pick the edit up

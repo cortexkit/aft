@@ -69,6 +69,25 @@ pub struct ScanPolicy {
     pub leaves_ignore_files: Option<fn(&Path, bool) -> bool>,
     /// How many threads walk the checkout; 0 lets the walker choose.
     pub threads: usize,
+    /// Stops a walk between entries without returning a partial state.
+    pub cancellation: Option<ScanCancellation>,
+}
+
+/// A cancellation check shared by the walk and the code installing its result.
+#[derive(Clone)]
+pub struct ScanCancellation(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl ScanCancellation {
+    /// `cancelled` must not block, and must stay true once it becomes true.
+    pub fn new(cancelled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(cancelled))
+    }
+}
+
+impl std::fmt::Debug for ScanCancellation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ScanCancellation")
+    }
 }
 
 impl Default for ScanPolicy {
@@ -100,6 +119,7 @@ impl Default for ScanPolicy {
             check_opened: None,
             leaves_ignore_files: None,
             threads: 0,
+            cancellation: None,
         }
     }
 }
@@ -127,6 +147,10 @@ enum SizeClass {
 }
 
 impl ScanPolicy {
+    pub fn cancelled(&self) -> bool {
+        self.cancellation.as_ref().is_some_and(|check| (check.0)())
+    }
+
     fn file_limit(&self, relative: &[u8]) -> u64 {
         self.read_limit
             .and_then(|limit| limit(relative))
@@ -198,6 +222,8 @@ pub struct Scan {
 /// in the state instead.
 #[derive(Debug, thiserror::Error)]
 pub enum ScanError {
+    #[error("scan cancelled")]
+    Cancelled,
     #[error("cannot walk {path}: {source}")]
     Walk { path: PathBuf, source: io::Error },
     #[error("a path under the checkout is not valid UTF-8: {0}")]
@@ -423,6 +449,9 @@ fn walk_records(
     restrict: Option<Arc<Restrict>>,
     sink: &dyn ContentSink,
 ) -> Result<WalkRecords, ScanError> {
+    if policy.cancelled() {
+        return Err(ScanError::Cancelled);
+    }
     if let Err(source) = std::fs::read_dir(root) {
         if source.kind() == io::ErrorKind::PermissionDenied {
             return Ok((
@@ -529,6 +558,9 @@ fn walk_records(
     };
     builder.build_parallel().run(|| {
         Box::new(|entry| {
+            if policy.cancelled() {
+                return WalkState::Quit;
+            }
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
@@ -610,6 +642,9 @@ fn walk_records(
             WalkState::Continue
         })
     });
+    if policy.cancelled() {
+        return Err(ScanError::Cancelled);
+    }
     if let Some(error) = walk_error.into_inner().expect("no panics while holding it") {
         return Err(error);
     }

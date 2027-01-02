@@ -814,13 +814,46 @@ pub fn open(path: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
 
 /// Open as [`open`] and return the metadata already checked on the opened file.
 pub fn open_with_metadata(path: &Path) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
+    open_with_path_observation(path).map(|(file, metadata, _)| (file, metadata))
+}
+
+/// Also report whether admission saw a regular leaf before the checked open.
+/// The observation is for ordering search results, not authorizing reads.
+pub fn open_with_path_observation(
+    path: &Path,
+) -> std::io::Result<(std::fs::File, std::fs::Metadata, bool)> {
     let observed_file = admit_content(path)?;
     #[cfg(any(test, feature = "test-support"))]
     record_open(path);
     crate::io_accounting::WORK
         .content_reads
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    crate::task_temp_reads::open_with_metadata(path, observed_file)
+    let (file, metadata) = crate::task_temp_reads::open_with_metadata(path, observed_file)?;
+    Ok((file, metadata, observed_file))
+}
+
+/// Observe regular local source metadata for a negative document filter. The
+/// observation cannot authorize a read, a linked source, or a confined open.
+pub fn stamp_for_document_rejection(
+    path: &Path,
+) -> std::io::Result<Option<crate::native_stat::NativeStat>> {
+    if is_excluded_file_by_path(path)
+        || crate::network_share::outside_allowance(path)
+        || crate::task_temp_reads::check_path(path)?.is_some()
+    {
+        return Ok(None);
+    }
+    let metadata = crate::live_db_files::candidate_metadata(path)?;
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    crate::cloud_files::require_local_metadata(path, &metadata)?;
+    if crate::live_db_files::is_live_sqlite_file_with_metadata(path, Some(&metadata)) {
+        return Ok(None);
+    }
+    Ok(crate::native_stat::NativeStat::for_observed_regular_path(
+        path, &metadata,
+    ))
 }
 
 // Return whether this check observed a regular file, not just a symlink.

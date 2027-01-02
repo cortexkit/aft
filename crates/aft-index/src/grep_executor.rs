@@ -22,7 +22,7 @@ pub mod multi_path;
 mod walk_coverage;
 
 #[doc(hidden)]
-pub use walk_coverage::{plural, walk_coverage_note};
+pub use walk_coverage::{plural, preserve_walk_at_read_deadline, walk_coverage_note};
 
 use self::multi_path::{dedupe_nested_paths, resolve_path_or_multi, SearchPathResolution};
 #[cfg(test)]
@@ -3641,7 +3641,7 @@ fn fallback_grep_with_limits_counted(
     sort_grep_matches_by_mtime_desc(&mut matches, project_root);
     let files_searched = files_searched.load(Ordering::Relaxed);
 
-    GrepResult {
+    let mut result = GrepResult {
         index_sources_unavailable: false,
         index_read_gaps: progress.error.into_iter().collect(),
         total_matches: total_matches.load(Ordering::Relaxed),
@@ -3660,7 +3660,9 @@ fn fallback_grep_with_limits_counted(
         files_read_directly: files_searched,
         walk_bound,
         file_kinds: held_kinds.into_kinds(),
-    }
+    };
+    preserve_walk_at_read_deadline(&mut result, scan_deadline.read_any());
+    result
 }
 
 fn fallback_search_file(
@@ -3701,6 +3703,9 @@ fn fallback_search_file(
     ) {
         Ok(opened) => opened,
         Err(error) => {
+            if crate::search_index::is_binary_grep_input(&error) {
+                deadline.mark_read();
+            }
             if error.kind() == std::io::ErrorKind::TimedOut {
                 deadline.mark_reached();
                 engine_capped.store(true, Ordering::Relaxed);
@@ -3715,6 +3720,7 @@ fn fallback_search_file(
             return Vec::new();
         }
     };
+    deadline.mark_read();
     let bytes = match opened {
         crate::search_index::GrepFileRead::Whole(bytes) => bytes,
         crate::search_index::GrepFileRead::Large(large) => {

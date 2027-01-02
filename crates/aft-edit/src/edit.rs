@@ -67,6 +67,8 @@ pub mod display_diff;
 pub mod ports;
 
 #[cfg(test)]
+mod syntax_parse_tests;
+#[cfg(test)]
 pub(crate) mod test_launcher;
 
 #[cfg(feature = "test-support")]
@@ -3026,27 +3028,13 @@ fn write_format_validate_impl(
     } else {
         None
     };
-    // Existing clean files are protected from invalid mutations. New files have
-    // no safe prior content to restore, so their pre-write validity remains None
-    // and invalid syntax is reported without rollback.
-    let mut was_syntax_valid = pre_write_content
-        .as_deref()
-        .and_then(|source| check_edited_source_syntax(language_path, source).valid);
-    #[cfg(all(test, unix))]
-    swift::rollback_diagnostics::record(
-        path,
-        "original tree-sitter (existed, read, valid)",
-        (existed, pre_write_content.is_some(), was_syntax_valid),
-    );
-
     let _view_intent = crate::write_intent::record_paths([path]);
     // Step 1: Write
     let write_phase = crate::logging::time_edit_phase(crate::logging::EditPhase::Write);
     let content_bytes = content.as_bytes();
     let write = match expected {
-        // Compared once more here: parsing the old text, syncing the new one
-        // and asking about a settings file take time, in which an editor can
-        // save the file.
+        // Compared once more here: an editor can save the file while the new
+        // text is synced or a settings file is checked.
         Expected::Version(seen) => guarded::replace_text_seen(path, content_bytes, seen),
         Expected::MovedFrom(source) => {
             atomic_create_source(path, content_bytes, source).map_err(ReplaceError::Failed)
@@ -3100,6 +3088,7 @@ fn write_format_validate_impl(
     let mut final_text = ObservedFinalText::read(path);
     let mut syntax_error_line = None;
     let mut syntax_skipped_reason = None;
+    let mut was_syntax_valid = None;
     let syntax_valid = final_text
         .as_ref()
         .map(|observed| observed.text.as_str())
@@ -3269,6 +3258,14 @@ fn check_final_edit_syntax_with_original(
     let mut check = check_edited_source_syntax(path, source);
     #[cfg(all(test, unix))]
     swift::rollback_diagnostics::record(path, "edited tree-sitter validity", check.valid);
+    // The original matters only when a syntax error might require rollback.
+    // Bash and Swift confirmation also need its verdict on that path.
+    if check.valid == Some(false) {
+        *original_valid =
+            original.and_then(|source| check_edited_source_syntax(path, source).valid);
+        #[cfg(all(test, unix))]
+        swift::rollback_diagnostics::record(path, "original tree-sitter validity", *original_valid);
+    }
     check.valid = if bash::applies(path) {
         bash::confirm_if_needed(tool_policy, source, original, original_valid, check.valid)
     } else {
