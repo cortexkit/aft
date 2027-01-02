@@ -36,6 +36,14 @@ impl ProbeError {
 
 /// A Git command whose diagnostics are always in the C locale.
 pub fn command() -> Command {
+    command_with_git_environment(true)
+}
+
+pub(crate) fn isolated_command() -> Command {
+    command_with_git_environment(false)
+}
+
+fn command_with_git_environment(inherit_git: bool) -> Command {
     let mut builder = crate::effective_path::new_command("git");
     // These probes classify Git's diagnostic text, so an inherited translation
     // must not change it. Environment overrides go before `build` resolves
@@ -44,6 +52,17 @@ pub fn command() -> Command {
         .env("LC_ALL", "C")
         .env("LANG", "C")
         .env("LANGUAGE", "C");
+    if !inherit_git {
+        for (key, _) in std::env::vars_os() {
+            if key
+                .as_encoded_bytes()
+                .get(..4)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"GIT_"))
+            {
+                builder.env_remove(key);
+            }
+        }
+    }
     #[cfg(any(test, feature = "test-support"))]
     TEST_CHILD_ENV.with(|overrides| {
         for (key, value) in overrides.borrow().iter() {

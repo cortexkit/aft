@@ -465,6 +465,15 @@ pub(super) fn insert_route_channel_with_actor(
             .filter(|id| !id.is_empty())
             .map(|id| aft_base::spend_usage::track_project(identity.root.as_path(), id))
     });
+    #[cfg(target_os = "macos")]
+    if opens_meaning_root(&identity)
+        || identity
+            .scope
+            .as_ref()
+            .is_some_and(|stamp| stamp.kind == subc_protocol::scope::ScopeKind::Worker)
+    {
+        super::folder_git::note_agent_open(identity.root.as_path());
+    }
     if opens_meaning_root(&identity) {
         crate::semantic_admission::note_opened(&identity.session, identity.root.as_path());
         identity.1 = ctx.map(AppContext::track_meaning_opener);

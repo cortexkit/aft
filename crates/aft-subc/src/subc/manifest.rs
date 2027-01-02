@@ -13,7 +13,7 @@ use subc_protocol::manifest::ExecutionMode;
 
 pub(super) const FLOW_OPERATIONS: &[&str] = &[super::diagnostics_findings::OPERATION];
 /// Management queries whose reply is a stream that ends only on cancel.
-const SHELLS_STREAM_OPERATIONS: &[&str] = &["shells.watch", "shells.output"];
+const STREAM_OPERATIONS: &[&str] = &["shells.watch", "shells.output", super::folder_git::WATCH];
 
 /// Management operations a paired release iPhone may call through Callosum
 /// without a person granting each one by hand. The daemon publishes them for
@@ -24,6 +24,8 @@ const PHONE_OPERATIONS: &[&str] = &[
     "shells.output",
     "shells.watch",
     "shells.stop",
+    super::folder_git::READ,
+    super::folder_git::WATCH,
 ];
 
 /// Builds the provider declarations AFT's HELLO carries. Panics when a
@@ -491,6 +493,7 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                 super::shell_scan::CAPABILITY.to_string(),
                 super::shell_scan::PROJECT_CAPABILITY.to_string(),
                 super::shells::CAPABILITY.to_string(),
+                super::folder_git::CAPABILITY.to_string(),
                 // Ask the daemon to name, at route bind, the person's own app that opened
                 // the route (Alfonso Desktop) when it trusts that build; the desktop's
                 // operations are admitted only on routes it names.
@@ -703,6 +706,16 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                         kind: ManagementOperationKind::Query,
                         description: Some("Shows whether AFT is running normally and how far its project indexes are built.".into()),
                     },
+                    ManagementOperation {
+                        name: super::folder_git::READ.into(),
+                        kind: ManagementOperationKind::Query,
+                        description: Some("Shows the Git branch and number of changed files for a folder.".into()),
+                    },
+                    ManagementOperation {
+                        name: super::folder_git::WATCH.into(),
+                        kind: ManagementOperationKind::Query,
+                        description: Some("Follows changes to a folder's Git branch and index.".into()),
+                    },
                 ],
                 config_schema: json!({
                     "type": "object",
@@ -727,6 +740,10 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
         .expect("valid shells.stop title")
         .operation_title("aft.status", "Show AFT's status")
         .expect("valid aft.status title")
+        .operation_title(super::folder_git::READ, "Show a folder's Git branch")
+        .expect("valid folder_git.read title")
+        .operation_title(super::folder_git::WATCH, "Follow a folder's Git branch")
+        .expect("valid folder_git.watch title")
         .operation_title(super::permissions::LIST_OPERATION, "List saved permissions")
         .expect("valid permissions.list title")
         .operation_title(
@@ -749,12 +766,10 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
         )
         .expect("permissions.revoke depends on a declared operation")
         .confirm_operations(Some(vec![super::permissions::REVOKE_OPERATION.into()]))
-        // shells/v1's watch and output replies are streams that stay open
-        // until the caller cancels. Declaring them as watches lets the daemon
-        // catalog say so, and Callosum relays a phone subscription only to an
-        // operation declared this way.
+        // Callosum relays a phone subscription only to an operation declared
+        // as a watch in the daemon catalog.
         .operation_delivery(
-            SHELLS_STREAM_OPERATIONS
+            STREAM_OPERATIONS
                 .iter()
                 .map(|op| ((*op).to_owned(), subc_protocol::manifest::OperationDelivery::Watch))
                 .collect(),
@@ -1153,6 +1168,7 @@ mod tests {
                 "shell-scan/v1".to_string(),
                 "shell-scan-project/v1".to_string(),
                 "shells/v1".to_string(),
+                "folder-git/v1".to_string(),
                 "operator-app/v1".to_string(),
                 "system-text-facts/v1".to_string(),
                 "secret-use-fleet/v1".to_string(),
@@ -1185,6 +1201,7 @@ mod tests {
                 "shell-scan/v1",
                 "shell-scan-project/v1",
                 "shells/v1",
+                "folder-git/v1",
                 "operator-app/v1",
                 "system-text-facts/v1",
                 "secret-use-fleet/v1",
@@ -1197,23 +1214,28 @@ mod tests {
     }
 
     #[test]
-    fn shells_streams_are_declared_watches_and_nothing_else_is() {
+    fn folder_git_and_shell_streams_are_declared_watches_and_nothing_else_is() {
         let manifest = build_manifest_for_host(true);
-        for op in ["shells.watch", "shells.output"] {
+        for op in ["shells.watch", "shells.output", "folder_git.watch"] {
             assert!(manifest.is_watch_operation(op), "{op} must be a watch");
         }
-        for op in ["shells.list", "shells.stop", "aft.status"] {
+        for op in [
+            "shells.list",
+            "shells.stop",
+            "aft.status",
+            "folder_git.read",
+        ] {
             assert!(!manifest.is_watch_operation(op), "{op} is unary");
         }
-        assert_eq!(manifest.operation_delivery.len(), 2);
+        assert_eq!(manifest.operation_delivery.len(), 3);
         let wire = serde_json::to_value(&manifest).unwrap();
         assert_eq!(
             wire["operation_delivery"],
-            json!({"shells.output": "watch", "shells.watch": "watch"})
+            json!({"shells.output": "watch", "shells.watch": "watch", "folder_git.watch": "watch"})
         );
     }
 
-    const APP_OPERATION_COPY: [(&str, &str, &str); 8] = [
+    const APP_OPERATION_COPY: [(&str, &str, &str); 10] = [
         (
             "shell.scan",
             "Read what a shell command would touch",
@@ -1243,6 +1265,16 @@ mod tests {
             "aft.status",
             "Show AFT's status",
             "Shows whether AFT is running normally and how far its project indexes are built.",
+        ),
+        (
+            "folder_git.read",
+            "Show a folder's Git branch",
+            "Shows the Git branch and number of changed files for a folder.",
+        ),
+        (
+            "folder_git.watch",
+            "Follow a folder's Git branch",
+            "Follows changes to a folder's Git branch and index.",
         ),
         (
             "permissions.list",
@@ -1416,6 +1448,8 @@ mod tests {
                 ("shells.output", &ManagementOperationKind::Query),
                 ("shells.stop", &ManagementOperationKind::Mutate),
                 ("aft.status", &ManagementOperationKind::Query),
+                ("folder_git.read", &ManagementOperationKind::Query),
+                ("folder_git.watch", &ManagementOperationKind::Query),
             ]
         );
         for operation in operations {
@@ -1640,7 +1674,7 @@ mod tests {
         assert_eq!(
             top.insert(
                 "capabilities".to_string(),
-                json!({"provides": ["call-keepalive/v1", "tool-provider/v1", "call-modes/v1", "tool-views/v1", "session-notices/v1", "scope-background-tasks/v1", "call-yield/v1", "stop-session/v1", "held-release/v1", "flow-scopes/v1", "worker-runs/v1", "scope-on-behalf-of/v1", "scope-workdir/v1", "page-collect/v1", "permissions/v1", "shell-scan/v1", "shell-scan-project/v1", "shells/v1", "operator-app/v1", "system-text-facts/v1", "secret-use-fleet/v1", "secret-rule-port/v1", "secret-card-day/v1", "notice-record-writer/v1", "notice-record-each/v1"], "requires": [], "must_never_reach": []}),
+                json!({"provides": ["call-keepalive/v1", "tool-provider/v1", "call-modes/v1", "tool-views/v1", "session-notices/v1", "scope-background-tasks/v1", "call-yield/v1", "stop-session/v1", "held-release/v1", "flow-scopes/v1", "worker-runs/v1", "scope-on-behalf-of/v1", "scope-workdir/v1", "page-collect/v1", "permissions/v1", "shell-scan/v1", "shell-scan-project/v1", "shells/v1", "folder-git/v1", "operator-app/v1", "system-text-facts/v1", "secret-use-fleet/v1", "secret-rule-port/v1", "secret-card-day/v1", "notice-record-writer/v1", "notice-record-each/v1"], "requires": [], "must_never_reach": []}),
             ),
             None
         );
@@ -1709,6 +1743,8 @@ mod tests {
             json!({"name": "shells.output", "kind": "query"}),
             json!({"name": "shells.stop", "kind": "mutate"}),
             json!({"name": "aft.status", "kind": "query"}),
+            json!({"name": "folder_git.read", "kind": "query"}),
+            json!({"name": "folder_git.watch", "kind": "query"}),
         ]);
         for (name, _, description) in APP_OPERATION_COPY {
             let operation = operations
@@ -1738,7 +1774,7 @@ mod tests {
         assert_eq!(
             top.insert(
                 "operation_delivery".to_owned(),
-                json!({"shells.output": "watch", "shells.watch": "watch"})
+                json!({"shells.output": "watch", "shells.watch": "watch", "folder_git.watch": "watch"})
             ),
             None
         );
@@ -1819,6 +1855,8 @@ mod tests {
                     {"surface": "management", "name": "shells.output", "audience": ["app", "phone"]},
                     {"surface": "management", "name": "shells.watch", "audience": ["app", "phone"]},
                     {"surface": "management", "name": "shells.stop", "audience": ["app", "phone"]},
+                    {"surface": "management", "name": "folder_git.read", "audience": ["app", "phone"]},
+                    {"surface": "management", "name": "folder_git.watch", "audience": ["app", "phone"]},
                 ],
             })
         );

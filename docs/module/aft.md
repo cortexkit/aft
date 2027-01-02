@@ -10,6 +10,7 @@ Agent Foundational Toolkit (AFT) gives your agents the tools they need to work w
 - **Runs commands.** An agent runs builds, tests and other programs, in the background if they take long. AFT shortens long output, so that the agent sees what matters.
 - **Checks code.** An agent asks for errors, unused code, repeated code and functions that are too complex.
 - **Works with GitHub.** If you turn it on, an agent reads issues and pull requests, and writes comments.
+- **Shows the project's Git branch.** The `folder-git/v1` capability lets Alfonso on this computer and paired devices read and follow the branch of an agent's folder without starting a project index.
 - **Keeps limits.** AFT refuses, or asks you, when an agent wants to leave its project, use a saved secret or run a command outside its sandbox. A sandbox is a fence around a command that limits what it can read and change.
 
 These modules give AFT's tools to agents:

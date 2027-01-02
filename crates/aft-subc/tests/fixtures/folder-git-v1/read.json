@@ -1,0 +1,20 @@
+{
+  "request": {
+    "op": "folder_git.read",
+    "folder": "/Users/example/project"
+  },
+  "frames": [
+    {
+      "kind": "response",
+      "body": {
+        "result": {
+          "state": "repository",
+          "branch": null,
+          "commit": "1a2b3c4d5e6f",
+          "usual_branch": "main",
+          "changed_files": 0
+        }
+      }
+    }
+  ]
+}

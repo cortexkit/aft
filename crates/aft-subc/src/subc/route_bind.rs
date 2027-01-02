@@ -935,7 +935,7 @@ pub(super) async fn handle_control_request(
                 {
                     ManagementAdmission::FlowOnly
                 } else if federated_operator {
-                    ManagementAdmission::ShellsOnly
+                    ManagementAdmission::PairedOperator
                 } else if !matches!(bind_trust, BindTrust::FirstParty)
                     && permissions::is_cingulate(principal.as_ref())
                 {

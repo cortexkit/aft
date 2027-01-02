@@ -1,0 +1,26 @@
+{
+  "request": {
+    "op": "folder_git.watch",
+    "folder": "/Users/example/project"
+  },
+  "frames": [
+    {
+      "kind": "stream_data",
+      "body": {
+        "state": "repository",
+        "branch": "main",
+        "usual_branch": "main",
+        "changed_files": 0
+      }
+    },
+    {
+      "kind": "stream_data",
+      "body": {
+        "state": "repository",
+        "branch": "fix/login",
+        "usual_branch": "main",
+        "changed_files": 3
+      }
+    }
+  ]
+}
