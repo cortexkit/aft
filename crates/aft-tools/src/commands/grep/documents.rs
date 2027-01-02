@@ -397,7 +397,7 @@ mod tests {
     #[test]
     fn document_grep_saves_a_mixed_pdfs_native_text_for_background_scans() {
         use aft_documents::{DocumentReader, GapKind, Locator, PartKind, TextBuilder};
-        use aft_index::document_list::DocumentSnapshot;
+        use aft_index::document_list::DocumentList;
         use aft_store::ContentKey;
         use std::time::{Duration, SystemTime};
 
@@ -455,14 +455,15 @@ mod tests {
         assert!(reply.success, "{:?}", reply.data);
         assert_eq!(reply.data["total_matches"], 1, "{:?}", reply.data);
 
-        let saved = DocumentSnapshot::load(&cache, &root)
+        let list = DocumentList::load(&cache, &root);
+        let saved = list
             .known(Path::new("mixed.pdf"), &NativeStat::read(&path).unwrap())
             .unwrap();
         assert_eq!(
             json!(saved),
             json!(DocumentIdentity::from_native_text(key, &native))
         );
-        let Some(Outcome::Text(text_for_fill)) = source::known(&cache, &saved, true) else {
+        let Some(Outcome::Text(text_for_fill)) = source::known(&cache, saved, true) else {
             panic!("the saved entry did not retain the native PDF text");
         };
         assert_eq!(

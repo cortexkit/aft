@@ -21,6 +21,53 @@ fn document_fill_waits_for_the_last_foreground_search() {
     assert!(!foreground.paused(end + Duration::from_secs(1)));
 }
 
+#[cfg(windows)]
+#[test]
+fn document_fill_adopts_the_foregrounds_saved_text_only_for_an_unchanged_source() {
+    use crate::document_list::DocumentIdentity;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    let cache = temp.path().join("cache");
+    std::fs::create_dir(&root).unwrap();
+    let relative = Path::new("saved.eml");
+    let path = root.join(relative);
+    let bytes = b"Subject: stable\n\nNative words\n";
+    std::fs::write(&path, bytes).unwrap();
+    filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1_600_000_000, 0)).unwrap();
+    let text = aft_documents::read(Format::Email, bytes, &Limits::default()).unwrap();
+    let mut list = DocumentList::default();
+    list.insert(
+        relative.to_path_buf(),
+        NativeStat::read(&path).unwrap(),
+        DocumentIdentity::from_native_text(ContentKey::of(bytes), &text),
+    );
+    list.publish(&cache, &root).unwrap();
+    let start = Instant::now();
+    let mut round = Round {
+        remaining: VecDeque::new(),
+        list: DocumentList::default(),
+        checkpoint: Checkpoint::new(start),
+        started: start,
+        total: 1,
+        cloud: 0,
+        excess: 0,
+        scans: VecDeque::new(),
+        foreground_completed: 1,
+        foreground_saved: DocumentSnapshot::load(&cache, &root),
+    };
+    assert!(round.has_saved_text(&path, relative));
+    assert_eq!(round.checkpoint.pending, 1);
+    assert!(has_saved_text(
+        &round.list,
+        relative,
+        &NativeStat::read(&path).unwrap()
+    ));
+    std::fs::write(&path, b"Subject: changed\n\nother words").unwrap();
+    assert!(!round.has_saved_text(&path, relative));
+    assert_eq!(round.checkpoint.pending, 1);
+}
+
 #[test]
 fn document_fill_does_not_hold_state_while_writing_the_list() {
     let fill = Fill::default();

@@ -146,7 +146,9 @@ impl Round {
         #[cfg(windows)]
         if let Some(identity) = self
             .foreground_saved
-            .known(relative, &stamp)
+            .entry(relative)
+            .filter(|entry| entry.matches(&stamp))
+            .map(|entry| entry.identity(true))
             .filter(|identity| !identity.lacks_trigrams())
         {
             // Fold in only a member of this round that still has the stamp

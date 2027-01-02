@@ -941,9 +941,9 @@ mod tests {
         // every write would have removed one of the files already.
         assert_eq!(first.get(), Some(error.clone()));
         assert_eq!(second.get(), Some(error.clone()));
-        assert_eq!(writes.0.get(&first.root), Some(&bytes));
+        assert_eq!(writes.bytes.get(&first.root), Some(&bytes));
         assert!(writes.should_trim(&first.root.join("other"), bytes));
-        assert_eq!(writes.0.get(&first.root), Some(&bytes));
+        assert_eq!(writes.bytes.get(&first.root), Some(&bytes));
 
         assert!(!writes.should_trim(&first.root, TRIM_INTERVAL_BYTES - 2 * bytes));
         let old = SystemTime::now() - 2 * TOUCH_INTERVAL;
@@ -960,6 +960,6 @@ mod tests {
         assert!(first.get().is_none());
         assert!(second.get().is_none());
         assert_eq!(third.get(), Some(error));
-        assert_eq!(writes.0.get(&third.root), Some(&0));
+        assert_eq!(writes.bytes.get(&third.root), Some(&0));
     }
 }
