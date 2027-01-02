@@ -38,6 +38,15 @@ when invoking `measure.py`. The production binary ignores the variable. Use
 separate storage for each run. The format and size limit of saved document
 lists, the text cache limit, and ordinary RPC time budgets are unchanged.
 
+For admission checks, give `build.py --documents 100000` to bring the number
+of document candidates (not total files) to 100,000 by adjusting the email
+count. Give `measure.py --neighbor --settle-seconds 60` to sample `read` in a
+small project opened by another session of the same AFT process during fill,
+and sample current AFT RSS after a minute of idle. With
+`AFT_BENCH_DOCUMENT_PHASES=1`, the `test-support` binary logs list
+read/parse and candidate discovery/sort wall times. The per-file phases add time
+across parallel workers; do not sum them into an RPC wall time.
+
 `--meaning --meaning-wait SECONDS` measures the question and published
 progress using a provisioned Local AI Engine. Where none is installed, use
 `--fake-vectors --meaning-wait SECONDS`. This uses a loopback Ollama-shaped
