@@ -8,6 +8,8 @@ use aft_documents::Format;
 use super::{ClearOnDrop, DataCheckout, Pool, Work};
 use crate::data_layer::host::IndexHost;
 use crate::data_layer::text_scope::ViewScope;
+#[cfg(windows)]
+use crate::document_list::DocumentSnapshot;
 use crate::document_list::{document_limit, source, DocumentList};
 
 use std::path::PathBuf;
@@ -33,6 +35,61 @@ pub(super) struct Fill {
     state: parking_lot::Mutex<State>,
     slice: parking_lot::Mutex<()>,
     checkpoint_requested: AtomicBool,
+    #[cfg(windows)]
+    foreground: parking_lot::Mutex<Foreground>,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct Foreground {
+    searches: usize,
+    completed: u64,
+    resume_at: Option<Instant>,
+    wake: Option<crate::shared_timer::Timer>,
+}
+
+#[cfg(windows)]
+impl Foreground {
+    fn enter(&mut self) {
+        self.searches += 1;
+        self.wake = None;
+    }
+
+    fn leave(&mut self, now: Instant) -> bool {
+        self.searches -= 1;
+        if self.searches != 0 {
+            return false;
+        }
+        self.completed += 1;
+        self.resume_at = Some(now + Duration::from_secs(1));
+        true
+    }
+
+    fn paused(&self, now: Instant) -> bool {
+        self.searches != 0 || self.resume_at.is_some_and(|resume| now < resume)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) struct DocumentSearch(Arc<Work>);
+
+#[cfg(windows)]
+impl Drop for DocumentSearch {
+    fn drop(&mut self) {
+        let last = self.0.documents.foreground.lock().leave(Instant::now());
+        if last {
+            let pending = {
+                let state = self.0.documents.state.lock();
+                state.settings.is_some()
+                    && (state.dirty
+                        || state.round.is_some()
+                        || (state.scans.is_some() && !state.scans_waiting))
+            };
+            if pending {
+                self.0.start_documents();
+            }
+        }
+    }
 }
 
 impl Fill {
@@ -79,6 +136,41 @@ struct Round {
     cloud: usize,
     excess: usize,
     scans: VecDeque<PathBuf>,
+    #[cfg(windows)]
+    foreground_completed: u64,
+    #[cfg(windows)]
+    foreground_saved: DocumentSnapshot,
+}
+
+impl Round {
+    fn has_saved_text(&mut self, path: &std::path::Path, relative: &std::path::Path) -> bool {
+        let Ok(stamp) = NativeStat::read(path) else {
+            return false;
+        };
+        if has_saved_text(&self.list, relative, &stamp) {
+            return true;
+        }
+        #[cfg(windows)]
+        if let Some(identity) = self
+            .foreground_saved
+            .entry(relative)
+            .filter(|entry| entry.matches(&stamp))
+            .map(|entry| entry.identity(true))
+            .filter(|identity| !identity.lacks_trigrams())
+        {
+            // Fold in only a member of this round that still has the stamp
+            // saved by the search. Keep the entries that the fill had not yet written.
+            self.list.insert(relative.to_path_buf(), stamp, identity);
+            self.checkpoint.pending += 1;
+            return true;
+        }
+        false
+    }
+}
+
+fn has_saved_text(list: &DocumentList, relative: &std::path::Path, stamp: &NativeStat) -> bool {
+    list.known(relative, stamp)
+        .is_some_and(|identity| !identity.lacks_trigrams())
 }
 
 struct Checkpoint {
@@ -118,14 +210,13 @@ impl Checkpoint {
     }
 }
 
-fn saved_identity(list: &DocumentList, path: &std::path::Path, relative: &std::path::Path) -> bool {
-    NativeStat::read(path)
-        .ok()
-        .and_then(|stamp| list.known(relative, &stamp))
-        .is_some_and(|identity| !identity.lacks_trigrams())
-}
-
 impl DataCheckout {
+    #[cfg(windows)]
+    pub(crate) fn prioritize_document_search(&self) -> DocumentSearch {
+        self.work.documents.foreground.lock().enter();
+        DocumentSearch(Arc::clone(&self.work))
+    }
+
     /// Save a project's partial document list when its last session closes,
     /// without waiting on the reader or writing from the route dispatch thread.
     #[doc(hidden)]
@@ -289,9 +380,14 @@ impl Work {
     }
 
     fn start_documents(self: &Arc<Self>) {
-        if self.stopped.load(Ordering::Acquire)
-            || self.documents.running.swap(true, Ordering::AcqRel)
-        {
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        #[cfg(windows)]
+        if self.park_for_document_search() {
+            return;
+        }
+        if self.documents.running.swap(true, Ordering::AcqRel) {
             return;
         }
         let flag = ClearOnDrop(Arc::clone(&self.documents.running));
@@ -299,6 +395,13 @@ impl Work {
         self.runner.run_deferred(REQUEST, Pool::Documents, move || {
             let slice = work.documents.slice.lock();
             if work.documents_stopped() {
+                return;
+            }
+            #[cfg(windows)]
+            if work.documents_fill_paused() {
+                drop(slice);
+                drop(flag);
+                work.start_documents();
                 return;
             }
             let fill_text = {
@@ -334,6 +437,44 @@ impl Work {
         self.stopped.load(Ordering::Acquire) || crate::executor::current_job_cancelled()
     }
 
+    pub(super) fn documents_fill_paused(&self) -> bool {
+        #[cfg(windows)]
+        return self.documents.foreground.lock().paused(Instant::now());
+        #[cfg(not(windows))]
+        false
+    }
+
+    #[cfg(windows)]
+    fn park_for_document_search(self: &Arc<Self>) -> bool {
+        let mut foreground = self.documents.foreground.lock();
+        if foreground.searches != 0 {
+            // The last search releases the pause even if it is cancelled.
+            return true;
+        }
+        let Some(resume) = foreground.resume_at.filter(|at| Instant::now() < *at) else {
+            return false;
+        };
+        if foreground.wake.is_none() {
+            let completed = foreground.completed;
+            foreground.wake = self.checkout_retry_timer(resume, move |work| {
+                {
+                    let mut foreground = work.documents.foreground.lock();
+                    if foreground.completed != completed || foreground.searches != 0 {
+                        return;
+                    }
+                    foreground.wake = None;
+                }
+                work.start_documents();
+            });
+            if foreground.wake.is_none() {
+                // Keep filling if the shared timer cannot provide a wake-up.
+                foreground.resume_at = None;
+                return false;
+            }
+        }
+        true
+    }
+
     fn document_round(&self) -> bool {
         let (settings, round) = {
             let mut state = self.documents.state.lock();
@@ -356,6 +497,14 @@ impl Work {
         let Some(mut round) = round.or_else(|| self.survey_documents(&settings)) else {
             return false;
         };
+        #[cfg(windows)]
+        {
+            let completed = self.documents.foreground.lock().completed;
+            if completed != round.foreground_completed {
+                round.foreground_saved = DocumentSnapshot::load(&settings.cache, root);
+                round.foreground_completed = completed;
+            }
+        }
         let current = |state: &State| {
             state
                 .settings
@@ -369,7 +518,7 @@ impl Work {
             }
             let closing = self.documents_stopped()
                 || self.documents.checkpoint_requested.load(Ordering::Acquire);
-            if closing || round.remaining.is_empty() {
+            if closing || round.remaining.is_empty() || self.documents_fill_paused() {
                 break;
             }
             let now = Instant::now();
@@ -383,6 +532,9 @@ impl Work {
                 }
             }
             drop(state);
+            if self.documents_fill_paused() {
+                break;
+            }
             let Some((path, modified)) = round.remaining.pop_front() else {
                 break;
             };
@@ -397,7 +549,7 @@ impl Work {
                 round.checkpoint.pending += usize::from(round.list.remove(relative));
                 continue;
             }
-            if saved_identity(&round.list, &path, relative) {
+            if round.has_saved_text(&path, relative) {
                 continue;
             }
             let removed = round.list.remove(relative);
@@ -424,6 +576,10 @@ impl Work {
         }
         let mut state = self.documents.state.lock();
         if !current(&state) {
+            return true;
+        }
+        if self.documents_fill_paused() {
+            state.round = Some(round);
             return true;
         }
         let done = round.remaining.is_empty();
@@ -504,6 +660,8 @@ impl Work {
             .iter()
             .filter_map(|(path, _)| path.strip_prefix(root).ok())
             .collect();
+        #[cfg(windows)]
+        let foreground_completed = self.documents.foreground.lock().completed;
         let mut list = DocumentList::load(&settings.cache, root);
         let before = list.len();
         list.retain(|path| members.contains(path) || photo_members.contains(path));
@@ -533,6 +691,10 @@ impl Work {
             cloud: 0,
             excess,
             scans,
+            #[cfg(windows)]
+            foreground_completed,
+            #[cfg(windows)]
+            foreground_saved: DocumentSnapshot::default(),
         })
     }
 }

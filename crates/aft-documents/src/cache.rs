@@ -31,20 +31,66 @@ const MAX_SCAN_HEADER: usize = 2048;
 
 /// Compressed bytes written since this process last tried to trim each root.
 #[derive(Default)]
-pub(crate) struct Writes(HashMap<PathBuf, u64>);
+pub(crate) struct Writes {
+    bytes: HashMap<PathBuf, u64>,
+    #[cfg(windows)]
+    folders: Option<WriteFolders>,
+}
 
 impl Writes {
     fn should_trim(&mut self, root: &Path, written: u64) -> bool {
-        if let Some(total) = self.0.get_mut(root) {
+        if let Some(total) = self.bytes.get_mut(root) {
             *total = total.saturating_add(written);
             if *total < TRIM_INTERVAL_BYTES {
                 return false;
             }
             *total = 0;
         } else {
-            self.0.insert(root.to_owned(), 0);
+            self.bytes.insert(root.to_owned(), 0);
         }
         true
+    }
+}
+
+/// Keep only one document write namespace and its two-digit shards open.
+/// An identity check at reuse catches a removal, exchange, or remount, and the
+/// atomic publication still checks the shard around creation and rename.
+#[cfg(windows)]
+struct WriteFolders {
+    root: Arc<PinnedDir>,
+    shards: HashMap<String, Arc<PinnedDir>>,
+}
+
+#[cfg(windows)]
+impl Writes {
+    fn write_folders(
+        &mut self,
+        root: &Path,
+        shard: &str,
+    ) -> io::Result<(Arc<PinnedDir>, Arc<PinnedDir>)> {
+        let path = root.join(shard);
+        refuse_durable_cache_write(&path)?;
+        if self.folders.as_ref().is_none_or(|held| {
+            held.root.path() != root || held.root.ensure_current_identity().is_err()
+        }) {
+            self.folders = None;
+            private_storage::create_dir_all(root)?;
+            self.folders = Some(WriteFolders {
+                root: Arc::new(pin_cache_child_directory(root)?),
+                shards: HashMap::new(),
+            });
+        }
+        let held = self.folders.as_mut().unwrap();
+        if let Some(dir) = held.shards.get(shard) {
+            if dir.ensure_current_identity().is_ok() {
+                return Ok((Arc::clone(&held.root), Arc::clone(dir)));
+            }
+            held.shards.remove(shard);
+        }
+        private_storage::create_dir_all(&path)?;
+        let dir = Arc::new(pin_cache_child_directory(&path)?);
+        held.shards.insert(shard.to_owned(), Arc::clone(&dir));
+        Ok((Arc::clone(&held.root), dir))
     }
 }
 
@@ -128,10 +174,56 @@ impl Key {
 
     pub(crate) fn put_shared(&self, result: &Cached, writes: &Mutex<Writes>) {
         if is_cacheable(result) {
+            #[cfg(windows)]
+            let _ = self.write_windows(result, MAX_CACHE_BYTES, writes);
+            #[cfg(not(windows))]
             let _ = self.write_and_trim(result, MAX_CACHE_BYTES, |written| {
                 writes.lock().unwrap().should_trim(&self.root, written)
             });
         }
+    }
+
+    #[cfg(windows)]
+    fn write_windows(
+        &self,
+        result: &Cached,
+        budget: u64,
+        writes: &Mutex<Writes>,
+    ) -> io::Result<()> {
+        let bytes = encode(&result.as_ref().map(Arc::as_ref))?;
+        if bytes.len() as u64 > budget {
+            return Ok(());
+        }
+        let (shard, name) = self.location();
+        let (root, dir) = writes.lock().unwrap().write_folders(&self.root, &shard)?;
+        let lock_name = OsStr::new("write.lock");
+        let lock = match root.open_file(lock_name, true) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match root.open_new_file(lock_name) {
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        root.open_file(lock_name, true)?
+                    }
+                    created => created?,
+                }
+            }
+            opened => opened?,
+        };
+        // Native-text entries are whole replacements. Other publishers can
+        // proceed, but trimming must not remove one of their temporary files.
+        lock.lock_shared()?;
+        root.ensure_current_identity()?;
+        let mut trim_due = false;
+        Self::publish(&root, &dir, OsStr::new(&name), &bytes, budget, |written| {
+            trim_due = writes.lock().unwrap().should_trim(&self.root, written);
+            false
+        })?;
+        if trim_due {
+            lock.unlock()?;
+            lock.lock()?;
+            root.ensure_current_identity()?;
+            trim(&root, budget)?;
+        }
+        Ok(())
     }
 
     fn write(&self, result: &Cached, budget: u64, writes: &mut Writes) -> io::Result<()> {
@@ -575,6 +667,48 @@ fn scan_shard(
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn document_cache_native_writes_reuse_pins_and_repin_replaced_shards() {
+        let directory =
+            private_storage::create_temp_dir_in(&std::env::temp_dir(), "aft-cache-pins").unwrap();
+        let content = ContentKey::of(b"one shard");
+        let first = Key::new(directory.path(), Format::Word, content);
+        let second = Key::new(directory.path(), Format::Pdf, content);
+        let (shard, _) = first.location();
+        let writes = Mutex::new(Writes::default());
+        let cached = Err(DocumentError::Protected);
+
+        first.put_shared(&cached, &writes);
+        let (root, dir) = {
+            let writes = writes.lock().unwrap();
+            let folders = writes.folders.as_ref().unwrap();
+            (
+                Arc::clone(&folders.root),
+                Arc::clone(&folders.shards[&shard]),
+            )
+        };
+        second.put_shared(&cached, &writes);
+        {
+            let writes = writes.lock().unwrap();
+            let folders = writes.folders.as_ref().unwrap();
+            assert!(Arc::ptr_eq(&root, &folders.root));
+            assert!(Arc::ptr_eq(&dir, &folders.shards[&shard]));
+        }
+        assert_eq!(second.get(), Some(cached.clone()));
+
+        let moved = directory.path().join("retired");
+        std::fs::rename(dir.path(), &moved).unwrap();
+        let third = Key::new(directory.path(), Format::Email, content);
+        third.put_shared(&cached, &writes);
+        assert_eq!(third.get(), Some(cached));
+        assert!(!moved.join(third.location().1).exists());
+        let writes = writes.lock().unwrap();
+        let folders = writes.folders.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&root, &folders.root));
+        assert!(!Arc::ptr_eq(&dir, &folders.shards[&shard]));
+    }
+
     #[test]
     fn scan_sidecar_reader_failure_is_unreadable_to_old_readers() {
         use crate::{GapKind, Locator, PartKind, TextBuilder};
@@ -721,7 +855,7 @@ mod tests {
         assert!(new_path.exists());
         assert_eq!(std::fs::read(old_path).unwrap(), legacy_bytes);
 
-        let counted = writes.0[&key.root];
+        let counted = writes.bytes[&key.root];
         let writes = Mutex::new(writes);
         key.keep_page_model("macos-sample-1", 1, crate::page_model::SavedPage {
             fingerprint: "page-model-v1".into(), blocks_version: 1,
@@ -730,7 +864,7 @@ mod tests {
             blocks: vec![crate::page_model::Rect([3, 5, 120, 110])],
         }, &base, &writes).unwrap();
         // It adds to the same count, so a page alone doesn't walk the cache.
-        assert!(writes.lock().unwrap().0[&key.root] > counted);
+        assert!(writes.lock().unwrap().bytes[&key.root] > counted);
         let layered = key.scans("macos-sample-1").unwrap();
         assert_eq!(layered.model.0[&1].fingerprint, "page-model-v1");
         assert_eq!(
@@ -869,9 +1003,9 @@ mod tests {
         // every write would have removed one of the files already.
         assert_eq!(first.get(), Some(error.clone()));
         assert_eq!(second.get(), Some(error.clone()));
-        assert_eq!(writes.0.get(&first.root), Some(&bytes));
+        assert_eq!(writes.bytes.get(&first.root), Some(&bytes));
         assert!(writes.should_trim(&first.root.join("other"), bytes));
-        assert_eq!(writes.0.get(&first.root), Some(&bytes));
+        assert_eq!(writes.bytes.get(&first.root), Some(&bytes));
 
         assert!(!writes.should_trim(&first.root, TRIM_INTERVAL_BYTES - 2 * bytes));
         let old = SystemTime::now() - 2 * TOUCH_INTERVAL;
@@ -888,6 +1022,6 @@ mod tests {
         assert!(first.get().is_none());
         assert!(second.get().is_none());
         assert_eq!(third.get(), Some(error));
-        assert_eq!(writes.0.get(&third.root), Some(&0));
+        assert_eq!(writes.bytes.get(&third.root), Some(&0));
     }
 }
