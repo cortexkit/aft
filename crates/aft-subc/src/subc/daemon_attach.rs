@@ -121,6 +121,7 @@ pub(super) fn run_subc_mode_on_runtime_thread(
     let mut clients = Vec::new();
     for actor_ctx in &actor_contexts {
         actor_ctx.provisional_identity_retry().shutdown();
+        actor_ctx.checkpoint_documents_on_exit();
         // Connection teardown left every root's running servers in its
         // manager (`QuiescedLsp::LeaveForExitSweep`), so they are all stopped
         // here under the one shared budget below.

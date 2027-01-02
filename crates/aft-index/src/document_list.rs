@@ -233,6 +233,10 @@ impl DocumentList {
         self.entries.contains_key(relative)
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     pub fn known(&self, relative: &Path, current: &NativeStat) -> Option<&DocumentIdentity> {
         let entry = self.entries.get(relative)?;
         if let DocumentIdentity::Document {

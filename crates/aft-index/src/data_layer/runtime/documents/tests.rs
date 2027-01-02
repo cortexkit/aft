@@ -1,4 +1,7 @@
 use super::*;
+use aft_documents::{DocumentReader, Limits};
+use aft_store::ContentKey;
+use std::path::Path;
 
 #[test]
 fn document_fill_does_not_hold_state_while_writing_the_list() {
@@ -13,4 +16,87 @@ fn document_fill_does_not_hold_state_while_writing_the_list() {
             .dirty = true;
     });
     assert!(state.dirty);
+}
+
+#[test]
+fn document_fill_checkpoint_uses_entry_growth_or_elapsed_time() {
+    let start = Instant::now();
+    let mut checkpoint = Checkpoint::new(start);
+    assert!(!checkpoint.due(32_000, start + Duration::from_secs(60), true));
+    checkpoint.pending = 255;
+    assert!(!checkpoint.due(100, start, false));
+    checkpoint.pending = 256;
+    assert!(checkpoint.due(100, start, false));
+    assert!(!checkpoint.due(32_000, start + Duration::from_secs(59), false));
+    assert!(checkpoint.due(32_000, start + Duration::from_secs(60), false));
+    assert!(checkpoint.due(32_000, start, true));
+    checkpoint.pending = 3999;
+    assert!(!checkpoint.due(32_000, start, false));
+    checkpoint.pending = 4000;
+    assert!(checkpoint.due(32_000, start, false));
+}
+
+#[test]
+fn document_fill_restart_recovers_the_unwritten_paths_without_rereading_the_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("library");
+    let cache = dir.path().join("cache");
+    std::fs::create_dir(&root).unwrap();
+    let files = ["saved.eml", "unwritten.eml", "unvisited.eml"];
+    for (i, name) in files.iter().enumerate() {
+        let path = root.join(name);
+        let input = format!("From: test@example.invalid\nSubject: Record {i}\n\ncommon marker {i}");
+        std::fs::write(&path, input.as_bytes()).unwrap();
+        filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1_600_000_000, 0))
+            .unwrap();
+        // Supply real extracted text without starting an external reader. A
+        // cache hit still requires the source read when its stamp was lost.
+        let text =
+            aft_documents::read(Format::Email, input.as_bytes(), &Limits::default()).unwrap();
+        DocumentReader::global().keep(&cache, ContentKey::of(input.as_bytes()), text);
+    }
+    let mut source_reads = Vec::new();
+    let mut fill_file = |list: &mut DocumentList, name: &str| {
+        let relative = Path::new(name);
+        let path = root.join(relative);
+        if saved_identity(list, &path, relative) {
+            return;
+        }
+        source_reads.push(name.to_owned());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let opened = source::OpenDocument::open_search(&path, deadline).unwrap();
+        let stamp = opened.stamp.clone().unwrap();
+        let identity = opened
+            .prepare(&path, &cache, deadline)
+            .unwrap()
+            .extract(&cache, deadline)
+            .unwrap();
+        list.insert(relative.to_owned(), stamp, identity);
+    };
+
+    let start = Instant::now();
+    let mut checkpoint = Checkpoint::new(start);
+    let mut list = DocumentList::default();
+    fill_file(&mut list, files[0]);
+    checkpoint.pending += 1;
+    let first = start + Duration::from_secs(60);
+    assert!(checkpoint.due(list.len(), first, false));
+    checkpoint.write(&list, Publication::reserve(&cache, &root), first);
+    fill_file(&mut list, files[1]);
+    checkpoint.pending += 1;
+    assert!(!checkpoint.due(list.len(), first + Duration::from_secs(1), false));
+    drop(list); // No clean close: the second stamp never reached disk.
+
+    let mut restored = DocumentList::load(&cache, &root);
+    for (i, name) in files.iter().enumerate() {
+        fill_file(&mut restored, name);
+        let path = Path::new(name);
+        let stamp = NativeStat::read(&root.join(path)).unwrap();
+        let identity = restored.known(path, &stamp).unwrap();
+        let Some(source::Outcome::Text(text)) = source::known(&cache, identity, false) else {
+            panic!("the restarted fill did not find {name}");
+        };
+        assert!(text.text.contains(&format!("common marker {i}")));
+    }
+    assert_eq!(source_reads, [files[0], files[1], files[1], files[2]]);
 }
