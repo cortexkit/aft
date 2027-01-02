@@ -115,13 +115,11 @@ fn record_conversion_failure_is_counted_and_warned_in_refresh() {
         // Feed the failed conversion into the extraction slot for this edit.
         let live = checkout.write_live();
         let change = &live.changes[PATH.as_bytes()];
-        let mut source = change.content.source.lock().unwrap();
-        let recorded = source.take().unwrap();
+        let recorded = change.content.source().unwrap();
         let key = record_key(recorded.content, &recorded.language);
         let (failed, _) = convert_recorded(&recorded.path, key, &invalid);
         assert!(matches!(failed, Extracted::ConversionFailed));
-        assert!(change.content.extracted.set(failed).is_ok());
-        drop(source);
+        change.content.set_extracted_for_test(failed);
         drop(live);
         checkout.refresh_callgraph().unwrap().unwrap();
         assert_eq!(checkout.view().unwrap().status().unparsed, 1);
@@ -143,7 +141,7 @@ fn bound_checkout(root: &Path, store: &Path) -> Checkout {
 fn changed_source(checkout: &Checkout, path: &str) -> (Arc<ChangeContent>, Arc<RecordedSource>) {
     let change = Arc::clone(&checkout.live.read().unwrap().changes[path.as_bytes()].content);
     assert!(change.peek().is_none(), "recording does not extract");
-    let source = change.source.lock().unwrap().clone().unwrap();
+    let source = change.source().unwrap();
     (change, source)
 }
 
@@ -174,7 +172,7 @@ fn refresh_reuses_a_sibling_content_record_without_parsing() {
         panic!("expected a parsed record on a hit");
     };
     let (Extracted::Parse(fresh_key, fresh_encoded), ChangeInput::Parse(fresh_parse)) =
-        extract_recorded(&recorded, &StoredRecords::default())
+        extract_recorded(&recorded, source, &StoredRecords::default())
     else {
         panic!("expected a freshly parsed record");
     };
@@ -263,7 +261,7 @@ fn refresh_reuses_config_comment_markers_without_parsing() {
         panic!("expected a config record");
     };
     let (Extracted::Config(fresh_encoded), ChangeInput::Config(fresh_config)) =
-        extract_recorded(&recorded, &StoredRecords::default())
+        extract_recorded(&recorded, source, &StoredRecords::default())
     else {
         panic!("expected a freshly extracted config record");
     };

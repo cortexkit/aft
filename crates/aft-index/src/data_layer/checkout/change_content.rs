@@ -129,12 +129,22 @@ impl ChangeContent {
         if input.is_some() {
             // Publish the record before clearing the source so a query for
             // TODO markers always finds either the source or its parse.
-            *self
-                .source
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            self.release_source();
         }
         input.map_or_else(|| decode(extracted), Ok)
+    }
+
+    fn release_source(&self) {
+        *self
+            .source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_extracted_for_test(&self, extracted: Extracted) {
+        assert!(self.extracted.set(extracted).is_ok());
+        self.release_source();
     }
 
     pub(super) fn source(&self) -> Option<Arc<RecordedSource>> {
