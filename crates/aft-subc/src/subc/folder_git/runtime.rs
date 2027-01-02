@@ -16,6 +16,9 @@ use tokio_util::sync::CancellationToken;
 const FOLDERS_PER_CALLER: usize = 32;
 const TOTAL_FOLDERS: usize = 128;
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Reading a folder can hang for good, on a disk that doesn't answer. The caller
+/// gets an answer after this time all the same.
+const ANSWER_WITHIN: Duration = Duration::from_secs(10);
 
 #[derive(Clone, PartialEq, Eq)]
 enum Caller {
@@ -249,6 +252,17 @@ impl Service {
     }
 
     async fn sample(&self, path: PathBuf, watch: Option<folder_git::Watch>) -> Option<Reading> {
+        let first = watch.is_none();
+        tokio::time::timeout(ANSWER_WITHIN, self.sample_in_a_slot(path, watch))
+            .await
+            .unwrap_or_else(|_| first.then(|| State::Unreadable(Reason::GitFailed).into()))
+    }
+
+    async fn sample_in_a_slot(
+        &self,
+        path: PathBuf,
+        watch: Option<folder_git::Watch>,
+    ) -> Option<Reading> {
         let slot = self
             .slots
             .clone()
@@ -410,6 +424,14 @@ mod tests {
                 done: CancellationToken::new(),
             },
         )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn folder_git_read_answers_while_other_folders_hang() {
+        let service = Service::new();
+        let _hanging = service.slots.clone().acquire_many_owned(2).await.unwrap();
+        let state = service.read(PathBuf::from("/example")).await;
+        assert_eq!(state, State::Unreadable(Reason::GitFailed));
     }
 
     #[test]

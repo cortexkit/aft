@@ -171,7 +171,9 @@ impl Git<'_> {
             .arg("-C")
             .arg(self.folder)
             .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath="])
-            .args(args);
+            .args(args)
+            // In a partial clone, a missing object would be fetched over the network.
+            .env("GIT_NO_LAZY_FETCH", "1");
         run_bounded(&mut command, self.deadline, sink)
     }
 
