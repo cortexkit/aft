@@ -52,7 +52,7 @@ impl NativeStat {
         #[cfg(windows)]
         {
             let _ = path;
-            windows_file_stat(file)
+            windows_file_stat(file, None)
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -61,6 +61,29 @@ impl NativeStat {
                 io::ErrorKind::Unsupported,
                 "stable file identity unavailable",
             ))
+        }
+    }
+
+    /// Like `read_open_file`, with metadata already obtained from that handle.
+    pub fn from_open_file_metadata(
+        file: &fs::File,
+        metadata: &fs::Metadata,
+        path: &Path,
+    ) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            let _ = file;
+            Self::from_unix_metadata(metadata, path)
+        }
+        #[cfg(windows)]
+        {
+            let _ = path;
+            windows_file_stat(file, Some(metadata.len()))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = metadata;
+            Self::read_open_file(file, path)
         }
     }
 
@@ -103,6 +126,32 @@ impl NativeStat {
                 "stable file identity unavailable",
             ))
         }
+    }
+
+    /// Stamp a regular path without opening it for content. Links need the
+    /// checked open path instead; the metadata here must be from lstat.
+    pub(crate) fn for_observed_regular_path(path: &Path, metadata: &fs::Metadata) -> Option<Self> {
+        if !metadata.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        return Self::from_unix_metadata(metadata, path).ok();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            };
+            let unsuitable = FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY;
+            if metadata.file_attributes() & unsuitable != 0 {
+                return None;
+            }
+            return windows_stat(path)
+                .ok()
+                .filter(|stat| stat.mode & unsuitable == 0);
+        }
+        #[cfg(not(any(unix, windows)))]
+        None
     }
     pub fn reusable(&self, current: &Self, observed_ns: u128) -> bool {
         self.reuse_supported
@@ -151,11 +200,11 @@ fn windows_stat(path: &Path) -> io::Result<NativeStat> {
         .share_mode(7)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
-    windows_file_stat(&file)
+    windows_file_stat(&file, None)
 }
 
 #[cfg(windows)]
-fn windows_file_stat(file: &fs::File) -> io::Result<NativeStat> {
+fn windows_file_stat(file: &fs::File, size: Option<u64>) -> io::Result<NativeStat> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
@@ -212,7 +261,10 @@ fn windows_file_stat(file: &fs::File) -> io::Result<NativeStat> {
             id: id.FileId.Identifier,
             creation: basic.CreationTime,
         },
-        size: file.metadata()?.len(),
+        size: match size {
+            Some(size) => size,
+            None => file.metadata()?.len(),
+        },
         modified_ns: unix_ns(basic.LastWriteTime),
         changed_ns: unix_ns(basic.ChangeTime),
         mode: basic.FileAttributes,

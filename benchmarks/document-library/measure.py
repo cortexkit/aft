@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import struct
 import subprocess
 import threading
 import time
@@ -170,7 +171,7 @@ class Bridge:
         for line in self.stderr:
             line = re.sub(r"\x1b\[[0-9;]*m", "", line)
             self.log.write(line)
-            if m := READY.search(line):
+            if (m := READY.search(line)) and int(m[1]) != 0:
                 self.fill.put({"since_spawn_ms": milliseconds(now() - self.started),
                                **dict(zip(("candidates", "cloud_only", "over_limit", "round_ms"), map(int, m.groups())))})
 
@@ -192,7 +193,9 @@ class Bridge:
 
     def resources(self):
         readers = list(self.readers.values())
+        current = proc_stats(self.proc.pid)
         return {"aft_cpu_ms": milliseconds(self.aft[0] / CLOCK), "aft_peak_rss_kib": self.aft[1],
+                "aft_rss_kib": current[2] if current else None,
                 "reader_cpu_sampled_ms": milliseconds(sum(i[0] for i in readers) / CLOCK),
                 "reader_peak_one_kib": max((i[1] for i in readers), default=0),
                 "reader_peak_concurrent_sampled_kib": self.reader_rss, "readers_seen": len(readers)}
@@ -274,12 +277,24 @@ def memberships(storage):
         try:
             with path.open("rb") as handle:
                 header = handle.readline()
-                root = json.loads(handle.readline())
-                if header != b"AFT Document List 3\n":
+                if header == b"AFT Document List 3\n":
+                    root = json.loads(handle.readline())
+                    handle.read(16)
+                    entries = json.load(handle)["entries"]
+                elif header == b"AFT Document List 4\n":
+                    size, = struct.unpack("<I", handle.read(4))
+                    root = handle.read(size).decode()
+                    handle.read(16)
+                    count, path_bytes = struct.unpack("<II", handle.read(8))
+                    # The first eight bytes of each 660-byte record locate its path.
+                    records = handle.read(count * 660)
+                    paths = handle.read(path_bytes)
+                    entries = [paths[at:at + size].decode()
+                               for at, size in (struct.unpack_from("<II", records, 660 * i)
+                                                for i in range(count))]
+                else:
                     continue
-                handle.read(16)
-                entries = json.load(handle)["entries"]
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, struct.error):
             continue
         names = sorted(entries)
         digest = hashlib.sha256()
@@ -328,7 +343,6 @@ def probes(bridge, stop, results):
     commands = [("read", {"file": "probe.rs"}),
                 ("grep", {"pattern": "libraryprobe", "include": "*.rs", "max_results": 3}),
                 ("bash", {"params": {"command": "printf benchmark", "timeout": 3000}})]
-
     def run(command, params):
         while not stop.is_set():
             started = now()
@@ -413,6 +427,9 @@ def measure(args, emit, fixture=None):
                 thread.join()
         emit("idle_probes", probe_summary(values))
         emit("idle_resources", bridge.resources())
+        if args.settle_seconds:
+            time.sleep(args.settle_seconds)
+            emit("settled_resources", {"wait_seconds": args.settle_seconds, **bridge.resources()})
         rpc(bridge, "status_after_idle", "status")
         emit("disk_after_idle", disk(args.storage))
         emit("idle_document_lists", {"lists": memberships(args.storage)})
@@ -516,6 +533,7 @@ def main():
     parser.add_argument("--wait", type=float, default=240, help="maximum seconds to wait for an idle round or a change")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--changes", action="store_true", help="modify files in a disposable library")
+    parser.add_argument("--settle-seconds", type=float, default=0, help="sample current AFT RSS after idle fill settles")
     parser.add_argument("--meaning", action="store_true", help="enable the provisioned local document model")
     parser.add_argument("--fake-vectors", action="store_true", help="measure a loopback stand-in with normalized 384-D rows")
     parser.add_argument("--pressure", action="store_true", help="record cache turnover after each broad pressure query")

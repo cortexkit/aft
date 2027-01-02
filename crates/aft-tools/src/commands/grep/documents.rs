@@ -8,7 +8,11 @@ use aft_index::document_list::source::{self, Outcome, ReadOutcome};
 
 #[cfg(test)]
 mod discovery_tests;
-use aft_index::grep_executor::documents::{DocumentReport, PictureRead, PictureSelection};
+#[cfg(all(test, unix))]
+mod page_tests;
+use aft_index::grep_executor::documents::{
+    CheckedStat, DocumentReport, PictureRead, PictureSelection,
+};
 use serde_json::{json, Value};
 
 use crate::commands::document::{self, Input, Mode, Opened};
@@ -61,14 +65,26 @@ pub(super) fn picture_selection(
     }
 }
 
-fn checked_file(path: &Path) -> io::Result<(std::fs::File, std::fs::Metadata)> {
+fn check_read_path(path: &Path) -> io::Result<()> {
     if aft_db::read_fence::refuses(path) || aft_base::read_deny::leaves_out_target(path) {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
+    Ok(())
+}
+
+fn checked_file(path: &Path) -> io::Result<(std::fs::File, std::fs::Metadata)> {
+    checked_file_with_observation(path).map(|(file, metadata, _)| (file, metadata))
+}
+
+fn checked_file_with_observation(
+    path: &Path,
+) -> io::Result<(std::fs::File, std::fs::Metadata, bool)> {
+    check_read_path(path)?;
     aft_base::cloud_files::require_local(path)?;
-    let (file, metadata) = aft_base::project_content::open_with_metadata(path)?;
+    let (file, metadata, regular_leaf) =
+        aft_base::project_content::open_with_path_observation(path)?;
     aft_base::cloud_files::require_local_metadata(path, &metadata)?;
-    Ok((file, metadata))
+    Ok((file, metadata, regular_leaf))
 }
 
 fn checked(path: &Path) -> io::Result<Opened> {
@@ -80,11 +96,31 @@ fn optional<T>(result: Option<io::Result<T>>) -> io::Result<T> {
     result.unwrap_or_else(|| Err(io::Error::from(io::ErrorKind::TimedOut)))
 }
 
-pub(in crate::commands) fn stamp(path: &Path, deadline: Instant) -> io::Result<Option<NativeStat>> {
+pub(in crate::commands) fn stamp(
+    path: &Path,
+    deadline: Instant,
+) -> io::Result<Option<CheckedStat>> {
     optional(crate::bounded_io::with_optional_read(|| {
         crate::bounded_io::run(path, Some(deadline), |path| {
-            let opened = checked(&path)?;
-            Ok(NativeStat::read_open_file(opened.file(), &path).ok())
+            let (file, metadata, regular_leaf) = checked_file_with_observation(&path)?;
+            Ok(NativeStat::from_open_file_metadata(&file, &metadata, &path)
+                .ok()
+                .map(|stamp| CheckedStat {
+                    stamp,
+                    regular_leaf,
+                }))
+        })
+    }))
+}
+
+pub(in crate::commands) fn stamp_path(
+    path: &Path,
+    deadline: Instant,
+) -> io::Result<Option<NativeStat>> {
+    optional(crate::bounded_io::with_optional_read(|| {
+        crate::bounded_io::observe_path(path, deadline, |path| {
+            check_read_path(path)?;
+            aft_base::project_content::stamp_for_document_rejection(path)
         })
     }))
 }
@@ -467,6 +503,100 @@ mod tests {
         assert!(result.success, "{result:?}");
         assert_eq!(result.data["total_matches"], 1, "{result:?}");
         assert_eq!(opens.paths(), [mail]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn document_grep_only_rejects_a_stamp_matching_local_regular_file_without_opening_it() {
+        use aft_documents::{read, DocumentReader, Limits};
+        use aft_store::ContentKey;
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::policy_path::policy_path(dir.path());
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = crate::test_context(
+            crate::context::default_language_provider_factory(),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                storage_dir: Some(storage.path().to_path_buf()),
+                ..Default::default()
+            },
+        );
+        let [unchanged, replaced, size, time, closed, cloud] =
+            ["unchanged", "replaced", "size", "time", "closed", "cloud"]
+                .map(|name| root.join(format!("{name}.eml")));
+        let saved = b"Subject: Invoice\n\nInvoice issued backlogitem.\n";
+        let changed = b"Subject: Invoice\n\nThe invoice says unusualquartz.\n";
+        let cache = crate::root_cache::cache_root(&ctx.config());
+        for bytes in [saved.as_slice(), changed.as_slice()] {
+            DocumentReader::global().keep_for_test(
+                &cache,
+                ContentKey::of(bytes),
+                read(Format::Email, bytes, &Limits::default()).unwrap(),
+            );
+        }
+        for path in [&unchanged, &replaced, &size, &time, &closed, &cloud] {
+            std::fs::write(path, saved).unwrap();
+        }
+        let grep = |pattern| {
+            let req = serde_json::from_value(json!({
+                "id": "stamp-only-rejection", "command": "grep", "path": root,
+                "pattern": pattern, "include": "*.eml"
+            }))
+            .unwrap();
+            super::super::handle_grep(&req, &ctx)
+        };
+        let initial = grep("backlogitem");
+        assert!(initial.success, "{initial:?}");
+        assert_eq!(initial.data["total_matches"], 6, "{initial:?}");
+        let list = aft_index::document_list::DocumentList::load(&cache, &root);
+        for path in [&unchanged, &replaced, &size, &time, &closed, &cloud] {
+            assert!(
+                list.known(
+                    path.strip_prefix(&root).unwrap(),
+                    &NativeStat::read(path).unwrap()
+                )
+                .is_some(),
+                "no usable saved stamp for {path:?}"
+            );
+        }
+
+        let elsewhere = tempfile::NamedTempFile::new_in(&root).unwrap();
+        std::fs::write(elsewhere.path(), saved).unwrap();
+        elsewhere.persist(&replaced).unwrap();
+        std::fs::write(&size, changed).unwrap();
+        std::fs::File::open(&time)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .unwrap();
+        let _closed = aft_db::read_fence::read_deny_guard(std::slice::from_ref(&closed), &root);
+        let _cloud = aft_base::cloud_files::test_support::mark_cloud_only(&cloud);
+        let opens = crate::project_content::Probe::new(&root);
+        let result = grep("unusualquartz");
+        assert!(result.success, "{result:?}");
+        assert_eq!(result.data["total_matches"], 1, "{result:?}");
+        assert_eq!(result.data["cloud_only"]["count"], 1, "{result:?}");
+        assert_eq!(result.data["files_searched"], 4, "{result:?}");
+        let opened = opens.paths();
+        for path in [&replaced, &time, &size] {
+            assert!(opened.contains(path), "unchecked {path:?}: {opened:?}");
+        }
+        for path in [&unchanged, &closed, &cloud] {
+            assert!(!opened.contains(path), "opened {path:?}: {opened:?}");
+        }
+
+        // Walk discovery can omit a link. Exercise both admission paths on
+        // the link itself so the fixture does not depend on enumerating it.
+        let link = root.join("link.eml");
+        std::os::unix::fs::symlink(&unchanged, &link).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert!(stamp_path(&link, deadline).unwrap().is_none());
+        assert_eq!(opens.paths(), opened);
+        let through_handle = stamp(&link, deadline).unwrap().unwrap();
+        assert!(!through_handle.regular_leaf);
+        assert_eq!(through_handle.stamp, NativeStat::read(&unchanged).unwrap());
+        assert_eq!(opens.paths().last(), Some(&link));
     }
 
     #[test]

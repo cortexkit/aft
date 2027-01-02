@@ -220,7 +220,7 @@ def target_dir(root, suffix, i):
     return root / suffix / f"archive-{n % 11:02d}" / f"group-{n % 127:03d}" / f"box-{(n % 5) ** 2:02d}"
 
 
-def build(root, enron=None, divisor=1, edges=True):
+def build(root, enron=None, divisor=1, edges=True, documents=None):
     root = root.resolve()
     if root.parent == root:
         raise ValueError("library needs its own directory")
@@ -234,6 +234,12 @@ def build(root, enron=None, divisor=1, edges=True):
     enron_count = 0
     sentinels = {}
     stamp = lambda index: ORIGIN + (index * 7919) % 1_000_003
+    counts_by_format = {suffix: max(1, count // divisor) for suffix, count in COUNTS.items()}
+    if documents is not None:
+        others = sum(counts_by_format[suffix] for suffix in writers if suffix not in ("md", "txt"))
+        counts_by_format["eml"] = documents - others - (6 if edges else 0)
+        if not 0 < counts_by_format["eml"] <= 100_000:
+            raise ValueError("choose a document count that leaves 1 to 100,000 emails")
 
     def account(path, index, kind):
         os.utime(path, (stamp(index), stamp(index)))
@@ -242,8 +248,8 @@ def build(root, enron=None, divisor=1, edges=True):
 
     with tarfile.open(enron, "r|gz") if enron else nullcontext() as archive:
         mail = original_mail(archive)
-        for format_no, (suffix, count) in enumerate(COUNTS.items()):
-            for i in range(max(1, count // divisor)):
+        for format_no, (suffix, count) in enumerate(counts_by_format.items()):
+            for i in range(count):
                 index = format_no * 100_000 + i
                 folder = target_dir(root, suffix, i)
                 if folder not in folders:
@@ -307,6 +313,7 @@ def main():
     parser.add_argument("--manifest", type=Path, required=True, help="output JSON, outside the library")
     parser.add_argument("--enron", type=Path, help="optional CMU enron_mail_20150507.tar.gz")
     parser.add_argument("--divisor", type=int, default=1, help="divide each format count for a smaller sample")
+    parser.add_argument("--documents", type=int, help="adjust email count to reach this many document candidates")
     parser.add_argument("--skip-edges", action="store_true", help="omit the six special cases for a smoke run")
     parser.add_argument("--pressure-files", type=int, default=0, help="instead build this many high-entropy 11 MiB emails")
     args = parser.parse_args()
@@ -324,7 +331,7 @@ def main():
             parser.error("put the library outside every Git checkout")
         result = build_pressure(root, args.pressure_files)
     else:
-        result = build(root, args.enron, args.divisor, not args.skip_edges)
+        result = build(root, args.enron, args.divisor, not args.skip_edges, args.documents)
     result["generation_ms"] = round((time.monotonic() - started) * 1000)
     args.manifest.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result), flush=True)

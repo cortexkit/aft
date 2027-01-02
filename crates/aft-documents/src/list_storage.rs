@@ -17,46 +17,92 @@ use aft_store::Digest128;
 #[cfg(test)]
 mod tests;
 
-// Passage counts include headings and authored markers without body text.
-// Older lists counted neither and would skew search scores after an upgrade.
-const MAGIC: &[u8] = b"AFT Document List 3\n";
-const MAX_BYTES: u64 = 128 << 20;
-const MAX_ROOT_BYTES: u64 = 64 << 10;
+const MAGIC: &[u8] = b"AFT Document List 4\n";
+const LEGACY_MAGIC: &[u8] = b"AFT Document List 3\n";
+// The storage bound allows 100,000 records with paths near 4 KiB each.
+pub const MAX_BYTES: u64 = 512 << 20;
+const LEGACY_MAX_BYTES: u64 = 128 << 20;
+const MAX_ROOT_BYTES: usize = 64 << 10;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Version {
+    Json,
+    Binary,
+}
+
+pub struct SavedList {
+    pub version: Version,
+    pub bytes: Vec<u8>,
+}
 
 fn name(root: &Path) -> String {
     Digest128::of(root.as_os_str().as_encoded_bytes()).to_string()
 }
 
-fn read_root(input: &mut impl BufRead) -> io::Result<PathBuf> {
+fn read_root(input: &mut impl BufRead) -> io::Result<(Version, PathBuf, u64)> {
     let mut magic = [0; MAGIC.len()];
     input.read_exact(&mut magic)?;
-    if magic != MAGIC {
-        return Err(io::Error::other("unrecognized document list"));
+    if magic == MAGIC {
+        let mut size = [0; 4];
+        input.read_exact(&mut size)?;
+        let size = u32::from_le_bytes(size) as usize;
+        if size == 0 || size > MAX_ROOT_BYTES {
+            return Err(io::Error::other("invalid document list root length"));
+        }
+        let mut root = vec![0; size];
+        input.read_exact(&mut root)?;
+        let root = String::from_utf8(root).map_err(io::Error::other)?;
+        return Ok((
+            Version::Binary,
+            PathBuf::from(root),
+            (MAGIC.len() + 4 + size) as u64,
+        ));
     }
-    let mut root = Vec::new();
-    input.take(MAX_ROOT_BYTES).read_until(b'\n', &mut root)?;
-    if root.last() != Some(&b'\n') {
-        return Err(io::Error::other("missing document list root"));
+    if magic == LEGACY_MAGIC {
+        let mut root = Vec::new();
+        input
+            .take(MAX_ROOT_BYTES as u64)
+            .read_until(b'\n', &mut root)?;
+        if root.last() != Some(&b'\n') {
+            return Err(io::Error::other("missing document list root"));
+        }
+        return Ok((
+            Version::Json,
+            serde_json::from_slice(&root)?,
+            (MAGIC.len() + root.len()) as u64,
+        ));
     }
-    Ok(serde_json::from_slice(&root)?)
+    Err(io::Error::other("unrecognized document list"))
 }
 
-pub fn load(cache: &Path, root: &Path) -> Option<Vec<u8>> {
+pub fn load(cache: &Path, root: &Path) -> Option<SavedList> {
     let dir = pin_cache_child_directory(&cache.join("documents/lists")).ok()?;
     let file = dir.open_file(OsStr::new(&name(root)), false).ok()?;
-    if file.metadata().ok()?.len() > MAX_BYTES {
+    let len = file.metadata().ok()?.len();
+    if len > MAX_BYTES {
         return None;
     }
     let mut input = BufReader::new(file.take(MAX_BYTES + 1));
-    if read_root(&mut input).ok()? != root {
+    let (version, stored_root, header_len) = read_root(&mut input).ok()?;
+    let max = if version == Version::Json {
+        LEGACY_MAX_BYTES
+    } else {
+        MAX_BYTES
+    };
+    if stored_root != root || len > max {
         return None;
     }
     let mut digest = [0; Digest128::LEN];
     input.read_exact(&mut digest).ok()?;
-    let mut payload = Vec::new();
-    input.read_to_end(&mut payload).ok()?;
-    (input.get_ref().limit() > 0 && Digest128::of(&payload).as_bytes() == &digest)
-        .then_some(payload)
+    let payload_len = usize::try_from(len.checked_sub(header_len + Digest128::LEN as u64)?).ok()?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(payload_len).ok()?;
+    input
+        .take(payload_len as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() == payload_len && Digest128::of(&bytes).as_bytes() == &digest)
+        .then_some(SavedList { version, bytes })
 }
 
 type Destination = (PathBuf, PathBuf);
@@ -95,8 +141,8 @@ impl Publication {
         }
     }
 
-    pub fn publish(&self, payload: &[u8]) -> io::Result<()> {
-        publish(self, payload)
+    pub fn publish(&self, encode: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> io::Result<()> {
+        publish(self, encode)
     }
 }
 
@@ -135,25 +181,38 @@ impl ReplaceHooks for PublishInOrder<'_> {
     }
 }
 
-fn publish(publication: &Publication, payload: &[u8]) -> io::Result<()> {
+fn publish(
+    publication: &Publication,
+    encode: impl FnOnce(&mut Vec<u8>) -> io::Result<()>,
+) -> io::Result<()> {
     let (cache, root) = &publication.destination;
+    let root = root
+        .to_str()
+        .ok_or_else(|| io::Error::other("document list root is not UTF-8"))?;
+    if root.is_empty() || root.len() > MAX_ROOT_BYTES {
+        return Err(io::Error::other(
+            "document list root exceeds its storage limit",
+        ));
+    }
     let mut bytes = MAGIC.to_vec();
-    serde_json::to_writer(&mut bytes, root)?;
-    bytes.push(b'\n');
-    if (bytes.len() - MAGIC.len()) as u64 > MAX_ROOT_BYTES
-        || (bytes.len() + Digest128::LEN + payload.len()) as u64 > MAX_BYTES
-    {
+    bytes.extend_from_slice(&(root.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(root.as_bytes());
+    let digest_at = bytes.len();
+    bytes.extend_from_slice(&[0; Digest128::LEN]);
+    let payload_at = bytes.len();
+    encode(&mut bytes)?;
+    if bytes.len() < payload_at || bytes.len() as u64 > MAX_BYTES {
         return Err(io::Error::other("document list exceeds its storage limit"));
     }
-    bytes.extend(Digest128::of(payload).as_bytes());
-    bytes.extend(payload);
+    let digest = Digest128::of(&bytes[payload_at..]);
+    bytes[digest_at..payload_at].copy_from_slice(digest.as_bytes());
     let dir = cache.join("documents/lists");
     refuse_durable_cache_write(&dir)?;
     private_storage::create_dir_all(&dir)?;
     let dir = pin_cache_child_directory(&dir)?;
     atomic_replace_with_hooks(
         &dir,
-        OsStr::new(&name(root)),
+        OsStr::new(&name(Path::new(root))),
         &bytes,
         ReplaceSync::None,
         &mut PublishInOrder {
@@ -177,7 +236,7 @@ pub(crate) fn remove_missing_roots(documents: &PinnedDir) {
         let Ok(input) = lists.open_file(&file, false) else {
             continue;
         };
-        let Ok(root) = read_root(&mut BufReader::new(input)) else {
+        let Ok((_, root, _)) = read_root(&mut BufReader::new(input)) else {
             continue;
         };
         if root.is_absolute()

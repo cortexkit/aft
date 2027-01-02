@@ -699,14 +699,16 @@ pub fn redact_failure_message(redact: impl FnOnce(&mut String)) {
 }
 
 /// A broad scan that already made progress can report its own coverage gap.
-/// Clear only the elapsed read deadline, not access refusals or unavailable I/O.
+/// Clear a read or queue deadline, not access refusals or a blocked operation.
 pub fn take_scan_read_deadline() -> bool {
     current().is_some_and(|budget| {
         let mut failure = budget.failure.lock().unwrap_or_else(|e| e.into_inner());
-        if failure
-            .as_ref()
-            .is_some_and(|error| error.code == "read_deadline_exceeded")
-        {
+        if failure.as_ref().is_some_and(|error| {
+            matches!(
+                error.code,
+                "read_deadline_exceeded" | "read_io_queue_timeout"
+            )
+        }) {
             *failure = None;
             budget.failed.store(false, Ordering::Release);
             true
@@ -2712,6 +2714,7 @@ fn cached_traversal(path: &Path) -> bool {
 }
 fn run_traversal<T: Send + 'static>(
     path: &Path,
+    at: Option<Instant>,
     work: impl FnOnce(PathBuf) -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
     #[cfg(any(test, feature = "test-support"))]
@@ -2721,7 +2724,7 @@ fn run_traversal<T: Send + 'static>(
             .traversal_probes
             .fetch_add(1, Ordering::Relaxed);
     }
-    let (result, traversable) = run(path, None, move |path| {
+    let (result, traversable) = run(path, at, move |path| {
         let parent = traversal_parent(&path).map(Path::to_path_buf);
         let result = work(path)?;
         // Filesystem identification can itself block, so keep it in the helper.
@@ -2737,6 +2740,26 @@ fn run_traversal<T: Send + 'static>(
             .insert(parent);
     }
     Ok(result)
+}
+
+/// A metadata-only observation can run directly after a local traversal has
+/// been checked. That observation does not authorize an open or a listing.
+pub fn observe_path<T: Send + 'static>(
+    path: &Path,
+    at: Instant,
+    observe: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    if let Some(error) = prior_failure() {
+        return Err(error);
+    }
+    if traversal_parent(path).is_some_and(cached_traversal) {
+        if Instant::now() >= at {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        observe(path)
+    } else {
+        run_traversal(path, Some(at), move |path| observe(&path))
+    }
 }
 pub fn probe_target(path: &Path) -> io::Result<()> {
     if cached_directory(path).is_some() {
@@ -3171,7 +3194,7 @@ pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
     {
         std::fs::canonicalize(path)
     } else {
-        run_traversal(path, std::fs::canonicalize)
+        run_traversal(path, None, std::fs::canonicalize)
     }
 }
 pub fn metadata(path: &Path) -> io::Result<std::fs::Metadata> {
@@ -3189,7 +3212,7 @@ pub fn metadata(path: &Path) -> io::Result<std::fs::Metadata> {
             return Ok(metadata);
         }
     }
-    run_traversal(path, std::fs::metadata)
+    run_traversal(path, None, std::fs::metadata)
 }
 
 #[cfg(any(test, feature = "test-support"))]

@@ -1,7 +1,7 @@
 //! One grep answer from the answers of several search roots or child
 //! repositories, holding no more rows than the reply can use.
 
-use std::cell::RefCell;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -11,6 +11,7 @@ use super::{empty_grep_result, weakest_index_status};
 use crate::search_index::{
     match_file_modified, sort_grep_matches_by_mtime_desc_with, GrepMatch, GrepResult, IndexStatus,
 };
+use aft_base::native_stat::NativeStat;
 
 #[cfg(test)]
 thread_local! {
@@ -35,13 +36,62 @@ pub(crate) struct GrepMerge<'a, C = fn(&Path) -> PathBuf> {
     any_source_truncated: bool,
     /// Whether `merged.matches` is in the reply's order.
     sorted: bool,
-    /// Index in `files` of each path as the sources wrote it.
-    file_ids: HashMap<PathBuf, usize>,
+    paths: HashMap<PathBuf, RankedPath>,
     canonical_ids: HashMap<PathBuf, usize>,
     files: Vec<MergedFile>,
-    /// One modification time per file for the whole merge. Reading it again
-    /// for a later source could change the order between two cuts.
-    modified: RefCell<HashMap<PathBuf, Option<SystemTime>>>,
+    canonical_parents: HashMap<PathBuf, Option<PathBuf>>,
+}
+
+struct RankedPath {
+    /// Index of the canonical path's file, shared with any aliases.
+    id: usize,
+    /// One timestamp per exact spelling, even if the merge truncates rows twice.
+    modified: OnceCell<Option<SystemTime>>,
+}
+
+/// Metadata observed while checking the file that supplied a document match.
+#[derive(Clone, Copy)]
+pub(super) struct FileOrder {
+    modified: Option<SystemTime>,
+    listed_regular: bool,
+}
+
+impl FileOrder {
+    pub(super) fn from_stamp(stamp: &NativeStat, listed_regular: bool) -> Self {
+        let nanos = stamp.modified_ns.unsigned_abs();
+        let modified = u64::try_from(nanos / 1_000_000_000).ok().and_then(|secs| {
+            let delta = std::time::Duration::new(secs, (nanos % 1_000_000_000) as u32);
+            if stamp.modified_ns < 0 {
+                SystemTime::UNIX_EPOCH.checked_sub(delta)
+            } else {
+                SystemTime::UNIX_EPOCH.checked_add(delta)
+            }
+        });
+        Self {
+            modified,
+            listed_regular,
+        }
+    }
+}
+
+fn canonical_leaf(
+    path: &Path,
+    listed_regular: bool,
+    parents: &mut HashMap<PathBuf, Option<PathBuf>>,
+    mut resolve_parent: impl FnMut(&Path) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    // On Linux realpath follows the parent components but does not rewrite a
+    // regular leaf's spelling. On other platforms it can expand or change
+    // that spelling (e.g. Windows case and short names), so resolve the file.
+    // A named input or a leaf observed as a link likewise uses full realpath.
+    if !cfg!(target_os = "linux") || !listed_regular || !path.is_absolute() {
+        return None;
+    }
+    let parent = path.parent()?;
+    if !parents.contains_key(parent) {
+        parents.insert(parent.to_path_buf(), resolve_parent(parent));
+    }
+    Some(parents.get(parent)?.as_ref()?.join(path.file_name()?))
 }
 
 struct MergedFile {
@@ -68,10 +118,10 @@ impl<'a, C: FnMut(&Path) -> PathBuf> GrepMerge<'a, C> {
             unavailable_sources: 0,
             any_source_truncated: false,
             sorted: true,
-            file_ids: HashMap::new(),
+            paths: HashMap::new(),
             canonical_ids: HashMap::new(),
             files: Vec::new(),
-            modified: RefCell::default(),
+            canonical_parents: HashMap::new(),
         }
     }
 
@@ -81,6 +131,14 @@ impl<'a, C: FnMut(&Path) -> PathBuf> GrepMerge<'a, C> {
     }
 
     pub(crate) fn add(&mut self, result: GrepResult) {
+        self.add_ranked(result, &HashMap::new());
+    }
+
+    pub(super) fn add_ranked(
+        &mut self,
+        result: GrepResult,
+        observed: &HashMap<PathBuf, FileOrder>,
+    ) {
         self.sources += 1;
         self.unavailable_sources += usize::from(result.index_sources_unavailable);
         self.any_source_truncated |= result.truncated;
@@ -109,15 +167,15 @@ impl<'a, C: FnMut(&Path) -> PathBuf> GrepMerge<'a, C> {
 
         self.sorted &= result.matches.is_empty();
         for grep_match in result.matches {
-            self.add_match(grep_match);
+            self.add_match(grep_match, observed);
         }
         if self.merged.matches.len() > self.max_results {
             self.sort_and_cut();
         }
     }
 
-    fn add_match(&mut self, grep_match: GrepMatch) {
-        let id = self.file_id(&grep_match.file);
+    fn add_match(&mut self, grep_match: GrepMatch, observed: &HashMap<PathBuf, FileOrder>) {
+        let id = self.file_id(&grep_match.file, observed);
         let file = &mut self.files[id];
         if file.last_source != self.sources {
             if file.last_source != 0 {
@@ -134,11 +192,18 @@ impl<'a, C: FnMut(&Path) -> PathBuf> GrepMerge<'a, C> {
         }
     }
 
-    fn file_id(&mut self, path: &Path) -> usize {
-        if let Some(id) = self.file_ids.get(path) {
-            return *id;
+    fn file_id(&mut self, path: &Path, observed: &HashMap<PathBuf, FileOrder>) -> usize {
+        if let Some(known) = self.paths.get(path) {
+            return known.id;
         }
-        let canonical = (self.canonicalize)(path);
+        let order = observed.get(path);
+        let canonical = canonical_leaf(
+            path,
+            order.is_some_and(|order| order.listed_regular),
+            &mut self.canonical_parents,
+            |parent| crate::bounded_io::canonicalize(parent).ok(),
+        )
+        .unwrap_or_else(|| (self.canonicalize)(path));
         let files = &mut self.files;
         let id = *self.canonical_ids.entry(canonical).or_insert_with(|| {
             files.push(MergedFile {
@@ -147,20 +212,20 @@ impl<'a, C: FnMut(&Path) -> PathBuf> GrepMerge<'a, C> {
             });
             files.len() - 1
         });
-        self.file_ids.insert(path.to_path_buf(), id);
+        let modified = OnceCell::new();
+        if let Some(stamp) = order.and_then(|order| order.modified) {
+            let _ = modified.set(Some(stamp));
+        }
+        self.paths
+            .insert(path.to_path_buf(), RankedPath { id, modified });
         id
     }
 
     fn sort_and_cut(&mut self) {
         sort_grep_matches_by_mtime_desc_with(&mut self.merged.matches, self.project_root, |path| {
-            if let Some(modified) = self.modified.borrow().get(path) {
-                return *modified;
-            }
-            let modified = match_file_modified(self.project_root, path);
-            self.modified
-                .borrow_mut()
-                .insert(path.to_path_buf(), modified);
-            modified
+            *self.paths[path]
+                .modified
+                .get_or_init(|| match_file_modified(self.project_root, path))
         });
         self.merged.matches.truncate(self.max_results);
         self.sorted = true;
@@ -331,5 +396,74 @@ mod tests {
         assert_eq!(merged.matches[0].file, file);
         assert_eq!(merged.total_matches, 3);
         assert_eq!(merged.files_with_matches, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn document_merge_reuses_folder_resolution_and_preserves_aliases_and_order() {
+        use std::{
+            fs,
+            os::unix::{ffi::OsStrExt, fs::symlink},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let real = root.join("Földér");
+        let alias = root.join("folder link");
+        fs::create_dir(&real).unwrap();
+        symlink(&real, &alias).unwrap();
+        let names = [
+            std::ffi::OsStr::new("Écho #1.eml"),
+            std::ffi::OsStr::from_bytes(b"Echo \\ \xff.eml"),
+        ];
+        let real_files = names.map(|name| real.join(name));
+        for (i, path) in real_files.iter().enumerate() {
+            fs::File::create(path)
+                .unwrap()
+                .set_modified(
+                    SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10 + i as u64),
+                )
+                .unwrap();
+        }
+        let file_link = alias.join("Link.eml");
+        symlink(&real_files[0], &file_link).unwrap();
+        let mut observed = HashMap::new();
+        let listed = names.map(|name| alias.join(name));
+        let both = real_files.iter().chain(&listed).chain([&file_link]);
+        for path in both {
+            let regular_leaf = fs::symlink_metadata(path).unwrap().is_file();
+            let stamp = NativeStat::read_open_file(&fs::File::open(path).unwrap(), path).unwrap();
+            observed.insert(
+                path.clone(),
+                FileOrder::from_stamp(&stamp, regular_leaf && path != &real_files[0]),
+            );
+        }
+
+        let row = |path: &Path| GrepMatch::new(path, 1, 1, String::new(), String::new());
+        let before = || source(real_files.iter().map(|path| row(path)).collect(), 2);
+        let directory_aliases = || source(listed.iter().map(|path| row(path)).collect(), 2);
+        let leaf_alias = || source(vec![row(&file_link)], 1);
+        let want = merge_grep_results(vec![before(), directory_aliases(), leaf_alias()], root, 6);
+        let mut calls = Vec::new();
+        let mut merge = GrepMerge::with_canonicalizer(root, 6, |path| {
+            calls.push(path.to_path_buf());
+            canonical_key(path)
+        });
+        merge.add_ranked(before(), &observed);
+        merge.add_ranked(directory_aliases(), &observed);
+        merge.add_ranked(leaf_alias(), &observed);
+        assert_eq!(merge.canonical_parents.len(), 2);
+        // Change the file after the read: a second stat would reverse the order.
+        fs::File::options()
+            .write(true)
+            .open(&real_files[0])
+            .unwrap()
+            .set_modified(SystemTime::now())
+            .unwrap();
+        let got = merge.finish();
+        assert_eq!(got.matches, want.matches);
+        assert_eq!(got.total_matches, 2);
+        assert_eq!(got.files_with_matches, 2);
+        assert_eq!(calls, [real_files[0].clone(), file_link]);
     }
 }
