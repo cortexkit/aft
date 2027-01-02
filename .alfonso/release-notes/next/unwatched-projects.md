@@ -1,1 +1,1 @@
-- **If AFT can't watch a project, an indexed question can now start a background check for outside changes.** The answer still says the watcher is unavailable, and the check won't delay the answer.
+- **Where AFT can't watch a folder, such as on some network drives, search finds outside changes sooner.** After a search, AFT compares the folder with its index in the background, at most every three minutes. Until now it did so only when the project was opened again.
