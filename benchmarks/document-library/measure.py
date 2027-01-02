@@ -121,7 +121,7 @@ class Bridge:
             [str(binary)], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace", env={
                 **os.environ, "AFT_STORAGE_DIR": str(storage), "RAYON_NUM_THREADS": str(cpus),
-                "RUST_LOG": "warn,aft_index::data_layer=info", "NO_COLOR": "1",
+                "RUST_LOG": "warn,aft::data_layer=info", "NO_COLOR": "1",
                 "GIT_CEILING_DIRECTORIES": str(root.parent),
             },
         )
@@ -438,8 +438,8 @@ def measure(args, emit, fixture=None):
         emit("warm_resources", bridge.resources())
 
         for key, file in manifest["sentinels"].items():
-            reply = rpc(bridge, f"sample_{key}", "read", False, file=file)
-            emit(f"sample_{key}_coverage", {"has_marker": FREQUENT in (reply.get("text") or "")})
+            reply = rpc(bridge, f"sample_{key}", "read", False, file=str(args.root / file))
+            emit(f"sample_{key}_coverage", {"has_marker": FREQUENT in (reply.get("content") or "")})
 
         if args.changes:
             def wait_for_change(label, word, desired, **params):
