@@ -431,6 +431,7 @@ pub(super) fn mutation(
     command: &str,
     params: &Value,
     response: &Value,
+    diff: Option<&str>,
     baseline: &aft_tools::commands::edit_approval::Baseline,
 ) -> Option<Question> {
     let paths = baseline.paths();
@@ -444,7 +445,7 @@ pub(super) fn mutation(
         let mut patterns: Vec<String> = strings(response, "paths")
             .map(|path| permission_path(root, canonical_root, Path::new(path)))
             .collect();
-        let metadata = match command {
+        let mut metadata = match command {
             "undo" if params["file"].is_string() => json!({"filepath":params["file"]}),
             "undo" => json!({"operation":"undo", "paths":response["paths"]}),
             "restore_checkpoint" => json!({"checkpoint":params["name"]}),
@@ -464,7 +465,18 @@ pub(super) fn mutation(
                 json!({"filepath":path, "operation":"purge"})
             }
         };
-        return Some(change(root, patterns, metadata));
+        let history = command != "safety_purge";
+        if let Some(diff) = diff.filter(|_| history) {
+            if metadata["filepath"].is_null() {
+                metadata["filepath"] = json!(patterns.first());
+            }
+            metadata["diff"] = json!(diff);
+        }
+        let mut question = change(root, patterns, metadata);
+        if history && diff.is_none() {
+            question.message.push_str(" The change can't be shown.");
+        }
+        return Some(question);
     }
     let mut files = FilePatterns::default();
     for target in baseline.named_paths() {
@@ -500,7 +512,11 @@ pub(super) fn mutation(
                 patterns.push(path.to_owned());
             }
         }
-        let mut question = change(root, patterns, json!({"surface":"hashline"}));
+        let filepath = strings(response, "affected_rel_paths")
+            .next()
+            .or_else(|| patterns.first().map(String::as_str))?;
+        let metadata = json!({"surface":"hashline", "filepath":filepath, "diff":diff?});
+        let mut question = change(root, patterns, metadata);
         files.apply(&mut question);
         return Some(question);
     }
@@ -524,7 +540,7 @@ pub(super) fn mutation(
     let filepath = response["filepath"]
         .as_str()
         .or_else(|| params["file"].as_str())?;
-    let diff = response["preview_diff"].as_str()?;
+    let diff = diff?;
     let mut question = change(root, patterns, json!({"filepath":filepath, "diff":diff}));
     files.apply(&mut question);
     Some(question)

@@ -128,11 +128,42 @@ async fn replay_call(
         let p = &question["params"];
         let wire = &p["_meta"][META];
         assert_eq!(wire["in_reply_to"], corr);
+        // Check the new preview on the wire even when Pi auto-allows the ordinary
+        // question. The frozen recordings still check the original host fields.
+        let shows_diff = wire["metadata"]["surface"] == "hashline"
+            || wire["metadata"].get("checkpoint").is_some()
+            || (tool == "safety" && args["op"] == "undo");
+        if shows_diff {
+            assert_eq!(wire["exception"], false);
+            assert!(Path::new(wire["metadata"]["filepath"].as_str().unwrap()).ends_with("hello.ts"));
+            let diff = wire["metadata"]["diff"]
+                .as_str()
+                .expect("file-change preview");
+            assert!(diff.contains("hello.ts"), "{diff}");
+            if wire["metadata"]["surface"] == "hashline" {
+                assert!(diff.contains("+export const greeting = 'world';"), "{diff}");
+            } else if args["op"] == "undo" {
+                assert!(
+                    diff.contains("-export const greeting = 'previous';"),
+                    "{diff}"
+                );
+                assert!(diff.contains("+export const greeting = 'hello';"), "{diff}");
+            } else {
+                assert!(diff.contains("other.txt"), "{diff}");
+            }
+        }
         let shows = !pi || wire["exception"] == true;
         if pi && shows {
             asks.push(json!({"title":wire["title"], "message":p["message"]}));
         } else if shows {
             let mut projected = json!({"permission":wire["permission"], "patterns":wire["patterns"], "always":wire["always"], "metadata":wire["metadata"]});
+            if shows_diff {
+                let metadata = projected["metadata"].as_object_mut().unwrap();
+                metadata.remove("diff");
+                if args["op"] != "undo" || args["path"].is_null() {
+                    metadata.remove("filepath");
+                }
+            }
             if let Some(about) = wire.get("about") {
                 projected["about"] = about.clone();
             }

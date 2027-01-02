@@ -271,6 +271,12 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
         let register_snapshot = binding.registers().clone();
         let (snapshots, registers) = binding.stores_mut();
         let mut plan = plan_transaction(&inputs, &register_snapshot)?;
+        let planned_content = super::edit_approval::active().then(|| {
+            plan.steps.iter().map(|step| match step {
+                PlannedStep::Mutate(file) => blake3::hash(&file.final_bytes),
+                PlannedStep::Mv(file) => blake3::hash(&file.final_bytes),
+            }).collect()
+        });
         let mut replacements = BTreeMap::new();
         let mut authors = BTreeMap::new();
         for step in &mut plan.steps {
@@ -310,15 +316,16 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
             let versions = paths
                 .clone()
                 .map(|path| {
-                    let version = baselines.get(path).map_or_else(
-                        || crate::edit::mutation::Version::read(path),
-                        |baseline| {
-                            crate::edit::mutation::Version::existing(
-                                path,
-                                std::sync::Arc::from(baseline.bytes.as_slice()),
-                            )
-                        },
-                    );
+                    let version = if let Some((_, observation)) = documents.get(path) {
+                        observation.seen().clone()
+                    } else {
+                        baselines.get(path).map_or_else(
+                            || crate::edit::mutation::Version::read(path),
+                            |baseline| crate::edit::mutation::Version::existing(
+                                path, std::sync::Arc::from(baseline.bytes.as_slice()),
+                            ),
+                        )
+                    };
                     (path, version)
                 })
                 .collect::<Vec<_>>();
@@ -327,6 +334,8 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
                 versions.iter().map(|(path, version)| (*path, version)),
             )
             .map_err(EditFailure::Access)?;
+            super::edit_approval::planned_content(&req.id, planned_content.expect("approval is active"))
+                .map_err(EditFailure::Access)?;
             super::edit_approval::remember_targets(inputs.iter().flat_map(|input| {
                 std::iter::once((Path::new(input.requested_path), input.canonical_path)).chain(
                     input
@@ -383,6 +392,14 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
 
     match result {
         Ok((mut envelope, baselines, mutation, documents, document_files)) => {
+            if envelope.preview && super::edit_approval::previewing() {
+                return Response::success(
+                    &req.id,
+                    serde_json::json!({
+                        "preview_diff": question_diff(&envelope, &baselines, &documents),
+                    }),
+                );
+            }
             let post_write = mutation.map(|mutation| {
                 post_write::finish(
                     ctx,
@@ -459,6 +476,36 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
         Err(EditFailure::Rejection(rejection)) => rejection_response(req, &rejection, ctx),
         Err(EditFailure::Access(response)) => response,
     }
+}
+
+fn question_diff(
+    envelope: &TransactionEnvelope,
+    baselines: &[(String, Vec<u8>)],
+    documents: &BTreeMap<PathBuf, (edit_target::Document, crate::edit::EditObservation)>,
+) -> String {
+    let before: BTreeMap<_, _> = baselines
+        .iter()
+        .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+        .collect();
+    let mut diff = super::edit_approval::QuestionDiff::default();
+    let mut files = envelope.files.iter();
+    while let Some(file) = files.next() {
+        let source = if file.role == FileRole::MvDestination {
+            files
+                .next()
+                .expect("each preview move has a source and destination")
+        } else {
+            file
+        };
+        diff.bytes(
+            Path::new(&source.requested_path),
+            Path::new(&file.requested_path),
+            before.get(source.requested_path.as_str()).copied(),
+            file.final_bytes.as_deref().filter(|_| !file.remove_file),
+            documents.contains_key(&file.canonical_path),
+        );
+    }
+    diff.finish()
 }
 
 fn language_link_for_file(ctx: &AppContext, root: &Path, file: &FileOutcome) -> Option<PathBuf> {

@@ -311,6 +311,47 @@ impl Version {
     }
 }
 
+/// A restore changes the entry itself, not the file a final symlink leads to.
+/// Keep the link spelling as well as the usual compare-and-write evidence.
+#[derive(Clone)]
+pub enum RestoreVersion {
+    Entry(Version, Option<blake3::Hash>),
+    Link(PathBuf),
+}
+
+impl RestoreVersion {
+    pub fn check(&self, path: &Path) -> Result<(), AftError> {
+        match self {
+            Self::Entry(version, digest) => {
+                if std::fs::symlink_metadata(path).is_ok_and(|entry| entry.is_symlink()) {
+                    return Err(changed_since_read(path));
+                }
+                version.check_without_reading(path)?;
+                if let Some(expected) = digest {
+                    let mut hasher = blake3::Hasher::new();
+                    if open_regular(path)
+                        .and_then(|file| hasher.update_reader(file).map(|_| ()))
+                        .is_err()
+                        || hasher.finalize() != *expected
+                    {
+                        return Err(changed_since_read(path));
+                    }
+                    version.check_without_reading(path)?;
+                }
+                Ok(())
+            }
+            Self::Link(target)
+                if std::fs::read_link(path)
+                    .as_ref()
+                    .is_ok_and(|now| now == target) =>
+            {
+                Ok(())
+            }
+            Self::Link(_) => Err(changed_since_read(path)),
+        }
+    }
+}
+
 #[doc(hidden)]
 pub fn changed_since_read(path: &Path) -> AftError {
     AftError::FileChangedSinceRead {

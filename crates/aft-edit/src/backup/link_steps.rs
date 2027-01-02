@@ -154,6 +154,8 @@ impl BackupStore {
         plan: &OperationPlan,
         dropped: &mut Vec<PathBuf>,
         save_external: &mut ExternalChangeSaver<'_>,
+        live: super::undo_versions::ApprovedLiveVersions,
+        saved_matches: &dyn Fn(&Path, &BackupEntry) -> bool,
     ) -> Result<Option<RestoredOperation>, AftError> {
         self.history_admission().require_generation()?;
         let session = &*request_session(session)?;
@@ -165,11 +167,25 @@ impl BackupStore {
         if &current != plan {
             return Ok(None);
         }
+        for key in &current.keys {
+            let entry = self
+                .eligible_top(&self.entries[session][key])
+                .expect("locked undo head");
+            if !saved_matches(key, entry)
+                || live
+                    .get(key)
+                    .is_some_and(|version| version.check(key).is_err())
+            {
+                return Ok(None);
+            }
+        }
         let Some(current) = self.drop_loaded_link_steps(session, current, dropped)? else {
             return Ok(None);
         };
-        self.apply_planned_operation_locked(session, &current, save_external)
-            .map(Some)
+        super::undo_versions::with_approved_live(live, || {
+            self.apply_planned_operation_locked(session, &current, save_external)
+                .map(Some)
+        })
     }
 
     /// A named undo must verify the backup while the stack is locked, not just
@@ -180,6 +196,8 @@ impl BackupStore {
         path: &Path,
         expected: &UndoHeads,
         save_external: &mut ExternalChangeSaver<'_>,
+        live: super::undo_versions::ApprovedLiveVersions,
+        saved_matches: &dyn Fn(&Path, &BackupEntry) -> bool,
     ) -> Result<ApprovedFileUndo, AftError> {
         self.history_admission().require_generation()?;
         let session = &*request_session(session)?;
@@ -211,6 +229,7 @@ impl BackupStore {
         };
         if !matches!(expected.files.as_slice(), [(path, id)] if path == &key && id == &top.backup_id)
             || expected.operation != top.op_id
+            || !saved_matches(&key, top)
         {
             return Ok(ApprovedFileUndo::Stale);
         }
@@ -219,8 +238,17 @@ impl BackupStore {
             self.commit_restored_backup_locked(session, &key, &id)?;
             return Ok(ApprovedFileUndo::OnlyLink);
         }
-        let restored =
-            self.restore_top_preserving_external_change(session, &key, path, save_external)?;
+        let live = if key == path || !live.contains_key(&key) {
+            live
+        } else {
+            let mut versions = (*live).clone();
+            let version = versions.remove(&key).expect("checked key");
+            versions.insert(path.to_path_buf(), version);
+            versions.into()
+        };
+        let restored = super::undo_versions::with_approved_live(live, || {
+            self.restore_top_preserving_external_change(session, &key, path, save_external)
+        })?;
         self.touch_session(session);
         Ok(ApprovedFileUndo::Restored(Box::new(restored)))
     }

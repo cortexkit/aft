@@ -105,6 +105,7 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
     files_to_scan.push(tools_dir.join("tool_output.rs"));
     files_to_scan.push(shell_dir.join("output_store.rs"));
     files_to_scan.push(edit_dir.join("file_read_exact.rs"));
+    files_to_scan.push(edit_dir.join("backup/history_reads.rs"));
     files_to_scan.push(engine_dir.join("runtime_drain.rs"));
     files_to_scan.push(engine_dir.join("page_collect/scan.rs"));
     files_to_scan.push(engine_dir.join("parent_search/mod.rs"));

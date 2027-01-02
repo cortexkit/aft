@@ -474,6 +474,173 @@ fn personal_restore_asks_again_if_the_named_checkpoint_was_replaced() {
     );
 }
 
+#[test]
+fn personal_history_diff_undo_adds_deletes_and_shows_both_move_names() {
+    run_subc_bridge_production_test_with_dispatch(
+        "personal_history_diff_undo_adds_deletes_and_shows_both_move_names",
+        Duration::from_secs(60),
+        |input| async move {
+            let FakeDaemonSession { mut stream, .. } = open_fake_daemon_session(input).await;
+            let root = project_with_history();
+            let old = root.path().join("old.txt");
+            let new = root.path().join("new.txt");
+            let gone = root.path().join("gone.txt");
+            let added = root.path().join("added.txt");
+            std::fs::write(&old, "move before\n").unwrap();
+            std::fs::write(&gone, "restored line\n").unwrap();
+            bind(&mut stream, root.path()).await;
+            approve(&mut stream, 411, "patch", json!({"patchText": "*** Begin Patch\n*** Add File: added.txt\n+created line\n*** Delete File: gone.txt\n*** Update File: old.txt\n*** Move to: new.txt\n@@\n-move before\n+move after\n*** End Patch"})).await;
+            send(&mut stream, 412, "safety", json!({"op":"undo"}), None).await;
+            let (ask, request) = question(&mut stream).await;
+            let diff = request["metadata"]["diff"].as_str().unwrap();
+            for path in ["added.txt", "gone.txt", "new.txt", "old.txt"] {
+                assert!(diff.contains(path), "{diff}");
+            }
+            for line in [
+                "--- /dev/null",
+                "+++ /dev/null",
+                "-created line",
+                "+restored line",
+                "-move after",
+                "+move before",
+            ] {
+                assert!(diff.contains(line), "missing {line}: {diff}");
+            }
+            assert!(added.is_file() && new.is_file() && !old.exists() && !gone.exists());
+            allow(&mut stream, ask).await;
+            let reply = terminal(&mut stream, 412).await;
+            assert!(
+                !tool_result_is_error(&reply),
+                "{}",
+                tool_result_text(&reply)
+            );
+            assert!(!new.exists() && !added.exists());
+            assert_eq!(std::fs::read_to_string(old).unwrap(), "move before\n");
+            assert_eq!(std::fs::read_to_string(gone).unwrap(), "restored line\n");
+            assert!(!String::from_utf8_lossy(&reply.body).contains("+restored line"));
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+        dispatch_with_undo_preview,
+    );
+}
+
+#[test]
+fn personal_history_diff_restore_adds_binary_and_reasks_after_a_live_change() {
+    run_subc_bridge_production_test(
+        "personal_history_diff_restore_adds_binary_and_reasks_after_a_live_change",
+        Duration::from_secs(60),
+        |input| async move {
+            let FakeDaemonSession { mut stream, .. } = open_fake_daemon_session(input).await;
+            let root = project_with_history();
+            let image = root.path().join("image.png");
+            let notes = root.path().join("notes.txt");
+            let binary = b"\x89PNG\r\n\x1a\nprivate binary payload";
+            std::fs::write(&image, binary).unwrap();
+            std::fs::write(&notes, "saved notes\n").unwrap();
+            bind_personal(&mut stream, root.path(), CH, 410, "pi").await;
+            approve(
+                &mut stream,
+                411,
+                "safety",
+                json!({"op":"checkpoint","name":"before","files":["image.png","notes.txt"]}),
+            )
+            .await;
+            std::fs::remove_file(&image).unwrap();
+            std::fs::write(&notes, "first notes\n").unwrap();
+            send(
+                &mut stream,
+                412,
+                "safety",
+                json!({"op":"restore","name":"before"}),
+                None,
+            )
+            .await;
+            let (ask, request) = question(&mut stream).await;
+            assert_eq!(request["exception"], false);
+            assert_eq!(request["metadata"]["checkpoint"], "before");
+            assert_eq!(request["metadata"]["filepath"], "image.png");
+            let diff = request["metadata"]["diff"].as_str().unwrap();
+            for part in [
+                "--- /dev/null",
+                "image.png",
+                &format!("Binary file added ({} bytes)", binary.len()),
+                "-first notes",
+                "+saved notes",
+            ] {
+                assert!(diff.contains(part), "{diff}");
+            }
+            assert!(!diff.contains("private binary payload"));
+            std::fs::write(&notes, "newer notes\n").unwrap();
+            allow(&mut stream, ask).await;
+            let (again, request) = question(&mut stream).await;
+            assert_ne!(again, ask);
+            let diff = request["metadata"]["diff"].as_str().unwrap();
+            assert!(diff.contains("-newer notes"), "{diff}");
+            assert!(!image.exists());
+            assert_eq!(std::fs::read_to_string(&notes).unwrap(), "newer notes\n");
+            allow(&mut stream, again).await;
+            let reply = terminal(&mut stream, 412).await;
+            assert!(
+                !tool_result_is_error(&reply),
+                "{}",
+                tool_result_text(&reply)
+            );
+            assert_eq!(std::fs::read(image).unwrap(), binary);
+            assert_eq!(std::fs::read_to_string(notes).unwrap(), "saved notes\n");
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
+}
+
+#[test]
+fn personal_history_diff_unavailable_undo_still_asks_with_the_path() {
+    run_subc_bridge_production_test_with_dispatch(
+        "personal_history_diff_unavailable_undo_still_asks_with_the_path",
+        Duration::from_secs(60),
+        |input| async move {
+            std::fs::write(&input.user_config_path, r#"{"backup":{"max_file_size":8}}"#).unwrap();
+            let FakeDaemonSession { mut stream, .. } = open_fake_daemon_session(input).await;
+            let root = project_with_history();
+            let path = root.path().join("notes.txt");
+            std::fs::write(&path, "outside the backup size limit\n").unwrap();
+            bind(&mut stream, root.path()).await;
+            approve(
+                &mut stream,
+                411,
+                "write",
+                json!({"path":"notes.txt","content":"new notes\n"}),
+            )
+            .await;
+            send(
+                &mut stream,
+                412,
+                "safety",
+                json!({"op":"undo","path":"notes.txt"}),
+                None,
+            )
+            .await;
+            let frame = read_frame_timeout(&mut stream, "undo permission question").await;
+            let wire: Value = serde_json::from_slice(&frame.body).unwrap();
+            assert!(wire["params"]["message"]
+                .as_str()
+                .unwrap()
+                .ends_with("The change can't be shown."));
+            let (ask, request) = decode_question(frame, CH);
+            assert_eq!(request["patterns"], json!(["notes.txt"]));
+            assert!(request["metadata"].get("diff").is_none());
+            allow(&mut stream, ask).await;
+            let reply = terminal(&mut stream, 412).await;
+            assert!(tool_result_is_error(&reply), "{}", tool_result_text(&reply));
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "new notes\n");
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+        dispatch_with_undo_preview,
+    );
+}
+
 async fn step_call(
     stream: &mut tokio::net::TcpStream,
     corr: u64,

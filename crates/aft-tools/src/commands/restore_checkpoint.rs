@@ -96,7 +96,7 @@ fn handle_restore_checkpoint_impl(
     );
     let restored = {
         let mut checkpoint = ctx.checkpoint().lock();
-        if let Some((mut expected_paths, expected)) = approval {
+        if let Some((mut expected_paths, expected, shown)) = approval {
             let mut current = restore_paths.clone();
             expected_paths.sort();
             current.sort();
@@ -108,9 +108,12 @@ fn handle_restore_checkpoint_impl(
                 name,
                 &restore_paths,
                 &expected,
+                &|| shown.check_live(),
             ) {
                 Ok(Some(info)) => Ok(info),
-                Ok(None) => return Err(super::edit_approval::stale(&req.id)),
+                Ok(None) | Err(AftError::FileChangedSinceRead { .. }) => {
+                    return Err(super::edit_approval::stale(&req.id));
+                }
                 Err(error) => Err(error),
             }
         } else {

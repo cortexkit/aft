@@ -1225,6 +1225,25 @@ fn handle_glob_edit_match_inner(
                 .iter()
                 .map(|edit| (Path::new(&edit.file_str), edit.path.as_path())),
         );
+        if super::edit_approval::previewing() {
+            let mut diff = super::edit_approval::QuestionDiff::default();
+            for edit in &pending {
+                diff.text(
+                    &edit.file_str,
+                    &edit.file_str,
+                    &edit.file_str,
+                    &edit.original_source,
+                    &edit.new_source,
+                );
+            }
+            return Response::success(
+                &req.id,
+                serde_json::json!({
+                    "filepath": pending.first().map(|edit| edit.file_str.as_str()).unwrap_or(pattern),
+                    "preview_diff": diff.finish(),
+                }),
+            );
+        }
         let mut preview_diff = String::new();
         let mut budget = edit::DiffBudget::new(2);
         let mut additions = 0usize;

@@ -429,7 +429,12 @@ fn undo(req: &RawRequest, ctx: &AppContext, evicted: &mut Vec<String>) -> Respon
     use super::edit_approval::{self, UndoSelection};
     let session = req.session();
     let mut save = |paths: &[PathBuf]| save_external_change(ctx, session, paths, evicted);
-    let approval = edit_approval::approved_undo();
+    let (approval, shown) = edit_approval::approved_undo().map_or_else(
+        || (None, Default::default()),
+        |(selection, shown)| (Some(selection), shown),
+    );
+    let saved_matches =
+        |path: &Path, entry: &crate::backup::BackupEntry| shown.saved_matches(path, entry);
 
     let Some(file) = req
         .params
@@ -475,7 +480,14 @@ fn undo(req: &RawRequest, ctx: &AppContext, evicted: &mut Vec<String>) -> Respon
             let restored = {
                 let mut backup = ctx.backup().lock();
                 if approval.is_some() {
-                    backup.restore_approved_operation(session, &plan, &mut without_text, &mut save)
+                    backup.restore_approved_operation(
+                        session,
+                        &plan,
+                        &mut without_text,
+                        &mut save,
+                        shown.live.clone(),
+                        &saved_matches,
+                    )
                 } else {
                     backup.restore_planned_operation(session, &plan, &mut save)
                 }
@@ -498,6 +510,9 @@ fn undo(req: &RawRequest, ctx: &AppContext, evicted: &mut Vec<String>) -> Respon
                         )
                     }));
                     return operation_response(req, operation);
+                }
+                Err(crate::error::AftError::FileChangedSinceRead { .. }) if approval.is_some() => {
+                    return edit_approval::stale(&req.id);
                 }
                 Err(e) => return Response::error(&req.id, e.code(), e.to_string()),
             }
@@ -545,10 +560,20 @@ fn undo(req: &RawRequest, ctx: &AppContext, evicted: &mut Vec<String>) -> Respon
     let _mutation = crate::runtime_drain::record_file_mutation(ctx, [resolved.as_path()]);
     let restored = if let Some(UndoSelection::Backups(expected)) = approval {
         use crate::backup::ApprovedFileUndo;
-        match backup.restore_approved_file(session, &resolved, &expected, &mut save) {
+        match backup.restore_approved_file(
+            session,
+            &resolved,
+            &expected,
+            &mut save,
+            shown.live.clone(),
+            &saved_matches,
+        ) {
             Ok(ApprovedFileUndo::Stale) => return edit_approval::stale(&req.id),
             Ok(ApprovedFileUndo::OnlyLink) => return backup_skipped_response(req, ONLY_A_LINK),
             Ok(ApprovedFileUndo::Restored(restored)) => Ok(*restored),
+            Err(crate::error::AftError::FileChangedSinceRead { .. }) => {
+                return edit_approval::stale(&req.id)
+            }
             Err(error) => Err(error),
         }
     } else {
@@ -686,6 +711,7 @@ fn undo_preview(req: &RawRequest, ctx: &AppContext) -> Response {
         edit_approval::record_history(Baseline::Undo(
             path.iter().cloned().collect(),
             UndoSelection::Skipped(id),
+            Default::default(),
         ));
         return undo_unavailable_preview(req, path.as_slice(), reason.as_str());
     }
@@ -701,33 +727,44 @@ fn undo_preview(req: &RawRequest, ctx: &AppContext) -> Response {
             backup
                 .preview_last_operation_heads(req.session())
                 .map_err(|error| Response::error(&req.id, error.code(), error.to_string()))
-        })
-        .map(|selection| {
-            let paths: Vec<_> = selection.files.iter().map(|(key, _)| key.clone()).collect();
-            edit_approval::record_history(Baseline::Undo(
-                paths.clone(),
-                UndoSelection::Backups(selection),
-            ));
-            paths
         });
+    let selection = match preview {
+        Ok(selection) => selection,
+        Err(response) => return response,
+    };
+    let paths: Vec<_> = selection.files.iter().map(|(key, _)| key.clone()).collect();
+    let only_links = paths.iter().all(|path| {
+        backup
+            .newest_step_is_only_a_link(req.session(), path)
+            .unwrap_or(false)
+    });
+    drop(backup);
 
-    match preview {
-        Ok(paths)
-            if paths.iter().all(|path| {
-                backup
-                    .newest_step_is_only_a_link(req.session(), path)
-                    .unwrap_or(false)
-            }) =>
-        {
-            undo_unavailable_preview(req, &paths, ONLY_A_LINK)
-        }
-        Ok(paths) => Response::success(
+    let mut response = if only_links {
+        undo_unavailable_preview(req, &paths, ONLY_A_LINK)
+    } else {
+        Response::success(
             &req.id,
             serde_json::json!({
                 "paths": paths.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
                 "count": paths.len(),
             }),
-        ),
-        Err(response) => response,
+        )
+    };
+    if edit_approval::previewing() {
+        let shown = if only_links {
+            Default::default()
+        } else {
+            if let Err(refusal) = authorize_stored_keys(ctx, &req.id, &paths) {
+                return refusal;
+            }
+            edit_approval::history::undo(req, ctx, &selection, &mut response.data)
+        };
+        edit_approval::record_history(Baseline::Undo(
+            paths,
+            UndoSelection::Backups(selection),
+            shown,
+        ));
     }
+    response
 }

@@ -2,6 +2,39 @@
 
 use super::*;
 
+impl BackupEntry {
+    /// Hash the exact saved bytes without loading a large backup for a question.
+    pub fn preview_digest(&self) -> std::io::Result<blake3::Hash> {
+        match &self.content {
+            BackupContent::Captured(bytes) => Ok(blake3::hash(bytes)),
+            BackupContent::OnDisk { path, .. } => {
+                refuse_live_history_file(path)?;
+                let mut hasher = blake3::Hasher::new();
+                hasher.update_reader(std::fs::File::open(path)?)?;
+                Ok(hasher.finalize())
+            }
+        }
+    }
+
+    pub fn preview_bytes(&self, limit: u64) -> std::io::Result<Option<Arc<[u8]>>> {
+        use std::io::Read;
+        if self.content_size() > limit {
+            return Ok(None);
+        }
+        match &self.content {
+            BackupContent::Captured(bytes) => Ok(Some(bytes.clone())),
+            BackupContent::OnDisk { path, .. } => {
+                refuse_live_history_file(path)?;
+                let mut bytes = Vec::new();
+                std::fs::File::open(path)?
+                    .take(limit + 1)
+                    .read_to_end(&mut bytes)?;
+                Ok((bytes.len() as u64 <= limit).then(|| bytes.into()))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct BackupEntryHead {
     pub(super) order: u128,
