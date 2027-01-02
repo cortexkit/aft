@@ -115,51 +115,66 @@ def check(aft, base, project):
     return False
 
 
+def remove(folder, seconds=30):
+    """Delete the check's folder. On Windows, AFT's document reader ends a moment
+    after AFT and holds the runtime's library until then. A reader that stays is
+    a fault of AFT, so that fails the check."""
+    end = time.monotonic() + seconds
+    while folder.exists():
+        try:
+            shutil.rmtree(folder)
+        except OSError as error:
+            if time.monotonic() >= end:
+                sys.exit(f"Something of AFT still uses the check's folder {seconds} seconds after AFT ended: {error}")
+            time.sleep(0.5)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Check background scan reading with the shipped AFT binary.")
     parser.add_argument("program", type=Path, help="path to the built AFT executable")
     program = parser.parse_args().program.resolve()
+    base = Path(tempfile.mkdtemp(prefix="aft-background-scans-")).resolve()
     try:
-        with tempfile.TemporaryDirectory(prefix="aft-background-scans-") as temp:
-            base = Path(temp).resolve()
-            project = base / "project"
-            project.mkdir()
-            shutil.copyfile(FIXTURE, project / "scans.pdf")
-            log_path = base / "aft.stderr"
-            with log_path.open("w", encoding="utf-8") as stderr, subprocess.Popen(
-                [str(program)],
-                cwd=project,
-                env=environment(base),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=stderr,
-                text=True,
-                encoding="utf-8",
-            ) as aft:
-                # If AFT never answers, kill it so reading its pipe stops.
-                watchdog = threading.Timer(SECONDS + 5, aft.kill)
-                watchdog.daemon = True
-                watchdog.start()
-                try:
-                    found = check(aft, base, project)
-                finally:
-                    watchdog.cancel()
-                    aft.kill()
-                    aft.wait()
-            if found:
-                return 0
-            log = log_path.read_text(encoding="utf-8", errors="replace")
-            if download_failed(log):
-                print("AFT couldn't download the runtime or models it needs to read scans.", file=sys.stderr)
-                return DOWNLOAD_FAILED
-            print("AFT didn't find the expected numbers in the background within four minutes.", file=sys.stderr)
-            for line in log.splitlines():
-                if "The document reader failed while drawing a scanned page" in line:
-                    print(line, file=sys.stderr)
-            return 1
+        project = base / "project"
+        project.mkdir()
+        shutil.copyfile(FIXTURE, project / "scans.pdf")
+        log_path = base / "aft.stderr"
+        with log_path.open("w", encoding="utf-8") as stderr, subprocess.Popen(
+            [str(program)],
+            cwd=project,
+            env=environment(base),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            text=True,
+            encoding="utf-8",
+        ) as aft:
+            # If AFT never answers, kill it so reading its pipe stops.
+            watchdog = threading.Timer(SECONDS + 5, aft.kill)
+            watchdog.daemon = True
+            watchdog.start()
+            try:
+                found = check(aft, base, project)
+            finally:
+                watchdog.cancel()
+                aft.kill()
+                aft.wait()
+        if found:
+            return 0
+        log = log_path.read_text(encoding="utf-8", errors="replace")
+        if download_failed(log):
+            print("AFT couldn't download the runtime or models it needs to read scans.", file=sys.stderr)
+            return DOWNLOAD_FAILED
+        print("AFT didn't find the expected numbers in the background within four minutes.", file=sys.stderr)
+        for line in log.splitlines():
+            if "The document reader failed while drawing a scanned page" in line:
+                print(line, file=sys.stderr)
+        return 1
     except (OSError, ValueError, RuntimeError) as error:
         print(f"Background scan check failed: {error}", file=sys.stderr)
         return 1
+    finally:
+        remove(base)
 
 
 if __name__ == "__main__":

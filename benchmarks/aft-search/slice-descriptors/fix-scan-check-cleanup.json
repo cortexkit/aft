@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "The release's check for background scans waits for AFT's reader to end on Windows before it deletes its folder. No product code changes."
+}
