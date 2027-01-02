@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -224,7 +224,7 @@ impl Input {
         enabled: bool,
         session: &str,
         page_engine: Option<std::path::PathBuf>,
-        select: impl FnOnce(&DocumentText) -> Vec<u32>,
+        select: impl FnOnce(&DocumentText, &BTreeSet<u32>) -> Vec<u32>,
     ) -> (Outcome, Notice) {
         let mode = Mode::Read(deadline);
         if !enabled
@@ -244,14 +244,15 @@ impl Input {
             return (Outcome::Text(native), Notice::default());
         }
         let reader = DocumentReader::global();
-        let first = reader.with_saved_scans(cache, content, Arc::clone(&native));
-        let pages = select(&first);
+        let (first, retry) = reader.with_saved_scans_for_open(cache, content, Arc::clone(&native));
+        let pages = select(&first, &retry);
         let mut text = Arc::clone(&first);
         let mut unavailable = None;
         let mut refused = HashSet::new();
         let needs_simple: HashSet<_> = first
             .scan_candidates()
             .map(|candidate| candidate.number)
+            .chain(retry)
             .collect();
         let mut opened = Vec::new();
         for &page in &pages {

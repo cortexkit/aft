@@ -1,0 +1,26 @@
+name: Check background scans
+description: Try the shipped binary's confined scan reader without asking it to open the PDF.
+inputs:
+  program:
+    description: Path to the shipped AFT binary
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        AFT_SCAN_CHECK_PROGRAM: ${{ inputs.program }}
+      run: |
+        python=python3
+        if [[ "$RUNNER_OS" == Windows ]]; then python=python; fi
+        for attempt in 1 2 3; do
+          if "$python" scripts/check-background-scans.py "$AFT_SCAN_CHECK_PROGRAM"; then
+            exit 0
+          else
+            result=$?
+          fi
+          if [[ "$result" != 75 || "$attempt" == 3 ]]; then
+            exit "$result"
+          fi
+          echo "Retrying the scan check after a failed download (attempt $attempt of 3)."
+        done

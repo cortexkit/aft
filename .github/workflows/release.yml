@@ -223,8 +223,8 @@ jobs:
   # ---------------------------------------------------------------------------
   # Builds run only in manual and nightly runs. macOS ARM64, Windows x64 and
   # Linux x64 hand their shipped binaries to release-only E2E; the tag's own run
-  # later publishes those same bytes. The three cross-built targets retain
-  # build-only coverage. A tag accepts only a run in which every job succeeded.
+  # later publishes those same bytes. Linux ARM64 also tests its shipped reader
+  # on a native runner. A tag accepts only a run in which every job succeeded.
   # Budgets below use recent release durations on the current runner types,
   # rather than the slower macOS GitHub-hosted runners used for v0.62.0.
   # ---------------------------------------------------------------------------
@@ -1153,6 +1153,9 @@ jobs:
       - name: Verify shipped binary provenance
         run: python scripts/native-release-artifact.py unpack-binary --target x86_64-pc-windows-msvc --archive "$env:RUNNER_TEMP/shipped-win32-x64/release.tar"
         shell: pwsh
+      - uses: ./.github/actions/check-background-scans
+        with:
+          program: target/x86_64-pc-windows-msvc/release/aft.exe
       - name: Install dependencies and build local plugin
         run: |
           bun install --frozen-lockfile
@@ -1203,8 +1206,8 @@ jobs:
     name: Shipped E2E (Linux x64 Docker)
     needs: build-linux-x64
     runs-on: ubuntu-latest
-    # v0.62.0/v0.63.3/v0.63.4: 2.5/2.7/2.6 min; 10 min covers cold Docker.
-    timeout-minutes: 10
+    # Allow for cold Docker and up to three scan model download attempts.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
@@ -1223,6 +1226,9 @@ jobs:
           path: ${{ runner.temp }}/shipped-linux-x64
       - name: Verify shipped binary provenance
         run: python3 scripts/native-release-artifact.py unpack-binary --target x86_64-unknown-linux-gnu --archive "$RUNNER_TEMP/shipped-linux-x64/release.tar"
+      - uses: ./.github/actions/check-background-scans
+        with:
+          program: target/x86_64-unknown-linux-gnu/release/aft
       - name: Install dependencies and build local plugin
         run: |
           bun install --frozen-lockfile
@@ -1262,6 +1268,26 @@ jobs:
           retention-days: ${{ github.event_name == 'schedule' && 2 || 90 }}
           path: e2e-artifacts/linux/aft-plugin.log
           if-no-files-found: warn
+
+  e2e-linux-arm64-scans:
+    name: Shipped background scans (Linux ARM64)
+    needs: build-linux-arm64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/download-artifact-retry
+        with:
+          name: linux-arm64
+          path: ${{ runner.temp }}/shipped-linux-arm64
+      - name: Make the shipped binary executable
+        run: chmod +x "$RUNNER_TEMP/shipped-linux-arm64/aft"
+      - uses: ./.github/actions/check-background-scans
+        with:
+          program: ${{ runner.temp }}/shipped-linux-arm64/aft
 
   # Test the archives that publishing uses, after the native E2E jobs have
   # verified and uploaded them. The tag and the publishing-only rehearsal both

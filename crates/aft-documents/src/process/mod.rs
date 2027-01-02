@@ -10,7 +10,7 @@ mod wire;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::Path;
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -112,13 +112,24 @@ impl DocumentReader {
         content: ContentKey,
         base: Arc<DocumentText>,
     ) -> Arc<DocumentText> {
+        self.with_saved_scans_for_open(root, content, base).0
+    }
+
+    /// Also return the unreadable pages eligible for one foreground retry.
+    pub fn with_saved_scans_for_open(
+        &self,
+        root: &Path,
+        content: ContentKey,
+        base: Arc<DocumentText>,
+    ) -> (Arc<DocumentText>, BTreeSet<u32>) {
         if !crate::SCANS_SUPPORTED || base.scan_candidates().next().is_none() {
-            return base;
+            return (base, BTreeSet::new());
         }
-        Key::new(root, base.format, content)
-            .scans(scan::version())
-            .and_then(|layer| layer.apply(&base))
-            .map_or(base, Arc::new)
+        let Some(layer) = Key::new(root, base.format, content).scans(scan::version()) else {
+            return (base, BTreeSet::new());
+        };
+        let merged = layer.apply(&base).map_or(base, Arc::new);
+        (merged, layer.reader_failed_pages)
     }
 
     pub fn scan_summary(

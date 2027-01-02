@@ -32,6 +32,34 @@ enum Operation {
     Media(media::Request, mpsc::Sender<io::Result<media::Reply>>),
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ReaderFailure {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    Start,
+    Ended,
+    Protocol,
+    Time,
+    #[cfg(target_os = "macos")]
+    Memory,
+}
+
+impl From<ReaderFailure> for DocumentError {
+    fn from(failure: ReaderFailure) -> Self {
+        ended(match failure {
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            ReaderFailure::Start => "could not launch document reader",
+            ReaderFailure::Ended | ReaderFailure::Protocol => {
+                "document reader ended or returned an invalid answer"
+            }
+            ReaderFailure::Time => "document reader exceeded its time limit",
+            #[cfg(target_os = "macos")]
+            ReaderFailure::Memory => {
+                "document reader footprint exceeded its limit or could not be measured"
+            }
+        })
+    }
+}
+
 pub(super) struct Reader {
     child: Child,
     tx: Option<mpsc::Sender<Transfer>>,
@@ -209,7 +237,7 @@ impl Reader {
         bytes: Vec<u8>,
         deadline: Instant,
         keep_running: impl Fn() -> bool,
-    ) -> Result<Option<super::scan::pixels::Picture>, DocumentError> {
+    ) -> Result<Option<super::scan::pixels::Picture>, ReaderFailure> {
         #[cfg(target_os = "linux")]
         if request.scan.as_ref().is_some_and(|scan| scan.idle) {
             platform::lower_priority(&self.child);
@@ -222,7 +250,7 @@ impl Reader {
                 bytes,
                 operation: Operation::Scan(request, tx),
             })
-            .map_err(|_| ended("document reader closed its pipes"))?;
+            .map_err(|_| ReaderFailure::Ended)?;
         self.wait_while(rx, deadline, true, keep_running)
     }
 
@@ -232,14 +260,14 @@ impl Reader {
         deadline: Instant,
         poll: bool,
         keep_running: impl Fn() -> bool,
-    ) -> Result<Option<T>, DocumentError> {
+    ) -> Result<Option<T>, ReaderFailure> {
         loop {
             if !keep_running() {
                 return Ok(None);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(ended("document reader exceeded its time limit"));
+                return Err(ReaderFailure::Time);
             }
             let remaining = if poll {
                 remaining.min(std::time::Duration::from_millis(20))
@@ -253,15 +281,16 @@ impl Reader {
                 Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected)
             ) && !platform::memory_within_limit(&self.child)
             {
-                return Err(ended(
-                    "document reader footprint exceeded its limit or could not be measured",
-                ));
+                return Err(ReaderFailure::Memory);
             }
             match result {
                 Ok(Ok(answer)) if Instant::now() <= deadline => return Ok(Some(answer)),
-                Ok(Ok(_)) => return Err(ended("document reader exceeded its time limit")),
+                Ok(Ok(_)) => return Err(ReaderFailure::Time),
+                Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => {
+                    return Err(ReaderFailure::Protocol);
+                }
                 Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(ended("document reader ended or returned an invalid answer"));
+                    return Err(ReaderFailure::Ended);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }

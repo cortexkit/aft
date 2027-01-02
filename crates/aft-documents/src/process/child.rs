@@ -107,6 +107,10 @@ fn serve(media: bool) -> io::Result<()> {
     {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if let Some(scan) = request.scan {
+            #[cfg(test)]
+            if super::tests::fixture_scan(&bytes, scan.idle, &mut output)? {
+                continue;
+            }
             super::scan::draw_page(bytes, request.format, scan, request.limits)?
                 .write(&mut output)?;
             continue;

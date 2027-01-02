@@ -449,7 +449,7 @@ fn resolve_zoom_file(
                 config.documents_scans,
                 req.session(),
                 ctx.app().subc_connection_file(),
-                |text| {
+                |text, _| {
                     if let Some(targets) = req
                         .params
                         .get("targets")

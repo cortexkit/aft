@@ -39,15 +39,17 @@ fn document_outline(
     let config = ctx.config();
     let root = crate::root_cache::cache_root(&config);
     let local_scans = aft_documents::SCANS_SUPPORTED && config.documents_scans;
-    let (outcome, scans) = input.resolve_open(
-        &root,
-        &ctx.storage_dir(),
-        document::deadline(),
-        local_scans,
-        req.session(),
-        None,
-        |_| Vec::new(),
-    );
+    let (outcome, scans) = document::scans::with_budget(|| {
+        input.resolve_open(
+            &root,
+            &ctx.storage_dir(),
+            document::deadline(),
+            local_scans,
+            req.session(),
+            None,
+            |_, retry| retry.iter().copied().collect(),
+        )
+    });
     let text = match outcome.into_text(&req.id, "outline") {
         Ok(text) => text,
         Err(response) => return response,
