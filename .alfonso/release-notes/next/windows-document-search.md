@@ -1,1 +1,0 @@
-- **On Windows, the first search through many documents gets further in one call.** AFT's own reading ahead waits for it now.

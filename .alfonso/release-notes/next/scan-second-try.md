@@ -1,1 +1,0 @@
-- **When AFT's reader breaks on a scanned page, AFT tries the page once more as soon as somebody opens it.** Until now, such a page stayed unreadable for good.

@@ -1,1 +1,0 @@
-- **A long search in a project no longer holds up other reads there when a new chat or worker has just opened it.** Until now, the others could wait until the long one ended.

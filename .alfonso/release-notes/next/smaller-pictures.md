@@ -1,1 +1,0 @@
-- **`read` sends pictures in the format that the model takes.** Where the model takes WebP, screenshots are typically about a third of their PNG size. A model that can't see pictures is told so.
