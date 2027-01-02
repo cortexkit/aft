@@ -1763,88 +1763,31 @@ jobs:
       # Uses npm Trusted Publishing (OIDC) — configured per-package on npmjs.com
       - name: Publish platform packages
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        run: |
-          set -euo pipefail
-
-          publish_or_skip() {
-            local pkg_dir="$1"
-            local pkg_name
-            local version
-            pkg_name=$(node -p "require('./${pkg_dir}/package.json').name")
-            version=$(node -p "require('./${pkg_dir}/package.json').version")
-
-            if npm view "${pkg_name}@${version}" version >/dev/null 2>&1; then
-              echo "::notice::${pkg_name}@${version} already published; skipping"
-              return 0
-            fi
-
-            npm publish --access public --provenance "$pkg_dir"
-          }
-
-          for pkg in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-arm64 win32-x64; do
-            publish_or_skip "packages/npm/$pkg"
-          done
+        run: >-
+          bash scripts/publish-npm.sh
+          packages/npm/darwin-arm64 packages/npm/darwin-x64
+          packages/npm/linux-arm64 packages/npm/linux-x64
+          packages/npm/win32-arm64 packages/npm/win32-x64
 
       # aft-bridge MUST publish before the plugins, because @cortexkit/aft-opencode
       # and @cortexkit/aft-pi depend on it. Plugins publish from local builds, so
       # there's no install-time race here, but consumers installing @latest will
       # need aft-bridge resolvable on npm.
-      #
-      # Tolerate `already published` so a re-run of the same tag (or the
-      # initial bootstrap publish that claims the package name with a
-      # token before Trusted Publishing is configured) doesn't fail the
-      # whole release. Mirrors the crates.io publish step above.
       - name: Publish @cortexkit/aft-bridge
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        run: |
-          set -euo pipefail
-          PKG_NAME=$(node -p "require('./package.json').name")
-          VERSION=$(node -p "require('./package.json').version")
-          if npm view "${PKG_NAME}@${VERSION}" version >/dev/null 2>&1; then
-            echo "::notice::${PKG_NAME}@${VERSION} already published; skipping"
-            exit 0
-          fi
-          npm publish --access public --provenance
-        working-directory: packages/aft-bridge
+        run: bash scripts/publish-npm.sh packages/aft-bridge
 
       - name: Publish @cortexkit/aft-opencode
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        run: |
-          set -euo pipefail
-          PKG_NAME=$(node -p "require('./package.json').name")
-          VERSION=$(node -p "require('./package.json').version")
-          if npm view "${PKG_NAME}@${VERSION}" version >/dev/null 2>&1; then
-            echo "::notice::${PKG_NAME}@${VERSION} already published; skipping"
-            exit 0
-          fi
-          npm publish --access public --provenance
-        working-directory: packages/opencode-plugin
+        run: bash scripts/publish-npm.sh packages/opencode-plugin
 
       - name: Publish @cortexkit/aft-pi
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        run: |
-          set -euo pipefail
-          PKG_NAME=$(node -p "require('./package.json').name")
-          VERSION=$(node -p "require('./package.json').version")
-          if npm view "${PKG_NAME}@${VERSION}" version >/dev/null 2>&1; then
-            echo "::notice::${PKG_NAME}@${VERSION} already published; skipping"
-            exit 0
-          fi
-          npm publish --access public --provenance
-        working-directory: packages/pi-plugin
+        run: bash scripts/publish-npm.sh packages/pi-plugin
 
       - name: Publish @cortexkit/aft (unified CLI)
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        run: |
-          set -euo pipefail
-          PKG_NAME=$(node -p "require('./package.json').name")
-          VERSION=$(node -p "require('./package.json').version")
-          if npm view "${PKG_NAME}@${VERSION}" version >/dev/null 2>&1; then
-            echo "::notice::${PKG_NAME}@${VERSION} already published; skipping"
-            exit 0
-          fi
-          npm publish --access public --provenance
-        working-directory: packages/aft-cli
+        run: bash scripts/publish-npm.sh packages/aft-cli
 
   # Build the ZIPs that `ck setup` and `ck upgrade` install, from the same signed
   # and tested bytes as everything else. The installer-assets artifact of a
