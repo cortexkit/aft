@@ -2,12 +2,14 @@ pub mod rank;
 mod scope;
 mod visit;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use aft_base::native_stat::NativeStat;
 use aft_documents::{DocumentText, Format, Part, PartKind, PartSource};
 use parking_lot::Mutex;
+use visit::MatchEvidence;
 
 use super::{
     empty_grep_result,
@@ -26,6 +28,14 @@ pub struct DocumentGrep {
 }
 
 impl DocumentGrep {
+    pub fn needs_check(&self, path: &Path) -> bool {
+        self.matches.deferred.contains_key(path)
+    }
+
+    pub fn has_deferred_matches(&self) -> bool {
+        !self.matches.deferred.is_empty()
+    }
+
     pub fn merge(&mut self, text: GrepResult, project: &Path, max_results: usize) -> GrepResult {
         let files_searched = self.matches.files_searched + self.report.filtered;
         if files_searched == 0 {
@@ -35,9 +45,13 @@ impl DocumentGrep {
         let started = Instant::now();
         let mut documents = empty_grep_result(text.index_status, false);
         documents.total_matches = self.matches.total;
-        documents.matches = std::mem::take(&mut self.matches.rows)
-            .into_values()
-            .collect();
+        documents.matches = if self.has_deferred_matches() {
+            self.matches.rows.values().cloned().collect()
+        } else {
+            std::mem::take(&mut self.matches.rows)
+                .into_values()
+                .collect()
+        };
         documents.files_searched = files_searched;
         documents.files_with_matches = self.matches.files_with_matches;
         let mut merge = GrepMerge::new(project, max_results);
@@ -53,6 +67,105 @@ impl DocumentGrep {
         }
         merged
     }
+
+    /// Validate every tentative file whose name or text the page would expose.
+    /// A mismatch discards the old count and rows, then reads a still-regular
+    /// file by the usual checked route. The caller must lay out the page again
+    /// after a change, since a different file may move into the answer.
+    pub fn check_page(
+        &mut self,
+        paths: Vec<PathBuf>,
+        pattern: &CompiledPattern,
+        cap: usize,
+        deadline: Instant,
+        mut open: impl FnMut(&Path) -> std::io::Result<Option<CheckedStat>>,
+        mut read: impl FnMut(&Path) -> std::io::Result<source::ReadOutcome>,
+    ) -> bool {
+        let fresh = PatternMatches::new(pattern, deadline, cap);
+        let mut removed = HashSet::new();
+        let mut ran_out = false;
+        for path in paths {
+            if self.needs_check(&path) && Instant::now() >= deadline {
+                ran_out = true;
+                break;
+            }
+            let Some(saved) = self.matches.deferred.remove(&path) else {
+                continue;
+            };
+            let checked = open(&path);
+            if matches!(&checked, Ok(Some(checked)) if checked.regular_leaf && checked.stamp == saved.stamp)
+            {
+                continue;
+            }
+            self.matches.remove_count(saved.count);
+            if let Ok(Some(checked)) = checked {
+                // A link installed since counting is not the regular file that
+                // was counted. Do not include even a match from its target.
+                if checked.regular_leaf {
+                    match read(&path) {
+                        Ok(source::ReadOutcome {
+                            answer: source::Outcome::Text(text),
+                            ..
+                        }) => {
+                            if text.leaves_out_words() {
+                                self.report.partly_searched.push(path.clone());
+                            }
+                            fresh.visit_ordered(
+                                &path,
+                                &text,
+                                Some(MatchEvidence {
+                                    order: FileOrder::from_stamp(&checked.stamp, false),
+                                    deferred: None,
+                                }),
+                            );
+                        }
+                        Ok(source::ReadOutcome {
+                            answer: source::Outcome::Failed(error),
+                            ..
+                        }) => {
+                            self.report.failed.push((path.clone(), error.to_string()));
+                        }
+                        Ok(source::ReadOutcome {
+                            answer: source::Outcome::Pending,
+                            ..
+                        }) => self.report.pending += 1,
+                        _ => {}
+                    }
+                }
+            } else if let Err(error) = checked {
+                if aft_base::cloud_files::is_cloud_only_error(&error) {
+                    aft_base::cloud_files::note_omission(&path);
+                } else if error.kind() == std::io::ErrorKind::TimedOut {
+                    self.report.pending += 1;
+                }
+            }
+            removed.insert(path);
+        }
+        if ran_out {
+            for (path, saved) in std::mem::take(&mut self.matches.deferred) {
+                self.matches.remove_count(saved.count);
+                self.report.pending += 1;
+                removed.insert(path);
+            }
+        }
+        if removed.is_empty() {
+            return false;
+        }
+        self.matches
+            .rows
+            .retain(|(path, _), _| !removed.contains(path));
+        self.matches.order.retain(|path, _| !removed.contains(path));
+        let mut fresh = fresh.matches.into_inner();
+        self.matches.total += fresh.total;
+        self.matches.files_searched += fresh.files_searched;
+        self.matches.files_with_matches += fresh.files_with_matches;
+        self.matches.order.extend(fresh.order);
+        self.matches.rows.append(&mut fresh.rows);
+        while self.matches.rows.len() > cap {
+            self.matches.rows.pop_last();
+        }
+        true
+    }
 }
 
 #[derive(Default)]
@@ -62,6 +175,20 @@ struct Accumulator {
     files_with_matches: usize,
     rows: BTreeMap<(PathBuf, u32), GrepMatch>,
     order: HashMap<PathBuf, FileOrder>,
+    deferred: HashMap<PathBuf, DeferredMatch>,
+}
+
+struct DeferredMatch {
+    stamp: NativeStat,
+    count: usize,
+}
+
+impl Accumulator {
+    fn remove_count(&mut self, count: usize) {
+        self.total -= count;
+        self.files_searched -= 1;
+        self.files_with_matches -= 1;
+    }
 }
 
 pub use scope::PictureSelection;
@@ -99,7 +226,7 @@ impl<'a> PatternMatches<'a> {
         self.visit_ordered(path, text, None);
     }
 
-    fn visit_ordered(&self, path: &Path, text: &DocumentText, order: Option<FileOrder>) {
+    fn visit_ordered(&self, path: &Path, text: &DocumentText, evidence: Option<MatchEvidence<'_>>) {
         let count = match_document(
             path,
             &text.text,
@@ -110,7 +237,7 @@ impl<'a> PatternMatches<'a> {
             self.deadline,
             &self.matches,
         );
-        self.note_counts(count, path, order);
+        self.note_counts(count, path, evidence);
     }
 
     pub fn visit_note(&self, path: &Path, text: &str) {
@@ -127,13 +254,22 @@ impl<'a> PatternMatches<'a> {
         self.note_counts(count, path, None);
     }
 
-    fn note_counts(&self, count: usize, path: &Path, order: Option<FileOrder>) {
+    fn note_counts(&self, count: usize, path: &Path, evidence: Option<MatchEvidence<'_>>) {
         let mut matches = self.matches.lock();
         matches.total += count;
         matches.files_searched += 1;
         matches.files_with_matches += usize::from(count > 0);
-        if let Some(order) = order.filter(|_| count > 0) {
-            matches.order.insert(path.to_path_buf(), order);
+        if let Some(evidence) = evidence.filter(|_| count > 0) {
+            matches.order.insert(path.to_path_buf(), evidence.order);
+            if let Some(stamp) = evidence.deferred {
+                matches.deferred.insert(
+                    path.to_path_buf(),
+                    DeferredMatch {
+                        stamp: stamp.clone(),
+                        count,
+                    },
+                );
+            }
         }
     }
 

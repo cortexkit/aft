@@ -8,6 +8,8 @@ use aft_index::document_list::source::{self, Outcome, ReadOutcome};
 
 #[cfg(test)]
 mod discovery_tests;
+#[cfg(all(test, unix))]
+mod page_tests;
 use aft_index::grep_executor::documents::{
     CheckedStat, DocumentReport, PictureRead, PictureSelection,
 };
@@ -521,16 +523,9 @@ mod tests {
                 ..Default::default()
             },
         );
-        let [unchanged, link, replaced, size, time, closed, cloud] = [
-            "unchanged",
-            "link",
-            "replaced",
-            "size",
-            "time",
-            "closed",
-            "cloud",
-        ]
-        .map(|name| root.join(format!("{name}.eml")));
+        let [unchanged, replaced, size, time, closed, cloud] =
+            ["unchanged", "replaced", "size", "time", "closed", "cloud"]
+                .map(|name| root.join(format!("{name}.eml")));
         let saved = b"Subject: Invoice\n\nInvoice issued backlogitem.\n";
         let changed = b"Subject: Invoice\n\nThe invoice says unusualquartz.\n";
         let cache = crate::root_cache::cache_root(&ctx.config());
@@ -541,7 +536,7 @@ mod tests {
                 read(Format::Email, bytes, &Limits::default()).unwrap(),
             );
         }
-        for path in [&unchanged, &link, &replaced, &size, &time, &closed, &cloud] {
+        for path in [&unchanged, &replaced, &size, &time, &closed, &cloud] {
             std::fs::write(path, saved).unwrap();
         }
         let grep = |pattern| {
@@ -554,9 +549,9 @@ mod tests {
         };
         let initial = grep("backlogitem");
         assert!(initial.success, "{initial:?}");
-        assert_eq!(initial.data["total_matches"], 7, "{initial:?}");
+        assert_eq!(initial.data["total_matches"], 6, "{initial:?}");
         let list = aft_index::document_list::DocumentList::load(&cache, &root);
-        for path in [&unchanged, &link, &replaced, &size, &time, &closed, &cloud] {
+        for path in [&unchanged, &replaced, &size, &time, &closed, &cloud] {
             assert!(
                 list.known(
                     path.strip_prefix(&root).unwrap(),
@@ -567,9 +562,6 @@ mod tests {
             );
         }
 
-        let target = root.join("link-target.raw");
-        std::fs::rename(&link, &target).unwrap();
-        std::os::unix::fs::symlink(&target, &link).unwrap();
         let elsewhere = tempfile::NamedTempFile::new_in(&root).unwrap();
         std::fs::write(elsewhere.path(), saved).unwrap();
         elsewhere.persist(&replaced).unwrap();
@@ -578,21 +570,33 @@ mod tests {
             .unwrap()
             .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
             .unwrap();
-        ctx.update_config(|config| config.sandbox.read_deny = vec![closed.clone()]);
+        let _closed = aft_db::read_fence::read_deny_guard(std::slice::from_ref(&closed), &root);
         let _cloud = aft_base::cloud_files::test_support::mark_cloud_only(&cloud);
         let opens = crate::project_content::Probe::new(&root);
         let result = grep("unusualquartz");
         assert!(result.success, "{result:?}");
         assert_eq!(result.data["total_matches"], 1, "{result:?}");
         assert_eq!(result.data["cloud_only"]["count"], 1, "{result:?}");
-        assert_eq!(result.data["files_searched"], 5, "{result:?}");
-        let opens = opens.paths();
-        for path in [&link, &replaced, &time, &size] {
-            assert!(opens.contains(path), "unchecked {path:?}: {opens:?}");
+        assert_eq!(result.data["files_searched"], 4, "{result:?}");
+        let opened = opens.paths();
+        for path in [&replaced, &time, &size] {
+            assert!(opened.contains(path), "unchecked {path:?}: {opened:?}");
         }
         for path in [&unchanged, &closed, &cloud] {
-            assert!(!opens.contains(path), "opened {path:?}: {opens:?}");
+            assert!(!opened.contains(path), "opened {path:?}: {opened:?}");
         }
+
+        // Walk discovery can omit a link. Exercise both admission paths on
+        // the link itself so the fixture does not depend on enumerating it.
+        let link = root.join("link.eml");
+        std::os::unix::fs::symlink(&unchanged, &link).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert!(stamp_path(&link, deadline).unwrap().is_none());
+        assert_eq!(opens.paths(), opened);
+        let through_handle = stamp(&link, deadline).unwrap().unwrap();
+        assert!(!through_handle.regular_leaf);
+        assert_eq!(through_handle.stamp, NativeStat::read(&unchanged).unwrap());
+        assert_eq!(opens.paths().last(), Some(&link));
     }
 
     #[test]

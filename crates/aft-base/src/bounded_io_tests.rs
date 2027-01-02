@@ -607,7 +607,7 @@ fn timed_out_traversal_does_not_publish_late_success() {
         // Start the budget on the caller thread so its scheduling delay does not count.
         let budget = Budget::after(Duration::from_secs(2));
         let error = with_budget(Some(budget.clone()), || {
-            run_traversal(&path, move |path| {
+            run_traversal(&path, None, move |path| {
                 let result = std::fs::metadata(path)?;
                 started_tx.send(()).unwrap();
                 let _ = release_rx.recv();

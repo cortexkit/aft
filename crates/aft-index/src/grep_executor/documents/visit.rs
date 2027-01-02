@@ -82,6 +82,12 @@ pub struct CheckedStat {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct MatchEvidence<'a> {
+    pub(super) order: FileOrder,
+    pub(super) deferred: Option<&'a NativeStat>,
+}
+
+#[derive(Clone, Copy)]
 pub enum FilterDecision {
     Read,
     Reject(Totals),
@@ -207,7 +213,7 @@ pub(super) fn scan_documents(
         ) -> std::io::Result<source::ReadOutcome>
         + Sync,
     filter_match: impl Fn(&Path, DocumentFilter<'_>) -> FilterDecision + Sync,
-    visit: impl Fn(&Path, &DocumentText, Option<FileOrder>) + Sync,
+    visit: impl Fn(&Path, &DocumentText, Option<MatchEvidence<'_>>) + Sync,
     note: Option<impl Fn(&Path, &str) + Sync>,
     parallel_mail: bool,
 ) -> Option<DocumentReport> {
@@ -311,10 +317,35 @@ pub(super) fn scan_documents(
                     .then(|| entry.complete_filter())
                     .flatten()
                     .map(|identity| filter.time(profile, || filter_match(path, identity)));
-                if let Some(FilterDecision::Reject(totals)) = prechecked {
+                // Grep can count from the admitted cached text. Passage search
+                // uses a different renderer and still checks every matching file.
+                let can_defer = parallel_mail && candidate.listed_name && prechecked.is_some();
+                if can_defer || matches!(prechecked, Some(FilterDecision::Reject(_))) {
                     match path_stat.time(profile, || probe(path, deadline)) {
                         Ok(Some(observed)) if entry.matches(&observed) => {
-                            return Lookup::Filtered(false, totals);
+                            if let Some(FilterDecision::Reject(totals)) = prechecked {
+                                return Lookup::Filtered(false, totals);
+                            }
+                            let known = cached.time(profile, || {
+                                source::known(&cache, &entry.identity(false), scans)
+                            });
+                            if let Some(source::Outcome::Text(text)) = known {
+                                if !text.leaves_out_words() {
+                                    let evidence = MatchEvidence {
+                                        order: FileOrder::from_stamp(&observed, true),
+                                        deferred: Some(&observed),
+                                    };
+                                    return looked_up(
+                                        source::Outcome::Text(text),
+                                        path,
+                                        &stopped,
+                                        &|path, text| {
+                                            matching
+                                                .time(profile, || visit(path, text, Some(evidence)))
+                                        },
+                                    );
+                                }
+                            }
                         }
                         Err(error) if aft_base::cloud_files::is_cloud_only_error(&error) => {
                             return Lookup::Error(error);
@@ -394,13 +425,14 @@ pub(super) fn scan_documents(
                 });
                 match known {
                     Some(answer) => looked_up(answer, path, &stopped, &|path, text| {
-                        let order = stamp.map(|checked| {
-                            FileOrder::from_stamp(
+                        let evidence = stamp.map(|checked| MatchEvidence {
+                            order: FileOrder::from_stamp(
                                 &checked.stamp,
                                 candidate.listed_name && checked.regular_leaf,
-                            )
+                            ),
+                            deferred: None,
                         });
-                        matching.time(profile, || visit(path, text, order))
+                        matching.time(profile, || visit(path, text, evidence))
                     }),
                     None => missed(candidate),
                 }
@@ -418,12 +450,13 @@ pub(super) fn scan_documents(
             }
             match read(path, &cache, deadline, scans, batch, picture) {
                 Ok(source::ReadOutcome { answer, remembered }) => {
-                    let order = remembered
-                        .as_ref()
-                        .map(|(stamp, _)| FileOrder::from_stamp(stamp, false));
+                    let evidence = remembered.as_ref().map(|(stamp, _)| MatchEvidence {
+                        order: FileOrder::from_stamp(stamp, false),
+                        deferred: None,
+                    });
                     (
                         looked_up(answer, path, &stopped, &|path, text| {
-                            visit(path, text, order)
+                            visit(path, text, evidence)
                         }),
                         remembered,
                     )

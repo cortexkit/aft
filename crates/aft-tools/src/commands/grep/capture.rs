@@ -119,7 +119,7 @@ impl Page {
         folder: Option<PathBuf>,
         offset: usize,
         result: &GrepResult,
-        output: &GrepPageOutput<'_>,
+        output: &GrepPageOutput,
         scan_complete: bool,
         no_notes: bool,
     ) -> GrepFacts {

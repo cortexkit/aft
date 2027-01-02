@@ -326,6 +326,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         .then(|| documents::include_formats(&params.include))
         .unwrap_or_default();
     let pictures = documents::picture_selection(req, &scope, &params.include);
+    let document_deadline = super::document::deadline();
     let mut document_result = document_enabled
         .then(|| {
             grep_executor::documents::search(
@@ -338,7 +339,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
                 &named_formats,
                 &pictures,
                 &compiled,
-                super::document::deadline(),
+                document_deadline,
                 documents::stamp_path,
                 documents::stamp,
                 documents::read_with_batch,
@@ -401,10 +402,14 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     let documents_in_scope = document_result
         .as_ref()
         .is_some_and(|documents| !documents.report.handled_paths.is_empty());
+    let text_before_documents = document_result
+        .as_ref()
+        .is_some_and(|documents| documents.has_deferred_matches())
+        .then(|| result.clone());
     if let Some(documents) = document_result.as_mut() {
         result = documents.merge(result, &project_root, max_results);
     }
-    let search_ms = search_start.elapsed().as_secs_f64() * 1000.0;
+    let mut search_ms = search_start.elapsed().as_secs_f64() * 1000.0;
     let ignored_scope = ignored_probe.and_then(grep_executor::IgnoredScopeProbe::finish);
     #[cfg(test)]
     AFTER_SEARCH.with(|hook| {
@@ -454,22 +459,69 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     let scope_probe = scope_probe_started.elapsed();
     let format_started = std::time::Instant::now();
     let slot = crate::capture::current();
-    let mut captured = slot
-        .as_ref()
-        .map(|slot| capture::Page::new(slot.detail_limit()));
-    let output = render_grep_page(
-        &result,
-        &GrepPageRequest {
-            project_root: &project_root,
-            include: &params.include,
-            file_roots: &file_roots,
-            single_file_checkout_status,
-            offset,
-            explicit_page_rows,
-            ignored_scope_note: ignored_scope_note.as_deref(),
-        },
-        captured.as_mut(),
-    );
+    let mut captured;
+    let page_request = GrepPageRequest {
+        project_root: &project_root,
+        include: &params.include,
+        file_roots: &file_roots,
+        single_file_checkout_status,
+        offset,
+        explicit_page_rows,
+        ignored_scope_note: ignored_scope_note.as_deref(),
+    };
+    let output =
+        if let (Some(documents), Some(text)) = (document_result.as_mut(), text_before_documents) {
+            let mut check_time = std::time::Duration::ZERO;
+            let cache = ctx.cache_dir();
+            let scans = aft_documents::SCANS_SUPPORTED && ctx.config().documents_scans;
+            let checked_layout = loop {
+                // The draft stays private, including a capture made for it. Keep
+                // the very same layout after validation so a second layout cannot
+                // introduce unchecked names from a changing ordinary-text result.
+                captured = slot
+                    .as_ref()
+                    .map(|slot| capture::Page::new(slot.detail_limit()));
+                let draft = render_grep_page(&result, &page_request, captured.as_mut());
+                let paths = draft
+                    .named_files()
+                    .filter(|path| documents.needs_check(path))
+                    .map(Path::to_path_buf)
+                    .collect();
+                let started = std::time::Instant::now();
+                let changed = documents.check_page(
+                    paths,
+                    &compiled,
+                    max_results,
+                    document_deadline,
+                    |path| documents::stamp(path, document_deadline),
+                    |path| documents::read(path, &cache, document_deadline, scans, None),
+                );
+                check_time += started.elapsed();
+                if !changed {
+                    break draft;
+                }
+                let started = std::time::Instant::now();
+                let previous = result;
+                result = documents.merge(text.clone(), &project_root, max_results);
+                result.scan_deadline_reached |= previous.scan_deadline_reached;
+                result.engine_capped |= previous.engine_capped;
+                check_time += started.elapsed();
+            };
+            search_ms += check_time.as_secs_f64() * 1000.0;
+            #[cfg(feature = "test-support")]
+            if std::env::var_os("AFT_BENCH_DOCUMENT_PHASES").is_some() {
+                eprintln!(
+                    "document_phase grep_page_check_ms={:.3}",
+                    check_time.as_secs_f64() * 1000.0
+                );
+            }
+            checked_layout
+        } else {
+            captured = slot
+                .as_ref()
+                .map(|slot| capture::Page::new(slot.detail_limit()));
+            render_grep_page(&result, &page_request, captured.as_mut())
+        };
     let next_offset = output.next_offset;
     let text = output.text.clone();
     let post_filter_format = phases.query.post_filter + format_started.elapsed();
@@ -1123,12 +1175,12 @@ pub(crate) struct GrepPageRequest<'a> {
 
 /// One rendered grep page and the counts its JSON reply and list envelope
 /// report.
-pub(crate) struct GrepPageOutput<'a> {
+pub(crate) struct GrepPageOutput {
     whole_output: bool,
     /// Reply text before the walk and index notes `handle_grep` appends.
     pub text: String,
     /// The page's rows in display order, before the byte budget applied.
-    pub page: Vec<&'a GrepMatch>,
+    pub page: Vec<GrepMatch>,
     row_texts: RowTexts,
     /// Rows of `page` that fit the byte budget and were printed.
     pub rendered: usize,
@@ -1141,9 +1193,19 @@ pub(crate) struct GrepPageOutput<'a> {
     /// Matching lines counted, not printed, and the files holding them.
     pub counted_matches: usize,
     pub counted_files: Vec<(String, usize, ContentKind)>,
+    summary_files: Vec<PathBuf>,
+    counted_paths: Vec<PathBuf>,
 }
 
-impl GrepPageOutput<'_> {
+impl GrepPageOutput {
+    fn named_files(&self) -> impl Iterator<Item = &Path> {
+        self.page
+            .iter()
+            .map(|row| row.file.as_path())
+            .chain(self.summary_files.iter().map(PathBuf::as_path))
+            .chain(self.counted_paths.iter().map(PathBuf::as_path))
+    }
+
     fn matches_json(&self) -> Vec<serde_json::Value> {
         self.page
             .iter()
@@ -1164,10 +1226,10 @@ impl GrepPageOutput<'_> {
 }
 
 #[cfg(test)]
-pub(crate) fn grep_page_output<'a>(
-    result: &'a GrepResult,
+pub(crate) fn grep_page_output(
+    result: &GrepResult,
     request: &GrepPageRequest<'_>,
-) -> GrepPageOutput<'a> {
+) -> GrepPageOutput {
     render_grep_page(result, request, None)
 }
 
@@ -1175,11 +1237,11 @@ pub(crate) fn grep_page_output<'a>(
 /// and which are only counted, deal rows round-robin by file, cut the page,
 /// and write the text with its summary, counted-only block, footer and
 /// continuation.
-fn render_grep_page<'a>(
-    result: &'a GrepResult,
+fn render_grep_page(
+    result: &GrepResult,
     request: &GrepPageRequest<'_>,
     mut capture: Option<&mut capture::Page>,
-) -> GrepPageOutput<'a> {
+) -> GrepPageOutput {
     let mut files = group_by_file(&result.matches, request.project_root);
     let mut kinds = FileKindCache::new();
     for file in &mut files {
@@ -1311,15 +1373,15 @@ fn render_grep_page<'a>(
         .single_file_checkout_status
         .unwrap_or(result.index_status);
     let footer = grep_tool_footer(result, display_status);
+    let first_summary = first.then(|| first_page_summary(&shown, &files));
+    let summary_for_budget = first_summary
+        .as_ref()
+        .map(|summary| summary.text(DEFAULT_MAX_RESULTS));
     let metadata_bytes = counted_text.as_ref().map_or(0, String::len)
         + only_counted_note.as_ref().map_or(0, String::len)
         + footer.len()
         + request.ignored_scope_note.map_or(0, str::len)
-        + if first {
-            files_first_summary(&shown, &files, DEFAULT_MAX_RESULTS).len()
-        } else {
-            0
-        }
+        + summary_for_budget.as_ref().map_or(0, String::len)
         + 1024;
     let byte_cap = byte_cap.min(GREP_MAX_OUTPUT_BYTES.saturating_sub(metadata_bytes));
     // The same summaries, joined by blank lines, inside the page's line budget.
@@ -1333,14 +1395,9 @@ fn render_grep_page<'a>(
     .flatten()
     .map(|section| section.lines().count() + 1)
     .sum::<usize>()
-        + if first {
-            files_first_summary(&shown, &files, DEFAULT_MAX_RESULTS)
-                .lines()
-                .count()
-                + 1
-        } else {
-            0
-        }
+        + summary_for_budget
+            .as_ref()
+            .map_or(0, |text| text.lines().count() + 1)
         + 4;
     let line_cap = crate::tool_output::LIST_BODY_LINES.saturating_sub(metadata_lines);
 
@@ -1376,9 +1433,12 @@ fn render_grep_page<'a>(
         && display_status == IndexStatus::Ready
         && next_offset.is_none()
         && (offset == 0 || rendered != 0);
-    if first && next_offset.is_some() {
-        sections.push(files_first_summary(&shown, &files, rendered));
-    }
+    let summary_files = if let Some(summary) = first_summary.filter(|_| next_offset.is_some()) {
+        sections.push(summary.text(rendered));
+        summary.files.into_iter().map(Path::to_path_buf).collect()
+    } else {
+        Vec::new()
+    };
     if let Some(note) = only_counted_note {
         sections.push(note);
     }
@@ -1432,13 +1492,18 @@ fn render_grep_page<'a>(
     GrepPageOutput {
         whole_output,
         text: sections.join("\n\n"),
-        page,
+        page: page.into_iter().cloned().collect(),
         row_texts: texts,
         rendered,
         lines_truncated,
         next_offset,
         display_total,
         counted_matches,
+        summary_files,
+        counted_paths: counted
+            .iter()
+            .map(|&index| files[index].file.to_path_buf())
+            .collect(),
         counted_files: counted
             .iter()
             .map(|&index| {
@@ -1588,10 +1653,30 @@ fn page_rows_text(
 /// `<S> lines in <F> files match; the first page shows <P>. Lines per file:`
 /// then the files with the most lines, then a per-folder roll-up of the
 /// rest, so the reader sees where every printed line is before paging.
+#[cfg(test)]
 fn files_first_summary(shown: &[usize], files: &[MatchingFile<'_>], rendered: usize) -> String {
+    first_page_summary(shown, files).text(rendered)
+}
+
+struct FirstPageSummary<'a> {
+    counts: String,
+    breakdown: String,
+    files: Vec<&'a Path>,
+}
+
+impl FirstPageSummary<'_> {
+    fn text(&self, rendered: usize) -> String {
+        format!(
+            "{}; the first page shows {rendered}. Lines per file:{}",
+            self.counts, self.breakdown
+        )
+    }
+}
+
+fn first_page_summary<'a>(shown: &[usize], files: &[MatchingFile<'a>]) -> FirstPageSummary<'a> {
     let total_rows: usize = shown.iter().map(|&index| files[index].matches.len()).sum();
-    let mut summary = format!(
-        "{} in {} {}; the first page shows {rendered}. Lines per file:",
+    let counts = format!(
+        "{} in {} {}",
         plural(total_rows, "line"),
         plural(shown.len(), "file"),
         if total_rows == 1 { "matches" } else { "match" },
@@ -1600,8 +1685,9 @@ fn files_first_summary(shown: &[usize], files: &[MatchingFile<'_>], rendered: us
     // Stable: files with equal counts keep result order.
     ranked.sort_by_key(|&index| std::cmp::Reverse(files[index].matches.len()));
     let (listed, rest) = ranked.split_at(ranked.len().min(SUMMARY_FILES_LISTED));
+    let mut breakdown = String::new();
     for &index in listed {
-        summary.push_str(&format!(
+        breakdown.push_str(&format!(
             "\n{} {}",
             files[index].display,
             files[index].matches.len()
@@ -1609,16 +1695,16 @@ fn files_first_summary(shown: &[usize], files: &[MatchingFile<'_>], rendered: us
     }
     if !rest.is_empty() {
         let mut folders: Vec<(String, usize, usize)> = Vec::new();
+        let mut folder_indices = HashMap::new();
         for &index in rest {
             let folder = summary_folder(&files[index].display);
             let lines = files[index].matches.len();
-            match folders.iter_mut().find(|(name, _, _)| *name == folder) {
-                Some((_, count, total)) => {
-                    *count += 1;
-                    *total += lines;
-                }
-                None => folders.push((folder, 1, lines)),
-            }
+            let slot = *folder_indices.entry(folder.clone()).or_insert_with(|| {
+                folders.push((folder, 0, 0));
+                folders.len() - 1
+            });
+            folders[slot].1 += 1;
+            folders[slot].2 += lines;
         }
         folders.sort_by_key(|(_, _, lines)| std::cmp::Reverse(*lines));
         let mut parts: Vec<String> = folders
@@ -1633,7 +1719,7 @@ fn files_first_summary(shown: &[usize], files: &[MatchingFile<'_>], rendered: us
             parts.push(format!("other folders {count}/{lines}"));
         }
         let rest_lines: usize = rest.iter().map(|&index| files[index].matches.len()).sum();
-        summary.push_str(&format!(
+        breakdown.push_str(&format!(
             "\n+{} more {} ({}), files/lines per folder: {}",
             rest.len(),
             if rest.len() == 1 { "file" } else { "files" },
@@ -1641,7 +1727,11 @@ fn files_first_summary(shown: &[usize], files: &[MatchingFile<'_>], rendered: us
             parts.join(", ")
         ));
     }
-    summary
+    FirstPageSummary {
+        counts,
+        breakdown,
+        files: listed.iter().map(|&index| files[index].file).collect(),
+    }
 }
 
 /// The folder a summary roll-up counts a file under: its first two parent
