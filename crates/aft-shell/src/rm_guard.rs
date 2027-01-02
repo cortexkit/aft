@@ -46,9 +46,9 @@ impl Guard {
                 return Err(io::Error::other("the rm guard path is not a directory"));
             }
         }
-        // Active sandbox profiles deny writes. An unconfined shell runs as
-        // our user, so private directories and a read-only script protect
-        // against accidents, not against deliberate changes by that user.
+        // Shells with no sandbox, and Linux Balanced/Standard without
+        // bubblewrap, cannot enforce the write deny. Private paths and a
+        // read-only script protect against accidents; the next launch repairs it.
         crate::private_storage::tighten_open_dir(storage, &directory);
         let directory = directory.canonicalize()?;
         if !fs::read_dir(&directory)?

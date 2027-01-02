@@ -172,15 +172,35 @@ fn rm_guard_shell_tool_checks_scripts_with_or_without_balanced_sandbox() {
         assert_eq!(std::fs::read_to_string(&planted).unwrap(), "keep me");
     }
     let protected = run(&mut aft, "rm-guard-permissions",
-        "dir=${PATH%%:*}; case $dir in */aft-guards/*) ;; *) exit 99;; esac; test \"$(command -v rm)\" = \"$dir/rm\" && test -r \"$dir/rm\" && test -x \"$dir/rm\" && ! (printf x > \"$dir/write-probe\") && echo RM_GUARD_READ_ONLY");
+        "dir=${PATH%%:*}; case $dir in */aft-guards/*) ;; *) exit 99;; esac; test \"$(command -v rm)\" = \"$dir/rm\" && test -r \"$dir/rm\" && test -x \"$dir/rm\" || exit 98; printf 'guard=%s\\n' \"$dir\"; if (printf x > \"$dir/write-probe\"); then echo RM_GUARD_WRITABLE; else echo RM_GUARD_READ_ONLY; fi");
     assert_eq!(protected["status"], "completed", "{protected:?}");
-    assert!(
-        protected["output"]
-            .as_str()
-            .unwrap()
-            .contains("RM_GUARD_READ_ONLY"),
-        "{protected:?}"
-    );
+    let output = protected["output"].as_str().unwrap();
+    #[cfg(target_os = "linux")]
+    if launch_report::logged(&storage).contains("profile=credentials backend=landlock") {
+        assert!(output.contains("RM_GUARD_WRITABLE"), "{protected:?}");
+        let directory = output
+            .lines()
+            .find_map(|line| line.strip_prefix("guard="))
+            .unwrap();
+        let directory = Path::new(directory).canonicalize().unwrap();
+        assert!(directory.starts_with(&storage), "{directory:?}");
+        std::fs::remove_file(directory.join("write-probe")).unwrap();
+        let script = directory.join("rm");
+        let original = std::fs::read(&script).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&script, "#!/bin/sh\nexit 99\n").unwrap();
+        let repaired = run(&mut aft, "rm-script-repaired", "/bin/bash ./s.sh");
+        assert!(
+            repaired["output"]
+                .as_str()
+                .unwrap()
+                .contains("AFT checks every rm"),
+            "{repaired:?}"
+        );
+        assert_eq!(std::fs::read(script).unwrap(), original);
+        return;
+    }
+    assert!(output.contains("RM_GUARD_READ_ONLY"), "{protected:?}");
 }
 
 fn foreground_in_session(aft: &mut AftProcess, id: &str, session: &str, command: &str) -> Value {

@@ -21,6 +21,7 @@ impl HostPathEntries {
         storage: &Path,
         worker: bool,
         environment: &mut HashMap<String, String>,
+        use_rm_guard: bool,
     ) -> Result<Self, String> {
         let worker_dir = if worker {
             let shims = super::worker_shell::install(storage)?;
@@ -35,10 +36,14 @@ impl HostPathEntries {
         .then(|| pinned_executable::shims_dir(storage));
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let rm = {
-            let directory = crate::rm_guard::prepare(storage);
+            let directory = use_rm_guard
+                .then(|| crate::rm_guard::prepare(storage))
+                .flatten();
             crate::rm_guard::apply_path(environment, directory.as_deref());
             directory
         };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = use_rm_guard;
         Ok(Self {
             gh,
             worker: worker_dir,
@@ -65,6 +70,7 @@ impl HostPathEntries {
         task_io: &Path,
         env: &sandbox_spawn::ChildEnvironment,
         image_protected: bool,
+        rm_protected: bool,
     ) -> io::Result<Vec<ManagedPathEntry>> {
         if self.needs_protected_image() && !image_protected {
             return Err(unverified());
@@ -98,13 +104,15 @@ impl HostPathEntries {
             entries.push(entry);
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Some(dir) = &self.rm {
+        if let Some(dir) = self.rm.as_ref().filter(|_| rm_protected) {
             if let Ok(entry) = ManagedPathEntry::capture(dir.clone(), &storage, path) {
                 if crate::rm_guard::verified(&storage, dir) {
                     entries.push(entry);
                 }
             }
         }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = rm_protected;
         Ok(entries)
     }
 }

@@ -34,11 +34,12 @@ pub fn analyze_for_project(
     let policy = (|| {
         let bounds = host_lane_bounds::derive(project)?;
         let managed = match managed {
-            Some((entries, task_io, _)) => entries.retained(
+            Some((entries, task_io, backend)) => entries.retained(
                 storage,
                 task_io,
                 environment,
                 bounds.managed_paths_protected,
+                !cfg!(target_os = "linux") || !bounds.broad || backend.is_some(),
             )?,
             None => Vec::new(),
         };

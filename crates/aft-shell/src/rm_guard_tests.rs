@@ -411,9 +411,14 @@ fn rm_guard_host_path_does_not_trust_extra_files_or_changed_scripts() {
     config.github.shim = false;
     config.git.co_author = "off".into();
     let mut environment = HashMap::from([("PATH".into(), "/usr/bin:/bin".into())]);
-    let entries =
-        crate::agent_child_env::HostPathEntries::inject(&config, &storage, false, &mut environment)
-            .unwrap();
+    let entries = crate::agent_child_env::HostPathEntries::inject(
+        &config,
+        &storage,
+        false,
+        &mut environment,
+        true,
+    )
+    .unwrap();
     assert!(!entries.needs_protected_image());
     let dir = std::env::split_paths(&environment["PATH"]).next().unwrap();
     let snapshot = environment
@@ -422,10 +427,14 @@ fn rm_guard_host_path_does_not_trust_extra_files_or_changed_scripts() {
         .collect();
     let trusted = || {
         entries
-            .retained(&storage, &storage, &snapshot, false)
+            .retained(&storage, &storage, &snapshot, false, true)
             .unwrap()
     };
     assert_eq!(trusted()[0].path, dir);
+    assert!(entries
+        .retained(&storage, &storage, &snapshot, false, false)
+        .unwrap()
+        .is_empty());
     let extra = dir.join("unexpected");
     executable(&extra, b"unexpected");
     assert!(trusted().is_empty());

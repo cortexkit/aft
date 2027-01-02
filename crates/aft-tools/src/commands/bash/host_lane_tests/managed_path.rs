@@ -36,14 +36,26 @@ fn rm_guard_preserves_saved_escape_permissions_without_legacy_shim_backend() {
     grant(&ctx, &project, &[], &["seq"]);
     with_backend(None, false, || {
         let saved = request("seq 2");
+        let resolve_rm = || {
+            let mut once = request("command -v rm");
+            let id = card(&launch(&once, &ctx));
+            once.params["params"]["permissions_granted"] = json!([id]);
+            sandbox_escape::approve_worker_grant(&ctx, &id);
+            output(&ctx, &once, &launch(&once, &ctx))
+        };
         assert_header(&output(&ctx, &saved, &launch(&saved, &ctx)));
-
-        let mut once = request("command -v rm");
-        let id = card(&launch(&once, &ctx));
-        once.params["params"]["permissions_granted"] = json!([id]);
-        sandbox_escape::approve_worker_grant(&ctx, &id);
-        let text = output(&ctx, &once, &launch(&once, &ctx));
+        let text = resolve_rm();
         assert!(text.contains("/aft-guards/") && text.trim_end().ends_with("/rm"), "{text}");
+        #[cfg(target_os = "linux")]
+        {
+            ctx.update_config(|cfg| {
+                cfg.sandbox.profile.head = crate::config::SandboxMode::Credentials;
+                cfg.sandbox.profile_explicit.head = true;
+            });
+            assert_header(&output(&ctx, &saved, &launch(&saved, &ctx)));
+            let text = resolve_rm();
+            assert!(!text.contains("/aft-guards/") && text.trim_end().ends_with("/rm"), "{text}");
+        }
     });
 }
 
