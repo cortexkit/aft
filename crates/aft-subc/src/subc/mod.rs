@@ -221,6 +221,7 @@ pub async fn runner_notice_transport_for_test(
 ) -> serde_json::Value {
     runner_notices::transport_for_test(connection, session, scope).await
 }
+mod folder_git;
 mod index_upkeep;
 pub(crate) mod scope_background_tasks;
 mod scope_describe;

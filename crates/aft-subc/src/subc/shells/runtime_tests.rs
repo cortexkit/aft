@@ -72,7 +72,7 @@ fn paired_stop_identity(harness: &str) -> ManagementIdentity {
             module_id: "callosum".into(),
         }),
         harness: Some(harness.into()),
-        admission: crate::subc::ManagementAdmission::ShellsOnly,
+        admission: crate::subc::ManagementAdmission::PairedOperator,
         ..Default::default()
     }
 }

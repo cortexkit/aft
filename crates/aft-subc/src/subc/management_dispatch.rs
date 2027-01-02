@@ -12,9 +12,9 @@ pub(super) enum ManagementAdmission {
     /// The route of another module that the daemon started, such as one the
     /// person added: `shell.scan` and nothing else.
     ShellScanOnly,
-    /// Callosum-attested operator routes serve shells/v1 only. Phones and
+    /// Callosum-attested operator routes serve shells/v1 and folder-git/v1. Phones and
     /// paired Desktop can stop tasks; simulators can only observe them.
-    ShellsOnly,
+    PairedOperator,
     /// The catalog's display module may request display reads;
     /// each read still checks the caller against the catalog's single module
     /// declaring the display capability.
@@ -700,13 +700,15 @@ pub(super) fn admit_management_flow_request(
     if identity.admission == ManagementAdmission::Occipital {
         return metadata_route::admit_occipital_route(body);
     }
-    if identity.admission == ManagementAdmission::ShellsOnly {
-        return if body.is_some_and(shells::is_request) {
+    if identity.admission == ManagementAdmission::PairedOperator {
+        return if body
+            .is_some_and(|body| shells::is_request(body) || folder_git::operation(body).is_some())
+        {
             Ok(())
         } else {
             Err(ErrorBody::new(
                 "route_not_admitted",
-                "this operator route serves only shells/v1",
+                "this operator route serves only shells/v1 and folder-git/v1",
             ))
         };
     }

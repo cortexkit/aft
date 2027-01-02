@@ -315,6 +315,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
     remote_calls.bash = remote_bash;
     let mut bg_subs: HashMap<RouteChannel, BgSub> = HashMap::new();
     let shells_service = shells::Service::new(shared_app.clone(), executor.clone());
+    let folder_git_service = folder_git::Service::new();
     let mut bg_sub_by_session: BgSubsBySession = HashMap::new();
     let mut bg_wake_pending = BgWakePending::new();
     // Opened by the daemon's `module.draining` notice (bounded by the drain
@@ -1089,6 +1090,15 @@ pub(super) async fn run_module_loop_with_task_scopes(
                             }
                         }
                         if let Ok(body) = decoded.body() {
+                            if let Some(op) = folder_git::operation(body) {
+                                let result = if let Some(identity) = management_routes.get(&route) {
+                                    folder_git_service.dispatch(&writer_tx, &dispatch_path_metrics, &decoded.frame, identity, op, body).await
+                                } else {
+                                    send_provider_error(&writer_tx, &dispatch_path_metrics, &decoded.frame, folder_git::operator_required()).await
+                                };
+                                if let Err(error) = result { break Err(error); }
+                                continue;
+                            }
                             if shells::is_request(body) {
                                 let result = if let Some(identity) = management_routes.get(&route) {
                                     shells_service.dispatch(&writer_tx, &dispatch_path_metrics, &decoded.frame, identity, body).await
@@ -1447,7 +1457,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                     FrameType::Cancel => {
                         let channel = route_key(frame.header.channel, frame.header.epoch);
                         let corr = frame.header.corr;
-                        if remote_calls.cancel(channel, corr) || shells_service.cancel(channel, corr).await { continue; }
+                        if remote_calls.cancel(channel, corr) || shells_service.cancel(channel, corr).await || folder_git_service.cancel(channel, corr).await { continue; }
                         if management_waits.cancel(channel, corr) {
                             continue;
                         }
@@ -1596,6 +1606,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                  }
                                  if let Some(error) = admission_error { break Err(error); }
                                   shells_service.drain().await;
+                                  folder_git_service.drain().await;
                                   let ended = match end_bg_subscriptions_for_drain(
                                     &writer_tx,
                                     &dispatch_path_metrics,
@@ -2090,6 +2101,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
     drop(claim_lifetime);
     crate::secret::consent::shutdown().await;
     shells_service.drain().await;
+    folder_git_service.drain().await;
     shells_service.stop();
     dispatch_path_metrics.held_bash_calls.clear_all_progress();
     a0.stop();

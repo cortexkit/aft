@@ -73,19 +73,36 @@ pub(in crate::subc) fn federated_operator(
         })
 }
 
-fn admit_operator(identity: &ManagementIdentity, method: &'static str) -> Result<(), ErrorBody> {
+fn is_paired_operator(identity: &ManagementIdentity) -> bool {
     let scoped = identity.scope.is_some()
         || matches!(identity.admission, ManagementAdmission::ProjectFree { .. });
-    let paired = federated_operator(
+    federated_operator(
         identity.principal.as_ref(),
         identity.harness.as_deref(),
         scoped,
-    );
+    )
+}
+
+pub(in crate::subc) fn admit_read_operator(
+    identity: &ManagementIdentity,
+    method: &'static str,
+) -> Result<(), ErrorBody> {
+    if matches!(identity.principal, Some(Principal::Direct)) {
+        return identity.require_desktop_operator(method);
+    }
+    if is_paired_operator(identity) {
+        Ok(())
+    } else {
+        Err(operator_required())
+    }
+}
+
+fn admit_operator(identity: &ManagementIdentity, method: &'static str) -> Result<(), ErrorBody> {
     if method == STOP {
-        // ShellsOnly is assigned at bind from the daemon-stamped Callosum
+        // PairedOperator is assigned at bind from the daemon-stamped Callosum
         // principal. The harness selects the device kind, not its authority.
-        if identity.admission == ManagementAdmission::ShellsOnly {
-            return if paired
+        if identity.admission == ManagementAdmission::PairedOperator {
+            return if is_paired_operator(identity)
                 && identity
                     .harness
                     .as_deref()
@@ -103,14 +120,7 @@ fn admit_operator(identity: &ManagementIdentity, method: &'static str) -> Result
         }
         return identity.require_desktop_operator(STOP);
     }
-    if matches!(identity.principal, Some(Principal::Direct)) {
-        return identity.require_desktop_operator(method);
-    }
-    if paired {
-        Ok(())
-    } else {
-        Err(operator_required())
-    }
+    admit_read_operator(identity, method)
 }
 
 pub(super) fn shells_read_only() -> ErrorBody {
@@ -344,7 +354,7 @@ mod tests {
         let simulator = ManagementIdentity {
             principal: Some(callosum.clone()),
             harness: Some("fed-sim:person".into()),
-            admission: ManagementAdmission::ShellsOnly,
+            admission: ManagementAdmission::PairedOperator,
             ..Default::default()
         };
         assert_eq!(

@@ -15,6 +15,7 @@ pub const SMALL_OUTPUT_BYTES: usize = 64 * 1024;
 pub enum Sink {
     Memory { limit: u64 },
     File { file: std::fs::File, limit: u64 },
+    Lines { limit: u64, lines: usize },
 }
 
 impl Sink {
@@ -67,16 +68,22 @@ where
     S: AsRef<OsStr>,
 {
     let mut command = crate::git_probe::command();
+    command.arg("-C").arg(directory).args(args);
+    run_bounded(&mut command, deadline, sink)
+}
+
+pub(crate) fn run_bounded(
+    command: &mut Command,
+    deadline: Instant,
+    sink: Sink,
+) -> Result<GitOutput, GitFailure> {
     command
-        .arg("-C")
-        .arg(directory)
-        .args(args)
         // Paths are file names, never patterns or pathspec magic.
         .env("GIT_LITERAL_PATHSPECS", "1")
         // Never take the index lock for an opportunistic refresh.
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0");
-    supervise(&mut command, deadline, Capture::Revision(sink))
+    supervise(command, deadline, Capture::Revision(sink))
 }
 
 enum Capture<'a> {
@@ -147,7 +154,7 @@ fn supervise(
     let identity = matches!(capture, Capture::Identity(_));
     let mut child = crate::process_spawn::with_spawn_lock(|held| {
         // Setup and contention for the spawn lock consume the same budget.
-        if identity && Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             return Err(GitFailure::Timeout);
         }
         held.spawn(command).map_err(GitFailure::Spawn)
@@ -254,9 +261,10 @@ fn copy_limited(
     sink: Sink,
     overflow: &AtomicBool,
 ) -> std::io::Result<Vec<u8>> {
-    let (mut file, limit) = match sink {
-        Sink::Memory { limit } => (None, limit),
-        Sink::File { file, limit } => (Some(file), limit),
+    let (mut file, limit, mut lines) = match sink {
+        Sink::Memory { limit } => (None, limit, None),
+        Sink::File { file, limit } => (Some(file), limit, None),
+        Sink::Lines { limit, lines } => (None, limit, Some(lines)),
     };
     let mut captured = Vec::new();
     let mut total = 0u64;
@@ -272,6 +280,15 @@ fn copy_limited(
         if total > limit {
             overflow.store(true, Ordering::Release);
             return Ok(captured);
+        }
+        if let Some(left) = &mut lines {
+            let Some(remaining) =
+                left.checked_sub(buffer[..read].iter().filter(|&&b| b == b'\n').count())
+            else {
+                overflow.store(true, Ordering::Release);
+                return Ok(captured);
+            };
+            *left = remaining;
         }
         match file.as_mut() {
             Some(file) => file.write_all(&buffer[..read])?,

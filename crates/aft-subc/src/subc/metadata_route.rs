@@ -71,7 +71,7 @@ pub(super) fn log_management_refusal(
         ManagementAdmission::FlowOnly => "FlowOnly",
         ManagementAdmission::PermissionsOnly => "PermissionsOnly",
         ManagementAdmission::ShellScanOnly => "ShellScanOnly",
-        ManagementAdmission::ShellsOnly => "ShellsOnly",
+        ManagementAdmission::PairedOperator => "PairedOperator",
         ManagementAdmission::DisplayOnly => "DisplayOnly",
         ManagementAdmission::Occipital => "Occipital",
         ManagementAdmission::RemoteTools(_) => "RemoteTools",
