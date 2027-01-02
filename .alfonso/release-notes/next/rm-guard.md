@@ -1,1 +1,1 @@
-AFT now checks `rm` inside agent shell scripts on macOS and Linux to stop accidental deletion of top-level folders and your home folder. Thanks to iceteaSA for reporting this.
+- **On macOS and Linux, AFT checks every `rm` of an agent, also in its scripts and Makefiles.** It refuses to delete the whole computer, a top folder such as `/home`, or your home folder, for example when a script's `rm -rf "$D/home"` runs with an empty `$D`. Thank you, iceteaSA, for the report and the idea.

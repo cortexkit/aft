@@ -23,7 +23,7 @@ impl Fixture {
         let root = temp.path().canonicalize().unwrap();
         let home = root.join("account's home\n");
         fs::create_dir(&home).unwrap();
-        let guard = Guard::new(&home).install(&root).unwrap();
+        let guard = Guard::new(&home, &home).install(&root).unwrap();
         let backend = root.join("backend");
         fs::create_dir(&backend).unwrap();
         executable(&backend.join("rm"), BACKEND.as_bytes());
@@ -86,7 +86,7 @@ fn rm_guard_refuses_the_four_shapes_without_invoking_rm() {
     fs::write(fixture.home.join("visible\n"), "keep").unwrap();
     symlink("missing", fixture.home.join("* [dangling] ")).unwrap();
     fs::write(fixture.home.join(".hidden"), "keep").unwrap();
-    let pure = String::from_utf8(render(&fixture.home)).unwrap();
+    let pure = String::from_utf8(render(&fixture.home, &fixture.home)).unwrap();
     let virtual_root = pure.replace("-d \"$path\"", "-d \"${PWD_FOR_TEST}$path\"");
     assert_ne!(pure, virtual_root);
     let guard = fixture.guard.join("rm");
@@ -178,7 +178,9 @@ fn rm_guard_refuses_the_four_shapes_without_invoking_rm() {
 fn rm_guard_uses_the_account_home_even_if_a_script_changes_home() {
     let fixture = Fixture::new();
     let passwd_home = crate::production_storage::account_home().unwrap();
-    let real_guard = Guard::new(&passwd_home).install(&fixture.root).unwrap();
+    let real_guard = Guard::new(&passwd_home, &passwd_home)
+        .install(&fixture.root)
+        .unwrap();
     let output = fixture
         .command("/bin/sh")
         .env(
@@ -200,16 +202,88 @@ fn rm_guard_uses_the_account_home_even_if_a_script_changes_home() {
     };
     refused(output, reason);
 
-    // The calling script's current HOME is checked as well.
+    // A test that made a home folder of its own may delete it again.
+    let own = fixture.root.join("other home");
     let output = fixture
         .command("/bin/sh")
-        .arg("-c")
-        .arg("HOME=$1; export HOME; rm -rf -- \"$HOME\"")
-        .arg("sh")
-        .arg(fixture.root.join("other home"))
+        .args(["-c", "HOME=$1; export HOME; rm -rf -- \"$HOME\"", "sh"])
+        .arg(&own)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!output.stdout.is_empty(), "the stand-in rm didn't run");
+
+    // The one that AFT itself runs with is protected beside the account's.
+    let guard = Guard::new(&passwd_home, &own)
+        .install(&fixture.root)
+        .unwrap();
+    let output = fixture
+        .command(guard.join("rm"))
+        .arg("-rf")
+        .arg(&own)
         .output()
         .unwrap();
     refused(output, "the home folder or lies above it");
+}
+
+#[test]
+fn rm_guard_hands_over_ordinary_names_and_looks_closely_at_the_others() {
+    let fixture = Fixture::new();
+    let home = fixture.home.to_str().unwrap();
+    for (cwd, operand, allowed) in [
+        (&fixture.backend, "build".to_owned(), true),
+        (&fixture.backend, "-odd-name".to_owned(), true),
+        (&fixture.backend, format!("{home}/project/target"), true),
+        (&fixture.backend, format!("{home}/project/"), true),
+        (
+            &fixture.backend,
+            format!("{home}/project/target/../.."),
+            false,
+        ),
+        (&fixture.backend, format!("{home}/project/./.."), false),
+        (
+            &fixture.backend,
+            format!("../{}", fixture.home.file_name().unwrap().to_str().unwrap()),
+            false,
+        ),
+        (&fixture.home, "project".to_owned(), true),
+        (&fixture.home, "project/..".to_owned(), false),
+    ] {
+        let output = fixture
+            .rm()
+            .current_dir(cwd)
+            .args(["-rf", "--", &operand])
+            .output()
+            .unwrap();
+        if allowed {
+            assert_eq!(
+                output.stdout,
+                format!("-rf\0--\0{operand}\0").as_bytes(),
+                "{output:?}"
+            );
+        } else {
+            refused(output, "the home folder or lies above it");
+        }
+    }
+}
+
+#[test]
+fn rm_guard_of_another_version_further_down_the_path_is_skipped() {
+    let fixture = Fixture::new();
+    let other = Guard::new(&fixture.home, Path::new("/elsewhere"))
+        .install(&fixture.root)
+        .unwrap();
+    assert_ne!(other, fixture.guard);
+    let output = fixture
+        .rm()
+        .env(
+            "PATH",
+            std::env::join_paths([&other, &fixture.guard, &fixture.backend]).unwrap(),
+        )
+        .arg("file")
+        .output()
+        .unwrap();
+    assert_eq!(output.stdout, b"file\0", "{output:?}");
 }
 
 #[cfg(target_os = "macos")]
@@ -237,7 +311,7 @@ fn rm_guard_catches_rm_in_bash_sh_make_xargs_and_env() {
     fs::create_dir(fixture.root.join("home")).unwrap();
     let xargs_input = fixture.root.join("xargs-input");
     fs::write(&xargs_input, "/home\n").unwrap();
-    let script_file = String::from_utf8(render(&fixture.home))
+    let script_file = String::from_utf8(render(&fixture.home, &fixture.home))
         .unwrap()
         .replace("-d \"$path\"", "-d \"${PWD_FOR_TEST}$path\"");
     executable(&fixture.guard.join("rm"), script_file.as_bytes());
@@ -373,7 +447,7 @@ fn rm_guard_skips_its_alias_and_handles_empty_entries_and_missing_rm() {
 #[test]
 fn rm_guard_replaces_a_nested_entry_and_repairs_its_script() {
     let fixture = Fixture::new();
-    let nested = Guard::new(Path::new("/another-home"))
+    let nested = Guard::new(Path::new("/another-home"), Path::new("/another-home"))
         .install(&fixture.root.join("outside"))
         .unwrap();
     let mut environment = HashMap::from([("PATH".into(), format!(":{}::/bin:", nested.display()))]);
@@ -392,11 +466,21 @@ fn rm_guard_replaces_a_nested_entry_and_repairs_its_script() {
 
     let installed = fixture.guard.join("rm");
     executable(&installed, b"changed");
-    Guard::new(&fixture.home).install(&fixture.root).unwrap();
-    assert_eq!(fs::read(&installed).unwrap(), render(&fixture.home));
+    Guard::new(&fixture.home, &fixture.home)
+        .install(&fixture.root)
+        .unwrap();
+    assert_eq!(
+        fs::read(&installed).unwrap(),
+        render(&fixture.home, &fixture.home)
+    );
     fs::remove_file(&installed).unwrap();
-    Guard::new(&fixture.home).install(&fixture.root).unwrap();
-    assert_eq!(fs::read(&installed).unwrap(), render(&fixture.home));
+    Guard::new(&fixture.home, &fixture.home)
+        .install(&fixture.root)
+        .unwrap();
+    assert_eq!(
+        fs::read(&installed).unwrap(),
+        render(&fixture.home, &fixture.home)
+    );
     assert_eq!(
         fs::metadata(installed).unwrap().permissions().mode() & 0o777,
         0o500

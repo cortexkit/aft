@@ -20,8 +20,8 @@ struct Guard {
 }
 
 impl Guard {
-    fn new(home: &Path) -> Self {
-        let script = render(home);
+    fn new(account_home: &Path, aft_home: &Path) -> Self {
+        let script = render(account_home, aft_home);
         let mut hash = blake3::Hasher::new();
         hash.update(env!("CARGO_PKG_VERSION").as_bytes());
         hash.update(&script);
@@ -87,19 +87,22 @@ impl Guard {
     }
 }
 
-fn render(home: &Path) -> Vec<u8> {
-    let template = TEMPLATE.replace(
-        "@MAC_DATA_VOLUME@",
-        if cfg!(target_os = "macos") {
-            "/System/Volumes/Data"
-        } else {
-            "''"
-        },
-    );
-    let (before, after) = template.split_once("@ACCOUNT_HOME@").expect("home slot");
-    let mut script = before.as_bytes().to_vec();
+fn render(account_home: &Path, aft_home: &Path) -> Vec<u8> {
+    let mut rest = TEMPLATE;
+    let mut script = Vec::with_capacity(rest.len() + 256);
+    for (slot, value) in [("@ACCOUNT_HOME@", account_home), ("@AFT_HOME@", aft_home)] {
+        let (before, after) = rest.split_once(slot).expect("the slots are in this order");
+        script.extend_from_slice(before.as_bytes());
+        quote(value, &mut script);
+        rest = after;
+    }
+    script.extend_from_slice(rest.as_bytes());
+    script
+}
+
+fn quote(value: &Path, script: &mut Vec<u8>) {
     script.push(b'\'');
-    for &byte in home.as_os_str().as_bytes() {
+    for &byte in value.as_os_str().as_bytes() {
         if byte == b'\'' {
             script.extend_from_slice(b"'\\''");
         } else {
@@ -107,32 +110,37 @@ fn render(home: &Path) -> Vec<u8> {
         }
     }
     script.push(b'\'');
-    script.extend_from_slice(after.as_bytes());
-    script
 }
 
 fn guard() -> io::Result<&'static Guard> {
     static GUARD: OnceLock<io::Result<Guard>> = OnceLock::new();
     GUARD
-        .get_or_init(|| crate::production_storage::account_home().map(|home| Guard::new(&home)))
+        .get_or_init(|| {
+            let aft_home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|home| home.is_absolute());
+            // In a container, the account may have no entry with a home folder.
+            let account_home = crate::production_storage::account_home()
+                .or_else(|error| aft_home.clone().ok_or(error))?;
+            let aft_home = aft_home.unwrap_or_else(|| account_home.clone());
+            Ok(Guard::new(&account_home, &aft_home))
+        })
         .as_ref()
         .map_err(|error| io::Error::new(error.kind(), error.to_string()))
 }
 
 pub(crate) fn prepare(storage: &Path) -> Option<PathBuf> {
-    match guard().and_then(|guard| guard.install(storage)) {
+    let problem = match guard().and_then(|guard| guard.install(storage)) {
         Ok(directory) if directory.to_str().is_some_and(|path| !path.contains(':')) => {
-            Some(directory)
+            return Some(directory);
         }
-        Ok(_) => {
-            crate::slog_warn!("rm guard unavailable: its directory cannot be put in PATH");
-            None
-        }
-        Err(error) => {
-            crate::slog_warn!("rm guard unavailable: {error}");
-            None
-        }
-    }
+        Ok(_) => "its directory cannot be put in PATH".to_owned(),
+        Err(error) => error.to_string(),
+    };
+    // Every command gets here, and the reason rarely goes away by itself.
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| crate::slog_warn!("rm guard unavailable: {problem}"));
+    None
 }
 
 /// Verify the directory and contents selected by AFT, not a path supplied by

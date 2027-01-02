@@ -1,6 +1,10 @@
 #!/bin/sh
+# Written here when AFT installs this script. A calling script's own HOME doesn't
+# count: tests point it at a folder they made and delete that folder at the end.
 account_home=@ACCOUNT_HOME@
-mac_data_volume=@MAC_DATA_VOLUME@
+home=@AFT_HOME@
+# On a Mac, the same folders can also be named through here. Linux has no such folder.
+mac_data_volume=/System/Volumes/Data
 
 # Reduce names as written, without resolving symlinks. Write the result to
 # path instead of stdout so trailing newlines in filenames survive.
@@ -41,10 +45,29 @@ refuse() {
     exit 1
 }
 
-home=
-case ${HOME-} in /*) reduce "$HOME"; home=$path ;; esac
+case $home in /*) reduce "$home"; home=$path ;; esac
 case $account_home in /*) reduce "$account_home"; account_home=$path ;; esac
 [ "$home" != "$account_home" ] || home=
+
+# Most calls name files below the current folder. Unless that folder is / or a home
+# folder, or lies above one, only an absolute name or one with ".." needs a look.
+below=no
+case ${PWD-} in
+    /?*)
+        reduce "$PWD"
+        [ "$path" = / ] || below=yes
+        for protected in "$home" "$account_home" "$mac_data_volume"; do
+            case $protected in "$path"|"$path"/*) below=no ;; esac
+        done
+        ;;
+esac
+
+# An absolute name without "." or ".." parts is safe if it has more parts than a
+# direct entry of a home folder. Reducing each of many thousand names takes seconds.
+deep='/*/?*' rest=$account_home$home
+while :; do
+    case $rest in */*) rest=${rest#*/} deep="/*$deep" ;; *) break ;; esac
+done
 
 # Leave the original argv alone, including options between operands.
 options=yes
@@ -53,6 +76,14 @@ for word do
     case $options:$word in
         yes:--) options=no; continue ;;
         yes:-?*) continue ;;
+    esac
+    case $below:$word in
+        yes:/*|yes:..|yes:../*|yes:*/..|yes:*/../*) ;;
+        yes:*) continue ;;
+    esac
+    case $word in
+        "$mac_data_volume"*|*//*|*/.|*/./*|*/..|*/../*) ;;
+        $deep) continue ;;
     esac
     case $word in
         '') continue ;;
@@ -111,11 +142,13 @@ check_contents "$home" "$home_children"
 check_contents "$account_home" "$account_children"
 
 # Walk PATH explicitly: empty components name the current directory and
-# comparing file identity prevents aliases of this script from recursing.
+# comparing file identity prevents aliases of this script from recursing. The
+# guard of another AFT version is skipped too, or the two would call each other.
 rest=${PATH-}
 while :; do
     dir=${rest%%:*}
     case $dir in
+        */aft-guards/*) candidate= ;;
         /*) candidate=$dir/rm ;;
         '') candidate=./rm ;;
         *) candidate=./$dir/rm ;;
