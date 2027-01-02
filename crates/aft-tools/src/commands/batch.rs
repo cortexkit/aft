@@ -1352,11 +1352,7 @@ mod a03_tests {
                         assert_eq!(reads, usize::from(existed) + usize::from(!preview), "write existed={existed} preview={preview} diff={include_diff} lang={extension}");
                         assert_eq!(
                             edit::A03_SYNTAX_PARSES.with(|count| count.get()),
-                            if preview || extension == "txt" {
-                                0
-                            } else {
-                                1 + usize::from(existed)
-                            }
+                            if preview || extension == "txt" { 0 } else { 1 }
                         );
                         assert_eq!(path.exists(), existed || !preview);
                         if preview && existed {
@@ -1453,7 +1449,7 @@ mod a03_tests {
                 + aft_engine::test_bridge::search_misc::backup::capture_read_count(&path);
             let parses = edit::A03_SYNTAX_PARSES.with(|counter| counter.get());
             eprintln!("A03 batch preview={preview}: handler reads={reads}, syntax parses={parses}");
-            assert_eq!(parses, if preview { 0 } else { 2 });
+            assert_eq!(parses, if preview { 0 } else { 1 });
             assert_eq!(
                 reads,
                 if preview { 1 } else { 2 },

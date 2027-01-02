@@ -1405,6 +1405,40 @@ fn publishing_inside_update_config_panics_instead_of_deadlocking() {
 }
 
 #[test]
+fn config_watch_idle_tick_observes_an_attached_directory_once() {
+    let dir = PathBuf::from("settings");
+    let mut attachment = DirAttachment::new(dir.clone());
+    let observe = |path: &Path| {
+        assert_eq!(path, dir);
+        Some(Some((1, 2)))
+    };
+    assert!(attachment.attach_with_observation(&mut |_| Ok(()), observe));
+
+    let mut reads = 0;
+    let start = Instant::now();
+    let mut now = start;
+    let deadline = start + Duration::from_secs(2);
+    while now < deadline {
+        let wait = config_watch_wait(now, deadline);
+        assert_eq!(wait, Duration::from_secs(1));
+        now += wait;
+        assert!(!attachment.attach_with_observation(
+            &mut |_| panic!("the directory did not change"),
+            |path| {
+                reads += 1;
+                observe(path)
+            },
+        ));
+    }
+    assert_eq!(reads, 2);
+    assert_eq!(
+        config_watch_wait(deadline - Duration::from_millis(100), deadline),
+        Duration::from_millis(100),
+        "an event between ticks must not delay the target recheck"
+    );
+}
+
+#[test]
 fn idle_regular_config_checks_symlinks_only_once_per_two_seconds() {
     let dir = tempfile::tempdir().unwrap();
     let file = std::fs::canonicalize(dir.path()).unwrap().join("aft.jsonc");
@@ -1412,7 +1446,7 @@ fn idle_regular_config_checks_symlinks_only_once_per_two_seconds() {
     let start = Instant::now();
     let mut next_check = start;
     let mut checks = 0;
-    for tick in 0..=30 {
+    for tick in 0..=6 {
         let now = start + CONFIG_WATCH_POLL * tick;
         recheck_config_target(&mut next_check, now, false, |poll_content| {
             checks += 1;
@@ -1420,7 +1454,7 @@ fn idle_regular_config_checks_symlinks_only_once_per_two_seconds() {
             assert!(poll_content);
             false
         });
-        assert_eq!(checks, 1 + tick / 10, "symlink checks at idle tick {tick}");
+        assert_eq!(checks, 1 + tick / 2, "symlink checks at idle tick {tick}");
     }
     assert_eq!(checks, 4, "startup plus three two-second revalidations");
 }
@@ -1441,7 +1475,7 @@ fn config_target_events_refresh_immediately_without_extra_fingerprint_polls() {
     let mut refreshes = 0;
     let mut polls = 0;
     for tick in 0..=10 {
-        let now = start + CONFIG_WATCH_POLL * tick;
+        let now = start + Duration::from_millis(200) * tick;
         let relevant = handle_config_watch_event(&file, &event, &mut attachment, &|| {});
         assert!(
             relevant,
@@ -1706,7 +1740,7 @@ fn config_watch_bounds_a_burst_and_applies_the_last_change() {
 
     let applied = std::cell::RefCell::new(None);
     assert_eq!(
-        receive_config_watch_change(&rx, &file, &mut attachment, None, &|| {
+        receive_config_watch_change(&rx, Duration::ZERO, &file, &mut attachment, None, &|| {
             applied.replace(Some(std::fs::read_to_string(&file).unwrap()));
         }),
         Some(true)
