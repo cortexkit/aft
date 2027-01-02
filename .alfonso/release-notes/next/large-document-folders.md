@@ -1,0 +1,2 @@
+- **In a folder with tens of thousands of documents, the first `grep` shows what it found so far** and says what's still missing. Until now it could end with an error after ten seconds, without any result.
+- **Preparing such a folder takes less than half the computing time.**

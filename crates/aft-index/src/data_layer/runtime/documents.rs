@@ -24,6 +24,7 @@ const REQUEST: &str = "data-layer-document-fill";
 const SLICE_FILES: usize = 32;
 const CHECKPOINT_FILES: usize = 256;
 const CHECKPOINT_AGE: Duration = Duration::from_secs(60);
+const EXIT_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 pub(super) struct Fill {
@@ -139,7 +140,7 @@ impl DataCheckout {
         let work = self.work.clone();
         if std::thread::Builder::new()
             .name("document-checkpoint".into())
-            .spawn(move || work.checkpoint_parked_documents())
+            .spawn(move || work.checkpoint_parked_documents(work.documents.slice.lock()))
             .is_err()
         {
             self.work
@@ -205,11 +206,14 @@ impl Work {
         self.documents
             .checkpoint_requested
             .store(true, Ordering::Release);
-        self.checkpoint_parked_documents();
+        // A document that is being read can take twenty seconds. AFT's end
+        // doesn't wait for it: the next start reads at most a minute's files again.
+        if let Some(slice) = self.documents.slice.try_lock_for(EXIT_WAIT) {
+            self.checkpoint_parked_documents(slice);
+        }
     }
 
-    fn checkpoint_parked_documents(&self) {
-        let _slice = self.documents.slice.lock();
+    fn checkpoint_parked_documents(&self, _slice: parking_lot::MutexGuard<'_, ()>) {
         let mut state = self.documents.state.lock();
         if let Some(settings) = state.settings.clone() {
             let mut round = state.round.take();
