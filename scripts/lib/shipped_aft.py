@@ -511,13 +511,17 @@ class Broker:
         fields(reply, name, ("content", "isError"), ("structuredContent", "errorCode", "held", "refused"))
         require(isinstance(reply["content"], list), f"{name}: expected content parts")
         for part in reply["content"]:
+            if isinstance(part, dict) and part.get("type") == "image":
+                fields(part, f"{name} picture", ("type", "data", "mimeType"), ("alt", "width", "height"))
+                require(part["mimeType"].startswith("image/") and part["data"], f"{name}: empty picture")
+                continue
             fields(part, f"{name} content", ("type", "text"))
             require(part["type"] == "text" and isinstance(part["text"], str), f"{name}: unexpected content {part!r}")
         require("held" not in reply and "refused" not in reply, f"{name}: unexpected deferred reply {reply!r}")
         require(type(reply["isError"]) is bool, f"{name}: invalid isError")
         if reply["isError"]:
             require(isinstance(reply.get("errorCode"), str), f"{name}: missing error code")
-            raise Refused(name, reply["errorCode"], "\n".join(part["text"] for part in reply["content"]),
+            raise Refused(name, reply["errorCode"], "\n".join(part["text"] for part in reply["content"] if part["type"] == "text"),
                           reply.get("structuredContent"))
         require("errorCode" not in reply, f"{name}: errorCode on a successful response")
         if channel in self.personal_channels:
