@@ -103,15 +103,26 @@ pub(super) fn open_grep_file_after_open(
         crate::project_content::reader_bounded_local(path, deadline)?
     };
     after_open();
-    let sniff_bytes = reader.size_at_open().min(1024) as usize;
+    let sniff_bytes = reader.size_at_open().min(aft_documents::HEAD_BYTES as u64) as usize;
     let prefix = reader.chunk(Vec::new(), sniff_bytes)?;
-    if crate::zero_gaps::binary_prefix(&prefix, prefix.len() as u64 == reader.size_at_open()) {
+    #[cfg(test)]
+    container_tests::record_bytes(prefix.len());
+    // Broad grep handles extracted document text separately. An actual
+    // container is not raw text, even if its first block contains no NUL.
+    // A plain text file with the same suffix remains eligible.
+    let container = !named
+        && !authorized_task_artifact
+        && aft_documents::Format::from_name(path).is_some_and(|format| !format.is_mail())
+        && aft_documents::Format::detect(path, &prefix).is_some_and(|format| !format.is_mail());
+    if container
+        || crate::zero_gaps::binary_prefix(&prefix, prefix.len() as u64 == reader.size_at_open())
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             BinaryGrepInput,
         ));
     }
-    if prefix.len() < 1024 {
+    if prefix.len() < aft_documents::HEAD_BYTES {
         return Ok(GrepFileRead::Whole(prefix));
     }
     if crate::large_read::is_large(reader.size_at_open()) && stream() {
@@ -123,8 +134,16 @@ pub(super) fn open_grep_file_after_open(
     crate::large_read::allow_whole(site, path, reader.size_at_open())?;
     // Bound the small branch too: a log can grow after its descriptor opens.
     let remaining = reader.size_at_open().saturating_sub(prefix.len() as u64) as usize;
-    reader.append(prefix, remaining).map(GrepFileRead::Whole)
+    #[cfg(test)]
+    let prefix_bytes = prefix.len();
+    let bytes = reader.append(prefix, remaining)?;
+    #[cfg(test)]
+    container_tests::record_bytes(bytes.len().saturating_sub(prefix_bytes));
+    Ok(GrepFileRead::Whole(bytes))
 }
+
+#[cfg(test)]
+mod container_tests;
 
 /// What [`scan_files`] found and how far it got.
 #[derive(Debug, Default)]
