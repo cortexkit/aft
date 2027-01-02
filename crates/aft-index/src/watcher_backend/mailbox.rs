@@ -76,20 +76,18 @@ impl NativeSender {
 
     /// False means the queue dropped these events and recorded the loss instead.
     pub(super) fn send(&self, events: Events) -> Result<bool, ()> {
-        match self.data.try_send(events) {
-            Ok(()) => {
-                #[cfg(target_os = "linux")]
-                self.wake.kick_worker();
-                Ok(true)
+        // Each mailbox has one reader thread or callback that sends, so nothing
+        // else can fill the last place between this check and the send.
+        if self.data.len() >= NATIVE_QUEUE_CAPACITY {
+            if !self.loss.swap(true, Ordering::AcqRel) {
+                self.wake.signal();
             }
-            Err(TrySendError::Full(_)) => {
-                if !self.loss.swap(true, Ordering::AcqRel) {
-                    self.wake.signal();
-                }
-                Ok(false)
-            }
-            Err(TrySendError::Disconnected(_)) => Err(()),
+            return Ok(false);
         }
+        self.data.send(events).map_err(|_| ())?;
+        #[cfg(target_os = "linux")]
+        self.wake.kick_worker();
+        Ok(true)
     }
 }
 
@@ -102,7 +100,9 @@ pub(super) struct Mailbox {
 }
 
 pub(super) fn channel() -> (NativeSender, Mailbox, Arc<Wake>) {
-    let (data, input) = crossbeam_channel::bounded(NATIVE_QUEUE_CAPACITY);
+    // `send` keeps the limit. A bounded channel would allocate all its places at
+    // once, which is 1 MiB per watched project on Linux, nearly always empty.
+    let (data, input) = crossbeam_channel::unbounded();
     let (signal, wake) = crossbeam_channel::bounded(1);
     let signal = Arc::new(Wake {
         channel: signal,
