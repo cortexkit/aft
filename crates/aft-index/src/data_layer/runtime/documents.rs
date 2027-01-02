@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::SystemTime;
 
 use aft_base::native_stat::NativeStat;
+use aft_documents::list_storage::Publication;
 use aft_documents::Format;
 
 use super::{ClearOnDrop, DataCheckout, Pool, Work};
@@ -16,6 +17,9 @@ use std::time::{Duration, Instant};
 
 pub(super) mod scans;
 
+#[cfg(test)]
+mod tests;
+
 const REQUEST: &str = "data-layer-document-fill";
 const SLICE_FILES: usize = 32;
 const CHECKPOINT_FILES: usize = 256;
@@ -24,6 +28,18 @@ const CHECKPOINT_FILES: usize = 256;
 pub(super) struct Fill {
     running: Arc<AtomicBool>,
     state: parking_lot::Mutex<State>,
+}
+
+impl Fill {
+    fn publish_outside_state<'a, T>(
+        &'a self,
+        state: parking_lot::MutexGuard<'a, State>,
+        write: impl FnOnce() -> T,
+    ) -> (parking_lot::MutexGuard<'a, State>, T) {
+        drop(state);
+        let result = write();
+        (self.state.lock(), result)
+    }
 }
 
 #[derive(Default)]
@@ -231,17 +247,24 @@ impl Work {
                 round.since_write += 1;
             }
         }
+        let current = |state: &State| {
+            state
+                .settings
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &settings))
+        };
         let mut state = self.documents.state.lock();
-        if state
-            .settings
-            .as_ref()
-            .is_none_or(|current| !Arc::ptr_eq(current, &settings))
-        {
+        if !current(&state) {
             return true;
         }
         let done = round.remaining.is_empty();
         if round.changed && (done || state.dirty || round.since_write >= CHECKPOINT_FILES) {
-            if let Err(error) = round.list.publish(&settings.cache, root) {
+            let publication = Publication::reserve(&settings.cache, root);
+            let result;
+            (state, result) = self
+                .documents
+                .publish_outside_state(state, || round.list.publish_reserved(&publication));
+            if let Err(error) = result {
                 tracing::debug!(
                     root = %root.display(),
                     %error,
@@ -250,6 +273,9 @@ impl Work {
             }
             round.since_write = 0;
             round.changed = false;
+            if !current(&state) {
+                return true;
+            }
         }
         if done {
             tracing::info!(

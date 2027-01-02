@@ -1,14 +1,21 @@
 //! Physical storage and cleanup for the opaque per-root lists owned by the index.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 
-use aft_base::atomic_replace::{atomic_replace_with_hooks, NoReplaceHooks, ReplaceSync};
+use aft_base::atomic_replace::{atomic_replace_with_hooks, ReplaceHooks, ReplaceSync};
 use aft_base::cache_location::{pin_cache_child_directory, refuse_durable_cache_write};
 use aft_base::pinned_dir::PinnedDir;
 use aft_base::private_storage;
 use aft_store::Digest128;
+
+#[cfg(test)]
+mod tests;
 
 // Passage counts include headings and authored markers without body text.
 // Older lists counted neither and would skew search scores after an upgrade.
@@ -52,7 +59,84 @@ pub fn load(cache: &Path, root: &Path) -> Option<Vec<u8>> {
         .then_some(payload)
 }
 
-pub fn publish(cache: &Path, root: &Path, payload: &[u8]) -> io::Result<()> {
+type Destination = (PathBuf, PathBuf);
+type Publications = HashMap<Destination, Weak<Mutex<u64>>>;
+static PUBLICATIONS: LazyLock<Mutex<Publications>> = LazyLock::new(Mutex::default);
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Reserve a generation when taking the snapshot, before staging its bytes.
+/// Only overlapping publications need to share the last published generation.
+pub struct Publication {
+    destination: Destination,
+    latest: Arc<Mutex<u64>>,
+    generation: u64,
+}
+
+impl Publication {
+    pub fn reserve(cache: &Path, root: &Path) -> Self {
+        let destination = (cache.to_path_buf(), root.to_path_buf());
+        let mut publications = PUBLICATIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let latest = publications
+            .get(&destination)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                let latest = Arc::new(Mutex::new(0));
+                publications.retain(|_, entry| entry.strong_count() != 0);
+                publications.insert(destination.clone(), Arc::downgrade(&latest));
+                latest
+            });
+        let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        Self {
+            destination,
+            latest,
+            generation,
+        }
+    }
+
+    pub fn publish(&self, payload: &[u8]) -> io::Result<()> {
+        publish(self, payload)
+    }
+}
+
+struct PublishInOrder<'a> {
+    publication: &'a Publication,
+    held: Option<MutexGuard<'a, u64>>,
+}
+
+impl ReplaceHooks for PublishInOrder<'_> {
+    fn sync_file(&mut self, file: &File, _: &Path) -> io::Result<()> {
+        file.sync_all()
+    }
+
+    fn before_rename(&mut self) {}
+
+    fn check_before_rename(&mut self) -> io::Result<()> {
+        let latest = self
+            .publication
+            .latest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *latest >= self.publication.generation {
+            return Err(io::Error::other(
+                "a newer document list is already published",
+            ));
+        }
+        // Keep the generation check and the rename in the same critical section.
+        self.held = Some(latest);
+        Ok(())
+    }
+
+    fn after_rename(&mut self) {
+        if let Some(mut latest) = self.held.take() {
+            *latest = self.publication.generation;
+        }
+    }
+}
+
+fn publish(publication: &Publication, payload: &[u8]) -> io::Result<()> {
+    let (cache, root) = &publication.destination;
     let mut bytes = MAGIC.to_vec();
     serde_json::to_writer(&mut bytes, root)?;
     bytes.push(b'\n');
@@ -72,7 +156,10 @@ pub fn publish(cache: &Path, root: &Path, payload: &[u8]) -> io::Result<()> {
         OsStr::new(&name(root)),
         &bytes,
         ReplaceSync::None,
-        &mut NoReplaceHooks,
+        &mut PublishInOrder {
+            publication,
+            held: None,
+        },
     )
 }
 

@@ -217,7 +217,16 @@ impl DocumentList {
     }
 
     pub fn publish(&self, cache: &Path, root: &Path) -> std::io::Result<()> {
-        disk::publish(self, cache, root)
+        self.publish_reserved(&aft_documents::list_storage::Publication::reserve(
+            cache, root,
+        ))
+    }
+
+    pub(crate) fn publish_reserved(
+        &self,
+        publication: &aft_documents::list_storage::Publication,
+    ) -> std::io::Result<()> {
+        publication.publish(&serde_json::to_vec(self)?)
     }
 
     pub(crate) fn has_path(&self, relative: &Path) -> bool {

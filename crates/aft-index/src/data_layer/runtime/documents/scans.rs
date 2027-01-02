@@ -113,27 +113,31 @@ impl Work {
     }
 
     fn save_scan_round(&self, settings: &Arc<Settings>, mut round: Round) {
+        let still_current = |state: &State| {
+            !state.dirty
+                && state
+                    .settings
+                    .as_ref()
+                    .is_some_and(|now| Arc::ptr_eq(now, settings))
+        };
         let mut state = self.documents.state.lock();
-        if !state.dirty
-            && state
-                .settings
-                .as_ref()
-                .is_some_and(|now| Arc::ptr_eq(now, settings))
+        if !still_current(&state) {
+            return;
+        }
+        if round.since_write > 0
+            && (round.remaining.is_empty() || round.since_write >= CHECKPOINT_FILES)
         {
-            if round.since_write > 0
-                && (round.remaining.is_empty() || round.since_write >= CHECKPOINT_FILES)
-            {
-                if round
-                    .list
-                    .publish(&settings.cache, self.checkout.root())
-                    .is_ok()
-                {
-                    round.since_write = 0;
-                }
+            let publication = Publication::reserve(&settings.cache, self.checkout.root());
+            let result;
+            (state, result) = self
+                .documents
+                .publish_outside_state(state, || round.list.publish_reserved(&publication));
+            if result.is_ok() {
+                round.since_write = 0;
             }
-            if !round.remaining.is_empty() {
-                state.scans = Some(round);
-            }
+        }
+        if still_current(&state) && !round.remaining.is_empty() {
+            state.scans = Some(round);
         }
     }
 
