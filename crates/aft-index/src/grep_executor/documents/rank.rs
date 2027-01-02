@@ -377,6 +377,8 @@ impl Corpus {
     }
 
     pub fn ranked(self) -> Vec<Hit> {
+        #[cfg(feature = "test-support")]
+        let rank_started = Instant::now();
         if self.hits.is_empty() {
             return Vec::new();
         }
@@ -411,6 +413,8 @@ impl Corpus {
                 },
             )
             .collect();
+        #[cfg(feature = "test-support")]
+        let sort_started = Instant::now();
         hits.sort_unstable_by(|a, b| {
             b.exact
                 .cmp(&a.exact)
@@ -418,6 +422,14 @@ impl Corpus {
                 .then_with(|| a.file.cmp(&b.file))
                 .then_with(|| a.byte_offset.cmp(&b.byte_offset))
         });
+        #[cfg(feature = "test-support")]
+        if std::env::var_os("AFT_BENCH_DOCUMENT_PHASES").is_some() {
+            eprintln!(
+                "document_phase search_rank_ms={:.3} search_hit_sort_ms={:.3}",
+                rank_started.elapsed().as_secs_f64() * 1000.0,
+                sort_started.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         hits
     }
 }

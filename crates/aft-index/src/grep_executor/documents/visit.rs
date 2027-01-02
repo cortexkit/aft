@@ -10,6 +10,42 @@ use super::{scope, GrepParams, GrepScope, PathFilters, PictureSelection};
 use crate::data_layer::host::IndexHost;
 use crate::document_list::{source, DocumentIdentity, DocumentList};
 
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+struct Work(std::sync::atomic::AtomicU64);
+
+#[cfg(feature = "test-support")]
+impl Work {
+    fn time<T>(&self, enabled: bool, action: impl FnOnce() -> T) -> T {
+        if !enabled {
+            return action();
+        }
+        let start = Instant::now();
+        let value = action();
+        self.0.fetch_add(
+            start.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        value
+    }
+
+    fn ms(&self) -> f64 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6
+    }
+}
+
+#[cfg(not(feature = "test-support"))]
+#[derive(Default)]
+struct Work;
+
+#[cfg(not(feature = "test-support"))]
+impl Work {
+    #[inline]
+    fn time<T>(&self, _: bool, action: impl FnOnce() -> T) -> T {
+        action()
+    }
+}
+
 #[derive(Default)]
 pub struct DocumentReport {
     pub handled_paths: HashSet<PathBuf>,
@@ -156,27 +192,41 @@ pub(super) fn scan_documents(
     parallel_mail: bool,
 ) -> Option<DocumentReport> {
     let scans = aft_documents::SCANS_SUPPORTED && ctx.config().documents_scans;
-    let candidates = scope::candidates(
-        ctx,
-        scope,
-        project,
-        filters,
-        params,
-        named_files,
-        named_formats,
-        pictures,
-        scans,
-        note.is_some(),
-        deadline,
-        reuse_walk,
-    )?;
+    let profile =
+        cfg!(feature = "test-support") && std::env::var_os("AFT_BENCH_DOCUMENT_PHASES").is_some();
+    let (discover, load, stat, filter, cached, matching) = (
+        Work::default(),
+        Work::default(),
+        Work::default(),
+        Work::default(),
+        Work::default(),
+        Work::default(),
+    );
+    let candidates = discover.time(profile, || {
+        scope::candidates(
+            ctx,
+            scope,
+            project,
+            filters,
+            params,
+            named_files,
+            named_formats,
+            pictures,
+            scans,
+            note.is_some(),
+            deadline,
+            reuse_walk,
+        )
+    })?;
     let cache = ctx.cache_dir();
     let mut lists = HashMap::new();
-    for candidate in &candidates.files {
-        lists
-            .entry(candidate.list_root.clone())
-            .or_insert_with(|| (DocumentList::load(&cache, &candidate.list_root), false));
-    }
+    load.time(profile, || {
+        for candidate in &candidates.files {
+            lists
+                .entry(candidate.list_root.clone())
+                .or_insert_with(|| (DocumentList::load(&cache, &candidate.list_root), false));
+        }
+    });
     let io = crate::bounded_io::capture();
     let fence = crate::data_layer::read_fence::capture();
     let cancellation = crate::executor::current_job_cancellation();
@@ -184,6 +234,8 @@ pub(super) fn scan_documents(
         Instant::now() >= deadline
             || crate::search_index::cancelled(cancellation.as_ref()).is_some()
     };
+    #[cfg(feature = "test-support")]
+    let warm_started = Instant::now();
     let warm: Vec<_> = candidates
         .files
         .par_iter()
@@ -250,7 +302,7 @@ pub(super) fn scan_documents(
                 } else {
                     None
                 };
-                let stamp = match open(path, deadline) {
+                let stamp = match stat.time(profile, || open(path, deadline)) {
                     Ok(stamp) => stamp,
                     Err(error) => return Lookup::Error(error),
                 };
@@ -272,21 +324,29 @@ pub(super) fn scan_documents(
                     None
                 };
                 let identity = updated.as_ref().or(identity);
-                if let Some(identity) =
-                    identity.filter(|identity| !picture_pending && !may_match(path, identity))
-                {
+                if let Some(identity) = identity.filter(|identity| {
+                    !picture_pending && !filter.time(profile, || may_match(path, identity))
+                }) {
                     return Lookup::Filtered(identity.leaves_out_words());
                 }
                 let known = saved.map(|(_, answer)| answer).or_else(|| {
-                    identity.and_then(|identity| source::known(&cache, identity, scans))
+                    identity.and_then(|identity| {
+                        cached.time(profile, || source::known(&cache, identity, scans))
+                    })
                 });
                 match known {
-                    Some(answer) => looked_up(answer, path, &stopped, &visit),
+                    Some(answer) => looked_up(answer, path, &stopped, &|path, text| {
+                        matching.time(profile, || visit(path, text))
+                    }),
                     None => missed(candidate),
                 }
             })
         })
         .collect();
+    #[cfg(feature = "test-support")]
+    if profile {
+        eprintln!("document_phase lane={} candidates={} discover_ms={:.3} list_ms={:.3} warm_ms={:.3} stat_work_ms={:.3} filter_work_ms={:.3} cache_work_ms={:.3} match_work_ms={:.3}", if reuse_walk { "grep" } else { "search" }, candidates.files.len(), discover.ms(), load.ms(), warm_started.elapsed().as_secs_f64()*1000.0, stat.ms(), filter.ms(), cached.ms(), matching.ms());
+    }
     let read_cold =
         |path: &Path, batch: Option<&source::SearchBatch>, picture: Option<PictureRead<'_>>| {
             if stopped() {

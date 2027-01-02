@@ -277,11 +277,20 @@ pub(super) fn candidates(
         return None;
     }
     let mut files = files.into_values().collect::<Vec<_>>();
+    #[cfg(feature = "test-support")]
+    let sort_started = Instant::now();
     files.sort_unstable_by(|a, b| {
         b.modified
             .cmp(&a.modified)
             .then_with(|| a.path.cmp(&b.path))
     });
+    #[cfg(feature = "test-support")]
+    if std::env::var_os("AFT_BENCH_DOCUMENT_PHASES").is_some() {
+        eprintln!(
+            "document_phase candidate_sort_ms={:.3}",
+            sort_started.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     let mut documents = 0;
     let admission_limit = document_limit();
     let mut excess_mail = Vec::new();
