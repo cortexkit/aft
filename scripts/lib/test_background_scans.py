@@ -50,12 +50,16 @@ class BackgroundScanTests(unittest.TestCase):
         replies = [
             {"id": "configure", "success": True},
             {"id": "grep", "success": True, "text": "8732 2436 7352 1254 3107"},
+            {"id": "grep", "success": True, "matches": [
+                {"place": f"page {page}, scan", "match_text": number}
+                for page, number in enumerate("8732 2436 7352 1254 3107".split(), 1)
+            ]},
         ]
         aft = SimpleNamespace(stdin=io.StringIO(), stdout=map(json.dumps, replies))
         with patch("time.sleep"):
             self.assertTrue(SCAN["check"](aft, ROOT, ROOT))
         sent = list(map(json.loads, aft.stdin.getvalue().splitlines()))
-        self.assertEqual([frame["command"] for frame in sent], ["configure", "grep"])
+        self.assertEqual([frame["command"] for frame in sent], ["configure", "grep", "grep"])
 
     def test_only_a_confirmed_and_unrecovered_download_failure_is_retryable(self):
         network = "ONNX Runtime install failed error=ONNX Runtime HTTP request failed"

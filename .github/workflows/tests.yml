@@ -272,6 +272,7 @@ jobs:
           python3 scripts/ci-run-parallel.py --jobs 4 <<'COMMANDS'
           bash scripts/land-pr.test.sh
           python3 -m unittest discover -s scripts/lib -p test_workflow_gates.py -v
+          python3 -m unittest discover -s scripts/lib -p test_background_scans.py -v
           python3 -m unittest discover -s scripts/lib -p test_merge_queue_workflow.py -v
           bash scripts/train-push.test.sh
           python3 -m unittest discover -s scripts/lib -p test_rust_gate_collection.py -v

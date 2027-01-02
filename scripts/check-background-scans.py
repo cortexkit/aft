@@ -104,7 +104,10 @@ def check(aft, base, project):
         time.sleep(min(10, max(0, end - time.monotonic())))
         # Only grep: read, outline or zoom could read the pages themselves.
         reply = ask("grep", pattern=NUMBERS, path=str(project))
-        numbers = set(re.findall(NUMBERS, reply.get("text", "")))
+        numbers = {
+            row["match_text"] for row in reply.get("matches", [])
+            if row.get("place", "").endswith(", scan") and re.fullmatch(NUMBERS, row.get("match_text", ""))
+        }
         if len(numbers) >= 5:
             print(f"AFT found scan text in the background: {', '.join(sorted(numbers))}.")
             return True
