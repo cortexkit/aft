@@ -147,6 +147,13 @@ def pictures(binary, work, env):
         route = aft.bind(project, "app-pictures")
         reply = aft.tool(route, "read", {"path": "card.heic"}, timeout=60)
         require(any(part["type"] == "image" for part in reply["content"]), f"no picture from HEIC: {text_parts(reply)}")
+        # Apple's text recognition can't run on a virtual Mac, such as GitHub's. Run
+        # this by hand on a real Mac before a release.
+        virtual = subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.hv_vmm_present"], text=True)
+        if virtual.strip() == "1":
+            print(f"PASS AFT {aft.version}: the app reads iPhone pictures")
+            print("Scanned pages not tried: a virtual Mac can't recognise text.")
+            return
         # The first use of Apple's text recognition on a computer loads its model.
         deadline = time.monotonic() + 240
         while True:
