@@ -51,7 +51,7 @@ struct Accumulator {
 
 pub use scope::PictureSelection;
 pub use scope::{is_plain, Omitted};
-pub use visit::{scan, scan_with_notes, DocumentReport, PictureRead};
+pub use visit::{scan, scan_with_notes, DocumentReport, FilterDecision, PictureRead};
 
 /// A grep matcher that shares the original-file access check and text read
 /// with passage ranking.
@@ -138,6 +138,7 @@ pub fn search(
     pictures: &PictureSelection,
     pattern: &CompiledPattern,
     deadline: Instant,
+    probe: impl Fn(&Path, Instant) -> std::io::Result<Option<aft_base::native_stat::NativeStat>> + Sync,
     open: impl Fn(&Path, Instant) -> std::io::Result<Option<aft_base::native_stat::NativeStat>> + Sync,
     read: impl Fn(
             &Path,
@@ -161,9 +162,16 @@ pub fn search(
         pictures,
         deadline,
         true,
+        probe,
         open,
         read,
-        |_, identity| matches.may_match(identity),
+        |_, identity| {
+            if matches.may_match(identity) {
+                FilterDecision::Read
+            } else {
+                FilterDecision::Reject(Default::default())
+            }
+        },
         |path, text| matches.visit(path, text),
         None::<fn(&Path, &str)>,
         true,

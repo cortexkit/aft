@@ -42,10 +42,34 @@ pub struct DocumentList {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Entry {
+pub(crate) struct Entry {
     stamp: NativeStat,
     observed_ns: u128,
     identity: DocumentIdentity,
+}
+
+impl Entry {
+    pub(crate) fn filter_identity(&self) -> Option<&DocumentIdentity> {
+        // A path-only rejection cannot emit a named incomplete-text or failure notice.
+        matches!(&self.identity, DocumentIdentity::Document {
+            format, version, failure: None, leaves_out_words: false, trigrams: Some(_), ..
+        } if *version == format.version())
+        .then_some(&self.identity)
+    }
+
+    pub(crate) fn known(&self, current: &NativeStat) -> Option<&DocumentIdentity> {
+        if let DocumentIdentity::Document {
+            format, version, ..
+        } = self.identity
+        {
+            if version != format.version() {
+                return None;
+            }
+        }
+        self.stamp
+            .reusable(current, self.observed_ns)
+            .then_some(&self.identity)
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -249,8 +273,8 @@ impl DocumentList {
         publication.publish(&serde_json::to_vec(self)?)
     }
 
-    pub(crate) fn has_path(&self, relative: &Path) -> bool {
-        self.entries.contains_key(relative)
+    pub(crate) fn entry(&self, relative: &Path) -> Option<&Entry> {
+        self.entries.get(relative)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -258,19 +282,7 @@ impl DocumentList {
     }
 
     pub fn known(&self, relative: &Path, current: &NativeStat) -> Option<&DocumentIdentity> {
-        let entry = self.entries.get(relative)?;
-        if let DocumentIdentity::Document {
-            format, version, ..
-        } = entry.identity
-        {
-            if version != format.version() {
-                return None;
-            }
-        }
-        entry
-            .stamp
-            .reusable(current, entry.observed_ns)
-            .then_some(&entry.identity)
+        self.entry(relative)?.known(current)
     }
 
     /// Record the path stamp of the opened file, not a fresh stat of the name

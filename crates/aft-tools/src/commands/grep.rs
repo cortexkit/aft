@@ -339,6 +339,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
                 &pictures,
                 &compiled,
                 super::document::deadline(),
+                documents::stamp_path,
                 documents::stamp,
                 documents::read_with_batch,
             )

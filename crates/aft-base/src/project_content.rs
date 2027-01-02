@@ -823,6 +823,30 @@ pub fn open_with_metadata(path: &Path) -> std::io::Result<(std::fs::File, std::f
     crate::task_temp_reads::open_with_metadata(path, observed_file)
 }
 
+/// Observe regular local source metadata for a negative document filter. The
+/// observation cannot authorize a read, a linked source, or a confined open.
+pub fn stamp_for_document_rejection(
+    path: &Path,
+) -> std::io::Result<Option<crate::native_stat::NativeStat>> {
+    if is_excluded_file_by_path(path)
+        || crate::network_share::outside_allowance(path)
+        || crate::task_temp_reads::check_path(path)?.is_some()
+    {
+        return Ok(None);
+    }
+    let metadata = crate::live_db_files::candidate_metadata(path)?;
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    crate::cloud_files::require_local_metadata(path, &metadata)?;
+    if crate::live_db_files::is_live_sqlite_file_with_metadata(path, Some(&metadata)) {
+        return Ok(None);
+    }
+    Ok(crate::native_stat::NativeStat::for_observed_regular_path(
+        path, &metadata,
+    ))
+}
+
 // Return whether this check observed a regular file, not just a symlink.
 fn admit(path: &Path, file_type: Option<&std::fs::FileType>) -> std::io::Result<bool> {
     admit_using(

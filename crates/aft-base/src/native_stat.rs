@@ -104,6 +104,32 @@ impl NativeStat {
             ))
         }
     }
+
+    /// Stamp a regular path without opening it for content. Links need the
+    /// checked open path instead; the metadata here must be from lstat.
+    pub(crate) fn for_observed_regular_path(path: &Path, metadata: &fs::Metadata) -> Option<Self> {
+        if !metadata.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        return Self::from_unix_metadata(metadata, path).ok();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            };
+            let unsuitable = FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY;
+            if metadata.file_attributes() & unsuitable != 0 {
+                return None;
+            }
+            return windows_stat(path)
+                .ok()
+                .filter(|stat| stat.mode & unsuitable == 0);
+        }
+        #[cfg(not(any(unix, windows)))]
+        None
+    }
     pub fn reusable(&self, current: &Self, observed_ns: u128) -> bool {
         self.reuse_supported
             && self == current
