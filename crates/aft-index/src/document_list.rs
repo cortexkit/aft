@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 pub use disk::DocumentSnapshot;
 
-pub const MAX_DOCUMENTS: usize = 20_000;
+pub const MAX_DOCUMENTS: usize = 100_000;
 
 /// Document admission is fixed in production. Benchmark binaries may raise
 /// the ceiling to measure unchanged discovery and extraction at larger sizes.

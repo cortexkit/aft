@@ -1,2 +1,3 @@
 - **In a folder with tens of thousands of documents, the first `grep` shows what it found so far** and says what's still missing. Until now it could end with an error after ten seconds, without any result.
 - **Preparing such a folder takes less than half the computing time.**
+- **AFT now searches the newest 100,000 documents in a folder, up from 20,000,** with a smaller saved list and faster repeat searches for rare words.
