@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -17,7 +17,10 @@ use serde::Serialize;
 use crate::scans::ScanLayer;
 use crate::{process::MAX_ANSWER_BYTES, DocumentError, DocumentText, Format, ScanSummary};
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
-use crate::{scans::ScanPage, Limits};
+use crate::{
+    scans::{ScanPage, ScanReading, ScanUpdate},
+    Limits,
+};
 
 pub(crate) type Cached = Result<Arc<DocumentText>, DocumentError>;
 const MAX_CACHE_BYTES: u64 = 2 << 30;
@@ -28,20 +31,66 @@ const MAX_SCAN_HEADER: usize = 2048;
 
 /// Compressed bytes written since this process last tried to trim each root.
 #[derive(Default)]
-pub(crate) struct Writes(HashMap<PathBuf, u64>);
+pub(crate) struct Writes {
+    bytes: HashMap<PathBuf, u64>,
+    #[cfg(windows)]
+    folders: Option<WriteFolders>,
+}
 
 impl Writes {
     fn should_trim(&mut self, root: &Path, written: u64) -> bool {
-        if let Some(total) = self.0.get_mut(root) {
+        if let Some(total) = self.bytes.get_mut(root) {
             *total = total.saturating_add(written);
             if *total < TRIM_INTERVAL_BYTES {
                 return false;
             }
             *total = 0;
         } else {
-            self.0.insert(root.to_owned(), 0);
+            self.bytes.insert(root.to_owned(), 0);
         }
         true
+    }
+}
+
+/// Keep only one document write namespace and its two-digit shards open.
+/// An identity check at reuse catches a removal, exchange, or remount, and the
+/// atomic publication still checks the shard around creation and rename.
+#[cfg(windows)]
+struct WriteFolders {
+    root: Arc<PinnedDir>,
+    shards: HashMap<String, Arc<PinnedDir>>,
+}
+
+#[cfg(windows)]
+impl Writes {
+    fn write_folders(
+        &mut self,
+        root: &Path,
+        shard: &str,
+    ) -> io::Result<(Arc<PinnedDir>, Arc<PinnedDir>)> {
+        let path = root.join(shard);
+        refuse_durable_cache_write(&path)?;
+        if self.folders.as_ref().is_none_or(|held| {
+            held.root.path() != root || held.root.ensure_current_identity().is_err()
+        }) {
+            self.folders = None;
+            private_storage::create_dir_all(root)?;
+            self.folders = Some(WriteFolders {
+                root: Arc::new(pin_cache_child_directory(root)?),
+                shards: HashMap::new(),
+            });
+        }
+        let held = self.folders.as_mut().unwrap();
+        if let Some(dir) = held.shards.get(shard) {
+            if dir.ensure_current_identity().is_ok() {
+                return Ok((Arc::clone(&held.root), Arc::clone(dir)));
+            }
+            held.shards.remove(shard);
+        }
+        private_storage::create_dir_all(&path)?;
+        let dir = Arc::new(pin_cache_child_directory(&path)?);
+        held.shards.insert(shard.to_owned(), Arc::clone(&dir));
+        Ok((Arc::clone(&held.root), dir))
     }
 }
 
@@ -125,10 +174,56 @@ impl Key {
 
     pub(crate) fn put_shared(&self, result: &Cached, writes: &Mutex<Writes>) {
         if is_cacheable(result) {
+            #[cfg(windows)]
+            let _ = self.write_windows(result, MAX_CACHE_BYTES, writes);
+            #[cfg(not(windows))]
             let _ = self.write_and_trim(result, MAX_CACHE_BYTES, |written| {
                 writes.lock().unwrap().should_trim(&self.root, written)
             });
         }
+    }
+
+    #[cfg(windows)]
+    fn write_windows(
+        &self,
+        result: &Cached,
+        budget: u64,
+        writes: &Mutex<Writes>,
+    ) -> io::Result<()> {
+        let bytes = encode(&result.as_ref().map(Arc::as_ref))?;
+        if bytes.len() as u64 > budget {
+            return Ok(());
+        }
+        let (shard, name) = self.location();
+        let (root, dir) = writes.lock().unwrap().write_folders(&self.root, &shard)?;
+        let lock_name = OsStr::new("write.lock");
+        let lock = match root.open_file(lock_name, true) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match root.open_new_file(lock_name) {
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        root.open_file(lock_name, true)?
+                    }
+                    created => created?,
+                }
+            }
+            opened => opened?,
+        };
+        // Native-text entries are whole replacements. Other publishers can
+        // proceed, but trimming must not remove one of their temporary files.
+        lock.lock_shared()?;
+        root.ensure_current_identity()?;
+        let mut trim_due = false;
+        Self::publish(&root, &dir, OsStr::new(&name), &bytes, budget, |written| {
+            trim_due = writes.lock().unwrap().should_trim(&self.root, written);
+            false
+        })?;
+        if trim_due {
+            lock.unlock()?;
+            lock.lock()?;
+            root.ensure_current_identity()?;
+            trim(&root, budget)?;
+        }
+        Ok(())
     }
 
     fn write(&self, result: &Cached, budget: u64, writes: &mut Writes) -> io::Result<()> {
@@ -198,10 +293,11 @@ impl Key {
         &self,
         recogniser: &str,
         page: u32,
-        result: ScanPage,
+        update: impl Into<ScanUpdate>,
         base: &DocumentText,
         writes: &mut Writes,
     ) -> io::Result<ScanLayer> {
+        let update = update.into();
         let (_, legacy) = self.scan_location(recogniser);
         // Old versions look only for the old name. Keep that file intact so
         // they can still use their text or recognise the page independently.
@@ -212,21 +308,18 @@ impl Key {
             let mut layer = open(name)
                 .or_else(|| open(OsStr::new(&legacy)))
                 .unwrap_or_default();
-            let old = layer.0.get(&page);
+            let old = layer.pages.get(&page);
             let refresh = old.is_some_and(ScanPage::needs_geometry)
-                && (matches!(&result, ScanPage::Text { geometry: Some(_), .. })
-                    || matches!((old, &result), (Some(ScanPage::Rejected(_)), ScanPage::Rejected(metrics)) if metrics.turns.is_some()));
+                && (matches!(&update.reading, ScanReading::Verdict(ScanPage::Text { geometry: Some(_), .. }))
+                    || matches!((old, &update.reading), (Some(ScanPage::Rejected(_)), ScanReading::Verdict(ScanPage::Rejected(metrics))) if metrics.turns.is_some()));
             let remaining = Limits::default()
                 .text_bytes
                 .saturating_sub(base.text.len())
                 .saturating_sub(layer.text_cost() - old.map_or(0, ScanPage::text_cost));
-            if old.is_none() || refresh && result.text_cost() <= remaining {
-                layer.0.insert(page, if result.text_cost() <= remaining {
-                    result
-                } else {
-                    ScanPage::Unreadable
-                });
-                layer.1.0.remove(&page);
+            let fits = matches!(&update.reading, ScanReading::Verdict(result) if result.text_cost() <= remaining);
+            let retry = update.retry_marked && layer.reader_failed_pages.contains(&page);
+            if old.is_none() || retry || refresh && fits {
+                layer.record(page, update, remaining);
                 self.publish_scan(root, dir, name, &layer, base, |written| {
                     writes.should_trim(&self.root, written)
                 })?;
@@ -252,8 +345,8 @@ impl Key {
                 .ok()
                 .and_then(scan_payload)
                 .unwrap_or_default();
-            if layer.0.contains_key(&page) {
-                layer.1 .0.insert(page, result);
+            if layer.pages.contains_key(&page) {
+                layer.model.0.insert(page, result);
                 // As in `put_shared`, the counter is locked after the shard.
                 self.publish_scan(root, dir, name, &layer, base, |written| {
                     writes.lock().unwrap().should_trim(&self.root, written)
@@ -287,12 +380,13 @@ impl Key {
         let mut bytes = (header.len() as u16).to_le_bytes().to_vec();
         bytes.extend_from_slice(ContentKey::of(&header).digest().as_bytes());
         bytes.extend_from_slice(&header);
-        if layer.1 .0.is_empty() {
-            bytes.extend_from_slice(&encode(&layer.0)?);
+        if layer.model.0.is_empty() && layer.reader_failed_pages.is_empty() {
+            bytes.extend_from_slice(&encode(&layer.pages)?);
         } else {
             bytes.extend_from_slice(&encode(&ScanArchive {
-                scan: &layer.0,
-                model: &layer.1,
+                scan: &layer.pages,
+                model: &layer.model,
+                reader_failed_pages: layer.reader_failed_pages.clone(),
             })?);
         }
         if bytes.len() as u64 <= MAX_CACHE_BYTES {
@@ -360,6 +454,8 @@ fn scan_header(mut file: impl Read) -> Option<Vec<u8>> {
 struct ScanArchive<Scans, Model> {
     scan: Scans,
     model: Model,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    reader_failed_pages: BTreeSet<u32>,
 }
 
 fn scan_payload(mut file: impl Read) -> Option<ScanLayer> {
@@ -367,12 +463,16 @@ fn scan_payload(mut file: impl Read) -> Option<ScanLayer> {
     let value: serde_json::Value = decode(file)?;
     if value.get("scan").is_some() {
         let archive: ScanArchive<_, _> = serde_json::from_value(value).ok()?;
-        Some(ScanLayer(archive.scan, archive.model))
+        Some(ScanLayer {
+            pages: archive.scan,
+            model: archive.model,
+            reader_failed_pages: archive.reader_failed_pages,
+        })
     } else {
-        Some(ScanLayer(
-            serde_json::from_value(value).ok()?,
-            Default::default(),
-        ))
+        Some(ScanLayer {
+            pages: serde_json::from_value(value).ok()?,
+            ..ScanLayer::default()
+        })
     }
 }
 
@@ -567,6 +667,102 @@ fn scan_shard(
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn document_cache_native_writes_reuse_pins_and_repin_replaced_shards() {
+        let directory =
+            private_storage::create_temp_dir_in(&std::env::temp_dir(), "aft-cache-pins").unwrap();
+        let content = ContentKey::of(b"one shard");
+        let first = Key::new(directory.path(), Format::Word, content);
+        let second = Key::new(directory.path(), Format::Pdf, content);
+        let (shard, _) = first.location();
+        let writes = Mutex::new(Writes::default());
+        let cached = Err(DocumentError::Protected);
+
+        first.put_shared(&cached, &writes);
+        let (root, dir) = {
+            let writes = writes.lock().unwrap();
+            let folders = writes.folders.as_ref().unwrap();
+            (
+                Arc::clone(&folders.root),
+                Arc::clone(&folders.shards[&shard]),
+            )
+        };
+        second.put_shared(&cached, &writes);
+        {
+            let writes = writes.lock().unwrap();
+            let folders = writes.folders.as_ref().unwrap();
+            assert!(Arc::ptr_eq(&root, &folders.root));
+            assert!(Arc::ptr_eq(&dir, &folders.shards[&shard]));
+        }
+        assert_eq!(second.get(), Some(cached.clone()));
+
+        let moved = directory.path().join("retired");
+        std::fs::rename(dir.path(), &moved).unwrap();
+        let third = Key::new(directory.path(), Format::Email, content);
+        third.put_shared(&cached, &writes);
+        assert_eq!(third.get(), Some(cached));
+        assert!(!moved.join(third.location().1).exists());
+        let writes = writes.lock().unwrap();
+        let folders = writes.folders.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&root, &folders.root));
+        assert!(!Arc::ptr_eq(&dir, &folders.shards[&shard]));
+    }
+
+    #[test]
+    fn scan_sidecar_reader_failure_is_unreadable_to_old_readers() {
+        use crate::{GapKind, Locator, PartKind, TextBuilder};
+
+        let directory =
+            private_storage::create_temp_dir_in(&std::env::temp_dir(), "aft-scan-cache").unwrap();
+        let key = Key::new(
+            directory.path(),
+            Format::Pdf,
+            ContentKey::of(b"broken reader"),
+        );
+        let mut builder = TextBuilder::new(1_000);
+        builder.begin(
+            PartKind::Page,
+            "page 1",
+            None,
+            1,
+            Locator::Page { number: 1 },
+        );
+        builder.gap(GapKind::PageWithoutText, Some("page 1".into()), 1);
+        let base = builder.finish(Format::Pdf, None);
+        key.keep_scan(
+            "test-scan",
+            1,
+            ScanUpdate {
+                reading: ScanReading::ReaderFailed,
+                retry_marked: false,
+            },
+            &base,
+            &mut Writes::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            key.scans("test-scan").unwrap().reader_failed_pages,
+            BTreeSet::from([1])
+        );
+
+        // AFT 0.91 and 0.92 take the archive branch when the payload has a
+        // `scan` member. Their archive decoder sees only these two members.
+        #[derive(serde::Deserialize)]
+        struct OldArchive {
+            scan: std::collections::BTreeMap<u32, ScanPage>,
+            model: crate::page_model::ModelLayer,
+        }
+        let (shard, name) = key.scan_location("test-scan-geometry-1");
+        let mut file = std::fs::File::open(key.root.join(shard).join(name)).unwrap();
+        scan_header(&mut file).unwrap();
+        let value: serde_json::Value = decode(file).unwrap();
+        assert_eq!(value["reader_failed_pages"], serde_json::json!([1]));
+        let old: OldArchive = serde_json::from_value(value).unwrap();
+        assert!(matches!(old.scan[&1], ScanPage::Unreadable));
+        assert!(old.model.0.is_empty());
+    }
+
     #[test]
     fn scan_sidecar_publishes_filter_with_text_without_rewriting_the_native_cache() {
         use crate::{GapKind, Locator, PartKind, TextBuilder};
@@ -651,15 +847,15 @@ mod tests {
                 &mut writes,
             )
             .unwrap();
-        assert!(!refreshed.0[&1].needs_geometry());
+        assert!(!refreshed.pages[&1].needs_geometry());
         let saved = key.scans("macos-sample-1").unwrap();
         assert!(
-            matches!(&saved.0[&1], ScanPage::Text { geometry: Some(geometry), .. } if geometry.turns == 2 && geometry.boxes == [[0.1, 0.2, 0.3, 0.4]])
+            matches!(&saved.pages[&1], ScanPage::Text { geometry: Some(geometry), .. } if geometry.turns == 2 && geometry.boxes == [[0.1, 0.2, 0.3, 0.4]])
         );
         assert!(new_path.exists());
         assert_eq!(std::fs::read(old_path).unwrap(), legacy_bytes);
 
-        let counted = writes.0[&key.root];
+        let counted = writes.bytes[&key.root];
         let writes = Mutex::new(writes);
         key.keep_page_model("macos-sample-1", 1, crate::page_model::SavedPage {
             fingerprint: "page-model-v1".into(), blocks_version: 1,
@@ -668,15 +864,15 @@ mod tests {
             blocks: vec![crate::page_model::Rect([3, 5, 120, 110])],
         }, &base, &writes).unwrap();
         // It adds to the same count, so a page alone doesn't walk the cache.
-        assert!(writes.lock().unwrap().0[&key.root] > counted);
+        assert!(writes.lock().unwrap().bytes[&key.root] > counted);
         let layered = key.scans("macos-sample-1").unwrap();
-        assert_eq!(layered.1 .0[&1].fingerprint, "page-model-v1");
+        assert_eq!(layered.model.0[&1].fingerprint, "page-model-v1");
         assert_eq!(
-            layered.1 .0[&1].blocks,
+            layered.model.0[&1].blocks,
             [crate::page_model::Rect([3, 5, 120, 110])]
         );
         assert!(
-            matches!(&layered.0[&1], ScanPage::Text { text, .. } if text == "peculiar zebras 437")
+            matches!(&layered.pages[&1], ScanPage::Text { text, .. } if text == "peculiar zebras 437")
         );
         let merged = layered.apply(&base).unwrap();
         assert!(merged.text.contains("| quince | 437 |"));
@@ -807,9 +1003,9 @@ mod tests {
         // every write would have removed one of the files already.
         assert_eq!(first.get(), Some(error.clone()));
         assert_eq!(second.get(), Some(error.clone()));
-        assert_eq!(writes.0.get(&first.root), Some(&bytes));
+        assert_eq!(writes.bytes.get(&first.root), Some(&bytes));
         assert!(writes.should_trim(&first.root.join("other"), bytes));
-        assert_eq!(writes.0.get(&first.root), Some(&bytes));
+        assert_eq!(writes.bytes.get(&first.root), Some(&bytes));
 
         assert!(!writes.should_trim(&first.root, TRIM_INTERVAL_BYTES - 2 * bytes));
         let old = SystemTime::now() - 2 * TOUCH_INTERVAL;
@@ -826,6 +1022,6 @@ mod tests {
         assert!(first.get().is_none());
         assert!(second.get().is_none());
         assert_eq!(third.get(), Some(error));
-        assert_eq!(writes.0.get(&third.root), Some(&0));
+        assert_eq!(writes.bytes.get(&third.root), Some(&0));
     }
 }

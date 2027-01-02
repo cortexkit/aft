@@ -59,7 +59,7 @@ impl DocumentReader {
     pub fn simple_page(&self, cache: &Path, content: ContentKey, page: u32) -> Option<SimplePage> {
         use crate::scans::ScanPage;
         let mut layer = Key::new(cache, Format::Pdf, content).scans(version())?;
-        match layer.0.remove(&page)? {
+        match layer.pages.remove(&page)? {
             ScanPage::Text {
                 text,
                 geometry: Some(geometry),
@@ -100,8 +100,8 @@ impl DocumentReader {
     ) -> Option<SavedPage> {
         Key::new(cache, Format::Pdf, content)
             .scans(version())?
-            .1
-             .0
+            .model
+            .0
             .remove(&page)
     }
 
@@ -155,6 +155,9 @@ impl DocumentReader {
             deadline,
             None,
         )?
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()?
+        .ok()?
         else {
             return None;
         };

@@ -6,9 +6,7 @@ use super::super::{
 };
 use super::*;
 use cortexkit_role_tool_provider::{call::SchemaPin, views::ViewChange};
-use occipital_lang::chat::{
-    self, CallItem, Change, Entry, Fold, Item, ItemKind, Settings, Stretches,
-};
+use occipital_lang::chat;
 use occipital_lang::Profile;
 use serde_json::Value;
 
@@ -183,75 +181,83 @@ fn read_side_picture_pages_keep_the_previous_view_and_only_replace_the_reply_for
 }
 
 #[test]
-fn read_side_bash_kill_folds_only_confirmed_stops_as_stopped() {
-    let records = [
-        "bash-kill-stopped",
-        "bash-kill-already-finished",
-        "bash-kill-not-stopped",
-    ]
-    .map(|case| fixture(case, "001-record.json"));
-    for (count, tried) in [
-        (3, "Tried to stop 2 commands"),
-        (4, "Tried to stop 3 commands"),
+fn read_side_bash_kill_describes_only_confirmed_stops_as_stopped() {
+    for (case, expected) in [
+        (Some("bash-kill-stopped"), "Stopped"),
+        (Some("bash-kill-already-finished"), "Tried to stop"),
+        (Some("bash-kill-not-stopped"), "Tried to stop"),
+        (None, "Tried to stop"),
     ] {
-        let calls: Vec<_> = (0..count)
-            .map(|i| {
-                (
-                    "bash_kill",
-                    records.get(i).map(|frame| &frame["arguments"]["body"]),
-                )
-            })
-            .collect();
-        assert_eq!(
-            folded(&calls),
-            ["Stopped 1 command", tried],
-            "{count} calls"
+        let frame = case.map(|case| fixture(case, "001-record.json"));
+        let words = call_words(
+            "bash_kill",
+            frame.as_ref().map(|frame| &frame["arguments"]["body"]),
         );
+        assert_eq!(words.verb, expected, "{case:?}");
+        assert_eq!(words.one.as_deref(), Some("command"), "{case:?}");
+        assert_eq!(words.many.as_deref(), Some("commands"), "{case:?}");
     }
 }
 
 #[test]
-fn read_side_folded_lines_match_recorded_outcomes() {
+fn read_side_call_words_match_recorded_outcomes() {
     let mut mismatches = Vec::new();
-    for (case, expected) in [
-        ("bash-kill-already-finished", "Tried to stop 1 command"),
-        ("bash-kill-not-stopped", "Tried to stop 1 command"),
-        ("bash-kill-stopped", "Stopped 1 command"),
-        ("bash-status-exit-0", "Checked on 1 command"),
-        ("bash-status-exit-101", "Checked on 1 command"),
-        ("bash-status-not-found", "Checked on 1 command"),
-        ("bash-status-running", "Checked on 1 command"),
-        ("bash-status-stopped", "Checked on 1 command"),
-        ("bash-watch-exit-0", "Waited for 1 command"),
-        ("bash-watch-still-running", "Waited for 1 command"),
-        ("bash-watch-timed-out", "Waited for 1 command"),
-        ("glob-files", "Searched"),
-        ("glob-no-files", "Searched"),
-        ("grep-matches", "Searched"),
-        ("grep-no-matches", "Searched"),
-        ("outline-file", "Read 1 file"),
-        ("outline-files", "Listed 1 folder"),
-        ("outline-folder", "Listed 1 folder"),
-        ("outline-not-found", "Tried to read 1 file"),
-        ("read-failed", "Tried to read 1 file"),
-        ("read-file", "Read 1 file"),
-        ("read-folder", "Listed 1 folder"),
-        ("read-issue", "Read 1 issue"),
-        ("read-lines", "Read 1 file"),
-        ("read-not-allowed", "Tried to read 1 file"),
-        ("read-not-found", "Tried to read 1 file"),
-        ("read-one-line", "Read 1 file"),
-        ("read-picture", "Read 1 file"),
-        ("read-pull-request", "Read 1 pull request"),
-        ("search-no-results", "Searched"),
-        ("search-results", "Searched"),
-        ("zoom-symbols", "Read 1 file"),
+    let command = Some(("command", "commands"));
+    let file = Some(("file", "files"));
+    let folder = Some(("folder", "folders"));
+    for (case, verb, objects) in [
+        ("bash-kill-already-finished", "Tried to stop", command),
+        ("bash-kill-not-stopped", "Tried to stop", command),
+        ("bash-kill-stopped", "Stopped", command),
+        ("bash-status-exit-0", "Checked on", command),
+        ("bash-status-exit-101", "Checked on", command),
+        ("bash-status-not-found", "Checked on", command),
+        ("bash-status-running", "Checked on", command),
+        ("bash-status-stopped", "Checked on", command),
+        ("bash-watch-exit-0", "Waited for", command),
+        ("bash-watch-still-running", "Waited for", command),
+        ("bash-watch-timed-out", "Waited for", command),
+        ("glob-files", "Searched", None),
+        ("glob-no-files", "Searched", None),
+        ("grep-matches", "Searched", None),
+        ("grep-no-matches", "Searched", None),
+        ("outline-file", "Read", file),
+        ("outline-files", "Listed", folder),
+        ("outline-folder", "Listed", folder),
+        ("outline-not-found", "Tried to read", file),
+        ("read-failed", "Tried to read", file),
+        ("read-file", "Read", file),
+        ("read-folder", "Listed", folder),
+        ("read-issue", "Read", Some(("issue", "issues"))),
+        ("read-lines", "Read", file),
+        ("read-not-allowed", "Tried to read", file),
+        ("read-not-found", "Tried to read", file),
+        ("read-one-line", "Read", file),
+        ("read-picture", "Read", file),
+        (
+            "read-pull-request",
+            "Read",
+            Some(("pull request", "pull requests")),
+        ),
+        ("search-no-results", "Searched", None),
+        ("search-results", "Searched", None),
+        ("zoom-symbols", "Read", file),
     ] {
         let frame = fixture(case, "001-record.json");
         let meta = fixture(case, "case.json");
         let tool = meta["tool"].as_str().unwrap();
-        let actual = folded(&[(tool, Some(&frame["arguments"]["body"]))]);
-        if actual != [expected] {
+        let actual = call_words(tool, Some(&frame["arguments"]["body"]));
+        let actual = (
+            actual.verb.as_str(),
+            actual.one.as_deref(),
+            actual.many.as_deref(),
+        );
+        let expected = (
+            verb,
+            objects.map(|(one, _)| one),
+            objects.map(|(_, many)| many),
+        );
+        if actual != expected {
             mismatches.push(format!("{case}: expected {expected:?}; got {actual:?}"));
         }
     }
@@ -259,15 +265,18 @@ fn read_side_folded_lines_match_recorded_outcomes() {
 }
 
 #[test]
-fn read_side_folds_missing_records_and_failed_zoom_as_attempts() {
+fn read_side_call_words_describe_missing_records_and_failed_zoom_as_attempts() {
     for tool in ["read", "outline", "zoom"] {
-        assert_eq!(folded(&[(tool, None)]), ["Tried to read 1 file"], "{tool}");
+        let words = call_words(tool, None);
+        assert_eq!(words.verb, "Tried to read", "{tool}");
+        assert_eq!(words.one.as_deref(), Some("file"), "{tool}");
+        assert_eq!(words.many.as_deref(), Some("files"), "{tool}");
     }
     let failed_zoom = json!({"outcome":"error", "path":"src/display.rs", "targetCount":1});
-    assert_eq!(
-        folded(&[("zoom", Some(&failed_zoom)), ("zoom", None)]),
-        ["Tried to read 2 files"]
-    );
+    let words = call_words("zoom", Some(&failed_zoom));
+    assert_eq!(words.verb, "Tried to read");
+    assert_eq!(words.one.as_deref(), Some("file"));
+    assert_eq!(words.many.as_deref(), Some("files"));
 }
 
 fn fixture(case: &str, file: &str) -> Value {
@@ -279,41 +288,8 @@ fn fixture(case: &str, file: &str) -> Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
-fn folded(calls: &[(&str, Option<&Value>)]) -> Vec<String> {
-    let mut items = Vec::new();
-    let mut words = BTreeMap::new();
-    for (i, &(tool, record)) in calls.iter().enumerate() {
-        let key = format!("call-{i}");
-        let view = view(pin_for(tool).unwrap()).unwrap();
-        let summary = serde_json::to_value(view.summary.as_ref().unwrap()).unwrap();
-        words.insert(
-            key.clone(),
-            chat::call_words(tool, Some(&summary), record, None),
-        );
-        items.push(Item {
-            id: key.clone(),
-            kind: ItemKind::Call,
-            message_id: "tool-calls".into(),
-            call: Some(CallItem {
-                key,
-                tool: tool.into(),
-                ..CallItem::default()
-            }),
-            of: None,
-        });
-    }
-    let update = Fold::new(Settings {
-        kinds: BTreeMap::new(),
-        stretches: Stretches::Collapsed,
-    })
-    .update(Change {
-        replace: Some(items),
-        words,
-        reaches_start: Some(true),
-        ..Change::default()
-    });
-    let [Entry::Stretch(stretch)] = update.entries.as_slice() else {
-        panic!("expected one stretch: {update:?}");
-    };
-    stretch.phrases.clone()
+fn call_words(tool: &str, record: Option<&Value>) -> chat::Words {
+    let view = view(pin_for(tool).unwrap()).unwrap();
+    let summary = serde_json::to_value(view.summary.as_ref().unwrap()).unwrap();
+    chat::call_words(tool, Some(&summary), record, None)
 }

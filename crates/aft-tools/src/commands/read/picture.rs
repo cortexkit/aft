@@ -141,7 +141,8 @@ pub(super) fn start(
                     &base,
                 );
             }
-            let saved = reader.with_saved_scans(&cache, content, Arc::clone(&base));
+            let (saved, retry) =
+                reader.with_saved_scans_for_open(&cache, content, Arc::clone(&base));
             let publish = |text: Arc<DocumentText>| {
                 if text
                     .parts
@@ -157,8 +158,9 @@ pub(super) fn start(
             let already_shown = publish(Arc::clone(&saved));
             for page in saved
                 .scan_candidates()
-                .take(MAX_PAGES)
                 .map(|page| page.number)
+                .chain(retry)
+                .take(MAX_PAGES)
             {
                 let Some(text) = reader.read_scan(ScanInput {
                     root: &cache,

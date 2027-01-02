@@ -1,0 +1,9 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "note": "On Windows, a word search in documents pauses the background reading of the same folder and saves what it read. Rows, their order and the ranking of passages stay the same on every system."
+}

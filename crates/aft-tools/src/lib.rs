@@ -94,6 +94,8 @@ pub(crate) use aft_engine::callgraph;
 pub(crate) use aft_engine::callgraph_store;
 pub(crate) use aft_engine::calls;
 pub(crate) use aft_engine::checkpoint;
+#[doc(hidden)]
+pub mod call_image_types;
 pub mod capture;
 #[doc(hidden)]
 pub mod command_lane_policy;

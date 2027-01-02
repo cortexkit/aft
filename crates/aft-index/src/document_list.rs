@@ -126,6 +126,11 @@ pub enum DocumentIdentity {
 }
 
 impl DocumentIdentity {
+    /// Proof for saved native text, before any separately cached scan is added.
+    pub fn from_native_text(content: ContentKey, text: &DocumentText) -> Self {
+        Self::from_content(text.format, content, None).with_text(text)
+    }
+
     pub fn from_content(
         format: Format,
         content: ContentKey,

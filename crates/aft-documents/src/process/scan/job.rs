@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use super::recogniser::{Ended, Supervisor};
 use super::PortablePaths;
 use super::{scans_can_fill, version, ScanInput, ScanUnavailable};
 use crate::cache::{Key, Writes};
-use crate::scans::ScanPage;
+use crate::scans::{ScanPage, ScanReading, ScanUpdate};
 use crate::{DocumentText, Format, Limits};
 use std::{sync::Arc, time::Instant};
 
@@ -29,6 +29,7 @@ static LAST_ENDED: Mutex<Option<(ScanKey, Ended)>> = Mutex::new(None);
 
 #[derive(Default)]
 struct Flight {
+    idle: bool,
     result: Mutex<Option<Option<Arc<DocumentText>>>>,
     done: Condvar,
 }
@@ -112,7 +113,7 @@ impl DocumentReader {
     ) -> (Option<String>, usize, Option<f32>, Option<f64>) {
         let key = Key::new(cache, Format::Pdf, content);
         let layer = key.scans(version());
-        let (error, metrics) = match layer.as_ref().and_then(|layer| layer.0.get(&page)) {
+        let (error, metrics) = match layer.as_ref().and_then(|layer| layer.pages.get(&page)) {
             Some(ScanPage::Failed(reason)) => (Some(reason.to_string()), None),
             Some(ScanPage::Rejected(metrics) | ScanPage::Text { metrics, .. }) => {
                 (None, Some(metrics))
@@ -164,7 +165,7 @@ impl DocumentReader {
             || !base
                 .scan_candidates()
                 .any(|candidate| candidate.number == page)
-            || (idle && !scans_can_fill())
+            || (idle && !idle_power())
         {
             return None;
         }
@@ -172,26 +173,29 @@ impl DocumentReader {
             foreground();
         }
         let key = Key::new(root, base.format, content);
-        if let Some(layer) = key.scans(version()).filter(|layer| {
-            layer
-                .0
-                .get(&page)
-                .is_some_and(|page| !geometry || !page.needs_geometry())
-        }) {
-            return layer.apply(&base).map(Arc::new);
-        }
         let key = (key, page);
+        // A geometry refresh follows the open's simple scan. It must not
+        // spend another attempt when that scan just reported a reader failure.
+        let retry_marked = !idle && !geometry;
         static DISPATCH: OnceLock<Option<Dispatch>> = OnceLock::new();
-        let dispatch = DISPATCH.get_or_init(Dispatch::start).as_ref()?;
-        let flight = {
+        loop {
+            if let Some(layer) = key
+                .0
+                .scans(version())
+                .filter(|layer| layer.saved_page(page, retry_marked, geometry))
+            {
+                return layer.apply(&base).map(Arc::new);
+            }
+            let dispatch = DISPATCH.get_or_init(Dispatch::start).as_ref()?;
             let mut flights = dispatch.flights.lock().unwrap();
-            if let Some(flight) = flights.get(&key) {
-                Arc::clone(flight)
-            } else {
+            let Some(flight) = flights.get(&key).cloned() else {
                 if idle && !flights.is_empty() {
                     return None;
                 }
-                let answer = Arc::new(Flight::default());
+                let answer = Arc::new(Flight {
+                    idle,
+                    ..Flight::default()
+                });
                 dispatch
                     .tx
                     .try_send(Work {
@@ -210,10 +214,17 @@ impl DocumentReader {
                     })
                     .ok()?;
                 flights.insert(key, Arc::clone(&answer));
-                answer
+                drop(flights);
+                return answer.wait(deadline);
+            };
+            drop(flights);
+            let result = flight.wait(deadline);
+            // Idle work may have been cancelled or left a failure mark just
+            // as the foreground opened this page. Check what it saved first.
+            if idle || !flight.idle || Instant::now() >= deadline {
+                return result;
             }
-        };
-        flight.wait(deadline)
+        }
     }
 }
 
@@ -266,23 +277,25 @@ impl Work {
             ..
         } = self;
         let mut current = key.scans(version()).unwrap_or_default();
-        if current
-            .0
-            .get(&page)
-            .is_some_and(|page| !geometry || !page.needs_geometry())
-        {
+        let idle = idle_epoch.is_some();
+        let retry_marked = !idle && !geometry;
+        if current.saved_page(page, retry_marked, geometry) {
             return current.apply(&base).map(Arc::new);
         }
+        let retry_marked = retry_marked && current.reader_failed_pages.contains(&page);
         let keep_running = idle_check(idle_epoch);
         if !keep_running() {
             return None;
         }
         let deadline = Instant::now() + super::super::DOCUMENT_TIMEOUT;
-        let picture = request_raster(reader, bytes, base.format, page, deadline, idle_epoch)?;
-        let page_result = match picture {
-            Picture::Blank => ScanPage::Blank,
-            Picture::Unreadable => ScanPage::Unreadable,
-            Picture::Image(pixels) => {
+        let raster = request_raster(reader, bytes, base.format, page, deadline, idle_epoch)?;
+        // The raster worker owns the deadline. Waiting for its answer lets us
+        // save a time-limit failure even after the caller has stopped waiting.
+        let page_result = match raster.recv().ok()? {
+            Err(_) => None,
+            Ok(Picture::Blank) => Some(ScanPage::Blank),
+            Ok(Picture::Unreadable) => Some(ScanPage::Unreadable),
+            Ok(Picture::Image(pixels)) => {
                 if !keep_running() {
                     return None;
                 }
@@ -297,7 +310,7 @@ impl Work {
                 #[cfg(target_os = "macos")]
                 let result = recogniser.read(&root, idle_epoch.is_some(), pixels, &keep_running);
                 match result {
-                    Ok(Some(result)) => result,
+                    Ok(Some(result)) => Some(result),
                     Ok(None) => {
                         #[cfg(any(target_os = "linux", windows))]
                         {
@@ -317,23 +330,29 @@ impl Work {
                         }
                         // This process has stopped trying; show the ordinary
                         // gap but don't save it as a verdict about the page.
-                        current.0.insert(page, ScanPage::Unreadable);
+                        current.pages.insert(page, ScanPage::Unreadable);
                         return current.apply(&base).map(Arc::new);
                     }
                 }
             }
         };
-        let page_result = if base.format.is_picture() {
-            page_result.for_picture()
-        } else {
-            page_result
-        };
         // The character count helps classify pictures but is not part of the
         // saved scan format.
-        let page_result = page_result.without_character_count();
-        key.keep_scan(version(), page, page_result.clone(), &base, writes)
+        let reading = page_result.map_or(ScanReading::ReaderFailed, |page| {
+            let page = if base.format.is_picture() {
+                page.for_picture()
+            } else {
+                page
+            };
+            ScanReading::Verdict(page.without_character_count())
+        });
+        let update = ScanUpdate {
+            reading,
+            retry_marked,
+        };
+        key.keep_scan(version(), page, update.clone(), &base, writes)
             .unwrap_or_else(|_| {
-                current.0.insert(page, page_result);
+                current.record(page, update, usize::MAX);
                 current
             })
             .apply(&base)
@@ -348,7 +367,7 @@ pub(super) fn request_raster(
     page: u32,
     deadline: Instant,
     idle_epoch: Option<u64>,
-) -> Option<Picture> {
+) -> Option<mpsc::Receiver<Result<Picture, transport::ReaderFailure>>> {
     let request = wire::Request {
         format,
         limits: Limits::default(),
@@ -382,13 +401,11 @@ pub(super) fn request_raster(
         .ok()?;
         queue.bytes += size;
     }
-    pixels
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .ok()?
+    Some(pixels)
 }
 
 fn idle_check(epoch: Option<u64>) -> impl Fn() -> bool {
-    let power = Cell::new((Instant::now(), epoch.is_none() || scans_can_fill()));
+    let power = Cell::new((Instant::now(), epoch.is_none() || idle_power()));
     move || {
         let Some(epoch) = epoch else { return true };
         if FOREGROUND.load(Ordering::Relaxed) != epoch {
@@ -396,11 +413,17 @@ fn idle_check(epoch: Option<u64>) -> impl Fn() -> bool {
         }
         let (checked, mut plugged_in) = power.get();
         if checked.elapsed() >= Duration::from_millis(250) {
-            plugged_in = scans_can_fill();
+            plugged_in = idle_power();
             power.set((Instant::now(), plugged_in));
         }
         plugged_in
     }
+}
+
+fn idle_power() -> bool {
+    // The test reader exercises idle requests without relying on the test
+    // machine's power source. The release check uses the real policy.
+    cfg!(test) || scans_can_fill()
 }
 
 pub(in crate::process) struct RasterJob {
@@ -408,7 +431,7 @@ pub(in crate::process) struct RasterJob {
     pub(in crate::process) bytes: Vec<u8>,
     deadline: Instant,
     idle_epoch: Option<u64>,
-    answer: mpsc::Sender<Option<Picture>>,
+    answer: mpsc::Sender<Result<Picture, transport::ReaderFailure>>,
 }
 
 pub(in crate::process) fn render(
@@ -425,19 +448,45 @@ pub(in crate::process) fn render(
     if job.request.format == Format::Heic {
         let picture =
             super::heic::raster(job.bytes, job.idle_epoch.is_some(), deadline, &keep_running);
-        let _ = job.answer.send(picture);
+        if let Some(picture) = picture {
+            let _ = job.answer.send(Ok(picture));
+        }
         return;
     }
+    let format = job.request.format;
     let result = ready_child(child, deadline)
+        .map_err(|_| transport::ReaderFailure::Start)
         .and_then(|reader| reader.scan(job.request, job.bytes, deadline, &keep_running));
     if job.idle_epoch.is_some() || !matches!(&result, Ok(Some(_))) {
         // An idle raster request lowers the child thread's operating-system
         // priority. A subsequent tool should get a foreground reader.
         *child = None;
     }
-    let _ = job.answer.send(match result {
-        Ok(result) => result,
-        Err(_) if !keep_running() => None,
-        Err(_) => Some(Picture::Unreadable),
-    });
+    match result {
+        Ok(Some(picture)) => {
+            let _ = job.answer.send(Ok(picture));
+        }
+        Err(reason) if keep_running() => {
+            warn_reader_failed(format, reason, job.idle_epoch.is_some());
+            let _ = job.answer.send(Err(reason));
+        }
+        _ => {}
+    }
+}
+
+fn warn_reader_failed(format: Format, failure: transport::ReaderFailure, idle: bool) {
+    use transport::ReaderFailure;
+    static WARNED: AtomicU8 = AtomicU8::new(0);
+    let bit = 1 << (failure as u8);
+    if WARNED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        let reason = match failure {
+            ReaderFailure::Start => "start",
+            ReaderFailure::Ended => "ended",
+            ReaderFailure::Protocol => "protocol",
+            ReaderFailure::Time => "time_limit",
+            #[cfg(target_os = "macos")]
+            ReaderFailure::Memory => "memory_limit",
+        };
+        tracing::warn!(format = ?format, reason, idle, "The document reader failed while drawing a scanned page");
+    }
 }

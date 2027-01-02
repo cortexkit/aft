@@ -11,6 +11,7 @@
 //! A retired checkout loses nothing but time: its next use finds no
 //! publication and builds one, from a sibling checkout when there is one.
 
+use std::ffi::OsString;
 use std::time::{Duration, SystemTime};
 
 use aft_base::clock_pass::{begin_age_pass, Pass};
@@ -364,6 +365,8 @@ impl CleaningPass {
 /// Checkouts no pass may retire.
 struct InUse {
     ids: HashSet<CheckoutId>,
+    /// The families that open folders read, by checkout.
+    families: HashMap<CheckoutId, HashSet<OsString>>,
     /// Folders of repositories with an open session: every checkout in one
     /// is that session's.
     folders: Vec<PathBuf>,
@@ -372,10 +375,20 @@ struct InUse {
 
 impl InUse {
     fn new(roots: &[PathBuf], retire_unused: bool) -> Self {
-        let bound = newest_bound_checkouts()
-            .iter()
-            .map(|checkout| checkout.root().to_path_buf())
-            .collect::<Vec<_>>();
+        let mut families = HashMap::<_, HashSet<_>>::new();
+        let mut bound = Vec::new();
+        for checkout in newest_bound_checkouts() {
+            let root = checkout.root();
+            // Only by the name it was opened with: another spelling of the
+            // folder can lead to a different folder by now.
+            if let Some(family) = checkout.checkout().family_dir().file_name() {
+                families
+                    .entry(checkout.checkout().checkout)
+                    .or_default()
+                    .insert(family.to_owned());
+            }
+            bound.push(root.to_path_buf());
+        }
         let mut ids = HashSet::new();
         let mut folders = Vec::new();
         for root in roots.iter().chain(&bound) {
@@ -389,9 +402,22 @@ impl InUse {
         }
         Self {
             ids,
+            families,
             folders,
             retire_unused,
         }
+    }
+
+    /// Whether the folder of `checkout` is open with another family than the
+    /// one in `family`. A checkout is named by its folder, so the family that
+    /// the folder had before (its history was deepened or replaced, or an
+    /// update names shallow clones another way) holds the same name. The
+    /// folder does not read that one any more, and it would otherwise stay
+    /// for as long as the folder is in use.
+    fn left(&self, checkout: CheckoutId, family: &Path) -> bool {
+        self.families
+            .get(&checkout)
+            .is_some_and(|open| !family.file_name().is_some_and(|name| open.contains(name)))
     }
 
     fn holds(&self, root: Option<&Path>) -> bool {
@@ -1078,7 +1104,8 @@ fn to_retire(
         let note_used = || {
             let _ = family.note_used(state.checkout, request.now);
         };
-        if in_use.ids.contains(&state.checkout) {
+        let left = in_use.left(state.checkout, family.dir());
+        if !left && in_use.ids.contains(&state.checkout) {
             note_used();
             continue;
         }
@@ -1094,7 +1121,7 @@ fn to_retire(
             // replaced what was known of the older one. So it is in use.
             None => continue,
         };
-        if in_use.holds(root.as_deref()) {
+        if !left && in_use.holds(root.as_deref()) {
             note_used();
             continue;
         }

@@ -83,6 +83,96 @@ fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(8)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(super) fn fixture_scan(bytes: &[u8], idle: bool, out: &mut impl io::Write) -> io::Result<bool> {
+    let kind = match bytes {
+        b"made-up:idle-scan-dies" if !idle => 2, // Blank.
+        b"made-up:scan-undrawable" => 3,         // Unreadable.
+        b"made-up:idle-scan-dies" | b"made-up:scan-always-dies" => {
+            // Start the image frame, then end before it contains a raster.
+            out.write_all(&[1, 1, 0, 0, 0])?;
+            out.flush()?;
+            std::process::exit(1);
+        }
+        _ => return Ok(false),
+    };
+    out.write_all(&[kind])?;
+    out.flush()?;
+    Ok(true)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn scan_reader_failure_gets_one_foreground_retry() {
+    use crate::{GapKind, Locator, PartKind, TextBuilder};
+
+    let dir =
+        aft_base::private_storage::create_temp_dir_in(&std::env::temp_dir(), "aft-scan-failure")
+            .unwrap();
+    let root = dir.path();
+    let mut builder = TextBuilder::new(1_000);
+    builder.begin(
+        PartKind::Page,
+        "page 1",
+        None,
+        1,
+        Locator::Page { number: 1 },
+    );
+    builder.gap(GapKind::PageWithoutText, Some("page 1".into()), 1);
+    let base = Arc::new(builder.finish(Format::Pdf, None));
+    let reader = DocumentReader::new(IDLE_TIMEOUT, DOCUMENT_TIMEOUT);
+    let submit = |reader: &DocumentReader, bytes: &[u8], idle| {
+        reader
+            .read_scan(ScanInput {
+                root,
+                content: ContentKey::of(bytes),
+                bytes,
+                base: Arc::clone(&base),
+                page: 1,
+                idle,
+                deadline: deadline(),
+                #[cfg(any(target_os = "linux", windows))]
+                prepare: |_| panic!("the fixture never returns an image to recognise"),
+                #[cfg(any(target_os = "linux", windows))]
+                model_storage: root,
+            })
+            .expect("saved scan result")
+    };
+    for (bytes, marked, clears_gap) in [
+        (&b"made-up:idle-scan-dies"[..], true, true),
+        (&b"made-up:scan-always-dies"[..], true, false),
+        (&b"made-up:scan-undrawable"[..], false, false),
+    ] {
+        let content = ContentKey::of(bytes);
+        let cached = DocumentReader::new(IDLE_TIMEOUT, DOCUMENT_TIMEOUT);
+        let failed = submit(&reader, bytes, true);
+        assert_eq!(failed.gaps[0].kind, GapKind::ScanUnreadable);
+        assert_eq!(failed.scan_candidates().count(), 0);
+        let (saved, retry) = reader.with_saved_scans_for_open(root, content, Arc::clone(&base));
+        assert_eq!(failed, saved);
+        assert_eq!(retry.contains(&1), marked);
+        assert_eq!(submit(&cached, bytes, true), failed);
+        assert!(
+            cached.worker.lock().unwrap().is_none(),
+            "idle read must use the saved verdict"
+        );
+
+        let retried = submit(&cached, bytes, false);
+        assert_eq!(cached.worker.lock().unwrap().is_some(), marked);
+        assert_eq!(retried.gaps.is_empty(), clears_gap);
+        let (saved, retry) = reader.with_saved_scans_for_open(root, content, Arc::clone(&base));
+        assert_eq!(retried, saved);
+        assert!(retry.is_empty());
+
+        let finished = DocumentReader::new(IDLE_TIMEOUT, DOCUMENT_TIMEOUT);
+        assert_eq!(submit(&finished, bytes, false), retried);
+        assert!(
+            finished.worker.lock().unwrap().is_none(),
+            "no third raster request"
+        );
+    }
+}
+
 fn submit(
     reader: &DocumentReader,
     root: &Path,

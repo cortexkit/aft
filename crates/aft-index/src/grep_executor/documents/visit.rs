@@ -217,6 +217,29 @@ pub(super) fn scan_documents(
     note: Option<impl Fn(&Path, &str) + Sync>,
     parallel_mail: bool,
 ) -> Option<DocumentReport> {
+    #[cfg(windows)]
+    let _foreground = {
+        let current = ctx.data_checkout();
+        let mut seen = HashSet::new();
+        scope
+            .roots
+            .iter()
+            .filter_map(|root| {
+                root.held_source
+                    .as_ref()
+                    .map(|source| &source.0.checkout)
+                    .or_else(|| {
+                        if root.is_external {
+                            None
+                        } else {
+                            current.as_ref()
+                        }
+                    })
+            })
+            .filter(|checkout| seen.insert(std::sync::Arc::as_ptr(checkout)))
+            .map(|checkout| checkout.prioritize_document_search())
+            .collect::<Vec<_>>()
+    };
     let scans = aft_documents::SCANS_SUPPORTED && ctx.config().documents_scans;
     let profile =
         cfg!(feature = "test-support") && std::env::var_os("AFT_BENCH_DOCUMENT_PHASES").is_some();

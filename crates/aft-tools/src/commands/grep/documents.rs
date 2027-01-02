@@ -5,6 +5,7 @@ use std::time::Instant;
 use aft_base::native_stat::NativeStat;
 use aft_documents::Format;
 use aft_index::document_list::source::{self, Outcome, ReadOutcome};
+use aft_index::document_list::DocumentIdentity;
 
 #[cfg(test)]
 mod discovery_tests;
@@ -184,19 +185,42 @@ pub(in crate::commands) fn read_with_batch(
             remembered: stamp.zip(identity),
         });
     }
-    let input: Option<Input> = optional(crate::bounded_io::with_optional_read(|| {
-        crate::bounded_io::run(path, Some(deadline), |path| checked(&path)?.prepare())
-    }))?;
+    let (input, stamp): (Option<Input>, Option<NativeStat>) =
+        optional(crate::bounded_io::with_optional_read(|| {
+            crate::bounded_io::run(path, Some(deadline), move |path| {
+                let opened = checked(&path)?;
+                let before = matches!(format, Some(Format::Word | Format::Pdf))
+                    .then(|| {
+                        NativeStat::from_open_file_metadata(opened.file(), opened.metadata(), &path)
+                            .ok()
+                    })
+                    .flatten();
+                let input = opened.prepare()?;
+                // The read still supplies its answer if the file changed. Only
+                // stable bytes can supply a stamp for a future search or scan.
+                let stable = before.filter(|stamp| {
+                    NativeStat::read_open_file(opened.file(), &path)
+                        .as_ref()
+                        .ok()
+                        == Some(stamp)
+                });
+                Ok((input, stable))
+            })
+        }))?;
+    let mut remembered = None;
     Ok(ReadOutcome {
-        answer: match input
-            .map(|input| input.resolve_with_saved_scans(cache, Mode::Read(deadline), scans))
-        {
+        answer: match input.map(|input| {
+            input.resolve_observing_native(cache, Mode::Read(deadline), scans, |content, text| {
+                remembered =
+                    stamp.map(|stamp| (stamp, DocumentIdentity::from_native_text(content, text)));
+            })
+        }) {
             None => Outcome::NotDocument,
             Some(document::Outcome::Text(text)) => Outcome::Text(text),
             Some(document::Outcome::Pending) => Outcome::Pending,
             Some(document::Outcome::Error(reason)) => Outcome::Failed(reason),
         },
-        remembered: None,
+        remembered,
     })
 }
 
@@ -368,6 +392,110 @@ mod tests {
             SLOW_MAIL.set(None);
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn document_grep_saves_a_mixed_pdfs_native_text_for_background_scans() {
+        use aft_documents::{DocumentReader, GapKind, Locator, PartKind, TextBuilder};
+        use aft_index::document_list::DocumentList;
+        use aft_store::ContentKey;
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempfile::tempdir().unwrap();
+        // The saved list header uses the canonical path spelling,
+        // including the verbatim path prefix on Windows.
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("mixed.pdf");
+        let bytes = b"%PDF-1.4\nfixture for cached native and scanned text";
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let ctx = crate::test_context(
+            crate::context::default_language_provider_factory(),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                storage_dir: Some(store.path().to_path_buf()),
+                documents_scans: true,
+                ..Default::default()
+            },
+        );
+        let cache = crate::root_cache::cache_root(&ctx.config());
+        let mut builder = TextBuilder::new(1_000);
+        builder.begin(
+            PartKind::Page,
+            "page 1",
+            None,
+            1,
+            Locator::Page { number: 1 },
+        );
+        builder.line("native needle");
+        builder.begin(
+            PartKind::Page,
+            "page 2",
+            None,
+            1,
+            Locator::Page { number: 2 },
+        );
+        builder.gap(GapKind::PageWithoutText, Some("page 2".into()), 1);
+        let native = builder.finish(Format::Pdf, None);
+        let key = ContentKey::of(bytes);
+        let reader = DocumentReader::global();
+        reader.keep_for_test(&cache, key, native.clone());
+        let grep = |pattern: &str| {
+            let req = serde_json::from_value(
+                json!({"id":"mixed-pdf", "command":"grep", "pattern":pattern}),
+            )
+            .unwrap();
+            super::super::handle_grep(&req, &ctx)
+        };
+        let reply = grep("native needle");
+        assert!(reply.success, "{:?}", reply.data);
+        assert_eq!(reply.data["total_matches"], 1, "{:?}", reply.data);
+
+        let list = DocumentList::load(&cache, &root);
+        let stamp = NativeStat::read(&path).unwrap();
+        let saved = list
+            .known(Path::new("mixed.pdf"), &stamp)
+            .unwrap_or_else(|| {
+                panic!("grep did not save a usable entry at {root:?} for {stamp:?}")
+            });
+        assert_eq!(
+            json!(saved),
+            json!(DocumentIdentity::from_native_text(key, &native))
+        );
+        let Some(Outcome::Text(text_for_fill)) = source::known(&cache, saved, true) else {
+            panic!("the saved entry did not retain the native PDF text");
+        };
+        assert_eq!(
+            text_for_fill
+                .scan_candidates()
+                .map(|page| page.number)
+                .collect::<Vec<_>>(),
+            [2]
+        );
+
+        // A saved scan can answer the next search without replacing the
+        // native proof the fill needs if that scan is evicted later.
+        reader.keep_scan_for_test(&cache, key, &native, 2, "scanned needle");
+        let reply = grep("scanned needle");
+        assert_eq!(reply.data["total_matches"], 1, "{:?}", reply.data);
+        let read = read_with_batch(
+            &path,
+            &cache,
+            Instant::now() + Duration::from_secs(5),
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(read.answer, Outcome::Text(text) if text.text.contains("scanned needle")));
+        assert_eq!(json!(read.remembered.unwrap().1), json!(saved));
     }
 
     #[test]
