@@ -600,12 +600,13 @@ jobs:
           phase: cleanup
 
   build-win32-x64:
-    # Windows release builds run on GitHub-hosted runners.
+    # Built on GitHub's Arm machine: 56 minutes there, 113 on the x64 one (0.92.0),
+    # with the same compiler and target. The jobs that try the finished program
+    # run on x64.
     name: Build Windows x64
     if: github.event_name != 'push' && !inputs.rehearse_publishing
-    runs-on: windows-2025
-    # The unmitigated run failed after 74 min; allow extra time for paging during LTO.
-    timeout-minutes: 240
+    runs-on: windows-11-arm
+    timeout-minutes: 150
     outputs:
       rust_version: ${{ steps.bundle.outputs.rust_version }}
     permissions:
@@ -664,7 +665,7 @@ jobs:
       - name: Build pinned MXC launcher for Windows x64
         shell: pwsh
         run: |
-          cargo fetch --locked --target x86_64-pc-windows-msvc
+          cargo fetch --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked --offline --target x86_64-pc-windows-msvc --target-dir target -p aft-mxc-launch
 

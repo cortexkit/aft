@@ -2785,7 +2785,7 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
         release = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/release.yml"))
         for job_id, name, runner in (
             ("build-win32-arm64", "Build Windows ARM64", "windows-11-arm"),
-            ("build-win32-x64", "Build Windows x64", "windows-2025"),
+            ("build-win32-x64", "Build Windows x64", "windows-11-arm"),
             ("e2e-win32-x64", "Shipped E2E (Windows x64)", "windows-2025"),
         ):
             with self.subTest(job=job_id):

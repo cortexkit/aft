@@ -566,7 +566,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
         jobs = self.workflow("release.yml")["jobs"]
         for job_id, target, name, runner in (
             ("build-win32-arm64", "aarch64-pc-windows-msvc", "Build Windows ARM64", "windows-11-arm"),
-            ("build-win32-x64", "x86_64-pc-windows-msvc", "Build Windows x64", "windows-2025"),
+            ("build-win32-x64", "x86_64-pc-windows-msvc", "Build Windows x64", "windows-11-arm"),
             ("e2e-win32-x64", "x86_64-pc-windows-msvc", "Shipped E2E (Windows x64)", "windows-2025"),
         ):
             with self.subTest(job=job_id):
