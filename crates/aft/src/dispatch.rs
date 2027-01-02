@@ -91,6 +91,7 @@ fn dispatch_on_route_inner(req: RawRequest, ctx: &AppContext) -> Response {
     // Every read of `ctx.config()` in this request sees the snapshot published
     // when it was admitted, so a live config reload switches over between
     // requests, never in the middle of one (path restriction, sandbox).
+    let generation = ctx.configure_generation();
     let _config_pin = ctx.pin_config();
     #[cfg(test)]
     dispatch_config_probe_for_test(ctx);
@@ -129,7 +130,7 @@ fn dispatch_on_route_inner(req: RawRequest, ctx: &AppContext) -> Response {
     if !wraps_tool {
         aft::context::confinement::count_denied(&mut response);
     }
-    aft::response_finalize::attach_watcher_gap(&mut response, watcher_gap);
+    aft::response_finalize::finish_watcher_query(ctx, generation, &mut response, watcher_gap);
     aft::response_finalize::attach_request_callgraph_pending_gaps(
         &mut response,
         callgraph_pending.as_ref(),

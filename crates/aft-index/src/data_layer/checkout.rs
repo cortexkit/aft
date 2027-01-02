@@ -1178,6 +1178,15 @@ impl Checkout {
     }
 
     fn record_paths_inner(&self, paths: &[Vec<u8>], retry_grammar: bool) -> Result<(), DataError> {
+        self.record_paths_under(paths, retry_grammar, &self.layer.policy)
+    }
+
+    fn record_paths_under(
+        &self,
+        paths: &[Vec<u8>],
+        retry_grammar: bool,
+        policy: &ScanPolicy,
+    ) -> Result<(), DataError> {
         if paths.is_empty() {
             return Ok(());
         }
@@ -1189,11 +1198,14 @@ impl Checkout {
         // if that publication is still served, and scanned again otherwise.
         let mut reports = Some(paths);
         loop {
+            if policy.cancelled() {
+                return Err(DataError::Cancelled);
+            }
             let Some((base, generation)) = self.recording_base(reports.take()) else {
                 return Ok(());
             };
             let (state, mut changed, updated, mut read) =
-                self.scan_recording(&base, scopes.as_deref())?;
+                self.scan_recording(&base, scopes.as_deref(), policy)?;
             if retry_grammar {
                 for path in paths {
                     let Some(record) = state.get(path) else {
@@ -1213,7 +1225,7 @@ impl Checkout {
                 changed.sort_unstable();
                 changed.dedup();
             }
-            if self.apply_scan(&base, generation, state, &changed, updated.as_deref(), read) {
+            if self.apply_scan(&base, generation, (state, changed, updated, read), policy)? {
                 return Ok(());
             }
         }
@@ -5360,14 +5372,19 @@ pub fn other() { callee(); }
         checkout.build().unwrap();
         assert!(checkout.view().unwrap().state().get(b"extra.ts").is_some());
         // ...and the recording's scan, from the older base, is refused.
-        assert!(!checkout.apply_scan(
-            &base,
-            generation,
-            scanned.state,
-            &scanned.changed,
-            Some(&scanned.updated),
-            sink.finish()
-        ));
+        assert!(!checkout
+            .apply_scan(
+                &base,
+                generation,
+                (
+                    scanned.state,
+                    scanned.changed,
+                    Some(scanned.updated),
+                    sink.finish()
+                ),
+                &checkout.layer.policy,
+            )
+            .unwrap());
         checkout.record_paths(&[b"notes.txt".to_vec()]).unwrap();
         let state = checkout.live.read().unwrap().state.clone();
         assert!(state.is_none_or(|state| state.get(b"extra.ts").is_some()));

@@ -376,7 +376,14 @@ impl Runner {
 
     fn turn(&self, request_id: &'static str, pool: Pool) -> Turn {
         match pool {
-            Pool::Refresh if request_id == rebind::AFTER_WATCHER_START => Turn::AfterWatcherStart,
+            Pool::Refresh
+                if matches!(
+                    request_id,
+                    rebind::AFTER_WATCHER_START | rebind::WITHOUT_WATCHER
+                ) =>
+            {
+                Turn::AfterWatcherStart
+            }
             Pool::Refresh => Turn::Checkout {
                 waiters: Arc::clone(&self.waiters),
                 refresh: request_id == REFRESH_REQUEST,

@@ -609,7 +609,9 @@ impl AppContext {
         crate::parent_search::session_at(&self.canonical_cache_root_opt()?)
     }
 
-    fn watcher_gap_checkouts(&self) -> Vec<Arc<crate::data_layer::runtime::DataCheckout>> {
+    pub(super) fn watcher_gap_checkouts(
+        &self,
+    ) -> Vec<Arc<crate::data_layer::runtime::DataCheckout>> {
         let mut checkouts = self.data_children.bound();
         checkouts.extend(self.data_checkout.lock().as_ref().cloned());
         checkouts
