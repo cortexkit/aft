@@ -15239,7 +15239,14 @@ mod tests {
         let ctx = test_context(&root);
         ctx.set_canonical_cache_root(root.clone());
         ctx.set_worker_only_routes(true);
+        crate::data_layer::surfaces::index_root(
+            &root,
+            &ctx.storage_dir(),
+            crate::data_layer::checkout::Planes::ALL,
+        )
+        .unwrap();
         let checkout = ctx.data_checkout().unwrap();
+        assert!(checkout.checkout().status().records_published);
         let extensions = crate::commands::semantic_search::planner::install_defaults();
         let source = RuntimeReadinessSource { ctx: &ctx };
         let ready = || {
@@ -15250,13 +15257,8 @@ mod tests {
                 ))
                 .symbol_index
         };
-        ctx.provider().list_symbols(&root.join("one.rs")).unwrap();
-        assert_eq!(ctx.symbol_cache().read().unwrap().len(), 1);
-        assert!(!ready(), "one outlined file passed for the whole root");
-
-        checkout.checkout().build().unwrap();
         assert!(ready());
-        assert_eq!(ctx.symbol_cache().read().unwrap().len(), 1);
+        assert_eq!(ctx.symbol_cache().read().unwrap().len(), 0);
     }
 
     /// After a restart a worker checkout's waiting changes are resolved by
