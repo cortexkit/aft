@@ -4,6 +4,7 @@
 import argparse
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -28,6 +29,10 @@ def fixture(work, *, semantic=False):
 
 def text(reply):
     return "\n".join(part["text"] for part in reply["content"])
+
+
+def text_parts(reply):
+    return "\n".join(part["text"] for part in reply["content"] if part["type"] == "text")
 
 
 def shipped(binary, work, env, read_only):
@@ -130,9 +135,33 @@ def onnx(binary, work, env, runtime):
         print("aft subc: semantic_index ready")
 
 
+def pictures(binary, work, env):
+    """Apple's picture and text libraries behave differently in an app than in a
+    program of its own: AFT's closed reader once crashed only there, so every
+    scanned page came back empty from a signed app whose tests had all passed."""
+    project = fixture(work)
+    files = Path(__file__).resolve().parents[2] / "crates/aft-documents/tests"
+    shutil.copyfile(files / "files/scans.pdf", project / "scans.pdf")
+    shutil.copyfile(files / "fixtures/heic/card.heic", project / "card.heic")
+    with Broker(binary, work, env) as aft:
+        route = aft.bind(project, "app-pictures")
+        reply = aft.tool(route, "read", {"path": "card.heic"}, timeout=60)
+        require(any(part["type"] == "image" for part in reply["content"]), f"no picture from HEIC: {text_parts(reply)}")
+        # The first use of Apple's text recognition on a computer loads its model.
+        deadline = time.monotonic() + 240
+        while True:
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, f"no text from scanned pages: {text_parts(reply)}")
+            reply = aft.tool(route, "read", {"path": "scans.pdf"}, timeout=remaining)
+            if "Betrag 8732 Euro" in text_parts(reply):
+                break
+            time.sleep(2)
+    print(f"PASS AFT {aft.version}: the app reads scanned pages and iPhone pictures")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("shipped", "read", "personal", "grammar", "onnx-install", "onnx"))
+    parser.add_argument("mode", choices=("shipped", "read", "personal", "pictures", "grammar", "onnx-install", "onnx"))
     parser.add_argument("binary", type=Path)
     parser.add_argument("work", type=Path)
     parser.add_argument("--runtime", type=Path)
@@ -152,6 +181,8 @@ def main():
             onnx(args.binary, work, env, args.runtime)
         elif args.mode == "personal":
             personal(args.binary, work, env)
+        elif args.mode == "pictures":
+            pictures(args.binary, work, env)
         else:
             shipped(args.binary, work, env, args.mode == "read")
     except (BrokerError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:

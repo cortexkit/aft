@@ -956,7 +956,7 @@ jobs:
           ditto -x -k "$RUNNER_TEMP/signed-app/ck-aft-darwin-arm64.zip" "$smoke/app"
           app=("$smoke/app"/*.app)
           ck_aft_smoke_onnx "${app[0]}" release-e2e
-          python3 scripts/check-mac-app-pictures.py "${app[0]}/Contents/MacOS/ck-aft"
+          python3 scripts/lib/shipped_aft_smoke.py pictures "${app[0]}/Contents/MacOS/ck-aft" target/app-pictures
       - name: Upload the tested app
         if: env.AFT_MACOS_APP == 'true'
         uses: actions/upload-artifact@v4
