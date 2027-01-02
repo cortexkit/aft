@@ -3,6 +3,8 @@ use std::time::Instant;
 
 use aft_documents::process::{DecodedPicture, MediaFormat};
 
+use crate::call_image_types::ImageTypes;
+
 use super::{base64_len, image_encode, ImageKind, ProcessedImage};
 
 pub(super) fn process(
@@ -11,6 +13,7 @@ pub(super) fn process(
     budget: Option<usize>,
     deadline: Instant,
     allow_webp: bool,
+    image_types: Option<ImageTypes>,
     decoding: &AtomicBool,
 ) -> Result<ProcessedImage, String> {
     if budget.is_some() && Instant::now() >= deadline {
@@ -24,8 +27,10 @@ pub(super) fn process(
         #[cfg(target_os = "macos")]
         ImageKind::Heic => unreachable!("HEIC uses the confined ImageIO reader"),
     };
-    let original_fits = budget
-        .is_none_or(|budget| base64_len(raw_bytes.len()).is_some_and(|bytes| bytes <= budget));
+    let convert_to_png = image_types.is_some_and(|types| !types.accepts(kind.mime()));
+    let original_fits = !convert_to_png
+        && budget
+            .is_none_or(|budget| base64_len(raw_bytes.len()).is_some_and(|bytes| bytes <= budget));
     decoding.store(true, Ordering::Release);
     #[cfg(not(test))]
     let (raw_bytes, decoded) =
@@ -37,7 +42,17 @@ pub(super) fn process(
     if budget.is_some() && Instant::now() >= deadline {
         return Err("image processing timed out while fitting reply".into());
     }
-    encode(raw_bytes, decoded, kind, budget, deadline, allow_webp)
+    let allow_jpeg = !convert_to_png && image_types.is_none_or(|types| types.accepts("image/jpeg"));
+    encode(
+        raw_bytes,
+        decoded,
+        kind,
+        budget,
+        deadline,
+        allow_webp && !convert_to_png,
+        allow_jpeg,
+        convert_to_png,
+    )
 }
 
 fn encode(
@@ -47,6 +62,8 @@ fn encode(
     budget: Option<usize>,
     deadline: Instant,
     allow_webp: bool,
+    allow_jpeg: bool,
+    convert_to_png: bool,
 ) -> Result<ProcessedImage, String> {
     let DecodedPicture {
         source_width,
@@ -69,16 +86,23 @@ fn encode(
         orientation_applied: false,
     };
     let Some(image) = image else {
-        return Ok(original());
+        return if convert_to_png {
+            Err("image conversion requires decoded pixels".into())
+        } else {
+            Ok(original())
+        };
     };
 
-    let allow_lossy = opaque && !animated;
+    let allow_lossy = allow_jpeg && opaque && !animated;
     let (width, height) = (image.width(), image.height());
-    let result = if (width, height) == (source_width, source_height) {
+    let resized = (width, height) != (source_width, source_height);
+    let result = if !resized && !convert_to_png {
         // The size in pixels already fits, but the encoded original does not.
         original()
     } else {
-        let (bytes, mime) = if budget.is_some() {
+        let (bytes, mime) = if convert_to_png {
+            (image_encode::encode_png(&image)?, ImageKind::Png.mime())
+        } else if budget.is_some() {
             image_encode::encode_fitted_image(&image, kind, allow_lossy, allow_webp, deadline)?
         } else {
             image_encode::encode_resized_image(&image, kind, allow_webp, deadline)?
@@ -90,7 +114,7 @@ fn encode(
             height,
             source_width,
             source_height,
-            resized: true,
+            resized,
             source_mime: Some(kind.mime()),
             animation: if animated { "first_frame" } else { "none" },
             orientation_applied,

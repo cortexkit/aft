@@ -502,7 +502,11 @@ fn image_attachment_response_with_budget(
         )
     };
     if image.animation == "first_frame" {
-        content.push_str(" Animated image was resized from its first frame.");
+        content.push_str(if image.resized {
+            " Animated image was resized from its first frame."
+        } else {
+            " Only the first frame of the animated image was attached."
+        });
     }
 
     Response::success(
@@ -611,6 +615,9 @@ enum ImageReadError {
 
 fn handle_image_media(id: &str, raw_bytes: Vec<u8>, kind: ImageKind) -> Response {
     let byte_size = raw_bytes.len();
+    if model_cannot_see_pictures() {
+        return no_pictures_response(id, byte_size);
+    }
     match process_image_with_timeout(raw_bytes, kind) {
         Ok(image) => image_attachment_response(id, image),
         Err(ImageReadError::Omitted(reason)) => media_omitted_response(id, byte_size, reason),
@@ -619,6 +626,20 @@ fn handle_image_media(id: &str, raw_bytes: Vec<u8>, kind: ImageKind) -> Response
             Response::error(id, "request_cancelled", "request cancelled")
         }
     }
+}
+
+fn model_cannot_see_pictures() -> bool {
+    crate::call_image_types::current().is_some_and(|types| !types.takes_pictures())
+}
+
+fn no_pictures_response(id: &str, byte_size: usize) -> Response {
+    const REASON: &str = "This model can't see pictures.";
+    let mut response = media_omitted_response(id, byte_size, REASON.into());
+    response.data["content"] = serde_json::json!(format!(
+        "Read image ({}). {REASON}",
+        attachment_size_note(byte_size)
+    ));
+    response
 }
 
 fn process_image_with_timeout(
@@ -648,9 +669,10 @@ fn process_image_with_budget_timeout(
     let (tx, rx) = crossbeam_channel::bounded(1);
     #[cfg(test)]
     let hold = HOLD_IMAGE_DECODER.take();
-    // The route's task identity is thread-local, so ask who the caller is here
-    // and carry only the answer onto the image worker thread.
-    let allow_webp = caller_is_broca();
+    // The call's picture types and caller identity are scoped to this thread.
+    // Remove the Model Runner name check once it sends image_types.
+    let image_types = crate::call_image_types::current();
+    let allow_webp = image_types.map_or_else(caller_is_broca, |types| types.accepts("image/webp"));
     let decoding = Arc::new(AtomicBool::new(false));
     let worker_decoding = Arc::clone(&decoding);
     // The worker owns admission until decoding actually ends, including after a
@@ -667,7 +689,12 @@ fn process_image_with_budget_timeout(
             }
             #[cfg(target_os = "macos")]
             if kind == ImageKind::Heic {
-                let _ = tx.send(heic::process(raw_bytes, budget, deadline));
+                let _ = tx.send(heic::process(
+                    raw_bytes,
+                    budget,
+                    deadline,
+                    image_types.is_some(),
+                ));
                 return;
             }
             let result = media::process(
@@ -676,6 +703,7 @@ fn process_image_with_budget_timeout(
                 budget,
                 deadline,
                 allow_webp,
+                image_types,
                 &worker_decoding,
             );
             let _ = tx.send(result);
@@ -853,7 +881,9 @@ fn start_github_read_with_view(
         .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir()));
     let (selector, start_line) = github_read_selector(req);
-    let vision_capability = req.params.get("vision_capability").and_then(Value::as_bool);
+    let vision_capability = crate::call_image_types::current()
+        .map(|types| types.takes_pictures())
+        .or_else(|| req.params.get("vision_capability").and_then(Value::as_bool));
     let authentication_identity = format!("session:{}", req.session());
     let gh_read = ctx.config().github.clone();
     github_read_engine(ctx)
@@ -1063,7 +1093,11 @@ fn github_read_response(
                 || lines_read > 0 && (start_line > 1 || actual_end < completion.total_lines),
         )
     };
-    let attachments = if aft_net::secret::call_context::active() {
+    let attachments = if model_cannot_see_pictures() {
+        Vec::new()
+    } else if aft_net::secret::call_context::active()
+        || crate::call_image_types::current().is_some()
+    {
         match fit_github_images(req, &mut completion) {
             Ok(attachments) => attachments,
             Err(response) => return response,
@@ -1396,6 +1430,8 @@ pub fn build_read_outcome(req: RawRequest, ctx: &AppContext) -> DispatchOutcome 
     // fetch never sends anything.
     let started = std::time::Instant::now();
     let deadline = github_read_deadline();
+    // Completion can run after the executor has left this call's scope.
+    let image_types = crate::call_image_types::current();
     let (receiver, late) = pending.into_parts();
     let deferred = PendingResponse::from_receiver(
         request_id,
@@ -1417,6 +1453,7 @@ pub fn build_read_outcome(req: RawRequest, ctx: &AppContext) -> DispatchOutcome 
             };
             Some(match completion {
                 Ok(completion) => {
+                    let _image_types = crate::call_image_types::enter(image_types);
                     let comment_read = tag_comment
                         .then(|| GithubCommentRead::capture(&req, ctx, &file))
                         .flatten();
@@ -4990,6 +5027,8 @@ mod hashline_wiring_tests {
 
 #[cfg(test)]
 mod github_deferred_deadline_tests {
+    mod picture_types;
+
     use super::*;
     use crate::db::github_read_cache::{GithubReadCacheEntry, GithubReadCacheKey};
     use crate::github_read::{

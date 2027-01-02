@@ -104,9 +104,8 @@ fn encode_webp_lossless_libwebp(image: &DynamicImage, deadline: Instant) -> Opti
     image_webp::encode(&bytes, width, height, alpha, stop_at)
 }
 
-/// Encode a non-JPEG scaled image without losing pixels. Broca's providers take
-/// WebP, so Broca gets the smaller of lossless WebP and PNG; every other caller
-/// gets PNG with no unneeded alpha channel and stronger compression.
+/// Encode a non-JPEG scaled image without losing pixels. When the model takes
+/// WebP, choose the smaller of lossless WebP and PNG.
 pub(super) fn encode_webp_or_png(
     image: &DynamicImage,
     allow_webp: bool,

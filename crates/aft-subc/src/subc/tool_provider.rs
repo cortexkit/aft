@@ -8529,6 +8529,7 @@ pub(in crate::subc) mod route_tests {
     #[path = "../../rich_ui/admission/route_tests.rs"]
     mod operation_admission;
     mod presetless_catalog;
+    mod read_image_types;
     mod thalamus_fork_samples;
 
     use super::super::*;
@@ -11865,6 +11866,7 @@ pub(in crate::subc) mod route_tests {
                 worker_mode
             };
             let run = PlainToolRun {
+                image_types: None,
                 progress: None,
                 speech_seed: None,
                 bare_name: "write".into(),
@@ -11990,6 +11992,7 @@ pub(in crate::subc) mod route_tests {
         };
         let call = |content: &str, profile_reads: usize| -> Value {
             let run = PlainToolRun {
+                image_types: None,
                 progress: None,
                 speech_seed: None,
                 bare_name: "write".into(),
