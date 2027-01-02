@@ -140,7 +140,7 @@ impl Work {
         if !still_current(&state) {
             return;
         }
-        if self.documents_fill_paused() {
+        if self.documents_fill_paused() && !self.documents_must_save() {
             state.scans = Some(round);
             return;
         }

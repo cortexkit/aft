@@ -437,6 +437,12 @@ impl Work {
         self.stopped.load(Ordering::Acquire) || crate::executor::current_job_cancelled()
     }
 
+    /// The project is closing, so what was read must be saved now, also during
+    /// a search.
+    pub(super) fn documents_must_save(&self) -> bool {
+        self.documents_stopped() || self.documents.checkpoint_requested.load(Ordering::Acquire)
+    }
+
     pub(super) fn documents_fill_paused(&self) -> bool {
         #[cfg(windows)]
         return self.documents.foreground.lock().paused(Instant::now());
@@ -578,7 +584,7 @@ impl Work {
         if !current(&state) {
             return true;
         }
-        if self.documents_fill_paused() {
+        if self.documents_fill_paused() && !self.documents_must_save() {
             state.round = Some(round);
             return true;
         }
