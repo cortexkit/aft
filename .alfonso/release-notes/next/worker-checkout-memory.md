@@ -1,0 +1,1 @@
+- AFT uses less memory when many workers have similar checkouts, and reads edited files again only when it needs their contents.

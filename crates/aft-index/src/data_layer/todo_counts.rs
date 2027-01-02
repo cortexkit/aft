@@ -47,6 +47,8 @@ pub enum PathTodos {
     /// build of this extractor version has not written yet, or the file
     /// changed again since the view was taken.
     Missing,
+    /// A deferred read could not prove the view's recorded content.
+    Changed,
 }
 
 /// The record's language and counts; unlike `TodoMarkers`, owns no marker text.
@@ -68,6 +70,7 @@ pub enum PathTodoCounts {
     Unrecorded,
     Unextracted,
     Missing,
+    Changed,
 }
 
 impl From<PathTodos> for PathTodoCounts {
@@ -78,6 +81,7 @@ impl From<PathTodos> for PathTodoCounts {
             PathTodos::Unrecorded => Self::Unrecorded,
             PathTodos::Unextracted => Self::Unextracted,
             PathTodos::Missing => Self::Missing,
+            PathTodos::Changed => Self::Changed,
             PathTodos::Recorded(todos) => Self::Recorded(todos.map(|todos| {
                 TodoSummary {
                     language: TodoLanguage::from_name(&todos.language)

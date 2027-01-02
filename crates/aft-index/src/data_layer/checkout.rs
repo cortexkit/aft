@@ -45,13 +45,15 @@ use super::slice::FileSlice;
 use crate::callgraph_store::join::ParseBlob;
 use crate::path_identity::folder_is_gone;
 use build_report::ColdBuildLog;
-use conversion::{extract_recorded, parse_record, staged_failure, warn_conversion_failure};
+use change_content::{ChangeContent, ChangeSink, RecordedSource};
+use conversion::{parse_record, staged_failure, warn_conversion_failure};
 use staged_records::StagedKind;
 
 mod build_admission;
 use build_admission::BuildStep;
 pub(super) use build_admission::COLD_BUILD_CAP;
 mod build_report;
+mod change_content;
 #[cfg(test)]
 mod cold_build_probe;
 mod comparison;
@@ -77,6 +79,7 @@ mod memory_profile;
 mod other_readers;
 mod other_version;
 use other_version::Turn;
+pub(super) mod overlay_contents;
 mod published;
 mod recording;
 use recording::{changed_members, differing_members, same_member};
@@ -120,6 +123,8 @@ mod resume_tests;
 mod shared_names_tests;
 #[cfg(test)]
 mod todo_tests;
+#[cfg(test)]
+mod unpublished_tests;
 
 pub use build_report::BuildReport;
 pub use fold::{FoldReport, Folded, OtherFoldReport};
@@ -551,6 +556,7 @@ struct GraphEngine {
 
 enum EngineUpdate {
     Applied(Option<(OverlaySlices<Arc<StoredSlices>>, Refreshed)>),
+    Rerecord(Vec<Vec<u8>>),
     Cold(RefreshLimit),
     Memory(MemoryLimit),
 }
@@ -847,98 +853,6 @@ impl Change {
     }
 }
 
-/// What the call graph reads from one changed path, prepared during refresh.
-/// Recording an edit only reads the file and indexes its text, so a burst
-/// of edits to one file is handled once, by the refresh that follows it.
-struct ChangeContent {
-    /// The bytes the recording read, with what they are parsed as, until
-    /// they are extracted; `None` once extracted, or when there is nothing
-    /// to extract.
-    source: Mutex<Option<Arc<RecordedSource>>>,
-    extracted: std::sync::OnceLock<Extracted>,
-}
-
-/// A changed file's bytes as the recording read them, to extract later.
-struct RecordedSource {
-    /// The file's path, relative to the root: a configuration file's TODO
-    /// markers are read as the language its name calls for.
-    path: Vec<u8>,
-    /// The language the file's path and bytes chose (see `language_for`).
-    language: String,
-    content: ContentKey,
-    bytes: Vec<u8>,
-}
-
-impl ChangeContent {
-    /// Content the call graph reads nothing from: not a parsed language,
-    /// not text, or gone.
-    fn nothing() -> Arc<Self> {
-        Arc::new(Self {
-            source: Mutex::new(None),
-            extracted: std::sync::OnceLock::from(Extracted::Nothing),
-        })
-    }
-
-    /// `record`'s content, read by the recording as `bytes`: extracted when
-    /// first needed if the record is text in a parsed language (its
-    /// language already set), nothing otherwise.
-    fn recorded(record: &PathRecord, bytes: Vec<u8>) -> Arc<Self> {
-        if !matches!(record.kind, PathKind::Text | PathKind::Large) || record.language.is_empty() {
-            return Self::nothing();
-        }
-        Arc::new(Self {
-            source: Mutex::new(Some(Arc::new(RecordedSource {
-                path: record.path.to_vec(),
-                language: record.language.to_string(),
-                content: record.content,
-                bytes,
-            }))),
-            extracted: std::sync::OnceLock::new(),
-        })
-    }
-
-    /// The extraction that first encodes a record hands its decoded input
-    /// directly to the refresh. Later refreshes decode the record, not the
-    /// source; the change owns no decoded graph input between attempts.
-    fn input(&self, stored: &StoredRecords) -> Result<conversion::ChangeInput, String> {
-        let mut input = None;
-        let extracted = self.extracted.get_or_init(|| {
-            let Some(source) = self.source() else {
-                return Extracted::Nothing;
-            };
-            let (extracted, decoded) = extract_recorded(&source, stored);
-            input = Some(decoded);
-            extracted
-        });
-        // Publish the record before clearing the source so a TODO reader
-        // always finds at least one of them.
-        if input.is_some() {
-            *self
-                .source
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        }
-        input.map_or_else(|| extracted.decode_input(), Ok)
-    }
-
-    fn source(&self) -> Option<Arc<RecordedSource>> {
-        self.source
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    /// Updates extract their changes before handing them to later stages.
-    fn get(&self) -> &Extracted {
-        self.peek().expect("the refresh extracted this change")
-    }
-
-    /// What the call graph reads from the file, if it was extracted.
-    fn peek(&self) -> Option<&Extracted> {
-        self.extracted.get()
-    }
-}
-
 /// What the call graph reads from one changed path.
 #[derive(Clone)]
 enum Extracted {
@@ -1054,6 +968,17 @@ impl Checkout {
         root: &Path,
         planes: Planes,
     ) -> Result<Self, DataError> {
+        Self::bind_in_mode(layer, family_dir, family, root, planes, false)
+    }
+
+    pub(super) fn bind_in_mode(
+        layer: Arc<DataLayer>,
+        family_dir: &Path,
+        family: FamilyId,
+        root: &Path,
+        planes: Planes,
+        only_workers: bool,
+    ) -> Result<Self, DataError> {
         let checkout = storage_upkeep::checkout_id(root);
         let family = Family::open(family_dir, family).map_err(DataError::store)?;
         let live = Arc::new(RwLock::new(Live::default()));
@@ -1084,7 +1009,7 @@ impl Checkout {
             resolver_waiters: Default::default(),
             todo_counts: Mutex::new(TodoCountMemo::default()),
             used: storage_upkeep::UseMark::default(),
-            only_workers: Default::default(),
+            only_workers: only_workers.into(),
             graph_read: Default::default(),
             other_version: Default::default(),
         };
@@ -1179,56 +1104,6 @@ impl Checkout {
 
     fn record_paths_inner(&self, paths: &[Vec<u8>], retry_grammar: bool) -> Result<(), DataError> {
         self.record_paths_under(paths, retry_grammar, &self.layer.policy)
-    }
-
-    fn record_paths_under(
-        &self,
-        paths: &[Vec<u8>],
-        retry_grammar: bool,
-        policy: &ScanPolicy,
-    ) -> Result<(), DataError> {
-        if paths.is_empty() {
-            return Ok(());
-        }
-        self.layer.engines.touch(&self.engine);
-        let _order = self.recording.lock().expect("no panics while holding it");
-        let scopes = self.recording_scopes(paths);
-        // A build may publish while this scan runs. The scan's state is
-        // built from the publication it started from, so it is applied only
-        // if that publication is still served, and scanned again otherwise.
-        let mut reports = Some(paths);
-        loop {
-            if policy.cancelled() {
-                return Err(DataError::Cancelled);
-            }
-            let Some((base, generation)) = self.recording_base(reports.take()) else {
-                return Ok(());
-            };
-            let (state, mut changed, updated, mut read) =
-                self.scan_recording(&base, scopes.as_deref(), policy)?;
-            if retry_grammar {
-                for path in paths {
-                    let Some(record) = state.get(path) else {
-                        continue;
-                    };
-                    let Ok(relative) = std::str::from_utf8(path) else {
-                        continue;
-                    };
-                    let Ok(bytes) = crate::project_content::read_for(&self.root, relative) else {
-                        continue;
-                    };
-                    if ContentKey::of(&bytes) == record.content {
-                        read.insert(path.clone(), bytes);
-                        changed.push(path.clone());
-                    }
-                }
-                changed.sort_unstable();
-                changed.dedup();
-            }
-            if self.apply_scan(&base, generation, (state, changed, updated, read), policy)? {
-                return Ok(());
-            }
-        }
     }
 
     /// Which folder a change to `path` makes a scan cover again, when
@@ -3465,30 +3340,6 @@ enum ReadUnit {
     Fragment(FragmentKey),
 }
 
-/// Keeps the bytes of every text file a change scan reads, for the text
-/// overlay and the call graph.
-#[derive(Default)]
-struct ChangeSink {
-    read: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
-}
-
-impl ChangeSink {
-    fn finish(self) -> HashMap<Vec<u8>, Vec<u8>> {
-        self.read.into_inner().expect("no panics while holding it")
-    }
-}
-
-impl ContentSink for ChangeSink {
-    fn read(&self, path: &[u8], _key: ContentKey, kind: ContentKind, bytes: &[u8]) {
-        if kind != ContentKind::Binary {
-            self.read
-                .lock()
-                .expect("no panics while holding it")
-                .insert(path.to_vec(), bytes.to_vec());
-        }
-    }
-}
-
 /// What a build left out of its new segment because another checkout already
 /// reads it, or a publication of changes because a segment already holds it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -4058,13 +3909,6 @@ impl aft_store::heap::HeapBytes for PathTextMemo {
 }
 
 aft_store::heap_bytes_of_fields!(RefreshedFile { resolution, filed });
-aft_store::heap_bytes_of_fields!(ChangeContent { source, extracted });
-aft_store::heap_bytes_of_fields!(RecordedSource {
-    path,
-    language,
-    content,
-    bytes,
-});
 
 impl aft_store::heap::HeapBytes for Extracted {
     fn heap_bytes(&self, seen: &mut aft_store::heap::Seen) -> usize {
@@ -4216,7 +4060,11 @@ impl Checkout {
             if let Some(published) = &live.published {
                 parts.published(published, seen);
             }
-            let text_overlay = live.text.heap_bytes(seen);
+            let text_overlay = if seen.leaves_out_process_shared() {
+                live.text.own_heap_bytes(seen)
+            } else {
+                live.text.heap_bytes(seen)
+            };
             parts.text += text_overlay + live.text_members.heap_bytes(seen);
             parts.shared += live.state.heap_bytes(seen)
                 + live
@@ -4600,7 +4448,8 @@ impl Checkout {
             .collect::<Result<Vec<_>, _>>()
             .map_err(DataError::store)?;
         let stored = std::cell::OnceCell::new();
-        paths
+        let mut rerecord = Vec::new();
+        let markers = paths
             .iter()
             .map(|path| {
                 let Some(record) = view.current_state().get(path) else {
@@ -4643,11 +4492,17 @@ impl Checkout {
                 if *content != record.content {
                     return Ok(PathTodos::Missing);
                 }
-                conversion::changed_todos(&self.root, path, change, || {
+                let markers = conversion::changed_todos(&self.root, path, change, || {
                     stored.get_or_init(|| self.family_records().unwrap_or_default())
-                })
+                })?;
+                if matches!(markers, PathTodos::Changed) {
+                    rerecord.push(path.clone());
+                }
+                Ok(markers)
             })
-            .collect()
+            .collect::<Result<Vec<_>, DataError>>()?;
+        self.rerecord_paths(&rerecord, false)?;
+        Ok(markers)
     }
 }
 
@@ -5383,6 +5238,7 @@ pub fn other() { callee(); }
                     sink.finish()
                 ),
                 &checkout.layer.policy,
+                &[],
             )
             .unwrap());
         checkout.record_paths(&[b"notes.txt".to_vec()]).unwrap();

@@ -104,6 +104,7 @@ impl Checkout {
         let refreshed = match self.refresh_in_build(attempt)? {
             RefreshEnd::Nothing => None,
             RefreshEnd::Applied(stats) => Some(stats),
+            RefreshEnd::Rerecord(_) => unreachable!("handled before settling a build"),
             RefreshEnd::GaveUp { .. } => return Ok(None),
         };
         log::debug!("sibling callgraph update: {refreshed:?}");

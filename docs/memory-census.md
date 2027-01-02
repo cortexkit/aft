@@ -211,18 +211,30 @@ holds:
 
 - text: the publication's per-path text membership and section handles, each
   published path's memoised text-index status, the overlay of edited contents'
-  trigrams, and the text members trigram lookups share;
+  trigram references, and the text members trigram lookups share;
 - call graph: the publication's stored slices with every slice decoded so far,
   the graph served with the files resolved since laid over it, the last
   refresh's parses and resolutions, the dead-code snapshot (unless
   `aft_inspect`'s projection holds the same one: `planes.callgraph_projection`
-  counts it then), edited files' parses, and the incremental engine's decoded
-  parses and resolutions, bound files and the inputs of each pass;
+  counts it then), edited files' parse records or pending source metadata,
+  and the incremental engine's decoded parses and resolutions, bound files,
+  and the inputs of each pass;
 - meaning: the vector generation the plane loaded (its snapshot, the index of
   every vector's text digest, each chunk map's holder, the segments it opened)
   and the members of the view it searched last. The vectors themselves are
   read through the block cache, and a local embedding model is counted once
   for the process with the embedding sessions.
+
+Unpublished trigrams and retained source buffers are shared by content. The
+root rows count their own path entries and metadata; the process owner
+`unpublished_overlay_contents` counts each shared allocation once. Its
+`trigram_payload_bytes` and `source_payload_bytes` separate live contents from
+`registry_bookkeeping_bytes`, which includes weak slots that can outlive the
+contents. On worker-only checkouts, pending source normally has no retained
+buffer. A reader rereads it and checks the recorded digest before using it.
+Shared buffers are freed when their last holder is gone, so they are not
+charged to a single root's evictable bytes. Contended registry shards are left
+out and reported as `locked_shards`.
 
 The block cache every checkout reads through is shared, so it is counted once,
 in `process.data_layer_block_cache_bytes` (with `data_layer_block_cache`:
@@ -309,6 +321,7 @@ only sampled instances. No owner counter waits for a contended lock.
 | `file_lists` | The parts of the checkouts' per-file lists that checkouts with the same files share: where each file's stored call graph is, its text chunks with a vector, and its symbols. `planes.semantic`, `planes.callgraph` and `planes.symbols` count only the small part of these lists that is a checkout's own. `prepared_member_bytes` is what the most recent meaning searches of all checkouts prepared, at most 16 MiB. |
 | `vector_indexes` | The tables that find a vector by its text and a file's chunks by its content, for each set of vector files that open checkouts read. Checkouts that read the same set share one, so `planes.semantic` leaves them out. |
 | `callgraph_files` | What call-graph engines keep of files the stored graph holds: their parses, method-call inputs and bound surfaces. Engines with the same facts about a file share it, so `planes.callgraph` and `live_checkout_engines` leave these out. The engines' memory budget counts them once for all engines. |
+| `unpublished_overlay_contents` | Shared source buffers and trigrams of unpublished changes, plus their weak registry bookkeeping. Root rows leave these allocations out. |
 | `applicability_root_metrics`, `applicability_completed_snapshots` | One metrics row per observed root; separately, bytes of completed discovery snapshots. The budget charge also includes lookup keys, cached answers, copied config and per-root scan coordination. Evicting an idle root drops its snapshots; one still in use goes when its last use ends. |
 | `shell_task_records`, `shell_persisted_artifact_owners`, `shell_task_read_records` | Task records and scope memberships, active/terminal counts, and the two ownership/read caches. A record includes its row write order and every copy of its artifact paths. The estimates include lengths of owned metadata buffers but not their contents, disk data, or nested runtime state. |
 | `step_order`, `route_order` | Active and recent step maps and custody queues; the route `queued_frame_bytes` is the sum of body lengths still held in the route queue, not frames already passed to the writer or held by settlement tasks. |

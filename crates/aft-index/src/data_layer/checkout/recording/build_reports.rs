@@ -203,12 +203,14 @@ impl Checkout {
     ) -> Result<PreparedScan, DataError> {
         let (state, changed, updated, read) =
             self.scan_recording(base, scopes, &self.layer.policy)?;
+        let keep = self.keeps_recorded_sources();
         Ok(PreparedScan::new(
             base,
             state,
             &changed,
             updated.as_deref(),
             read,
+            |_| keep,
         ))
     }
 }

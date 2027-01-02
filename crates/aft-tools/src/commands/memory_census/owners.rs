@@ -72,6 +72,7 @@ pub(super) fn process_owners(blocks_in_use: Option<u64>) -> (Value, u64) {
         ),
         (
             "callgraph_files",
+            "unpublished_overlay_contents",
             aft_index::data_layer::owner_memory::callgraph_files_memory(),
         ),
         ("applicability_root_metrics", applicability_metrics),
@@ -98,6 +99,10 @@ pub(super) fn process_owners(blocks_in_use: Option<u64>) -> (Value, u64) {
         ("live_checkouts", checkouts),
         ("live_checkout_engines", engines),
         ("live_generations", generations),
+        (
+            "unpublished_overlay_contents",
+            aft_index::data_layer::owner_memory::unpublished_overlay_memory(),
+        ),
         ("detached_drop_queue", detached),
     ]
     .into_iter()

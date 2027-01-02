@@ -2,8 +2,10 @@
 
 use super::other_version::Met;
 use super::*;
+use change_content::ScannedSources;
 
 mod build_reports;
+mod paths;
 use crate::data_layer::content::language_for;
 pub(super) use build_reports::BuildReports;
 #[cfg(test)]
@@ -19,6 +21,14 @@ fn changed_language(record: &PathRecord, bytes: &[u8]) -> String {
         .ok()
         .and_then(|path| language_for(path, bytes))
         .unwrap_or_default()
+}
+
+fn scan_bytes<'a>(
+    read: Option<&'a (ContentKey, Vec<u8>)>,
+    record: &PathRecord,
+) -> Option<&'a [u8]> {
+    let (key, bytes) = read?;
+    (*key == record.content).then_some(bytes.as_slice())
 }
 
 /// `base` with every change's record in place of the base's.
@@ -402,12 +412,14 @@ impl Checkout {
         )
         .map_err(|error| DataError::Scan(error.to_string()))?;
         let changed = changed_members(&published.state, &scanned.state);
+        let keep = self.keeps_recorded_sources();
         let scan = PreparedScan::new(
             &published.state,
             scanned.state,
             &changed,
             None,
             sink.finish(),
+            |_| keep,
         );
         let replaced_state = {
             let mut live = self.write_live();
@@ -487,6 +499,7 @@ impl Checkout {
         generation: u64,
         (state, changed, updated, read): RecordingScan,
         policy: &ScanPolicy,
+        keep: &[Vec<u8>],
     ) -> Result<bool, DataError> {
         let updated = updated.as_deref();
         if changed.is_empty()
@@ -500,7 +513,10 @@ impl Checkout {
                 .generation
                 == generation);
         }
-        let scan = PreparedScan::new(base, state, &changed, updated, read);
+        let keep_all = self.keeps_recorded_sources();
+        let scan = PreparedScan::new(base, state, &changed, updated, read, |path| {
+            keep_all || keep.iter().any(|kept| kept.as_slice() == path)
+        });
         let mut live = self.write_live();
         if policy.cancelled() {
             return Err(DataError::Cancelled);
@@ -512,13 +528,17 @@ impl Checkout {
         self.touch_memory();
         Ok(true)
     }
+
+    fn keeps_recorded_sources(&self) -> bool {
+        !self.only_workers.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 pub(super) type RecordingScan = (
     CheckoutState,
     Vec<Vec<u8>>,
     Option<Vec<Vec<u8>>>,
-    HashMap<Vec<u8>, Vec<u8>>,
+    ScannedSources,
 );
 
 impl Live {
@@ -603,7 +623,8 @@ impl PreparedScan {
         mut state: CheckoutState,
         changed: &[Vec<u8>],
         updated: Option<&[Vec<u8>]>,
-        mut read: HashMap<Vec<u8>, Vec<u8>>,
+        mut read: ScannedSources,
+        keep: impl Fn(&[u8]) -> bool,
     ) -> Self {
         // A record the scan read again keeps its language when its content
         // did not change; a changed text file gets the language its path and
@@ -611,16 +632,15 @@ impl PreparedScan {
         // again only because its stat moved (a touch, a copied checkout) has
         // the content it had.
         // C headers and ambiguous hardware description language (HDL) files may
-        // need a parse to choose a language. `ChangeContent` holds a changed
-        // file's source until the call graph needs it, so the scan leaves HDL
-        // trees in the bounded parser cache instead of keeping one per change.
+        // need a parse to choose a language. The scan leaves HDL trees in
+        // the bounded parser cache instead of keeping one per change.
         if let Some(updated) = updated {
             // A scoped scan already kept all untouched records. Restoring
             // languages by point lookup avoids flattening its path overlay.
             let reread = updated.iter().filter_map(|path| {
                 let record = state.get(path)?;
                 let language = if changed.binary_search(path).is_ok() {
-                    read.get(path).map(|bytes| changed_language(record, bytes))
+                    scan_bytes(read.get(path), record).map(|bytes| changed_language(record, bytes))
                 } else {
                     None
                 };
@@ -639,7 +659,7 @@ impl PreparedScan {
                 .filter(|path| updated.binary_search(path).is_err())
                 .filter_map(|path| {
                     let record = state.get(path)?;
-                    let bytes = read.get(path)?;
+                    let bytes = scan_bytes(read.get(path), record)?;
                     Some((path.as_slice(), changed_language(record, bytes)))
                 });
             let languages = reread.chain(retry).collect::<Vec<_>>();
@@ -649,8 +669,11 @@ impl PreparedScan {
         } else {
             let mut languages = Vec::new();
             for path in changed {
-                if let (Some(bytes), Some(index)) = (read.get(path), state.position(path)) {
-                    languages.push((index, changed_language(&state.paths()[index], bytes)));
+                if let Some(index) = state.position(path) {
+                    let record = &state.paths()[index];
+                    if let Some(bytes) = scan_bytes(read.get(path), record) {
+                        languages.push((index, changed_language(record, bytes)));
+                    }
                 }
             }
             let mut extracted_at = languages
@@ -697,18 +720,23 @@ impl PreparedScan {
         let mut entries = Vec::with_capacity(changed.len());
         for path in changed {
             let record = state.get(path).cloned();
-            // Text queries read the new trigrams at once; what the call graph
-            // reads is extracted from the same bytes when it first needs it.
-            let bytes = read.remove(path);
+            // Text queries read the new trigrams at once. The graph extracts
+            // the source later, from retained bytes or a digest-checked read.
+            let bytes = read.remove(path).and_then(|(key, bytes)| {
+                record
+                    .as_ref()
+                    .is_some_and(|record| record.content == key)
+                    .then_some(bytes)
+            });
             let text = match (&record, &bytes) {
                 (None, _) => OverlayEntry::Deleted,
                 (Some(record), Some(bytes)) if record.kind == PathKind::Text => {
-                    OverlayEntry::Content(Arc::new(ContentTrigrams::of(bytes)))
+                    OverlayEntry::Content(overlay_contents::trigrams(record.content, bytes))
                 }
                 (Some(_), _) => OverlayEntry::Unindexed,
             };
             let content = match (&record, bytes) {
-                (Some(record), Some(bytes)) => ChangeContent::recorded(record, bytes),
+                (Some(record), Some(bytes)) => ChangeContent::recorded(record, bytes, keep(path)),
                 _ => ChangeContent::nothing(),
             };
             entries.push(ScannedChange {

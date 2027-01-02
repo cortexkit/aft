@@ -10,6 +10,11 @@ pub(super) static CHECKOUTS: LiveOwners = LiveOwners::new();
 pub(super) static ENGINES: LiveOwners = LiveOwners::new();
 pub(super) static GENERATIONS: LiveOwners = LiveOwners::new();
 
+/// Shared unpublished text and trigrams, left out of the root estimates.
+pub fn unpublished_overlay_memory() -> MemoryEstimate {
+    super::checkout::overlay_contents::owner_memory()
+}
+
 pub(super) struct LiveOwners {
     count: AtomicU64,
     bytes: AtomicU64,

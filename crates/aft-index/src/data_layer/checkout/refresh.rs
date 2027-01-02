@@ -57,6 +57,7 @@ pub(super) enum RefreshEnd {
     /// Nothing waits to be resolved, or a running build resolves what does.
     Nothing,
     Applied(UpdateStats),
+    Rerecord(Vec<Vec<u8>>),
     /// It went over its limit on `paths` paths and changed nothing. The
     /// reservation keeps other builds and refreshes away until the
     /// publication is replaced; a refresh inside a build has none, since
@@ -177,7 +178,7 @@ impl Checkout {
         let _alloc_label = self.refresh_label();
         checkpoint()?;
         let result = self
-            .refresh_inner(None, guard, || self.family_records().unwrap_or_default())
+            .refresh_with_recording(None, guard)
             .and_then(|end| self.finish_refresh(end));
         self.touch_memory();
         self.note_outcome("refresh", &result);
@@ -196,6 +197,7 @@ impl Checkout {
         match end {
             RefreshEnd::Nothing => Ok(None),
             RefreshEnd::Applied(stats) => Ok(Some(stats)),
+            RefreshEnd::Rerecord(_) => unreachable!("handled before finishing a refresh"),
             RefreshEnd::GaveUp { paths, reservation } => {
                 let reservation = reservation.expect("no build runs around this refresh");
                 self.build_after_refresh(reservation, paths).map(Some)
@@ -211,11 +213,25 @@ impl Checkout {
     ) -> Result<RefreshEnd, DataError> {
         let _alloc_label = self.refresh_label();
         checkpoint()?;
-        let result = self.refresh_inner(Some(attempt), &self.refresh_memory(), || {
-            self.family_records().unwrap_or_default()
-        });
+        let result = self.refresh_with_recording(Some(attempt), &self.refresh_memory());
         self.touch_memory();
         result
+    }
+
+    fn refresh_with_recording(
+        &self,
+        mut building: Option<&mut DiskWrite<'_>>,
+        guard: &RefreshMemory,
+    ) -> Result<RefreshEnd, DataError> {
+        loop {
+            checkpoint()?;
+            match self.refresh_inner(building.as_deref_mut(), guard, || {
+                self.family_records().unwrap_or_default()
+            })? {
+                RefreshEnd::Rerecord(paths) => self.rerecord_paths(&paths, true)?,
+                end => return Ok(end),
+            }
+        }
     }
 
     fn refresh_inner(
@@ -354,6 +370,7 @@ impl Checkout {
                 }
                 (served.is_some().then_some(work.stats), served)
             }
+            Ok(Ok(EngineUpdate::Rerecord(paths))) => return Ok(RefreshEnd::Rerecord(paths)),
             Ok(Ok(fallback @ (EngineUpdate::Cold(_) | EngineUpdate::Memory(_)))) => {
                 // No incremental engine or its decoded state overlaps the cold
                 // builder. Watcher events keep recording over the publication.
@@ -491,7 +508,9 @@ impl Checkout {
                     limit.growth, limit.ceiling, limit.sites, limit.files, self.root.display()
                 );
             }
-            EngineUpdate::Applied(..) => unreachable!("only cold fallbacks reach this branch"),
+            EngineUpdate::Applied(..) | EngineUpdate::Rerecord(_) => {
+                unreachable!("only cold fallbacks reach this branch")
+            }
         }
         RefreshEnd::GaveUp {
             paths: work.stats.changed_paths,
@@ -576,16 +595,34 @@ impl Checkout {
                         guard.file().map_err(UpdateError::from)?;
                         let _label = carry.enter();
                         let change = &changes[path];
-                        let input = change.content.input(&stored).map_err(|error| {
-                            UpdateError::Data(DataError::Damaged(format!(
-                                "changed content record {}: {error}",
-                                String::from_utf8_lossy(path)
-                            )))
-                        })?;
-                        Ok((path, change.content.get(), input))
+                        use change_content::InputError;
+                        match change.content.input(&self.root, &stored) {
+                            Ok(input) => Ok((path, Some((change.content.get(), input)))),
+                            Err(InputError::Rerecord) => Ok((path, None)),
+                            Err(InputError::Decode(error)) => {
+                                Err(UpdateError::Data(DataError::Damaged(format!(
+                                    "changed content record {}: {error}",
+                                    String::from_utf8_lossy(path)
+                                ))))
+                            }
+                        }
                     })
                     .collect::<Result<Vec<_>, UpdateError>>()
             })?;
+            let rerecord = inputs
+                .iter()
+                .filter(|(_, input)| input.is_none())
+                .map(|(path, _)| (*path).clone())
+                .collect::<Vec<_>>();
+            if !rerecord.is_empty() {
+                // Retry the batch outside the engine lock with a newly
+                // recorded state. No input from this pass was applied.
+                return Ok(EngineUpdate::Rerecord(rerecord));
+            }
+            let inputs = inputs.into_iter().map(|(path, input)| {
+                let (record, input) = input.expect("all paths were read");
+                (path, record, input)
+            });
             drop(stored);
             guard.boundary()?;
             #[cfg(feature = "test-hooks")]
@@ -769,10 +806,10 @@ impl Checkout {
 
 /// Apply the decoded changed inputs to the engine's prior inputs, in path
 /// order. Nothing outside the engine needs to own the decoded inputs.
-fn next_inputs(
+fn next_inputs<'a>(
     state: &CheckoutState,
     previous: &CheckoutInputs,
-    inputs: Vec<(&Vec<u8>, &Extracted, ChangeInput)>,
+    inputs: impl IntoIterator<Item = (&'a Vec<u8>, &'a Extracted, ChangeInput)>,
     guard: Option<&RefreshMemory>,
 ) -> Result<CheckoutInputs, RefreshStop> {
     let mut parses = previous.parses.clone();

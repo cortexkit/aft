@@ -2127,10 +2127,11 @@ impl DataCheckout {
             ),
             OpenMode::SideCopy(family) => (Ok(family), None, false),
         };
+        let only_workers = timers.is_some() && !background_refresh;
         let scanned = Instant::now();
         let bound = family.and_then(|family| {
             let family_dir = storage.join("data").join(family.digest().to_string());
-            Checkout::bind_planes(shared, &family_dir, family, root, planes)
+            Checkout::bind_in_mode(shared, &family_dir, family, root, planes, only_workers)
                 .map(|checkout| (checkout, family))
         });
         let (checkout, family) = match bound {
@@ -2258,7 +2259,6 @@ impl DataCheckout {
                     settle: Arc::clone(settle),
                 });
                 crate::write_intent::register_listener(&listener);
-                work.checkout.set_only_workers(!background_refresh);
                 quiet.set_enabled(background_refresh);
                 settle.set_enabled(background_refresh);
                 // A bind may have recorded what changed while nothing watched.

@@ -649,6 +649,20 @@ impl CheckoutState {
         Ok(())
     }
 
+    /// Omit the old records of paths whose content was found not to match.
+    /// A scan from this state must read them even if the old stat would
+    /// otherwise have been enough to reuse them.
+    pub fn without_scan_members(&self, paths: &[Vec<u8>]) -> Self {
+        let mut state = self.clone();
+        state.paths.apply(
+            paths
+                .iter()
+                .filter_map(|path| self.get(path).map(|record| (record.path.clone(), None)))
+                .collect(),
+        );
+        state
+    }
+
     /// Sets the language of the path at `index` in [`paths`](Self::paths),
     /// the one field of a record that changes without moving it. Copies the
     /// records first only when another copy of this state shares them.

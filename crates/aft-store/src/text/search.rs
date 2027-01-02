@@ -511,6 +511,25 @@ pub struct TextOverlay {
 }
 
 impl TextOverlay {
+    /// What the overlay owns apart from its shared contents.
+    pub fn own_heap_bytes(self: &Arc<Self>, seen: &mut crate::heap::Seen) -> usize {
+        use crate::heap::{COUNTS, HeapBytes, btree_bytes};
+        if !seen.first(Arc::as_ptr(self)) {
+            return 0;
+        }
+        COUNTS
+            + std::mem::size_of::<Self>()
+            + btree_bytes(
+                self.entries.len(),
+                std::mem::size_of::<(Vec<u8>, OverlayEntry)>(),
+            )
+            + self
+                .entries
+                .keys()
+                .map(|path| path.heap_bytes(seen))
+                .sum::<usize>()
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self::default()
