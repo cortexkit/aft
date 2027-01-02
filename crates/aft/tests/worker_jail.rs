@@ -2816,6 +2816,8 @@ async fn worker_jail_private_hook_chain_executes_read_only() {
         return;
     }
     let mut jail = Jail::start().await;
+    let guard = jail.bash("dir=${PATH%%:*}; case $dir in */aft-guards/*) ;; *) exit 99;; esac; test \"$(command -v rm)\" = \"$dir/rm\" && test -r \"$dir/rm\" && test -x \"$dir/rm\" && ! (printf x > \"$dir/write-probe\") && echo RM_GUARD_READ_ONLY").await;
+    assert!(guard.contains("RM_GUARD_READ_ONLY"), "{guard}");
     git(&jail.main, &["config", "extensions.worktreeConfig", "true"]);
     // First create AFT's hook scripts, then copy them under an older content
     // key. A worktree manager can retain that older path in its hook chain

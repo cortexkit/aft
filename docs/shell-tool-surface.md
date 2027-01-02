@@ -32,6 +32,8 @@ background is on, so stale arguments never produce an error.
 
 In local POSIX shell commands, `cd $DIR` fails instead of going home if the unquoted expansion supplies no folder, unless the command text also contains a literal bare `cd` or defines its own `cd` function. When an `rm` path starts with an expansion followed by `/`, AFT refuses that `rm` if any operand names `/`, a top-level folder, the home folder, or an ancestor of the home folder.
 
+On macOS and Linux, local agent shells also check `rm` found through `PATH`, even inside scripts and with the sandbox off. The check stops deletion of `/`, a top-level folder, the home folder or one of its parents, or all visible entries in the home folder at once. It does not cover an explicit path like `/bin/rm` or scripts that replace `PATH`.
+
 | Tool | Registered when |
 |---|---|
 | `bash` | not in `disabled_tools` (`bash.enabled: false` keeps it; the engine answers `bash_disabled`) |
