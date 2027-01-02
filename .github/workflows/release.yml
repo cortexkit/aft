@@ -605,7 +605,7 @@ jobs:
     if: github.event_name != 'push' && !inputs.rehearse_publishing
     runs-on: windows-2025
     # The unmitigated run failed after 74 min; allow extra time for paging during LTO.
-    timeout-minutes: 180
+    timeout-minutes: 240
     outputs:
       rust_version: ${{ steps.bundle.outputs.rust_version }}
     permissions:
@@ -675,6 +675,22 @@ jobs:
           AFT_WINDOWS_LAUNCHER: ${{ github.workspace }}/target/x86_64-pc-windows-msvc/release/aft-mxc-launch.exe
           CARGO_TARGET_DIR: ${{ env.AFT_CI_TARGET_DIR || format('{0}/target', github.workspace) }}
 
+      # This step took 96 minutes for 0.91.0 and ran past 145 another time. The
+      # log shows whether the machine ran out of memory while it optimized.
+      - name: Start the memory log
+        shell: pwsh
+        run: |
+          $sampler = @'
+          while ($true) {
+            $os = Get-CimInstance Win32_OperatingSystem
+            $paging = (Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory).PagesPersec
+            "{0:HH:mm:ss} free {1:N0} MB, committed {2:N0} of {3:N0} MB, {4} pages/s" -f (Get-Date), ($os.FreePhysicalMemory/1KB), (($os.TotalVirtualMemorySize-$os.FreeVirtualMemory)/1KB), ($os.TotalVirtualMemorySize/1KB), $paging
+            Start-Sleep -Seconds 120
+          }
+          '@
+          Set-Content "$env:RUNNER_TEMP/memory-log.ps1" $sampler
+          Start-Process pwsh -ArgumentList '-NoProfile','-File',"$env:RUNNER_TEMP/memory-log.ps1" -RedirectStandardOutput "$env:RUNNER_TEMP/memory.log" -WindowStyle Hidden
+
       - name: Build
         run: python scripts/ci-stage-aft.py --pdb --legacy-msvc-profile-dir x86_64-pc-windows-msvc/release cargo rustc --release --bin aft --target x86_64-pc-windows-msvc -p agent-file-tools --timings --config 'profile.release.strip=false' --features wasm-grammars,built-in-windows-launcher
         shell: pwsh
@@ -682,6 +698,11 @@ jobs:
           AFT_WINDOWS_LAUNCHER: ${{ github.workspace }}/target/x86_64-pc-windows-msvc/release/aft-mxc-launch.exe
           CARGO_TARGET_DIR: ${{ env.AFT_CI_JOB_DIR }}/cargo-target
           CARGO_BUILD_BUILD_DIR: ${{ env.AFT_CI_TARGET_DIR || format('{0}/target', github.workspace) }}
+
+      - name: Show the memory log
+        if: always()
+        shell: pwsh
+        run: Get-Content "$env:RUNNER_TEMP/memory.log" -ErrorAction SilentlyContinue
 
       - name: Stage the built binary for the existing artifact contract
         shell: pwsh
