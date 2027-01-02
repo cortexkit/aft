@@ -880,7 +880,7 @@ async fn serve(mut doors: Doors, shared: Arc<Shared>, handler: Handler) {
         }
     }
     let mut tasks = tokio::task::JoinSet::new();
-    let mut timer = tokio::time::interval(Duration::from_millis(25));
+    let mut timer = tokio::time::interval(LEADER_LOOK);
     loop {
         tokio::select! {
             biased;
@@ -916,7 +916,7 @@ async fn serve(
     capability: Option<Arc<CallCapability>>,
 ) {
     let mut stop = shared.stop.subscribe();
-    let mut timer = tokio::time::interval(Duration::from_millis(25));
+    let mut timer = tokio::time::interval(LEADER_LOOK);
     loop {
         tokio::select! {
             biased;
@@ -1276,6 +1276,11 @@ fn door_peer_connected(stream: &Stream) -> bool {
 }
 
 const SYNC_SEND_TIMEOUT: Duration = Duration::from_millis(500);
+/// How often an idle listener looks whether its command still runs. This only
+/// clears up after a command that ended: every connection and every delivery
+/// checks the command itself. Each running command has such a listener, and some
+/// run for hours.
+const LEADER_LOOK: Duration = Duration::from_millis(500);
 
 #[cfg(all(test, windows))]
 mod sync_windows_tests {
