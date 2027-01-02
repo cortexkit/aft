@@ -113,6 +113,10 @@ pub(super) fn candidates(
                 if format.is_none() && !(notes && plain && crate::document_plane::is_note(path)) {
                     return;
                 }
+                if Instant::now() >= deadline {
+                    incomplete = true;
+                    return;
+                }
                 if params
                     .path_exclusion
                     .is_some_and(|exclude| exclude(path, project))
@@ -172,8 +176,18 @@ pub(super) fn candidates(
                         modified: if picture && !recognize_picture {
                             SystemTime::UNIX_EPOCH
                         } else {
-                            time.or_else(|| crate::bounded_io::metadata(path).ok()?.modified().ok())
-                                .unwrap_or(SystemTime::UNIX_EPOCH)
+                            time.or_else(|| {
+                                // A timestamp used to order the candidates is not
+                                // a required file read. Preserve the partial search
+                                // when looking one up reaches the request deadline.
+                                let read = crate::bounded_io::with_optional_read(|| {
+                                    crate::bounded_io::metadata(path)
+                                        .and_then(|metadata| metadata.modified())
+                                });
+                                incomplete |= read.is_none();
+                                read.and_then(Result::ok)
+                            })
+                            .unwrap_or(SystemTime::UNIX_EPOCH)
                         },
                         list_root,
                     });
@@ -225,20 +239,25 @@ pub(super) fn candidates(
                 }
             }
         }
-        let walk = collect_fallback_walk(
-            &root.filter_root,
-            &root.search_root,
-            &filters,
-            project,
-            params.path_exclusion,
-            fallback_walk_limit(),
-            deadline
-                .saturating_duration_since(Instant::now())
-                .min(fallback_walk_budget()),
-            root.ignored_target,
-            check.is_some(),
-            true,
-        );
+        let Some(walk) = crate::bounded_io::with_optional_read(|| {
+            collect_fallback_walk(
+                &root.filter_root,
+                &root.search_root,
+                &filters,
+                project,
+                params.path_exclusion,
+                fallback_walk_limit(),
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(fallback_walk_budget()),
+                root.ignored_target,
+                check.is_some(),
+                true,
+            )
+        }) else {
+            incomplete = true;
+            continue;
+        };
         let complete = walk.progress.bound.is_none()
             && walk.progress.error.is_none()
             && walk.progress.skipped_foreign_mounts == 0;
@@ -254,7 +273,7 @@ pub(super) fn candidates(
         }
         incomplete |= !complete;
     }
-    if files.is_empty() && omitted.paths.is_empty() {
+    if files.is_empty() && omitted.paths.is_empty() && !incomplete {
         return None;
     }
     let mut files = files.into_values().collect::<Vec<_>>();

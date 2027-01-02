@@ -5,6 +5,9 @@ use std::time::Instant;
 use aft_base::native_stat::NativeStat;
 use aft_documents::Format;
 use aft_index::document_list::source::{self, Outcome, ReadOutcome};
+
+#[cfg(test)]
+mod discovery_tests;
 use aft_index::grep_executor::documents::{DocumentReport, PictureRead, PictureSelection};
 use serde_json::{json, Value};
 
