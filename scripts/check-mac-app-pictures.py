@@ -97,6 +97,8 @@ def main():
             aft.kill()
             aft.wait()
     print("The app reads scanned pages and iPhone pictures.")
+    if "AC Power" not in subprocess.check_output(["/usr/bin/pmset", "-g", "ps"], text=True):
+        sys.exit("Connect this Mac to power: on battery AFT reads no scans in the background.")
     # A separate folder and cache ensure that the read above cannot supply
     # wording that should have come from the background reader.
     sys.exit(subprocess.run(
