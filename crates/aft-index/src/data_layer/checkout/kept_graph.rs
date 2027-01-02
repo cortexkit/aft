@@ -592,8 +592,12 @@ impl Checkout {
                     &mut budget,
                     &mut work,
                 )?;
-                if !matches!(update, EngineUpdate::Applied(_)) {
-                    return Ok(KeptCommit::Fallback(update));
+                match update {
+                    EngineUpdate::Applied(_) => {}
+                    // The ordinary refresh retries from the newly recorded
+                    // state, outside the kept graph's transaction.
+                    EngineUpdate::Rerecord(_) => return Ok(KeptCommit::Skipped),
+                    fallback => return Ok(KeptCommit::Fallback(fallback)),
                 }
             }
             let graph = writer.copy_segment(&graph_path).map_err(DataError::store)?;
@@ -712,15 +716,14 @@ impl Checkout {
             let record = state.get(path).cloned();
             let content = match record.as_ref() {
                 Some(record) if !record.language.is_empty() => {
-                    let Some(bytes) = read
-                        .remove(path)
-                        .filter(|bytes| ContentKey::of(bytes) == record.content)
+                    let Some((_, bytes)) =
+                        read.remove(path).filter(|(key, _)| *key == record.content)
                     else {
                         // The file changed again while we were reading it. Do
                         // not pair its new bytes with the captured state.
                         return Ok(None);
                     };
-                    ChangeContent::recorded(record, bytes)
+                    ChangeContent::recorded(record, bytes, true)
                 }
                 _ => ChangeContent::nothing(),
             };

@@ -73,8 +73,11 @@ pub(super) fn changed_todos<'a>(
         return Ok(PathTodos::Recorded(todos));
     }
     let native = crate::data_layer::vectors::native_path(path).unwrap_or_default();
+    let Some(bytes) = source.bytes(root) else {
+        return Ok(PathTodos::Changed);
+    };
     Ok(
-        match content::source_todos(&source.bytes, &source.language, &native) {
+        match content::source_todos(&bytes, &source.language, &native) {
             Ok(todos) => PathTodos::Recorded(todos),
             Err(error) => grammar::reason(&error).map_or(PathTodos::Unextracted, |reason| {
                 super::grammar::todo_parse_gap(path, &reason)
@@ -116,6 +119,7 @@ pub(super) fn staged_failure(
 /// file whose record cannot be converted has no parse.
 pub(super) fn extract_recorded(
     source: &RecordedSource,
+    bytes: &[u8],
     stored: &StoredRecords,
 ) -> (Extracted, ChangeInput) {
     let key = content::record_key(source.content, &source.language);
@@ -127,7 +131,7 @@ pub(super) fn extract_recorded(
         }
     }
     let path = crate::data_layer::vectors::native_path(&source.path).unwrap_or_default();
-    let mut extracted = match grammar::extract(&source.bytes, &source.language, &path) {
+    let mut extracted = match grammar::extract(bytes, &source.language, &path) {
         Ok(record) => record,
         Err(error) => {
             return (
@@ -138,7 +142,7 @@ pub(super) fn extract_recorded(
     };
     if let Ok(path) = std::str::from_utf8(&source.path) {
         // Without them a configuration file's TODOs are reported unread.
-        let _ = content::add_config_markers(&mut extracted, path, &source.bytes);
+        let _ = content::add_config_markers(&mut extracted, path, bytes);
     }
     convert_recorded(&source.path, key, &extracted)
 }

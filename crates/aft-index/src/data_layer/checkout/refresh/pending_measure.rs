@@ -77,15 +77,7 @@ fn input_cost(checkout: &Checkout) {
             };
             let bytes =
                 std::fs::read(checkout.root().join(std::str::from_utf8(path).unwrap())).unwrap();
-            Some((
-                extracted,
-                RecordedSource {
-                    path: path.clone(),
-                    language: member.language.to_string(),
-                    content: member.content,
-                    bytes,
-                },
-            ))
+            Some((extracted, RecordedSource::new(member, bytes, true)))
         })
         .collect::<Vec<_>>();
     let pool = rayon::ThreadPoolBuilder::new()
@@ -107,7 +99,12 @@ fn input_cost(checkout: &Checkout) {
             let absent = StoredRecords::default();
             work.par_iter().for_each(|(_, source)| {
                 assert!(matches!(
-                    extract_recorded(source, &absent).1,
+                    conversion::extract_recorded(
+                        source,
+                        &source.bytes(checkout.root()).unwrap(),
+                        &absent
+                    )
+                    .1,
                     ChangeInput::Parse(_)
                 ));
             });

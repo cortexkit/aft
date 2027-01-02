@@ -252,6 +252,32 @@ mod tests {
             (StoredTodos::Unavailable(TODOS_NO_INDEX_STORE), false)
         ));
     }
+
+    #[test]
+    fn todo_store_retries_a_worker_edit_that_changed_before_the_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = canonicalize_normalized(temp.path());
+        let file = root.join("worker.rs");
+        std::fs::write(&file, "// TODO: original\n").unwrap();
+        let fixture = bind_published_for_test(&root);
+        fixture.checkout.set_background_refresh(false);
+        std::fs::write(&file, "// TODO: first edit\n").unwrap();
+        fixture
+            .checkout
+            .checkout()
+            .record_paths(&[b"worker.rs".to_vec()])
+            .unwrap();
+        std::fs::write(&file, "// FIXME: second edit\n").unwrap();
+
+        let config = crate::config::Config::default();
+        let (StoredTodos::Files { files, .. }, false) =
+            stored_todos_now(&root, &config, &[file]).unwrap()
+        else {
+            panic!("the count should retry from the newly recorded file");
+        };
+        assert!(matches!(&files[0], FileTodos::Counted { counts, items }
+            if counts.total == 1 && items.len() == 1 && items[0].marker == "FIXME"));
+    }
 }
 
 // Agent-visible reasons for the TODO count, approved by Ufuk; change them
@@ -498,6 +524,26 @@ fn stored_todos_read(
     scope_files: &[PathBuf],
     memoized: bool,
 ) -> Result<(crate::inspect::scanners::todos::StoredTodos, bool), String> {
+    let mut changed = false;
+    let first = stored_todos_attempt(project_root, config, scope_files, memoized, &mut changed)?;
+    if !changed {
+        return Ok(first);
+    }
+    // The failed digest check recorded the file again. Restart the whole
+    // count once so its detail page and totals use the same views.
+    changed = false;
+    let (todos, building) =
+        stored_todos_attempt(project_root, config, scope_files, memoized, &mut changed)?;
+    Ok((todos, building && !changed))
+}
+
+fn stored_todos_attempt(
+    project_root: &Path,
+    config: &crate::config::Config,
+    scope_files: &[PathBuf],
+    memoized: bool,
+    changed: &mut bool,
+) -> Result<(crate::inspect::scanners::todos::StoredTodos, bool), String> {
     use crate::inspect::scanners::todos::{counted_file_todos, file_todos, FileTodos, StoredTodos};
     let root = canonicalize_normalized(project_root);
     let bound = bound_checkout_roots();
@@ -625,6 +671,10 @@ fn stored_todos_read(
                 let path = &scope_files[position];
                 files[position] = Some(match todos {
                     _ if file_todos_skip(path) => FileTodos::NotScanned,
+                    PathTodos::Changed => {
+                        *changed = true;
+                        return Ok((StoredTodos::Pending, true));
+                    }
                     PathTodos::Missing => return Ok((StoredTodos::Pending, true)),
                     PathTodos::Absent | PathTodos::Unrecorded => FileTodos::NotScanned,
                     PathTodos::TooLarge => {
@@ -654,6 +704,10 @@ fn stored_todos_read(
             files[position] = Some(match todos {
                 // Plain JSON is never read, whatever the store holds.
                 _ if file_todos_skip(path) => FileTodos::NotScanned,
+                PathTodoCounts::Changed => {
+                    *changed = true;
+                    return Ok((StoredTodos::Pending, true));
+                }
                 PathTodoCounts::Missing => return Ok((StoredTodos::Pending, true)),
                 PathTodoCounts::Absent | PathTodoCounts::Unrecorded => FileTodos::NotScanned,
                 PathTodoCounts::TooLarge => {
@@ -730,6 +784,10 @@ fn stored_todos_read(
                             *detail = items;
                         }
                     }
+                }
+                PathTodos::Changed => {
+                    *changed = true;
+                    return Ok((StoredTodos::Pending, true));
                 }
                 // A concurrent edit can make the view's record unavailable.
                 _ => return Ok((StoredTodos::Pending, true)),
