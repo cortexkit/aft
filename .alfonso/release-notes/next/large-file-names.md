@@ -1,1 +1,0 @@
-- **Search finds a name that stands only in a file larger than 1 MiB.** Until now it said "not found in this project", because such files aren't in its index. If it can't read them all in time, it names them. Thank you, chrisolszewski, for the exact report.

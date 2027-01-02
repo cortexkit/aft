@@ -1,1 +1,0 @@
-- **On Linux, each open project needs 1 MB less.** AFT reserved that much per project for file changes that are still to be read, even when there were none.

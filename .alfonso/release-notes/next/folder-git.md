@@ -1,1 +1,0 @@
-- Alfonso can show which Git branch an agent is working on, so you can check it before you build.

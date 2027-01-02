@@ -1,0 +1,10 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "crates/aft/tests/search_b2_readiness.rs"
+  ],
+  "note": "A name that no indexed file holds is looked up in the files too large for the index before search calls it absent, and published records answer whether names are ready. Rows and their order for names in indexed files stay the same."
+}
