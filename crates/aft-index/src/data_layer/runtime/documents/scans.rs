@@ -51,6 +51,7 @@ impl Work {
             }
             if self.documents_stopped()
                 || self.documents.checkpoint_requested.load(Ordering::Acquire)
+                || self.documents_fill_paused()
             {
                 break;
             }
@@ -137,6 +138,10 @@ impl Work {
         };
         let mut state = self.documents.state.lock();
         if !still_current(&state) {
+            return;
+        }
+        if self.documents_fill_paused() {
+            state.scans = Some(round);
             return;
         }
         let now = Instant::now();

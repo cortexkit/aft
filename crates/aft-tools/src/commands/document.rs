@@ -136,6 +136,16 @@ impl Input {
     }
 
     pub(crate) fn resolve_with_saved_scans(self, root: &Path, mode: Mode, scans: bool) -> Outcome {
+        self.resolve_observing_native(root, mode, scans, |_, _| {})
+    }
+
+    pub(crate) fn resolve_observing_native(
+        self,
+        root: &Path,
+        mode: Mode,
+        scans: bool,
+        observe_native: impl FnOnce(ContentKey, &DocumentText),
+    ) -> Outcome {
         if self.oversized {
             return Outcome::Error(DocumentError::FileTooLarge {
                 limit: self.format.file_limit(),
@@ -144,11 +154,15 @@ impl Input {
         let reader = DocumentReader::global();
         let content = ContentKey::of(&self.bytes);
         let outcome = resolve_base(root, self.format, content, mode, || self.bytes);
-        match outcome {
-            Outcome::Text(text) if scans => {
-                Outcome::Text(reader.with_saved_scans(root, content, text))
-            }
-            other => other,
+        if let Outcome::Text(text) = outcome {
+            observe_native(content, &text);
+            Outcome::Text(if scans {
+                reader.with_saved_scans(root, content, text)
+            } else {
+                text
+            })
+        } else {
+            outcome
         }
     }
 }

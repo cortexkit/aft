@@ -3,6 +3,24 @@ use aft_documents::{DocumentReader, Limits};
 use aft_store::ContentKey;
 use std::path::Path;
 
+#[cfg(windows)]
+#[test]
+fn document_fill_waits_for_the_last_foreground_search() {
+    let mut foreground = Foreground::default();
+    let start = Instant::now();
+    foreground.enter();
+    foreground.enter();
+    assert!(foreground.paused(start));
+    assert!(!foreground.leave(start));
+    assert!(foreground.paused(start + Duration::from_secs(2)));
+    assert_eq!(foreground.completed, 0);
+    let end = start + Duration::from_secs(2);
+    assert!(foreground.leave(end));
+    assert_eq!(foreground.completed, 1);
+    assert!(foreground.paused(end + Duration::from_millis(999)));
+    assert!(!foreground.paused(end + Duration::from_secs(1)));
+}
+
 #[test]
 fn document_fill_does_not_hold_state_while_writing_the_list() {
     let fill = Fill::default();
@@ -59,7 +77,7 @@ fn document_fill_restart_recovers_the_unwritten_paths_without_rereading_the_chec
     let mut fill_file = |list: &mut DocumentList, name: &str| {
         let relative = Path::new(name);
         let path = root.join(relative);
-        if saved_identity(list, &path, relative) {
+        if NativeStat::read(&path).is_ok_and(|stamp| has_saved_text(list, relative, &stamp)) {
             return;
         }
         source_reads.push(name.to_owned());
