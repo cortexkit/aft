@@ -10,7 +10,7 @@ use super::super::{
 };
 use crate::data_layer::host::{IndexHost, TextSource, TextView};
 use crate::data_layer::text_scope::{self, ViewScope};
-use crate::document_list::MAX_DOCUMENTS;
+use crate::document_list::document_limit;
 use crate::pattern_compile::{compile, CompileOpts, CompileResult, CompiledPattern, LiteralSearch};
 
 pub(super) struct Candidate {
@@ -264,13 +264,14 @@ pub(super) fn candidates(
             .then_with(|| a.path.cmp(&b.path))
     });
     let mut documents = 0;
+    let admission_limit = document_limit();
     let mut excess_mail = Vec::new();
     files.retain(|file| {
         if file.picture {
             return true;
         }
         documents += 1;
-        if documents <= MAX_DOCUMENTS {
+        if documents <= admission_limit {
             return true;
         }
         if Format::from_name(&file.path).is_some_and(Format::is_mail) {
@@ -278,7 +279,7 @@ pub(super) fn candidates(
         }
         false
     });
-    let excess = documents.saturating_sub(MAX_DOCUMENTS);
+    let excess = documents.saturating_sub(admission_limit);
     Some(Candidates {
         files,
         excess,

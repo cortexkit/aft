@@ -139,7 +139,7 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
         "by_word.len() == HEAD",
         "by_meaning.len() == HEAD",
         "remaining = PICTURES_PER_CALL",
-        "documents <= MAX_DOCUMENTS",
+        "documents <= admission_limit",
     ];
 
     let mut discovered = Vec::new();

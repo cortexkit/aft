@@ -2,6 +2,7 @@
 """Build a reproducible, non-Git library for the AFT document benchmark."""
 
 import argparse
+import base64
 from collections import defaultdict
 from contextlib import nullcontext
 import json
@@ -283,6 +284,23 @@ def build(root, enron=None, divisor=1, edges=True):
             "sentinels": sentinels}
 
 
+def build_pressure(root, files):
+    root.mkdir()
+    size = 0
+    for i in range(files):
+        path = root / f"pressure-{i:04d}.eml"
+        content = base64.encodebytes(random.Random(i).randbytes(8 * 1024**2))
+        with path.open("wb") as handle:
+            handle.write(email(5_000_000 + i, extra="librarypressureword"))
+            handle.write(content)
+        os.utime(path, (ORIGIN + i, ORIGIN + i))
+        size += path.stat().st_size
+        if (i + 1) % 25 == 0:
+            print(f"wrote {i + 1} of {files} pressure files", flush=True)
+    return {"formats": {"eml": {"files": files, "bytes": size}}, "total_files": files,
+            "total_bytes": size, "enron_files": 0, "sentinels": {}}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path, help="new directory, outside Git")
@@ -290,13 +308,23 @@ def main():
     parser.add_argument("--enron", type=Path, help="optional CMU enron_mail_20150507.tar.gz")
     parser.add_argument("--divisor", type=int, default=1, help="divide each format count for a smaller sample")
     parser.add_argument("--skip-edges", action="store_true", help="omit the six special cases for a smoke run")
+    parser.add_argument("--pressure-files", type=int, default=0, help="instead build this many high-entropy 11 MiB emails")
     args = parser.parse_args()
     if args.divisor < 1:
         parser.error("--divisor must be positive")
     if args.manifest.resolve().is_relative_to(args.root.resolve()):
         parser.error("--manifest must be outside the library")
     started = time.monotonic()
-    result = build(args.root, args.enron, args.divisor, not args.skip_edges)
+    root = args.root.resolve()
+    if args.pressure_files < 0:
+        parser.error("--pressure-files cannot be negative")
+    if args.pressure_files:
+        if subprocess.run(["git", "-C", str(root.parent), "rev-parse", "--is-inside-work-tree"],
+                          capture_output=True, check=False).returncode == 0:
+            parser.error("put the library outside every Git checkout")
+        result = build_pressure(root, args.pressure_files)
+    else:
+        result = build(root, args.enron, args.divisor, not args.skip_edges)
     result["generation_ms"] = round((time.monotonic() - started) * 1000)
     args.manifest.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result), flush=True)

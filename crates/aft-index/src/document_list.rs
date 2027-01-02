@@ -16,6 +16,26 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_DOCUMENTS: usize = 20_000;
 
+/// Document admission is fixed in production. Benchmark binaries may raise
+/// the ceiling to measure unchanged discovery and extraction at larger sizes.
+pub fn document_limit() -> usize {
+    #[cfg(feature = "test-support")]
+    {
+        static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *LIMIT.get_or_init(|| {
+            std::env::var("AFT_BENCH_DOCUMENT_LIMIT")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .filter(|value| *value >= MAX_DOCUMENTS)
+                .unwrap_or(MAX_DOCUMENTS)
+        })
+    }
+    #[cfg(not(feature = "test-support"))]
+    {
+        MAX_DOCUMENTS
+    }
+}
+
 #[derive(Default, Deserialize, Serialize)]
 pub struct DocumentList {
     entries: BTreeMap<PathBuf, Entry>,
@@ -258,7 +278,7 @@ impl DocumentList {
     /// during the read.
     pub fn insert(&mut self, relative: PathBuf, stamp: NativeStat, identity: DocumentIdentity) {
         if relative_path(&relative)
-            && (self.entries.len() < MAX_DOCUMENTS || self.entries.contains_key(&relative))
+            && (self.entries.len() < document_limit() || self.entries.contains_key(&relative))
         {
             self.entries.insert(
                 relative,

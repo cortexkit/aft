@@ -205,7 +205,7 @@ pub(in crate::commands) fn disclose(body: &mut Value, documents: &DocumentReport
     if documents.excess > 0 {
         body["documents_over_limit"] = json!(documents.excess);
         append(body, &format!("{} documents over the {}-document limit weren't searched. Narrow with `path` or `include`.",
-            documents.excess, aft_index::document_list::MAX_DOCUMENTS));
+            documents.excess, aft_index::document_list::document_limit()));
     }
     if documents.incomplete_walk {
         body["document_walk_incomplete"] = json!(true);

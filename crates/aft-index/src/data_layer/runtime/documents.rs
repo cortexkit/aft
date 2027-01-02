@@ -8,7 +8,7 @@ use aft_documents::Format;
 use super::{ClearOnDrop, DataCheckout, Pool, Work};
 use crate::data_layer::host::IndexHost;
 use crate::data_layer::text_scope::ViewScope;
-use crate::document_list::{source, DocumentList, MAX_DOCUMENTS};
+use crate::document_list::{document_limit, source, DocumentList};
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -462,8 +462,9 @@ impl Work {
             return None;
         }
         files.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let excess = files.len().saturating_sub(MAX_DOCUMENTS);
-        files.truncate(MAX_DOCUMENTS);
+        let admission_limit = document_limit();
+        let excess = files.len().saturating_sub(admission_limit);
+        files.truncate(admission_limit);
         let members: HashSet<_> = files
             .iter()
             .filter_map(|(path, _)| path.strip_prefix(root).ok())

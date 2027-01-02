@@ -16,7 +16,7 @@ use crate::config::{DocumentMeaning, SearchConfig, SemanticBackendConfig};
 use crate::data_layer::host::IndexHost;
 use crate::data_layer::text_scope::ViewScope;
 use crate::document_inference::{DocumentEmbedding, DocumentRanking, Unavailable};
-use crate::document_list::{source, DocumentIdentity, DocumentList, MAX_DOCUMENTS};
+use crate::document_list::{document_limit, source, DocumentIdentity, DocumentList};
 use crate::document_plane::{
     self, DocumentVectors, PassageKey, PreparedFile, Store, PASSAGES_PER_FOLDER,
 };
@@ -965,7 +965,7 @@ impl Work {
         let files = documents_before_pictures(
             documents,
             pictures,
-            (MAX_DOCUMENTS, super::documents::scans::MAX_PICTURES),
+            (document_limit(), super::documents::scans::MAX_PICTURES),
             |path| kept.contains(path) || document_plane::picture_can_fill(root, path),
         );
         let removals = old
