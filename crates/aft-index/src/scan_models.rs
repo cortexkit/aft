@@ -112,10 +112,14 @@ fn download_all(cache: &Path) -> Result<(), ScanUnavailable> {
             download_snapshot(model, cache, None).map_err(|error| match error {
                 DownloadError::Cache(_) => ScanUnavailable::Cache,
                 DownloadError::Disk(_) => ScanUnavailable::Disk,
-                DownloadError::Network(_) => ScanUnavailable::Network,
+                DownloadError::Network(_) => {
+                    tracing::warn!("The scan-reading model download failed");
+                    ScanUnavailable::Network
+                }
             })?;
         }
     }
+    tracing::info!("The scan-reading model download finished");
     Ok(())
 }
 

@@ -46,7 +46,7 @@ pub(super) fn read_with_capture(
             local_scans,
             req.session(),
             page_engine,
-            |doc| {
+            |doc, _| {
                 let Ok(window) = read_window(req) else {
                     return Vec::new();
                 };

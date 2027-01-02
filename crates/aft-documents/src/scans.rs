@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -208,30 +208,82 @@ impl ScanPage {
 }
 
 #[derive(Default)]
-pub(crate) struct ScanLayer(
-    pub(crate) BTreeMap<u32, ScanPage>,
-    pub(crate) crate::page_model::ModelLayer,
-);
+pub(crate) struct ScanLayer {
+    pub(crate) pages: BTreeMap<u32, ScanPage>,
+    pub(crate) model: crate::page_model::ModelLayer,
+    // Older readers still see these pages as unreadable. Only a foreground
+    // open can replace a verdict that came from a broken reader.
+    pub(crate) reader_failed_pages: BTreeSet<u32>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+#[derive(Clone)]
+pub(crate) enum ScanReading {
+    Verdict(ScanPage),
+    ReaderFailed,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+#[derive(Clone)]
+pub(crate) struct ScanUpdate {
+    pub(crate) reading: ScanReading,
+    pub(crate) retry_marked: bool,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+impl From<ScanPage> for ScanUpdate {
+    fn from(page: ScanPage) -> Self {
+        Self {
+            reading: ScanReading::Verdict(page),
+            retry_marked: false,
+        }
+    }
+}
 
 impl ScanLayer {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn saved_page(&self, page: u32, retry_marked: bool, geometry: bool) -> bool {
+        self.pages.get(&page).is_some_and(|result| {
+            (!geometry || !result.needs_geometry())
+                && !(retry_marked && self.reader_failed_pages.contains(&page))
+        })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+    pub(crate) fn record(&mut self, page: u32, update: ScanUpdate, remaining: usize) {
+        self.reader_failed_pages.remove(&page);
+        let result = match update.reading {
+            ScanReading::Verdict(result) if result.text_cost() <= remaining => result,
+            ScanReading::Verdict(_) => ScanPage::Unreadable,
+            ScanReading::ReaderFailed => {
+                if !update.retry_marked {
+                    self.reader_failed_pages.insert(page);
+                }
+                ScanPage::Unreadable
+            }
+        };
+        self.pages.insert(page, result);
+        self.model.0.remove(&page);
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     pub(crate) fn text_cost(&self) -> usize {
-        self.0
+        self.pages
             .values()
             .map(ScanPage::text_cost)
             .fold(0, usize::saturating_add)
     }
 
     pub(crate) fn apply(&self, base: &DocumentText) -> Option<DocumentText> {
-        if self.0.is_empty() {
+        if self.pages.is_empty() {
             return None;
         }
         let enhanced: BTreeMap<_, _> = self
-            .1
-             .0
+            .model
+            .0
             .iter()
             .filter_map(|(&page, model)| {
-                let result = self.0.get(&page)?;
+                let result = self.pages.get(&page)?;
                 let text = model.rendered.as_ref()?.clone();
                 // What the first reading couldn't read doesn't count where the
                 // model read the whole page.
@@ -257,7 +309,7 @@ impl ScanLayer {
         let unreadable = ScanPage::Unreadable;
         let mut remaining = Limits::default().text_bytes.saturating_sub(base.text.len());
         for page in base.scan_candidates() {
-            let Some(simple) = self.0.get(&page.number) else {
+            let Some(simple) = self.pages.get(&page.number) else {
                 continue;
             };
             let result = enhanced
@@ -387,8 +439,8 @@ mod tests {
         builder.gap(GapKind::PageWithoutText, Some("page 4".into()), 1);
         let base = builder.finish(Format::Pdf, None);
 
-        let layer = ScanLayer(
-            BTreeMap::from([
+        let layer = ScanLayer {
+            pages: BTreeMap::from([
                 (
                     1,
                     ScanPage::Text {
@@ -410,8 +462,8 @@ mod tests {
                 (3, ScanPage::Blank),
                 (4, ScanPage::Unreadable),
             ]),
-            Default::default(),
-        );
+            ..ScanLayer::default()
+        };
         let merged = layer.apply(&base).unwrap();
         assert_eq!(layer.apply(&base).unwrap(), merged);
         assert!(!base.text.contains("Alder"));
