@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 FILES = Path(__file__).resolve().parent.parent / "crates/aft-documents/tests"
@@ -48,6 +49,12 @@ def main():
             encoding="utf-8",
         )
 
+        # An app that hangs never answers, so end it: reading its output then stops
+        # and the check can say which answer didn't come.
+        watchdog = threading.Timer(SECONDS + 60, aft.kill)
+        watchdog.daemon = True
+        watchdog.start()
+
         def ask(command, **members):
             aft.stdin.write(json.dumps({**members, "command": command, "id": command}) + "\n")
             aft.stdin.flush()
@@ -78,6 +85,7 @@ def main():
                     sys.exit(f"The app can't read scanned pages: {pages}")
                 time.sleep(2)
         finally:
+            watchdog.cancel()
             aft.kill()
             aft.wait()
     print("The app reads scanned pages and iPhone pictures.")
