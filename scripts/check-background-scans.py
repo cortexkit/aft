@@ -115,6 +115,20 @@ def check(aft, base, project):
     return False
 
 
+def remove(folder, seconds=30):
+    """Delete the check's folder. On Windows, AFT's document reader ends a moment
+    after AFT and holds the runtime's library until then. A reader that stays is
+    a fault of AFT, so that fails the check."""
+    end = time.monotonic() + seconds
+    while folder.exists():
+        try:
+            shutil.rmtree(folder)
+        except OSError as error:
+            if time.monotonic() >= end:
+                sys.exit(f"Something of AFT still uses the check's folder {seconds} seconds after AFT ended: {error}")
+            time.sleep(0.5)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Check background scan reading with the shipped AFT binary.")
     parser.add_argument("program", type=Path, help="path to the built AFT executable")
@@ -160,9 +174,7 @@ def main():
         print(f"Background scan check failed: {error}", file=sys.stderr)
         return 1
     finally:
-        # On Windows, AFT's document reader ends just after AFT and holds the
-        # runtime's library until then. That's no fault of the program.
-        shutil.rmtree(base, ignore_errors=True)
+        remove(base)
 
 
 if __name__ == "__main__":
