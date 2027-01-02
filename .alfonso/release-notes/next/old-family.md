@@ -1,0 +1,1 @@
+- **AFT gives back disk space of a project whose Git history was deepened or replaced.** Until now, the old search data stayed for as long as the folder was in use. Thank you, iceteaSA, for the report and the repair.
