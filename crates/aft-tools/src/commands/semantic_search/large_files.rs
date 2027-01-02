@@ -111,7 +111,7 @@ fn check(
     let mut files = match index.size_skipped_files(|path| {
         in_folder(path)
             && !crate::project_content::is_excluded_file_by_path(path)
-            && (!indexed_hit || (show(path) && could_hold_source_or_text(path)))
+            && (!indexed_hit || (show(path) && could_define_a_name(path)))
     }) {
         Ok(files) => files,
         Err(error) => {
@@ -219,62 +219,22 @@ fn compile(names: &[String]) -> Option<pattern_compile::CompiledPattern> {
     }
 }
 
-/// A metadata-only disclosure is about places a definition could be missing.
-/// In the actual scan, the grep opener uses bytes, not suffixes, to decide
-/// whether a file can match (including text disguised by its extension).
-fn could_hold_source_or_text(path: &Path) -> bool {
-    let name = path
+/// Whether the name could be defined in this file, by its name alone: source code
+/// that a person reads. In the actual scan, the file's bytes decide whether it can
+/// match, so there every large file is read.
+fn could_define_a_name(path: &Path) -> bool {
+    use crate::parser::LangId;
+
+    let minified = path
         .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    if name.contains(".min.") || name.ends_with("-lock.yaml") || name.ends_with("-lock.yml") {
-        return false;
-    }
-    !matches!(
-        name.rsplit_once('.').map(|(_, ext)| ext),
-        Some(
-            "json"
-                | "jsonl"
-                | "ndjson"
-                | "geojson"
-                | "csv"
-                | "tsv"
-                | "lock"
-                | "lockb"
-                | "png"
-                | "jpg"
-                | "jpeg"
-                | "gif"
-                | "webp"
-                | "tif"
-                | "tiff"
-                | "bmp"
-                | "ico"
-                | "heic"
-                | "zip"
-                | "gz"
-                | "tgz"
-                | "zst"
-                | "rar"
-                | "7z"
-                | "tar"
-                | "xz"
-                | "bz2"
-                | "pdf"
-                | "docx"
-                | "pptx"
-                | "xlsx"
-                | "epub"
-                | "jar"
-                | "wasm"
-                | "bin"
-                | "exe"
-                | "dll"
-                | "dylib"
-                | "so"
+        .is_some_and(|name| name.to_string_lossy().contains(".min."));
+    let language = crate::parser::detect_language(path);
+    !minified
+        && language.is_some()
+        && !matches!(
+            language,
+            Some(LangId::Html | LangId::Markdown | LangId::Json | LangId::Yaml | LangId::Toml)
         )
-    )
 }
 
 fn disclosure<'a>(
@@ -481,6 +441,8 @@ mod tests {
                 ("data.json", "{}", LIMIT + 1),
                 ("Cargo.lock", "", LIMIT + 1),
                 ("program.min.js", "", LIMIT + 1),
+                ("CHANGELOG.md", "", LIMIT + 1),
+                ("run.log", "", LIMIT + 1),
                 ("picture.png", "\0", LIMIT + 1),
             ],
             true,
