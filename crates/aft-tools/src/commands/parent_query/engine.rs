@@ -155,6 +155,14 @@ impl Row {
     fn score(&self, field: &str) -> f64 {
         self.wire[field].as_f64().unwrap_or(f64::MIN)
     }
+
+    fn direct_name(&self) -> bool {
+        direct_name(&self.wire)
+    }
+}
+
+fn direct_name(row: &Value) -> bool {
+    row["source"] == "exact" && row["lines"].is_array()
 }
 
 fn prefix_path(parent: &Path, child: &Child, path: &Path) -> String {
@@ -207,6 +215,18 @@ fn merge(lists: &mut [VecDeque<Row>], limit: usize) -> Vec<Row> {
                         .then_with(|| right.wire["file"].as_str().cmp(&left.wire["file"].as_str())),
                     (Some(_), None) => std::cmp::Ordering::Greater,
                     (None, Some(_)) => std::cmp::Ordering::Less,
+                    // Direct name matches have matching-line rows, not
+                    // engine scores. Keep them ahead of merely similar rows.
+                    (None, None) if left.direct_name() != right.direct_name() => {
+                        let priority = |row: &Row| {
+                            if row.wire["exact"] == true {
+                                2
+                            } else {
+                                u8::from(row.direct_name())
+                            }
+                        };
+                        priority(left).cmp(&priority(right))
+                    }
                     (None, None) => left
                         .score("score")
                         .total_cmp(&right.score("score"))
@@ -358,6 +378,19 @@ fn render_text(query: &str, page: &[Value], more_available: bool) -> String {
     let mut lines = page
         .iter()
         .map(|row| {
+            if direct_name(row) {
+                if let Some(matches) = row["lines"].as_array() {
+                    let mut text = row["file"].as_str().unwrap_or_default().to_owned();
+                    for line in matches {
+                        text.push_str(&format!(
+                            "\n{}: {}",
+                            line["line"],
+                            line["line_text"].as_str().unwrap_or_default(),
+                        ));
+                    }
+                    return text;
+                }
+            }
             let location = format!(
                 "{}:{}-{}",
                 row["file"].as_str().unwrap_or_default(),
@@ -644,6 +677,7 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
     let mut lexical_only_fallback = false;
     let mut bounded_disk_fallback = false;
     let mut semantic_statuses = Vec::new();
+    let mut exact_gaps = Vec::new();
     let mut rendering = PatternRendering::default();
     for (index, (child, outcome)) in children.iter().zip(outcomes).enumerate() {
         let data_child = data_children.as_ref().map(|searches| &searches[index]);
@@ -672,6 +706,15 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
         // the index could not read.
         pattern_coverage_complete &= data["pattern_coverage_complete"] == true
             && data["skipped_folders"].as_u64().unwrap_or(0) == 0;
+        if let Some(disclosures) = data["exact_fallback_gap"].as_array() {
+            let repository = display_relative(session.root(), &child.root);
+            exact_gaps.extend(
+                disclosures
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|gap| format!("{repository}: {gap}")),
+            );
+        }
         if data["complete"] == false {
             if query_for_embedding.is_none() {
                 pattern_incomplete = true;
@@ -794,9 +837,17 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
             "\n\n(Child indexes unavailable: literal matches were read from a bounded disk scan.)",
         );
     }
+    if page.iter().any(direct_name) {
+        text.push('\n');
+        text.push_str(regex_route::DIRECT_EXACT_NOTE);
+    }
+    for gap in &exact_gaps {
+        text.push('\n');
+        text.push_str(gap);
+    }
     let mut body = json!({
         "status": first["status"].as_str().unwrap_or("unavailable"),
-        "complete": !pattern_incomplete,
+        "complete": !pattern_incomplete && exact_gaps.is_empty(),
         "text": text,
         "query": query,
         "include_tests": include_tests,
@@ -813,6 +864,9 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
         "semantic_status": semantic_status,
     });
     if let Some(object) = body.as_object_mut() {
+        if !exact_gaps.is_empty() {
+            object.insert("exact_fallback_gap".into(), json!(exact_gaps));
+        }
         crate::list_surfaces::search::attach_projected_search_envelope(object, &envelope);
         if pattern_coverage_complete && !pattern_incomplete && scope_gaps.is_empty() {
             object.insert("pattern_coverage_complete".into(), Value::Bool(true));

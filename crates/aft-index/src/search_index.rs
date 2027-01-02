@@ -41,7 +41,7 @@ pub(crate) use file_scan::{
 mod indexed_glob;
 pub use crate::search_state::memo;
 #[doc(hidden)]
-pub use file_scan::{collect_grep_matches_in_files, scan_files, FileScan};
+pub use file_scan::{collect_grep_matches_in_files, scan_files, scan_files_with_skips, FileScan};
 #[doc(hidden)]
 pub use indexed_glob::IndexedGlobMatcher;
 
@@ -233,6 +233,15 @@ impl SearchIndex {
 }
 
 impl SearchIndexSnapshot {
+    /// Files without postings whose recorded size is above the text limit.
+    #[doc(hidden)]
+    pub fn size_skipped_files(&self) -> impl Iterator<Item = &FileEntry> {
+        self.unindexed_files
+            .iter()
+            .filter_map(|&id| self.files.get(id as usize))
+            .filter(|file| file.size > self.max_file_size && !file.path.as_os_str().is_empty())
+    }
+
     /// The files this snapshot answers for, with the size and content hash it
     /// records for each and the modification time observed when it was built.
     #[cfg(any(test, feature = "test-support"))]

@@ -47,6 +47,9 @@ pub(crate) const EXAMINATION_BUDGET: Duration = Duration::from_secs(5);
 /// still counted, and a later line declaring the matched name is kept too.
 pub(crate) const MAX_LINES_PER_FILE: usize = 20;
 
+pub(crate) const DIRECT_EXACT_NOTE: &str =
+    "(Matches read directly from files too large for the text index.)";
+
 const LIMITS: GrepExaminationLimits = GrepExaminationLimits {
     max_files: MAX_EXAMINED_FILES,
     budget: EXAMINATION_BUDGET,
