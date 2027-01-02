@@ -254,6 +254,81 @@ fn upkeep_moves_idle_readers_and_reclaims_what_they_kept_after_the_last_publicat
     assert_eq!(found, [b"lib.rs".to_vec()]);
 }
 
+/// A folder gets another family when its history is deepened or replaced. The
+/// family it had before names the same checkout, and nobody reads it. Without
+/// an opened index, nothing says which family the folder has, so it stays.
+#[test]
+fn upkeep_gives_back_only_the_family_that_an_opened_folder_left() {
+    use crate::data_layer::checkout::{Checkout, StorageUpkeep, UpkeepRequest};
+    use aft_store::ids::{CheckoutId, FamilyId};
+
+    let family = worktrees();
+    let busy = &family.busy;
+    let storage = family._sandbox.path().join("store");
+    let unopened = family._sandbox.path().join("unopened");
+    std::fs::create_dir(&unopened).unwrap();
+    std::fs::write(unopened.join("lib.rs"), "pub fn waiting() {}\n").unwrap();
+    let unopened = unopened.canonicalize().unwrap();
+    let id = CheckoutId::from_digest(Digest128::of(busy.root().as_os_str().as_encoded_bytes()));
+    let build = |root: &Path, name: &[u8]| {
+        let id = FamilyId::from_digest(Digest128::of(name));
+        let dir = storage.join("data").join(id.digest().to_string());
+        let checkout = Checkout::bind(crate::data_layer::runtime::layer(), &dir, id, root);
+        checkout.unwrap().build().unwrap();
+        dir
+    };
+    let left = build(busy.root(), b"the family before");
+    let waiting = build(&unopened, b"the family of a folder without an opened index");
+    let store = busy.checkout().vector_parts().family;
+    assert!(left.is_dir() && waiting.is_dir() && store.has_publication(id));
+
+    let now = std::time::SystemTime::now();
+    let ms = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    // The last pass was just now, so unused indexes may go.
+    std::fs::write(
+        storage.join(".aft-index_storage-clock"),
+        format!("{ms} 0\n"),
+    )
+    .unwrap();
+    let in_use = [busy.root().to_path_buf(), unopened];
+    let pass = |hours: u64, in_use: &[PathBuf]| {
+        let now = now + Duration::from_secs(hours * 3600);
+        StorageUpkeep::default().run(&UpkeepRequest {
+            storage: &storage,
+            in_use,
+            keep_for: Duration::from_secs(3600),
+            project_keep_for: &|_| None,
+            now,
+        })
+    };
+    let report = pass(0, &in_use);
+    assert_eq!((report.unused, left.is_dir()), (0, true), "{report:?}");
+    let report = pass(3, &in_use);
+    assert_eq!(
+        (report.unused, report.removed_families),
+        (1, 1),
+        "{report:?}"
+    );
+    assert!(!left.exists() && waiting.is_dir() && store.has_publication(id));
+
+    // That pass renewed the mark: without a session it stays for `keep_for`.
+    let report = pass(3, &in_use[..1]);
+    assert_eq!((report.unused, waiting.is_dir()), (0, true), "{report:?}");
+
+    // The opened folder's path leads to the other folder now. That does not
+    // say which family the other folder has.
+    #[cfg(unix)]
+    {
+        std::fs::rename(&in_use[0], in_use[0].with_extension("moved")).unwrap();
+        std::os::unix::fs::symlink(&in_use[1], &in_use[0]).unwrap();
+        let report = pass(6, &in_use);
+        assert_eq!((report.unused, waiting.is_dir()), (0, true), "{report:?}");
+    }
+}
+
 #[test]
 fn changes_of_a_checkout_retired_while_bound_are_built_and_published() {
     let family = worktrees();
