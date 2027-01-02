@@ -115,6 +115,29 @@ fn pictures_without_text_or_with_scans_off_reply_byte_for_byte_like_legacy_read(
 }
 
 #[test]
+fn pictures_omitted_for_a_text_only_model_still_return_saved_scan_text() {
+    let _guard = crate::commands::read::tests::image_decoder_test_guard();
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let bytes = png();
+    let file = root.path().join("screen.png");
+    std::fs::write(&file, &bytes).unwrap();
+    let ctx = context(root.path(), cache.path(), true);
+    save(&ctx, &bytes, "An alder receipt for 7316 coins");
+    let _types = crate::call_image_types::enter(crate::call_image_types::ImageTypes::from_call(
+        &json!({"image_types": []}),
+    ));
+    let response = read(&ctx, &file, true);
+    assert!(response.success);
+    assert_eq!(response.data["attachments"], json!([]));
+    assert_eq!(response.data["byte_size"], bytes.len());
+    let content = response.data["content"].as_str().unwrap();
+    assert!(content.contains("This model can't see pictures."));
+    assert!(content.contains("An alder receipt for 7316 coins"));
+    assert!(!content.contains("scaled"));
+}
+
+#[test]
 fn pictures_deadline_leaves_a_slow_read_in_flight_without_changing_the_reply() {
     let (_send, receive) = mpsc::channel();
     let start = Instant::now();

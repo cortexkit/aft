@@ -1,5 +1,7 @@
 //! Tool-call admission, permission waits, and executor dispatch.
 
+use aft_tools::call_image_types::{self, ImageTypes};
+
 use super::*;
 
 pub(super) mod harness_display;
@@ -84,6 +86,7 @@ pub(super) struct PlainToolRun {
     pub(super) arguments: Value,
     pub(super) format_context: crate::subc_format::FormatContext,
     pub(super) tool_call_context: ToolCallContext,
+    pub(super) image_types: Option<ImageTypes>,
     pub(super) dispatch: DispatchFn,
     pub(super) identity: RouteIdentity,
     pub(super) bind_trust: BindTrust,
@@ -124,6 +127,7 @@ impl PlainToolRun {
                 mut arguments,
                 format_context,
                 tool_call_context,
+                image_types,
                 dispatch,
                 identity: identity_for_run,
                 bind_trust,
@@ -134,6 +138,7 @@ impl PlainToolRun {
                 reply_deadline,
             } = run_spec;
             let _availability = format_context.enter_reply_availability();
+            let _image_types = call_image_types::enter(image_types);
             if let (Some(progress), Some(token)) =
                 (progress, crate::executor::current_job_cancellation())
             {
@@ -879,6 +884,11 @@ pub(super) async fn handle_tool_call_with_capabilities(
         }
     }
     let not_offered = reply_availability::take_not_offered(&mut envelope);
+    let image_types = if identity.role == tool_provider::RouteRole::ToolProviderV1 {
+        ImageTypes::from_call(&envelope)
+    } else {
+        None
+    };
     let mut route_request = if identity.role == tool_provider::RouteRole::ToolProviderV1 {
         note_route_tool_call(&identity, metrics);
         let mut envelope = envelope;
@@ -1779,6 +1789,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
             arguments: arguments.clone(),
             format_context: format_context.clone(),
             tool_call_context: tool_call_context.clone(),
+            image_types,
             dispatch,
             identity: identity.clone(),
             bind_trust,
@@ -1815,6 +1826,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         let job: crate::context::ExecutorJob = Box::new(move |ctx| {
             let _names = format_context_for_run.reply_tool_names.enter();
             let _availability = format_context_for_run.enter_reply_availability();
+            let _image_types = call_image_types::enter(image_types);
             let _io = crate::bounded_io::enter(Some(io_budget.clone()));
             let _fetch_deadline = secret_consent::FetchReplyDeadline::enter(fetch_reply_deadline);
             let _deferred_wake_scope = completion_wake.install();
@@ -2305,6 +2317,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
         arguments,
         format_context,
         tool_call_context,
+        image_types,
         dispatch,
         identity: identity.clone(),
         bind_trust,
