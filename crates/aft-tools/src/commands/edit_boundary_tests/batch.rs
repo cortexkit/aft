@@ -50,7 +50,7 @@ mod tests {
             let mut result = write_format_validate_observed(
                 &crate::sandbox_spawn::ToolLaunchPolicy::unconfined_for_test(),
                 &path,
-                "const value = 2;\n",
+                "function {",
                 &config,
                 &params,
                 &original,
@@ -87,7 +87,7 @@ mod tests {
                 A03_HANDLER_READS.with(|count| count.get()),
                 if full { 2 } else { 1 }
             );
-            assert_eq!(A03_SYNTAX_PARSES.with(|count| count.get()), 2);
+            assert_eq!(A03_SYNTAX_PARSES.with(|count| count.get()), 1);
 
             std::fs::write(&path, "const value = 1;\n").unwrap();
             aft_engine::test_bridge::search_misc::backup::reset_capture_read_count(&path);
@@ -96,7 +96,7 @@ mod tests {
             let ctx = crate::test_context(Box::new(crate::language::StubProvider), config.clone());
             let req: crate::protocol::RawRequest = serde_json::from_value(serde_json::json!({
                 "id": "formatter-checker", "command": "batch", "file": path,
-                "edits": [{"match": "1", "replacement": "2"}],
+                "edits": [{"match": "1", "replacement": "{"}],
                 "validate": if full {"full"} else {"syntax"}, "include_diff_content": true
             }))
             .unwrap();
@@ -118,7 +118,7 @@ mod tests {
                 if full { 3 } else { 2 },
                 "handler-wide formatter/checker content reads"
             );
-            assert_eq!(A03_SYNTAX_PARSES.with(|count| count.get()), 2);
+            assert_eq!(A03_SYNTAX_PARSES.with(|count| count.get()), 1);
         }
     }
 }

@@ -1,0 +1,1 @@
+- **Edits to large source files can finish faster.** When the result passes syntax checking, AFT now parses the file once instead of twice.
