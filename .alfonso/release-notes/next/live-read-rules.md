@@ -1,0 +1,1 @@
+- **A change of the read rules reaches AFT's background reading at once.** When you closed a folder, or turned off the reading of scans, AFT went on preparing new documents there until an agent opened the project again. Thank you, iceteaSA, for the report and the repair.
