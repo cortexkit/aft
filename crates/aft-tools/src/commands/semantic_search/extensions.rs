@@ -123,6 +123,7 @@ pub struct TrigramReadiness {
 #[derive(Clone)]
 pub struct SymbolReadiness {
     pub status: SymbolIndexStatus,
+    pub published: bool,
     pub snapshot: Option<Arc<SymbolCache>>,
     pub evicted: bool,
     pub lock_contended: bool,
@@ -133,6 +134,7 @@ impl std::fmt::Debug for SymbolReadiness {
         formatter
             .debug_struct("SymbolReadiness")
             .field("status", &self.status)
+            .field("published", &self.published)
             .field("has_snapshot", &self.snapshot.is_some())
             .field("evicted", &self.evicted)
             .field("lock_contended", &self.lock_contended)

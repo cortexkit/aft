@@ -298,8 +298,8 @@ fn read_file_bytes(path: &Path) -> MetricRead {
     }
 }
 
-/// Prefer the session's outline table. On a miss, use the same extractor and
-/// keep each completed table so another request can pick up where this one left off.
+/// Count published outlines without retaining their tables. Files that no
+/// record covers use the parser's existing cache and extraction path.
 fn symbol_count(
     path: &Path,
     job: &crate::inspect::InspectJob,
@@ -319,7 +319,9 @@ fn symbol_count(
         .read()
         .ok()?
         .symbol_count_if_metadata_matches(path, mtime, size);
-    if let Some(count) = count {
+    if let Some(count) =
+        count.or_else(|| crate::parser::stored_symbol_count_shared(&job.symbol_cache, path))
+    {
         return Some(count);
     }
     let dynamic = cfg!(feature = "wasm-grammars");

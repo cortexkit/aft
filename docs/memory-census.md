@@ -127,9 +127,11 @@ and for the side copies it opened. It is **already included** in
 `planes.callgraph`. The rules that identify each policy are not counted, so
 while the root keeps any policy the plane is `partial` and names
 `admission_policy_rules`.
-`symbol_table_bytes` is the hash table of the root's symbol cache, by its
-capacity, and is **already included** in `planes.symbols`. Idle eviction
-releases both, so an evicted root reports zero for each.
+`symbol_table_bytes` is the lookup storage of the root's private symbol cache,
+by its capacity, and is **already included** in `planes.symbols`. Published
+outlines are read on demand and their rows are not owned by this cache. Idle
+eviction releases the root's parser data, so an evicted root reports zero for
+each.
 
 `exact_memo` attributes the root's retained exact-search candidates, duplicate
 evidence descriptors, file digests, and key/presence metadata. It estimates
@@ -243,14 +245,17 @@ its figure includes cached blocks and lookup tables, decoded call-graph slices,
 and the shared symbol-table registry. The symbol-table fields distinguish:
 
 - `symbol_table_keep_set_budget_bytes`: the 64 MiB payload budget for the
-  strong references kept for later use. `symbol_table_budget_bytes` is an alias.
+  recently read outlines. `symbol_table_budget_bytes` is an alias.
 - `symbol_table_keep_set_payload_bytes`: estimated payload inside that set.
   `symbol_table_kept_bytes` is an alias.
 - `symbol_table_live_outside_keep_set_payload_bytes`: estimated payload of
-  tables held only by root symbol caches or in-flight readers. This payload
-  is outside the keep-set budget; demoting a table does not free its readers.
+  tables held by in-flight readers after they leave the keep-set. Demoting a
+  table does not free its readers. Root cache entries do not hold these rows.
 - `symbol_table_registry_bookkeeping_bytes`: estimated weak-slot map and
-  strong-reference keep-set bookkeeping. Weak slots may outlive their payload.
+  strong-reference keep-set bookkeeping. Weak slots may outlive their payload;
+  a root can also retain a weak reference for its derived outline facts after
+  a slot is swept. That reference can keep the vector header, not its rows;
+  headers whose slots were swept are not estimated.
 
 `symbol_table_bytes` is the two payload figures plus bookkeeping, excluding
 the budget. It is already included in the process block-cache estimate, not an

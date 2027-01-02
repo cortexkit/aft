@@ -523,7 +523,6 @@ pub(super) fn run_configure_tail_maintenance(ctx: &AppContext) -> MaintenanceJob
     runtime_drain::drain_configure_warning_events(ctx);
     if !stepped_aside {
         aft_engine::data_layer::runtime::root_bound(ctx);
-        aft_engine::data_layer::outline::root_bound(ctx, ctx.subc_lifecycle_admission());
     }
     let identity_replay = (!stepped_aside && ctx.configure_tail_idle())
         .then(|| crate::provisional_identity_retry::poll(ctx))

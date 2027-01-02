@@ -52,7 +52,7 @@ fn answers(entries: &SymbolEntries, root: &Path, age: u64) -> BTreeMap<usize, Se
             let modules = entry.extra().is_some_and(|extra| extra.modules.is_some());
             let answer = (
                 entry.has_error,
-                entry.content.symbols.len() + usize::from(entry.mtime == time) * 1_000,
+                entry.content.len() + usize::from(entry.mtime == time) * 1_000,
                 modules,
                 Arc::as_ptr(&entry.content),
             );

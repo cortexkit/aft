@@ -7,7 +7,6 @@ pub use crate::data_layer::runtime::DataCheckout;
 use crate::data_layer::status::{EmbeddingBackendHealthSnapshot, SemanticIndexStatus};
 use crate::data_layer::surfaces::{DataCheckoutProbe, Withheld};
 use crate::executor::RootMaintenanceExecutor;
-use crate::parser::SharedSymbolCache;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -109,10 +108,6 @@ pub trait IndexHost: Send + Sync {
     /// The snapshot reported separately by the root's callgraph memory accounting.
     /// Its shared allocation must not also be counted as index memory.
     fn callgraph_projection(&self) -> Option<Arc<super::dead_code_snapshot::CallgraphSnapshot>>;
-    /// The parser-owned cache used to prewarm symbols.
-    fn symbol_cache(&self) -> SharedSymbolCache;
-    /// When that cache is prewarmed.
-    fn symbol_prewarm(&self) -> &Arc<super::outline::SymbolPrewarm>;
 }
 
 impl<T: IndexHost + ?Sized> IndexHost for Arc<T> {
@@ -207,11 +202,5 @@ impl<T: IndexHost + ?Sized> IndexHost for Arc<T> {
     }
     fn callgraph_projection(&self) -> Option<Arc<super::dead_code_snapshot::CallgraphSnapshot>> {
         (**self).callgraph_projection()
-    }
-    fn symbol_cache(&self) -> SharedSymbolCache {
-        (**self).symbol_cache()
-    }
-    fn symbol_prewarm(&self) -> &Arc<super::outline::SymbolPrewarm> {
-        (**self).symbol_prewarm()
     }
 }

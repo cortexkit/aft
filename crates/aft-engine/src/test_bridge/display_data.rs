@@ -262,7 +262,6 @@ pub mod outline {
     use crate::data_layer::{checkout, content, outline};
     use crate::parser::SharedSymbolCache;
     use aft_store::content::{OutlineSymbol, Surface};
-    use std::path::Path;
 
     #[derive(Debug, PartialEq, Eq)]
     pub struct Prewarm(outline::Prewarm);
@@ -303,14 +302,6 @@ pub mod outline {
         stop: &dyn Fn() -> bool,
     ) -> Result<Prewarm, checkout::DataError> {
         outline::prewarm(view, cache, generation, stop).map(Prewarm)
-    }
-
-    pub fn already_claimed_for_test(
-        cache: &SharedSymbolCache,
-        generation: u64,
-        root: &Path,
-    ) -> bool {
-        outline::already_claimed_for_test(cache, generation, root)
     }
 
     pub fn complete_rust_outline(

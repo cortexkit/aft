@@ -84,16 +84,16 @@ fn answer_trace_data(req: &RawRequest, ctx: &AppContext) -> Response {
             Err(response) => return response,
         };
     graph.answer(|| {
-        // Use the stored symbols when the source still matches the indexed content.
-        crate::data_layer::outline::warm_file(graph.view(), &ctx.symbol_cache(), file_path);
-        let outcome = trace_data_result(
-            graph.reader(),
-            file_path,
-            symbol,
-            expression,
-            depth,
-            ctx.symbol_cache(),
-        );
+        // A side-copy graph can read records from another checkout. Don't
+        // install its table in this root's long-lived parser cache.
+        let origin = crate::parser::SharedSymbolCache::default();
+        let cache = if crate::data_layer::outline::warm_file(graph.view(), &origin, file_path) {
+            origin
+        } else {
+            ctx.symbol_cache()
+        };
+        let outcome =
+            trace_data_result(graph.reader(), file_path, symbol, expression, depth, cache);
         if let Some(response) = graph.failed_reads(&req.id, "trace_data") {
             return response;
         }

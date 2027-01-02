@@ -141,6 +141,7 @@ fn symbol(status: SymbolIndexStatus) -> SymbolReadiness {
     let snapshot = (status == SymbolIndexStatus::Ready).then(|| Arc::new(SymbolCache::new()));
     SymbolReadiness {
         status,
+        published: false,
         snapshot,
         evicted: false,
         lock_contended: false,

@@ -961,10 +961,20 @@ fn decode_body(
 
 /// The outline a body of a [`PARSED_WITH_OUTLINE`] record ends with.
 fn decode_outline(input: &mut Decoder<'_>, keep: bool) -> Result<Vec<OutlineSymbol>, DecodeError> {
+    walk_outline(input, keep, |_| ())
+}
+
+mod outline;
+
+fn walk_outline(
+    input: &mut Decoder<'_>,
+    keep: bool,
+    mut kind: impl FnMut(&str),
+) -> Result<Vec<OutlineSymbol>, DecodeError> {
     input.list(keep, |input| {
         Ok(OutlineSymbol {
             name: input.string()?,
-            kind: input.string()?,
+            kind: input.visit_string(&mut kind)?,
             start_line: input.u32()?,
             start_col: input.u32()?,
             end_line: input.u32()?,

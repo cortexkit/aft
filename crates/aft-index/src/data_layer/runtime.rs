@@ -392,7 +392,7 @@ impl Runner {
             Pool::Build if request_id == BUILD_REQUEST => Turn::Build {
                 waiters: Arc::clone(&self.waiters),
             },
-            Pool::Build | Pool::Fill | Pool::Symbols | Pool::Documents => Turn::InOrder,
+            Pool::Build | Pool::Fill | Pool::Documents => Turn::InOrder,
         }
     }
 
@@ -2445,12 +2445,6 @@ impl DataCheckout {
                 self.work.catch_up(Publish::WhenMany, true);
             }
         }
-    }
-
-    /// Whether only workers' routes bind the root (see
-    /// [`Self::set_background_refresh`]).
-    pub(in crate::data_layer) fn only_workers(&self) -> bool {
-        !self.work.background_refresh.load(Ordering::SeqCst)
     }
 
     /// Records the watcher's changed `paths` (absolute).

@@ -1,5 +1,5 @@
-//! Measures the symbol-cache prewarm a bind runs (see
-//! [`super::outline::root_bound`]) on a real checkout: how long it takes,
+//! Measures an explicit fill of the entire symbol cache on a real checkout:
+//! how long it takes,
 //! what it leaves in the cache, and where its time goes per file. Runs from
 //! `examples/symbol_prewarm_probe.rs`, which binds and builds the checkouts
 //! and counts the process's allocations around each call.

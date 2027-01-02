@@ -1,18 +1,10 @@
 //! Symbol tables taken from content records, shared by every checkout in
 //! the process.
 //!
-//! Records are keyed by content, so the worktrees of a repository whose
-//! files hold the same bytes read the same records. The first checkout to
-//! decode a record's outline lists the table here; a later checkout whose
-//! file holds those bytes takes the same table instead of reading and
-//! decoding the record again, and holds it rather than a copy.
-//!
-//! Every table a symbol cache took from here stays listed here, weakly, for
-//! as long as any cache holds it, so its memory is counted once, here, and
-//! not by each cache (see [`ContentSymbols::shared`]). Beyond
-//! those, the most recently used tables are held here too, up to
-//! [`KEPT_BYTES`], so a checkout bound again after its cache was cleared,
-//! or a worktree bound after its siblings' caches were, still finds them.
+//! The first reader decodes a record. Readers of identical content reuse
+//! its table across checkouts. Strong references keep the recently read
+//! tables up to [`KEPT_BYTES`]; a reader already using an evicted table
+//! can finish. Weak slots let the census count those tables once, too.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -22,13 +14,12 @@ use aft_store::content::RecordKey;
 use crate::parser::ContentSymbols;
 use crate::symbols::Symbol;
 
-/// The most bytes of tables held here for later binds, on top of those
-/// some symbol cache holds: about three repositories' tables (AFT's own
-/// come to about 16 MiB).
+/// Maximum allocation bytes of tables kept hot between requests.
 const KEPT_BYTES: u64 = 64 << 20;
 
 struct Slot {
     table: Weak<ContentSymbols>,
+    symbols: Weak<Vec<Symbol>>,
     /// The estimated size of the table's symbols, as a symbol cache
     /// estimates it.
     bytes: u64,
@@ -69,6 +60,9 @@ impl State {
         bytes: u64,
         budget: u64,
     ) {
+        if bytes > budget {
+            return;
+        }
         match previous.and_then(|previous| self.kept.remove(&previous)) {
             Some(held) => {
                 self.kept.insert(now, held);
@@ -92,7 +86,7 @@ impl State {
         if self.slots.len() < self.swept_at.max(1024).saturating_mul(2) {
             return;
         }
-        self.slots.retain(|_, slot| slot.table.strong_count() > 0);
+        self.slots.retain(|_, slot| slot.symbols.strong_count() > 0);
         self.swept_at = self.slots.len();
     }
 }
@@ -140,6 +134,12 @@ impl Tables {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A count can use a table already held without promoting it into the keep-set.
+    pub(super) fn count(&self, key: RecordKey) -> Option<usize> {
+        let state = self.lock();
+        Some(state.slots.get(&key)?.symbols.upgrade()?.len())
     }
 
     /// The table of the record under `key`, when some checkout of the
@@ -192,16 +192,22 @@ impl Tables {
             state.keep(Some(previous), now, key, &table, bytes, self.budget);
             return table;
         }
-        // A decoded table was collected without knowing its length, so it can
-        // have room for nearly twice its symbols, and it is held for as long
-        // as any checkout with this content is bound.
-        symbols.shrink_to_fit();
-        let bytes = crate::parser::symbols_estimated_bytes(&symbols);
-        let table = ContentSymbols::shared(Arc::new(symbols), size, content_hash);
+        let payload = state
+            .slots
+            .get(&key)
+            .and_then(|slot| slot.symbols.upgrade());
+        let payload = payload.unwrap_or_else(|| {
+            symbols.shrink_to_fit();
+            Arc::new(symbols)
+        });
+        let bytes = allocation_bytes(&payload);
+        let symbols = Arc::downgrade(&payload);
+        let table = ContentSymbols::shared(payload, size, content_hash);
         state.slots.insert(
             key,
             Slot {
                 table: Arc::downgrade(&table),
+                symbols,
                 bytes,
                 used: now,
             },
@@ -218,14 +224,14 @@ impl Tables {
         let (tables, table_bytes) = state
             .slots
             .values()
-            .filter(|slot| slot.table.strong_count() > 0)
+            .filter(|slot| slot.symbols.strong_count() > 0)
             .fold((0u64, 0u64), |(tables, bytes), slot| {
                 (tables + 1, bytes.saturating_add(slot.bytes))
             });
         let bookkeeping = state.slots.capacity()
             * (std::mem::size_of::<RecordKey>() + std::mem::size_of::<Slot>())
-            // A slot keeps its table's own allocation, not the symbols.
-            + state.slots.len() * ContentSymbols::OWN_BYTES
+            // After its last reader leaves, a weak slot still owns both headers.
+            + (state.slots.len() - tables as usize) * TABLE_HEADERS
             + state.kept.len()
                 * (std::mem::size_of::<u64>()
                     + std::mem::size_of::<(RecordKey, Arc<ContentSymbols>, u64)>());
@@ -242,6 +248,29 @@ impl Tables {
             misses: state.misses,
         })
     }
+}
+
+const TABLE_HEADERS: usize =
+    ContentSymbols::OWN_BYTES + aft_store::heap::COUNTS + std::mem::size_of::<Vec<Symbol>>();
+
+fn allocation_bytes(symbols: &Vec<Symbol>) -> u64 {
+    let rows = symbols.capacity() * std::mem::size_of::<Symbol>();
+    (TABLE_HEADERS
+        + rows
+        + symbols
+            .iter()
+            .map(|symbol| {
+                symbol.name.capacity()
+                    + symbol.signature.as_ref().map_or(0, String::capacity)
+                    + symbol.parent.as_ref().map_or(0, String::capacity)
+                    + symbol.scope_chain.capacity() * std::mem::size_of::<String>()
+                    + symbol
+                        .scope_chain
+                        .iter()
+                        .map(String::capacity)
+                        .sum::<usize>()
+            })
+            .sum::<usize>()) as u64
 }
 
 #[cfg(any(test, all(unix, feature = "test-support")))]
@@ -300,7 +329,7 @@ mod tests {
     /// most recently used within the budget, and only then.
     #[test]
     fn tables_live_while_held_or_recently_used() {
-        let one = crate::parser::symbols_estimated_bytes(&table(0));
+        let one = allocation_bytes(&table(0));
         let tables = Tables::new(2 * one);
         let hash = blake3::hash(b"bytes");
         let held = tables.share(key(0), table(0), 5, hash);
@@ -331,15 +360,16 @@ mod tests {
         symbols.extend(table(0));
         symbols.extend(table(1));
         let held = tables.share(key(0), symbols, 5, blake3::hash(b"bytes"));
-        assert_eq!((held.symbols.len(), held.symbols.capacity()), (2, 2));
+        let symbols = held.symbols().unwrap();
+        assert_eq!((symbols.len(), symbols.capacity()), (2, 2));
     }
 
     #[test]
     fn memory_census_separates_symbol_table_payload_and_bookkeeping() {
-        let one = crate::parser::symbols_estimated_bytes(&table(0));
+        let one = allocation_bytes(&table(0));
         let tables = Tables::new(one);
         let hash = blake3::hash(b"bytes");
-        let reader_hold = tables.share(key(0), table(0), 5, hash);
+        let reader_hold = tables.share(key(0), table(0), 5, hash).symbols().unwrap();
         tables.share(key(1), table(1), 5, hash);
 
         let stats = tables.stats().unwrap();
@@ -357,8 +387,8 @@ mod tests {
         assert_eq!(dropped.live_outside_keep_set_payload_bytes, 0);
         assert_eq!(
             dropped.registry_bookkeeping_bytes,
-            stats.registry_bookkeeping_bytes
+            stats.registry_bookkeeping_bytes + TABLE_HEADERS as u64
         );
-        assert_eq!(dropped.bytes, stats.bytes - one);
+        assert_eq!(dropped.bytes, stats.bytes - one + TABLE_HEADERS as u64);
     }
 }

@@ -1,17 +1,16 @@
 mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
     use crate::context::AppContext;
     use crate::data_layer::content;
-    use crate::data_layer::outline::{fill_owed, root_bound, stored_symbols, warm_file};
+    use crate::data_layer::outline::{stored_symbols, warm_file};
     use crate::parser::work_counters;
     use crate::parser::{SharedSymbolCache, SymbolCache};
     use crate::protocol::{RawRequest, Response};
-    use aft_engine::test_bridge::display_data::outline::{
-        already_claimed_for_test, complete_rust_outline, prewarm, Prewarm,
-    };
+    use aft_engine::test_bridge::display_data::outline::{complete_rust_outline, prewarm, Prewarm};
     #[cfg(unix)]
     use aft_engine::test_bridge::display_data::outline::{record_reads, tables};
 
@@ -557,80 +556,62 @@ pub fn separator() -> char {
         assert_eq!(cache.read().unwrap().len(), 0);
     }
 
-    /// The whole path a configure takes: the bind's prewarm fills the cache
-    /// once for the root and generation, and a later bind changes nothing.
     #[test]
-    fn a_bind_prewarms_once_per_root_and_generation() {
+    fn a_bind_reads_only_the_requested_outline_and_keeps_no_root_table() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
-        let sources = fixture(&root);
+        let file = write(&root, "store.rs", "pub fn export_name_for_lazy_bind() {}\n");
+        write(&root, "other.rs", "pub fn not_read_by_lazy_bind() {}\n");
         let (ctx, _storage) = published_then_restarted(&root);
+        let _checkout = ctx.data_checkout().unwrap();
         let cache = ctx.symbol_cache();
-        root_bound(&ctx, ctx.subc_lifecycle_admission());
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while cache.read().unwrap().len() < sources.len() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(cache.read().unwrap().len(), sources.len());
-        let generation = cache.read().unwrap().generation();
-        assert!(already_claimed_for_test(&cache, generation, &root));
+        let mut parser = crate::parser::FileParser::with_symbol_cache(cache.clone());
+        let before = work_counters::tree_parses();
+        assert_eq!(
+            crate::parser::stored_symbol_count_shared(&cache, &file),
+            Some(1)
+        );
+        let first = parser.extract_symbols_shared(&file).unwrap();
+        assert_eq!(first[0].name, "export_name_for_lazy_bind");
+        assert_eq!(cache.read().unwrap().len(), 0);
+        assert!(Arc::ptr_eq(
+            &first,
+            &parser.extract_symbols_shared(&file).unwrap()
+        ));
+        assert_eq!(work_counters::tree_parses(), before);
 
-        // A reset (a reconfigure, an idle eviction) is filled again.
-        cache.write().unwrap().reset();
-        root_bound(&ctx, ctx.subc_lifecycle_admission());
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while cache.read().unwrap().len() < sources.len() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(cache.read().unwrap().len(), sources.len());
+        // The watcher may not yet have recorded an edit to a published path.
+        write(&root, "store.rs", "pub fn only_in_the_edited_source() {}\n");
+        assert_eq!(
+            crate::parser::stored_symbol_count_shared(&cache, &file),
+            None
+        );
+        let edited = parser.extract_symbols_shared(&file).unwrap();
+        assert_eq!(edited[0].name, "only_in_the_edited_source");
+        assert_eq!(cache.read().unwrap().len(), 1);
     }
 
-    /// A root only workers use is filled from its first tool call on. Until
-    /// that fill ends, the table of a file that was outlined by itself does
-    /// not make the cache one a search can find definitions in.
     #[test]
-    fn a_worker_root_is_prewarmed_by_its_first_tool_call() {
+    fn a_cold_count_does_not_decode_a_table() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
-        let sources = fixture(&root);
+        let file = write(
+            &root,
+            "sample.ts",
+            "export function cold_count_probe() {}\n",
+        );
         let (ctx, _storage) = published_then_restarted(&root);
-        ctx.set_worker_only_routes(true);
+        let _checkout = ctx.data_checkout().unwrap();
         let cache = ctx.symbol_cache();
-        let filled = || cache.read().unwrap().len();
-        root_bound(&ctx, ctx.subc_lifecycle_admission());
-        std::thread::sleep(Duration::from_millis(500));
-        assert_eq!(filled(), 0, "a bind filled a worker's cache");
-
-        let view = ctx.data_checkout().unwrap().view().unwrap();
-        assert!(warm_file(&view, &cache, &root.join(&sources[0])));
-        assert_eq!(filled(), 1);
-        assert!(fill_owed(&cache));
-
-        ctx.note_tool_call();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while fill_owed(&cache) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(filled(), sources.len());
-        assert!(!fill_owed(&cache));
-    }
-
-    /// A session other than a worker's that joins has the fill start at once.
-    #[test]
-    fn a_session_joining_workers_starts_the_prewarm_they_left_out() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
-        let sources = fixture(&root);
-        let (ctx, _storage) = published_then_restarted(&root);
-        ctx.set_worker_only_routes(true);
-        let cache = ctx.symbol_cache();
-        root_bound(&ctx, ctx.subc_lifecycle_admission());
-        ctx.set_worker_only_routes(false);
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while fill_owed(&cache) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(cache.read().unwrap().len(), sources.len());
+        #[cfg(unix)]
+        let before = record_reads();
+        assert_eq!(
+            crate::parser::stored_symbol_count_shared(&cache, &file),
+            Some(1)
+        );
+        assert_eq!(cache.read().unwrap().len(), 0);
+        #[cfg(unix)]
+        assert_eq!(record_reads(), before);
     }
 
     /// Runs `git` in `dir` with an identity of its own, so a commit needs

@@ -2777,6 +2777,7 @@ fn cached_symbol_count(
     let size = metadata.len();
     let symbol_cache = ctx.symbol_cache();
     crate::parser::cached_symbol_count_shared(&symbol_cache, path, mtime, size)
+        .or_else(|| crate::parser::stored_symbol_count_shared(&symbol_cache, path))
 }
 
 fn outline_file_language(path: &Path, detected_language: Option<LangId>) -> &'static str {

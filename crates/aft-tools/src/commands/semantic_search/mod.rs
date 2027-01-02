@@ -148,7 +148,7 @@ use crate::commands::symbol_render::{
 };
 use crate::config::IndexKind;
 use crate::context::{AppContext, SemanticIndexStatus};
-use crate::data_layer::{outline::fill_owed, status::MeaningOff};
+use crate::data_layer::status::MeaningOff;
 use crate::feature_status::{
     cause as feature_cause, observed_index_status, IndexEffective, IndexObservation, IndexPlane,
 };
@@ -276,8 +276,7 @@ struct RuntimeReadinessSource<'a> {
 impl extensions::ReadinessSource for RuntimeReadinessSource<'_> {
     fn sample(&self) -> extensions::ReadinessObservation<'_> {
         use extensions::{
-            ReadinessObservation, SemanticReadiness, SemanticSnapshot, SymbolIndexStatus,
-            SymbolReadiness, TrigramReadiness,
+            ReadinessObservation, SemanticReadiness, SemanticSnapshot, TrigramReadiness,
         };
 
         // With the data layer on and semantic search on for the root, the
@@ -372,32 +371,10 @@ impl extensions::ReadinessSource for RuntimeReadinessSource<'_> {
             }
         };
 
-        let symbol_cache = self.ctx.symbol_cache();
-        let symbol = match try_read_with_budget(&symbol_cache, INTERACTIVE_ARTIFACT_READ_BUDGET) {
-            Some(cache) if cache.len() > 0 && !fill_owed(&symbol_cache) => SymbolReadiness {
-                status: SymbolIndexStatus::Ready,
-                snapshot: Some(Arc::new(cache.clone())),
-                evicted: false,
-                lock_contended: false,
-            },
-            Some(_) => SymbolReadiness {
-                status: SymbolIndexStatus::Building,
-                snapshot: None,
-                evicted: true,
-                lock_contended: false,
-            },
-            None => SymbolReadiness {
-                status: SymbolIndexStatus::Building,
-                snapshot: None,
-                evicted: false,
-                lock_contended: true,
-            },
-        };
-
         ReadinessObservation {
             semantic,
             trigram,
-            symbol,
+            symbol: symbol_readiness::sample(self.ctx),
         }
     }
 
@@ -3866,6 +3843,7 @@ mod code_references;
 #[cfg(test)]
 use code_references::identifier_has_code_reference;
 mod parse_preview;
+mod symbol_readiness;
 
 /// The query exactly as the caller sent it. Routes may rewrite the query they
 /// rank (the code-literal route strips its quotes, and a zero-result
@@ -15226,10 +15204,9 @@ mod tests {
         assert!(blast_radius_annotation_for_result(&view.callgraph(), &view, &outside).is_none());
     }
 
-    /// Until a root's symbols are all loaded, search does not rank by the
-    /// few tables that single outlines left in the cache.
+    /// Publication, not an earlier outline request, supplies name readiness.
     #[test]
-    fn a_symbol_cache_that_is_still_to_be_filled_is_not_ready() {
+    fn published_symbols_are_ready_without_a_whole_checkout_cache() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         std::fs::write(root.join("one.rs"), "pub fn one() {}\n").unwrap();
@@ -15237,7 +15214,14 @@ mod tests {
         let ctx = test_context(&root);
         ctx.set_canonical_cache_root(root.clone());
         ctx.set_worker_only_routes(true);
-        crate::data_layer::outline::root_bound(&ctx, ctx.subc_lifecycle_admission());
+        crate::data_layer::surfaces::index_root(
+            &root,
+            &ctx.storage_dir(),
+            crate::data_layer::checkout::Planes::ALL,
+        )
+        .unwrap();
+        let checkout = ctx.data_checkout().unwrap();
+        assert!(checkout.checkout().status().records_published);
         let extensions = crate::commands::semantic_search::planner::install_defaults();
         let source = RuntimeReadinessSource { ctx: &ctx };
         let ready = || {
@@ -15248,16 +15232,8 @@ mod tests {
                 ))
                 .symbol_index
         };
-        ctx.provider().list_symbols(&root.join("one.rs")).unwrap();
-        assert_eq!(ctx.symbol_cache().read().unwrap().len(), 1);
-        assert!(!ready(), "one outlined file passed for the whole root");
-
-        ctx.note_tool_call();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !ready() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(ctx.symbol_cache().read().unwrap().len(), 2);
+        assert!(ready());
+        assert_eq!(ctx.symbol_cache().read().unwrap().len(), 0);
     }
 
     /// After a restart a worker checkout's waiting changes are resolved by

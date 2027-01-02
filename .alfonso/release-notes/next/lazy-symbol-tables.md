@@ -1,0 +1,1 @@
+- **AFT needs much less memory with many open projects.** It loaded the names of all functions and types of each project just to know that it could; now it reads them when somebody asks. Opening a project and the first search in it got faster as well.
