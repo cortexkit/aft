@@ -1,5 +1,17 @@
 use crate::search_index::{GrepResult, IndexStatus, WalkBound};
 
+/// Keep the rows from a broad scan that reached its read deadline after making
+/// progress. The reply uses the same notice as an incomplete fallback walk.
+#[doc(hidden)]
+pub fn preserve_walk_at_read_deadline(result: &mut GrepResult, read_any: bool) {
+    if (read_any || result.files_searched > 0 || !result.matches.is_empty())
+        && crate::bounded_io::take_scan_read_deadline()
+    {
+        result.walk_truncated = true;
+        result.walk_bound.get_or_insert(WalkBound::TimeBudget);
+    }
+}
+
 /// A note spelling out what an incomplete fallback walk left unsearched and
 /// how to get an exhaustive answer, or `None` when the walk reached every
 /// file (or no walk ran).

@@ -8,7 +8,7 @@ pub(in crate::data_layer::runtime) const MAX_PICTURES: usize = if cfg!(target_os
 pub(super) struct Round {
     pub remaining: VecDeque<PathBuf>,
     pub list: DocumentList,
-    pub since_write: usize,
+    pub(super) checkpoint: Checkpoint,
 }
 
 impl Work {
@@ -27,7 +27,11 @@ impl Work {
             (settings, round)
         };
         let root = self.checkout.root();
-        if !aft_base::git_probe::repository_absence_confirmed(root) || self.documents_stopped() {
+        if !aft_base::git_probe::repository_absence_confirmed(root) {
+            return false;
+        }
+        if self.documents_stopped() || self.documents.checkpoint_requested.load(Ordering::Acquire) {
+            self.save_scan_round(&settings, round);
             return false;
         }
         if !aft_documents::process::scans_can_fill() {
@@ -42,8 +46,13 @@ impl Work {
         );
         let _own = aft_base::project_content::work_for_project(root);
         for _ in 0..SLICE_FILES {
-            if self.documents_stopped() || !self.scan_round_matches(&settings) {
+            if !self.scan_round_matches(&settings) {
                 return false;
+            }
+            if self.documents_stopped()
+                || self.documents.checkpoint_requested.load(Ordering::Acquire)
+            {
+                break;
             }
             let Some(path) = round.remaining.pop_front() else {
                 break;
@@ -74,15 +83,21 @@ impl Work {
             let Ok(mut input) = open.prepare(&path, &settings.cache, deadline) else {
                 continue;
             };
-            if self.documents_stopped() || !self.scan_round_matches(&settings) {
+            if !self.scan_round_matches(&settings) {
                 return false;
+            }
+            if self.documents_stopped()
+                || self.documents.checkpoint_requested.load(Ordering::Acquire)
+            {
+                round.remaining.push_front(path);
+                break;
             }
             let progress = input.scan_one(&settings.cache, &settings.model_storage, deadline);
             if picture && identity.is_none() {
                 if let Some((stamp, identity)) = stamp.zip(input.extract(&settings.cache, deadline))
                 {
                     round.list.insert(relative.to_owned(), stamp, identity);
-                    round.since_write += 1;
+                    round.checkpoint.pending += 1;
                 }
             }
             match progress {
@@ -113,27 +128,29 @@ impl Work {
     }
 
     fn save_scan_round(&self, settings: &Arc<Settings>, mut round: Round) {
+        let still_current = |state: &State| {
+            !state.dirty
+                && state
+                    .settings
+                    .as_ref()
+                    .is_some_and(|now| Arc::ptr_eq(now, settings))
+        };
         let mut state = self.documents.state.lock();
-        if !state.dirty
-            && state
-                .settings
-                .as_ref()
-                .is_some_and(|now| Arc::ptr_eq(now, settings))
-        {
-            if round.since_write > 0
-                && (round.remaining.is_empty() || round.since_write >= CHECKPOINT_FILES)
-            {
-                if round
-                    .list
-                    .publish(&settings.cache, self.checkout.root())
-                    .is_ok()
-                {
-                    round.since_write = 0;
-                }
-            }
-            if !round.remaining.is_empty() {
-                state.scans = Some(round);
-            }
+        if !still_current(&state) {
+            return;
+        }
+        let now = Instant::now();
+        let force = round.remaining.is_empty()
+            || self.documents_stopped()
+            || self.documents.checkpoint_requested.load(Ordering::Acquire);
+        if round.checkpoint.due(round.list.len(), now, force) {
+            let publication = Publication::reserve(&settings.cache, self.checkout.root());
+            (state, ()) = self.documents.publish_outside_state(state, || {
+                round.checkpoint.write(&round.list, publication, now);
+            });
+        }
+        if still_current(&state) && !round.remaining.is_empty() {
+            state.scans = Some(round);
         }
     }
 

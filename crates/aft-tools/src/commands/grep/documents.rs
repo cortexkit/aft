@@ -5,6 +5,9 @@ use std::time::Instant;
 use aft_base::native_stat::NativeStat;
 use aft_documents::Format;
 use aft_index::document_list::source::{self, Outcome, ReadOutcome};
+
+#[cfg(test)]
+mod discovery_tests;
 use aft_index::grep_executor::documents::{DocumentReport, PictureRead, PictureSelection};
 use serde_json::{json, Value};
 
@@ -205,7 +208,7 @@ pub(in crate::commands) fn disclose(body: &mut Value, documents: &DocumentReport
     if documents.excess > 0 {
         body["documents_over_limit"] = json!(documents.excess);
         append(body, &format!("{} documents over the {}-document limit weren't searched. Narrow with `path` or `include`.",
-            documents.excess, aft_index::document_list::MAX_DOCUMENTS));
+            documents.excess, aft_index::document_list::document_limit()));
     }
     if documents.incomplete_walk {
         body["document_walk_incomplete"] = json!(true);

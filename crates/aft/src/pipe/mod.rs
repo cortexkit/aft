@@ -519,6 +519,7 @@ pub(crate) fn run(dispatch: Dispatch) {
     let mut clients = Vec::new();
     for runtime in registry.iter() {
         runtime.provisional_identity_retry().shutdown();
+        runtime.checkpoint_documents_on_exit();
         clients.extend(runtime.lsp().take_all_clients());
         runtime.bash_background().detach();
     }

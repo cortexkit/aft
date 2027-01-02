@@ -46,10 +46,21 @@ impl AppContext {
     pub fn mark_subc_unbound(&self) {
         self.subc_lifecycle
             .mark_unbound(self.configure_generation.as_ref());
+        if let Some(checkout) = self.data_checkout.lock().as_ref() {
+            checkout.checkpoint_documents_in_background();
+        }
         self.rerank_slot.suspend();
         crate::lsp_install::unbind_context(&self.app, self);
         self.repeat_breaker.clear();
         self.symbol_prewarm.forget_calls();
+    }
+
+    #[doc(hidden)]
+    pub fn checkpoint_documents_on_exit(&self) {
+        let checkout = self.data_checkout.lock().clone();
+        if let Some(checkout) = checkout {
+            checkout.checkpoint_documents_on_exit();
+        }
     }
 
     /// Notes that a session called a tool on this root. Waits for nothing.
