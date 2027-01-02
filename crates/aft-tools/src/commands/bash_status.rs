@@ -646,6 +646,7 @@ pub(crate) fn append_ending_notices(
         snapshot.missed_login.as_ref(),
         snapshot.saved_key_write_refused,
         snapshot.macos_exec_refusal,
+        snapshot.windows_change_refusal.as_ref(),
         snapshot.windows_msys_refusal,
         snapshot.linux_namespace_refusal.as_ref(),
         snapshot.secret_restart_notice_at,

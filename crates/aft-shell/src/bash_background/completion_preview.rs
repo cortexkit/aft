@@ -174,6 +174,7 @@ pub(super) fn append_ending_notices(
         metadata.missed_login.as_ref(),
         metadata.sandbox_saved_key_raised && metadata.saved_key_write_refused,
         metadata.macos_exec_refusal,
+        metadata.windows_change_refusal.as_ref(),
         metadata.windows_msys_refusal,
         metadata.linux_namespace_refusal.as_ref(),
         metadata.secret_restart_notice_at(),

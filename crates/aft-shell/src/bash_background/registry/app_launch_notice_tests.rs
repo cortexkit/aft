@@ -7,6 +7,8 @@ use crate::bash_background::app_launch_block::{NOTICE, SAMPLE};
 use crate::bash_background::persistence::{read_task, write_task};
 use crate::bash_background::sandbox_refusal::{Enforced, Found};
 
+mod windows_changes;
+
 fn blocked(metadata: &PersistedTask, buffer: &BgBuffer, mounts: Option<bool>) -> bool {
     let enforced = Enforced {
         mounts,

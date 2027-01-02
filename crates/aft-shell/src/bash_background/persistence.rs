@@ -505,6 +505,10 @@ pub struct PersistedTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos_exec_refusal: Option<super::sandbox_refusal::MacosExecRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) windows_change_scope: Option<super::sandbox_refusal::windows_changes::AtLaunch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_change_refusal: Option<super::sandbox_refusal::WindowsChangeRefusal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows_msys_refusal: Option<super::sandbox_refusal::WindowsMsysRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linux_namespace_refusal: Option<super::sandbox_refusal::LinuxNamespaceRefusal>,
@@ -947,6 +951,8 @@ impl PersistedTask {
             sandbox_saved_key_raised: false,
             saved_key_write_refused: false,
             macos_exec_refusal: None,
+            windows_change_scope: None,
+            windows_change_refusal: None,
             windows_msys_refusal: None,
             linux_namespace_refusal: None,
             settings_protection_notice: false,
@@ -1202,6 +1208,8 @@ impl From<BashTaskRow> for PersistedTask {
             sandbox_saved_key_raised: false,
             saved_key_write_refused: false,
             macos_exec_refusal: None,
+            windows_change_scope: None,
+            windows_change_refusal: None,
             windows_msys_refusal: None,
             linux_namespace_refusal: None,
             settings_protection_notice: false,

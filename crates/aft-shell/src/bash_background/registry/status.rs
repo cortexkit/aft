@@ -191,6 +191,7 @@ pub(super) fn terminal_metadata_snapshot(metadata: PersistedTask) -> BgTaskSnaps
             && metadata.saved_key_write_refused,
         secret_restart_notice_at: metadata.secret_restart_notice_at(),
         macos_exec_refusal: metadata.macos_exec_refusal,
+        windows_change_refusal: metadata.windows_change_refusal,
         windows_msys_refusal: metadata.windows_msys_refusal,
         linux_namespace_refusal: metadata.linux_namespace_refusal.clone(),
         settings_protection_notice: metadata.settings_protection_notice,

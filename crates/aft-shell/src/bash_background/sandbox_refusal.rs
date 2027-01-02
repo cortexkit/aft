@@ -12,8 +12,10 @@ use super::persistence::PersistedTask;
 use super::saved_key_write;
 
 mod linux_namespace;
+pub(super) mod windows_changes;
 mod windows_msys;
 pub use linux_namespace::LinuxNamespaceRefusal;
+pub use windows_changes::WindowsChangeRefusal;
 pub use windows_msys::WindowsMsysRefusal;
 
 /// How much of the captured output is searched, half at each end.
@@ -126,6 +128,7 @@ pub(super) struct Found {
     pub(super) login: Option<MissedLogin>,
     pub(super) saved_key_write: bool,
     pub(super) macos_exec_refusal: Option<MacosExecRefusal>,
+    pub(super) windows_change_refusal: Option<WindowsChangeRefusal>,
     pub(super) windows_msys_refusal: Option<WindowsMsysRefusal>,
     pub(super) linux_namespace_refusal: Option<LinuxNamespaceRefusal>,
 }
@@ -159,6 +162,9 @@ impl Found {
         let confined = metadata.sandbox_native && metadata.app_launch_denied;
         let macos_exec = cfg!(target_os = "macos") && confined;
         let windows_msys = windows && confined;
+        let windows_changes = (windows && confined)
+            .then_some(metadata.windows_change_scope.as_ref())
+            .flatten();
         let linux_namespace = cfg!(target_os = "linux")
             && !windows
             && metadata.sandbox_native
@@ -167,6 +173,7 @@ impl Found {
             || metadata.remote.is_some()
             || !(paths
                 || windows_msys
+                || windows_changes.is_some()
                 || saved_key_write
                 || failed && (app_launch || login || macos_exec || linux_namespace))
         {
@@ -197,7 +204,7 @@ impl Found {
                 };
             }
         }
-        if !failed && !paths && !saved_key_write {
+        if !failed && !paths && !saved_key_write && windows_changes.is_none() {
             return Self::default();
         }
         let output = buffer
@@ -219,6 +226,15 @@ impl Found {
             macos_exec_refusal: (failed && macos_exec)
                 .then(|| MacosExecRefusal::find(buffer, can_ask))
                 .flatten(),
+            windows_change_refusal: windows_changes
+                .and_then(|scope| scope.find(&lines, can_ask))
+                .map(|refusal| {
+                    refusal.mask_path(
+                        !metadata.output_withheld
+                            && metadata.completion_has_secret_placeholders == Some(false)
+                            && metadata.completion_has_env_secrets == Some(false),
+                    )
+                }),
             windows_msys_refusal: None,
             // These diagnostics can also describe a host limit. Don't infer
             // why a command stopped from a line in a chain that succeeded.
@@ -233,6 +249,9 @@ impl Found {
         metadata.missed_login.clone_from(&self.login);
         metadata.saved_key_write_refused = self.saved_key_write;
         metadata.macos_exec_refusal = self.macos_exec_refusal;
+        metadata
+            .windows_change_refusal
+            .clone_from(&self.windows_change_refusal);
         metadata.windows_msys_refusal = self.windows_msys_refusal;
         metadata
             .linux_namespace_refusal
@@ -256,6 +275,7 @@ pub fn append_notices(
     missed_login: Option<&MissedLogin>,
     saved_key_write_refused: bool,
     macos_exec_refusal: Option<MacosExecRefusal>,
+    windows_change_refusal: Option<&WindowsChangeRefusal>,
     windows_msys_refusal: Option<WindowsMsysRefusal>,
     linux_namespace_refusal: Option<&LinuxNamespaceRefusal>,
     secret_restart_notice_at: Option<u64>,
@@ -273,6 +293,12 @@ pub fn append_notices(
     }
     if let Some(refusal) = macos_exec_refusal {
         append_ending_line(output, &refusal.notice(), trailer);
+    }
+    if let Some(refusal) = windows_change_refusal {
+        let line = refusal.notice();
+        if !output.lines().any(|existing| existing == line) {
+            append_ending_line(output, &line, trailer);
+        }
     }
     if let Some(refusal) = windows_msys_refusal {
         append_ending_line(output, &refusal.notice(), trailer);
