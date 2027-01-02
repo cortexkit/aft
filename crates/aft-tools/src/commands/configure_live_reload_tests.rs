@@ -1504,6 +1504,7 @@ fn a_reload_reaches_the_background_reader_of_documents() {
         fixture.reload();
         checkout.reads_scans_for_test()
     };
-    assert_eq!(scans(true), aft_documents::SCANS_SUPPORTED);
+    // On by default, so off comes first: both directions are changes.
     assert!(!scans(false));
+    assert_eq!(scans(true), aft_documents::SCANS_SUPPORTED);
 }
