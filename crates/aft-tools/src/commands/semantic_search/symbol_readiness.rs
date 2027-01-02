@@ -21,7 +21,8 @@ pub(super) fn sample(ctx: &AppContext) -> SymbolReadiness {
         };
     }
     let cache = ctx.symbol_cache();
-    match try_read_with_budget(&cache, INTERACTIVE_ARTIFACT_READ_BUDGET) {
+    let guard = try_read_with_budget(&cache, INTERACTIVE_ARTIFACT_READ_BUDGET);
+    match guard {
         Some(cache) if cache.len() > 0 => SymbolReadiness {
             status: SymbolIndexStatus::Ready,
             published: false,
