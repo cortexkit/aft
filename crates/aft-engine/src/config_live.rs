@@ -1371,6 +1371,7 @@ fn push_live_setters(ctx: &AppContext, before: &Config, after: &Config) {
         || before.semantic.api_key != after.semantic.api_key
         || before.search != after.search
         || before.sandbox.read_deny != after.sandbox.read_deny
+        || before.documents_scans != after.documents_scans
     {
         if let Some(checkout) = ctx.data_checkout() {
             checkout.refresh_document_policy(ctx);

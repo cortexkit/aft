@@ -178,3 +178,55 @@ fn document_fill_restart_recovers_the_unwritten_paths_without_rereading_the_chec
     }
     assert_eq!(source_reads, [files[0], files[1], files[1], files[2]]);
 }
+
+/// A file that waits in the queue when its folder is closed is not read, and
+/// neither is a scan when `documents.scans` goes off.
+#[test]
+fn new_settings_drop_the_files_that_wait_in_the_queue() {
+    use super::super::publication_fixture::{wait_until, PublicationFixture};
+    let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
+    let checkout = fixture.checkout_handle();
+    let (work, root, cache) = (&checkout.work, fixture.root(), fixture.storage());
+    let settings = |read_deny: Vec<PathBuf>, scans| Settings {
+        cache: cache.to_path_buf(),
+        model_storage: cache.to_path_buf(),
+        read_deny,
+        scans,
+    };
+    let mut paths = Vec::new();
+    for name in ["closed", "open"] {
+        std::fs::create_dir(root.join(name)).unwrap();
+        let path = root.join(name).join("queued.eml");
+        let mail = format!("From: test@example.invalid\nSubject: {name}\n\ncommon marker");
+        std::fs::write(&path, &mail).unwrap();
+        let text = aft_documents::read(Format::Email, mail.as_bytes(), &Limits::default()).unwrap();
+        DocumentReader::global().keep(cache, ContentKey::of(mail.as_bytes()), text);
+        paths.push(path);
+    }
+    fixture.note_paths(&paths);
+    fixture.refresh();
+    let listed = |name: &str| {
+        DocumentList::load(cache, root).has_path_for_test(&Path::new(name).join("queued.eml"))
+    };
+
+    // Both files and a scan wait in the queue, and no slice has run yet.
+    let slice = work.documents.slice.lock();
+    let before = settings(Vec::new(), true);
+    let round = work.survey_documents(&before).unwrap();
+    assert_eq!(round.remaining.len(), 2);
+    let mut state = work.documents.state.lock();
+    state.scans = Some(scans::Round {
+        remaining: paths.clone().into(),
+        list: DocumentList::default(),
+        checkpoint: Checkpoint::new(Instant::now()),
+    });
+    state.round = Some(round);
+    state.settings = Some(Arc::new(before));
+    drop(state);
+
+    checkout.configure_document_text(settings(vec![root.join("closed")], false));
+    assert!(work.documents.state.lock().scans.is_none());
+    drop(slice);
+    wait_until(|| work.documents.idle_for_test() && listed("open"));
+    assert!(!listed("closed"));
+}
