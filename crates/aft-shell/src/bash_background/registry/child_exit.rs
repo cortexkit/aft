@@ -493,8 +493,9 @@ impl BgTaskRegistry {
                     let enforced = state.io_handles.as_ref().map(TaskIoHandles::enforced);
                     (state.metadata.clone(), state.buffer.clone(), enforced)
                 })
-                .map(|(metadata, buffer, enforced)| {
+                .map(|(mut metadata, buffer, enforced)| {
                     let enforced = enforced.unwrap_or_default();
+                    metadata.output_withheld |= output_withheld;
                     Found::search(&metadata, Some(code.into()), &buffer, &enforced)
                 })
                 .unwrap_or_default(),

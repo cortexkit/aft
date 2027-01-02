@@ -38,6 +38,14 @@ pub fn effective_sandbox_mode(
     )
 }
 
+#[cfg(any(test, windows))]
+pub(super) fn protects_outside_project_changes(
+    mode: SandboxMode,
+    outside: &aft_db::access_policy::AccessDecision,
+) -> bool {
+    mode == SandboxMode::Credentials && *outside != aft_db::access_policy::AccessDecision::Allow
+}
+
 /// Effective configured mode for a role, before any principal-specific hardening.
 pub fn effective_profile_mode(
     sandbox: &SandboxConfig,

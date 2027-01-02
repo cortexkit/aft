@@ -8502,7 +8502,6 @@ mod read_allow_tests {
                 .map_err(|(kind, message)| std::io::Error::new(kind, message))
         }
     }
-
     fn grant(path: &str, force_children: bool, mandatory: bool) -> IntendedReadGrant {
         IntendedReadGrant {
             path: PathBuf::from(path),
@@ -8510,7 +8509,6 @@ mod read_allow_tests {
             mandatory,
         }
     }
-
     /// Canonical directory inventory independent of the host filesystem. The
     /// connection is a regular file outside CortexKit data, just as in the
     /// production spawn fixture. Private subtrees are intentionally absent from
@@ -8579,6 +8577,8 @@ mod read_allow_tests {
             temp_dir: temp.into(),
             worker_gh_fence: None,
             saved_grants: Vec::new(),
+            #[cfg(windows)]
+            windows_change_homes: Vec::new(),
         };
         let inventory = FakeLister::default()
             .directory(

@@ -16,6 +16,33 @@ pub(crate) struct AtLaunch {
 }
 
 impl AtLaunch {
+    #[cfg(windows)]
+    pub(in crate::bash_background) fn from_profile(
+        profile: &crate::sandbox_profile::SandboxProfile,
+    ) -> Option<Self> {
+        let spelled = |path: &std::path::PathBuf| windows_path(path.to_str()?);
+        let protected = profile
+            .windows_change_homes
+            .iter()
+            .filter_map(spelled)
+            .collect::<Vec<_>>();
+        let home = protected.first()?.clone();
+        // The Windows sandbox excludes writes outside its explicit grants. Do
+        // not attribute failures under a granted root to the outside rule.
+        let writable = profile
+            .writable_roots
+            .iter()
+            .chain(&profile.cache_roots)
+            .chain(&profile.writable_files)
+            .filter_map(spelled)
+            .collect();
+        Some(Self {
+            home,
+            protected,
+            writable,
+        })
+    }
+
     pub(super) fn find(&self, lines: &[String], can_ask: bool) -> Option<WindowsChangeRefusal> {
         WindowsChangeRefusal::find(lines, can_ask, |path| {
             let key = path.to_lowercase();

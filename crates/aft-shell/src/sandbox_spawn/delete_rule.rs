@@ -52,7 +52,7 @@ impl DeleteRule {
         env: impl Fn(&str) -> Option<OsString>,
         resolve: impl Fn(&Path) -> Option<PathBuf>,
     ) -> Option<Self> {
-        if mode != SandboxMode::Credentials || outside == AccessDecision::Allow {
+        if !super::level_policy::protects_outside_project_changes(mode, &outside) {
             return None;
         }
         let Roots {

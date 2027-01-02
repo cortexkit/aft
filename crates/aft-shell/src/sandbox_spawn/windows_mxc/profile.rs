@@ -68,6 +68,9 @@ pub(super) fn build(
         .write_allow
         .retain(|path| path != &initial_temp);
     profile.mode = mode;
+    if super::super::level_policy::protects_outside_project_changes(mode, &access.outside) {
+        profile.windows_change_homes.push(home.clone());
+    }
     profile.worker_jail = super::super::worker_jail_active();
     let managed =
         agent_child_env::managed_sandbox_paths(&config, &ctx.storage_dir(), profile.worker_jail)?;
@@ -99,6 +102,9 @@ pub(super) fn build(
         .filter(|path| path.is_absolute())
     {
         super::super::add_credential_floor(&mut profile, &home, &access.roots)?;
+        if !profile.windows_change_homes.is_empty() {
+            profile.windows_change_homes.insert(0, home);
+        }
     }
     Ok((profile, checkout))
 }

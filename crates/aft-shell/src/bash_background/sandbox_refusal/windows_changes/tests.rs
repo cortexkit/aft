@@ -69,3 +69,42 @@ fn windows_changes_accepts_paths_as_printed_by_runtime_errors() {
     );
     assert_eq!(windows_path(r"Documents\relative.txt"), None);
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_changes_uses_the_mxc_profiles_explicit_writable_paths() {
+    use crate::sandbox_profile::SandboxProfile;
+    let fixture = tempfile::tempdir().unwrap();
+    let home = fixture.path().canonicalize().unwrap();
+    let project = home.join("Project");
+    let cache = home.join(".tool/cache");
+    let approved = home.join("Documents/Approved");
+    for path in [&project, &cache, &approved] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let mut profile = SandboxProfile::build(
+        vec![project.clone(), approved.clone()],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        vec![cache.clone()],
+        fixture.path().to_path_buf(),
+    )
+    .unwrap();
+    assert!(AtLaunch::from_profile(&profile).is_none());
+    profile.windows_change_homes.push(home.clone());
+    let scope = AtLaunch::from_profile(&profile).unwrap();
+    let evidence =
+        |path: &std::path::Path| format!("Access to the path '{}' is denied.", path.display());
+    for path in [&project, &cache, &approved] {
+        assert!(scope.find(&[evidence(&path.join("a.txt"))], true).is_none());
+    }
+    let refusal = scope
+        .find(&[evidence(&home.join("Documents/a.txt"))], false)
+        .unwrap();
+    assert_eq!(refusal.first, "~/Documents/a.txt");
+    let launch = serde_json::to_value(profile).unwrap();
+    assert!(launch.get("windows_change_homes").is_none());
+}

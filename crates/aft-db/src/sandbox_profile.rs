@@ -198,6 +198,11 @@ pub struct SandboxProfile {
     /// above.
     #[serde(skip)]
     pub saved_grants: Vec<crate::access_policy::AccessGrant>,
+    /// Homes used to identify a refused change in Windows command output.
+    /// This is launch metadata, not a filesystem grant or deny.
+    #[cfg(windows)]
+    #[serde(skip)]
+    pub windows_change_homes: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -592,6 +597,8 @@ impl SandboxProfile {
             worker_gh_fence: None,
             linux_mounts: None,
             saved_grants: Vec::new(),
+            #[cfg(windows)]
+            windows_change_homes: Vec::new(),
         })
     }
 
@@ -656,6 +663,8 @@ impl SandboxProfile {
             program_door: self.program_door,
             linux_mounts,
             saved_grants: self.saved_grants,
+            #[cfg(windows)]
+            windows_change_homes: self.windows_change_homes,
             v: self.v,
             mode: self.mode,
             worker_jail: self.worker_jail,
@@ -1983,6 +1992,8 @@ mod tests {
             linux_mounts: None,
             worker_gh_fence: None,
             saved_grants: Vec::new(),
+            #[cfg(windows)]
+            windows_change_homes: Vec::new(),
         }
         .canonicalize_for_launch()
         .expect("validate profile");
