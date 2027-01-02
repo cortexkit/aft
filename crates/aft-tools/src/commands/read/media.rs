@@ -5,6 +5,7 @@ use aft_documents::process::{DecodedPicture, MediaFormat};
 
 use crate::call_image_types::ImageTypes;
 
+use super::image_encode::Webp;
 use super::{base64_len, image_encode, ImageKind, ProcessedImage};
 
 pub(super) fn process(
@@ -12,7 +13,7 @@ pub(super) fn process(
     kind: ImageKind,
     budget: Option<usize>,
     deadline: Instant,
-    allow_webp: bool,
+    webp: Webp,
     image_types: Option<ImageTypes>,
     decoding: &AtomicBool,
 ) -> Result<ProcessedImage, String> {
@@ -49,7 +50,7 @@ pub(super) fn process(
         kind,
         budget,
         deadline,
-        allow_webp && !convert_to_png,
+        if convert_to_png { Webp::Disabled } else { webp },
         allow_jpeg,
         convert_to_png,
     )
@@ -61,7 +62,7 @@ fn encode(
     kind: ImageKind,
     budget: Option<usize>,
     deadline: Instant,
-    allow_webp: bool,
+    webp: Webp,
     allow_jpeg: bool,
     convert_to_png: bool,
 ) -> Result<ProcessedImage, String> {
@@ -103,9 +104,9 @@ fn encode(
         let (bytes, mime) = if convert_to_png {
             (image_encode::encode_png(&image)?, ImageKind::Png.mime())
         } else if budget.is_some() {
-            image_encode::encode_fitted_image(&image, kind, allow_lossy, allow_webp, deadline)?
+            image_encode::encode_fitted_image(&image, kind, allow_lossy, webp, deadline)?
         } else {
-            image_encode::encode_resized_image(&image, kind, allow_webp, deadline)?
+            image_encode::encode_resized_image(&image, kind, webp, deadline)?
         };
         ProcessedImage {
             bytes,
@@ -121,15 +122,9 @@ fn encode(
         }
     };
     match budget {
-        Some(budget) => image_encode::fit_image(
-            image,
-            result,
-            kind,
-            allow_lossy,
-            allow_webp,
-            budget,
-            deadline,
-        ),
+        Some(budget) => {
+            image_encode::fit_image(image, result, kind, allow_lossy, webp, budget, deadline)
+        }
         None => Ok(result),
     }
 }

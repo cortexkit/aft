@@ -104,19 +104,43 @@ fn encode_webp_lossless_libwebp(image: &DynamicImage, deadline: Instant) -> Opti
     image_webp::encode(&bytes, width, height, alpha, stop_at)
 }
 
-/// Encode a non-JPEG scaled image without losing pixels. When the model takes
-/// WebP, choose the smaller of lossless WebP and PNG.
+#[derive(Clone, Copy)]
+pub(super) enum Webp {
+    Disabled,
+    Compare,
+    CompareLarge { budget: Option<usize> },
+}
+
+fn compact_webp(image: &DynamicImage, bytes: usize, budget: Option<usize>) -> bool {
+    // At two bits per pixel we keep the PNG comparison for the photo-heavy
+    // samples, but skip it for ordinary UI. PNG won none of 36 screenshots
+    // or three photos; on the skipped samples it added a median 14 ms.
+    let pixels = u64::from(image.width()) * u64::from(image.height());
+    bytes as u64 <= pixels / 4
+        && budget.is_none_or(|limit| super::base64_len(bytes).is_some_and(|n| n <= limit))
+}
+
+/// Encode a non-JPEG scaled image without losing pixels. For a call that lists
+/// WebP, skip the PNG try when libwebp already produced a small reply that fits.
 pub(super) fn encode_webp_or_png(
     image: &DynamicImage,
-    allow_webp: bool,
+    webp: Webp,
     deadline: Instant,
 ) -> Result<(Vec<u8>, &'static str), String> {
-    let png = encode_png(image);
-    if !allow_webp {
-        return png.map(|bytes| (bytes, ImageKind::Png.mime()));
-    }
-    let webp = encode_webp_lossless_libwebp(image, deadline)
-        .map_or_else(|| encode_webp_lossless_native(image), Ok);
+    let (libwebp, png) = match webp {
+        Webp::Disabled => return encode_png(image).map(|bytes| (bytes, ImageKind::Png.mime())),
+        Webp::Compare => {
+            let png = encode_png(image);
+            (encode_webp_lossless_libwebp(image, deadline), png)
+        }
+        Webp::CompareLarge { budget } => match encode_webp_lossless_libwebp(image, deadline) {
+            Some(bytes) if compact_webp(image, bytes.len(), budget) => {
+                return Ok((bytes, ImageKind::WebP.mime()));
+            }
+            webp => (webp, encode_png(image)),
+        },
+    };
+    let webp = libwebp.map_or_else(|| encode_webp_lossless_native(image), Ok);
     match (webp, png) {
         (Ok(webp), Ok(png)) => {
             if webp.len() < png.len() {
@@ -135,7 +159,7 @@ pub(super) fn encode_fitted_image(
     image: &DynamicImage,
     kind: ImageKind,
     allow_lossy: bool,
-    allow_webp: bool,
+    webp: Webp,
     deadline: Instant,
 ) -> Result<(Vec<u8>, &'static str), String> {
     let prefer_jpeg = match kind {
@@ -149,7 +173,7 @@ pub(super) fn encode_fitted_image(
     }
     // Lossless encoding retains alpha on transparent images and full precision
     // on 16-bit images; JPEG stays the last-resort fallback in the fit loop.
-    encode_webp_or_png(image, allow_webp, deadline)
+    encode_webp_or_png(image, webp, deadline)
 }
 
 pub(super) fn fit_image(
@@ -157,7 +181,7 @@ pub(super) fn fit_image(
     mut result: super::ProcessedImage,
     kind: ImageKind,
     allow_lossy: bool,
-    allow_webp: bool,
+    webp: Webp,
     budget: usize,
     deadline: Instant,
 ) -> Result<super::ProcessedImage, String> {
@@ -191,7 +215,7 @@ pub(super) fn fit_image(
             return Err("image processing timed out while fitting reply".into());
         }
         let (mut bytes, mut mime) =
-            encode_fitted_image(&current, kind, allow_lossy, allow_webp, deadline)?;
+            encode_fitted_image(&current, kind, allow_lossy, webp, deadline)?;
         if mime != ImageKind::Jpeg.mime()
             && base64_len(bytes.len()).is_none_or(|bytes| bytes > budget)
             && allow_lossy
@@ -224,15 +248,15 @@ pub(super) fn fit_image(
 pub(super) fn encode_resized_image(
     image: &DynamicImage,
     kind: ImageKind,
-    allow_webp: bool,
+    webp: Webp,
     deadline: Instant,
 ) -> Result<(Vec<u8>, &'static str), String> {
     match kind {
         ImageKind::Jpeg => encode_jpeg(image).map(|bytes| (bytes, ImageKind::Jpeg.mime())),
-        ImageKind::Gif if !allow_webp => {
+        ImageKind::Gif if matches!(webp, Webp::Disabled) => {
             encode_gif(image).map(|bytes| (bytes, ImageKind::Gif.mime()))
         }
-        ImageKind::WebP if !allow_webp => {
+        ImageKind::WebP if matches!(webp, Webp::Disabled) => {
             let mut candidates = Vec::new();
             if let Ok(bytes) = encode_webp_lossless(image) {
                 candidates.push((bytes, ImageKind::WebP.mime()));
@@ -250,7 +274,7 @@ pub(super) fn encode_resized_image(
                 .min_by_key(|(bytes, _)| bytes.len())
                 .ok_or_else(|| "image encode failed: no WebP resize encoder succeeded".to_string())
         }
-        _ => encode_webp_or_png(image, allow_webp, deadline),
+        _ => encode_webp_or_png(image, webp, deadline),
     }
 }
 
@@ -1188,7 +1212,7 @@ mod tests {
         let deadline = Instant::now() + super::super::IMAGE_PROCESS_TIMEOUT;
         let old_webp = encode_webp_lossless_native(&fixture).unwrap();
         let png = encode_png(&fixture).unwrap();
-        let (chosen, mime) = encode_webp_or_png(&fixture, true, deadline).unwrap();
+        let (chosen, mime) = encode_webp_or_png(&fixture, Webp::Compare, deadline).unwrap();
         assert_eq!(mime, "image/webp");
         assert!(chosen.len() < png.len());
         assert!(
@@ -1202,7 +1226,8 @@ mod tests {
             fixture.to_rgb8()
         );
 
-        let (non_broca, non_broca_mime) = encode_webp_or_png(&fixture, false, deadline).unwrap();
+        let (non_broca, non_broca_mime) =
+            encode_webp_or_png(&fixture, Webp::Disabled, deadline).unwrap();
         assert_eq!(non_broca_mime, "image/png");
         assert_eq!(non_broca, png);
     }
@@ -1213,14 +1238,24 @@ mod tests {
         let textured = webp_smaller_screenshot(1024, 640);
         let png = encode_png(&ui).unwrap();
         let webp = encode_webp_lossless_native(&textured).unwrap();
-        assert_eq!(
-            encode_webp_or_png(&ui, true, Instant::now()).unwrap(),
-            (png, "image/png")
-        );
-        assert_eq!(
-            encode_webp_or_png(&textured, true, Instant::now()).unwrap(),
-            (webp, "image/webp")
-        );
+        for mode in [Webp::Compare, Webp::CompareLarge { budget: None }] {
+            assert_eq!(
+                encode_webp_or_png(&ui, mode, Instant::now()).unwrap(),
+                (png.clone(), "image/png")
+            );
+            assert_eq!(
+                encode_webp_or_png(&textured, mode, Instant::now()).unwrap(),
+                (webp.clone(), "image/webp")
+            );
+        }
+    }
+
+    #[test]
+    fn skip_png_only_if_webp_is_compact_and_fits_the_base64_budget() {
+        let image = DynamicImage::ImageRgb8(image::RgbImage::new(40, 30));
+        assert!(compact_webp(&image, 300, Some(400)));
+        assert!(!compact_webp(&image, 300, Some(399)));
+        assert!(!compact_webp(&image, 301, None));
     }
 
     #[test]
@@ -1306,7 +1341,7 @@ mod tests {
         let webp = encode_webp_lossless(&image).unwrap();
         assert!(encode_jpeg(&image).unwrap().len() < png.len().min(webp.len()));
         let (bytes, mime) =
-            encode_resized_image(&image, ImageKind::WebP, false, Instant::now()).unwrap();
+            encode_resized_image(&image, ImageKind::WebP, Webp::Disabled, Instant::now()).unwrap();
         assert!(matches!(mime, "image/png" | "image/webp"));
         assert_eq!(
             image::load_from_memory(&bytes).unwrap().to_rgba8(),
@@ -1327,7 +1362,7 @@ mod tests {
                     .min(encode_webp_lossless(&image).unwrap().len())
         );
         assert_eq!(
-            encode_resized_image(&image, ImageKind::WebP, false, Instant::now()).unwrap(),
+            encode_resized_image(&image, ImageKind::WebP, Webp::Disabled, Instant::now()).unwrap(),
             (jpeg, "image/jpeg")
         );
     }
@@ -1430,6 +1465,23 @@ mod tests {
             assert_eq!(attachment["encoding"], "jpeg");
             let bytes = attachment_bytes(attachment);
             assert!(base64_len_of(&bytes) <= super::super::image_base64_budget());
+        }
+        {
+            let _identity = task_identity_scope(Some(broca_identity()));
+            let _body = aft_net::secret::call_context::enter(true);
+            let _image_types = crate::call_image_types::enter(
+                crate::call_image_types::ImageTypes::from_call(&serde_json::json!({
+                    "image_types": ["image/png"],
+                })),
+            );
+            let response = read_file_response(dir.path(), &path);
+            assert!(response.success, "{:?}", response.data);
+            let attachment = first_attachment(&response.data);
+            assert_eq!(attachment["mime"], "image/png");
+            assert_eq!(attachment["resized"], true);
+            assert!(
+                base64_len_of(&attachment_bytes(attachment)) <= super::super::image_base64_budget()
+            );
         }
 
         // Transparent noise must never fall back to JPEG, even for Broca.

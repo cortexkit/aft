@@ -672,7 +672,11 @@ fn process_image_with_budget_timeout(
     // The call's picture types and caller identity are scoped to this thread.
     // Remove the Model Runner name check once it sends image_types.
     let image_types = crate::call_image_types::current();
-    let allow_webp = image_types.map_or_else(caller_is_broca, |types| types.accepts("image/webp"));
+    let webp = match image_types {
+        Some(types) if types.accepts("image/webp") => image_encode::Webp::CompareLarge { budget },
+        None if caller_is_broca() => image_encode::Webp::Compare,
+        _ => image_encode::Webp::Disabled,
+    };
     let decoding = Arc::new(AtomicBool::new(false));
     let worker_decoding = Arc::clone(&decoding);
     // The worker owns admission until decoding actually ends, including after a
@@ -702,7 +706,7 @@ fn process_image_with_budget_timeout(
                 kind,
                 budget,
                 deadline,
-                allow_webp,
+                webp,
                 image_types,
                 &worker_decoding,
             );

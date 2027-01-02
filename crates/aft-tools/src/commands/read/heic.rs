@@ -56,7 +56,7 @@ fn encode(
             result,
             ImageKind::Heic,
             !convert_to_png,
-            false,
+            image_encode::Webp::Disabled,
             budget,
             deadline,
         ),
