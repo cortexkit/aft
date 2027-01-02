@@ -1434,3 +1434,76 @@ fn legacy_project_config_events_trigger_reload_with_an_existing_project_watcher(
 use aft_engine::test_bridge::display_data::ConfigLiveStateTestExt as _;
 #[cfg(test)]
 use aft_engine::test_bridge::search_misc::ConfigReloadSignalTestExt as _;
+
+/// The reader that fills the text of documents in the background keeps its own
+/// copy of `sandbox.read_deny` and `documents.scans`. A reload reaches it
+/// without a new connect.
+#[test]
+fn a_reload_reaches_the_background_reader_of_documents() {
+    use crate::data_layer::host::IndexHost;
+    use aft_base::native_stat::NativeStat;
+    use aft_documents::{DocumentReader, Format, Limits};
+    use aft_index::document_list::DocumentList;
+
+    let fixture = Fixture::new("{}", None);
+    let root = fixture.root.canonicalize().unwrap();
+    let cache = IndexHost::cache_dir(&fixture.ctx);
+    let add = |name: &str| {
+        let mut paths = Vec::new();
+        for folder in ["closed", "open"] {
+            let path = root.join(folder).join(name);
+            let mail = format!("From: test@example.invalid\nSubject: {folder} {name}\n\nmarker");
+            write(&path, &mail);
+            // One round takes files of the same time by their names, so the
+            // open folder's file comes last.
+            filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1_600_000_000, 0))
+                .unwrap();
+            let text =
+                aft_documents::read(Format::Email, mail.as_bytes(), &Limits::default()).unwrap();
+            DocumentReader::global().keep(&cache, aft_store::ContentKey::of(mail.as_bytes()), text);
+            paths.push(path);
+        }
+        paths
+    };
+    let first = add("first.eml");
+    aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(&fixture.ctx);
+    crate::data_layer::runtime::root_bound(&fixture.ctx);
+    let checkout = fixture.ctx.data_checkout().unwrap();
+    checkout.note_paths(&first);
+    let read = |path: &PathBuf| {
+        let relative = path.strip_prefix(&root).unwrap();
+        DocumentList::load(&cache, &root)
+            .known(relative, &NativeStat::read(path).unwrap())
+            .is_some()
+    };
+    let wait_for = |path: &PathBuf| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !read(path) {
+            assert!(Instant::now() < deadline, "{} was not read", path.display());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    first.iter().for_each(wait_for);
+
+    write(
+        &fixture.user_path,
+        &json!({"sandbox": {"read_deny": [root.join("closed")]}}).to_string(),
+    );
+    assert_eq!(applied(&fixture.reload()), vec!["sandbox.read_deny"]);
+    let later = add("later.eml");
+    checkout.note_paths(&later);
+    wait_for(&later[1]);
+    assert!(!read(&later[0]), "a closed folder's file was read");
+
+    let scans = |on: bool| {
+        let user = json!({
+            "sandbox": {"read_deny": [root.join("closed")]},
+            "documents": {"scans": on},
+        });
+        write(&fixture.user_path, &user.to_string());
+        fixture.reload();
+        checkout.reads_scans_for_test()
+    };
+    assert_eq!(scans(true), aft_documents::SCANS_SUPPORTED);
+    assert!(!scans(false));
+}

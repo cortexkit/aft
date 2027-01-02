@@ -308,6 +308,17 @@ impl DataCheckout {
         }
     }
 
+    /// Whether the background reader has `documents.scans` on.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn reads_scans_for_test(&self) -> bool {
+        let state = self.work.documents.state.lock();
+        state
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.scans)
+    }
+
     pub(super) fn configure_document_text(&self, settings: Settings) -> bool {
         let mut state = self.work.documents.state.lock();
         let changed = state.settings.as_deref() != Some(&settings);
@@ -537,11 +548,13 @@ impl Work {
                     return false;
                 }
             }
-            drop(state);
             if self.documents_fill_paused() {
                 break;
             }
-            let Some((path, modified)) = round.remaining.pop_front() else {
+            // Taken before the lock is released: new settings drop the queue.
+            let next = round.remaining.pop_front();
+            drop(state);
+            let Some((path, modified)) = next else {
                 break;
             };
             if aft_base::read_deny::holds_target(&path) {
@@ -568,6 +581,10 @@ impl Work {
             let Ok(input) = open.prepare(&path, &settings.cache, deadline) else {
                 continue;
             };
+            // The settings can close the file while it is opened.
+            if !current(&self.documents.state.lock()) {
+                return false;
+            }
             if self.documents_stopped()
                 || self.documents.checkpoint_requested.load(Ordering::Acquire)
             {

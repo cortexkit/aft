@@ -294,10 +294,9 @@ pub struct DocumentSearch {
 impl DataCheckout {
     #[doc(hidden)]
     pub fn refresh_document_policy(&self, ctx: &dyn IndexHost) {
-        self.configure_document_vectors(
-            ctx,
-            crate::grep_executor::documents::is_plain(self.root()),
-        );
+        // The text reader keeps its own copy of the read rules and of
+        // `documents.scans`, and a round that runs must stop on a change.
+        self.configure_documents(ctx);
         self.work.start_document_vectors(false);
     }
 
