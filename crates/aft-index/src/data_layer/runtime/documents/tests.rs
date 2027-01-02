@@ -19,6 +19,19 @@ fn document_fill_does_not_hold_state_while_writing_the_list() {
 }
 
 #[test]
+fn a_stalled_document_list_does_not_hold_up_the_end_of_aft() {
+    let (stalled, never) = std::sync::mpsc::channel::<()>();
+    let (saved, finished) = std::sync::mpsc::channel::<()>();
+    drop(saved);
+    // Two projects on a stalled volume share one wait.
+    let (also_stalled, never_either) = std::sync::mpsc::channel::<()>();
+    let started = Instant::now();
+    DataCheckout::wait_for_document_lists(vec![never, finished, never_either]);
+    assert!(started.elapsed() >= EXIT_WAIT);
+    drop((stalled, also_stalled));
+}
+
+#[test]
 fn document_fill_checkpoint_uses_entry_growth_or_elapsed_time() {
     let start = Instant::now();
     let mut checkpoint = Checkpoint::new(start);

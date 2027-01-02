@@ -56,11 +56,15 @@ impl AppContext {
     }
 
     #[doc(hidden)]
-    pub fn checkpoint_documents_on_exit(&self) {
-        let checkout = self.data_checkout.lock().clone();
-        if let Some(checkout) = checkout {
-            checkout.checkpoint_documents_on_exit();
-        }
+    pub fn checkpoint_documents_on_exit(&self) -> Option<std::sync::mpsc::Receiver<()>> {
+        let checkout = self.data_checkout.lock().clone()?;
+        checkout.checkpoint_documents_on_exit()
+    }
+
+    /// The one wait at AFT's end for what `checkpoint_documents_on_exit` started.
+    #[doc(hidden)]
+    pub fn wait_for_document_lists(lists: Vec<std::sync::mpsc::Receiver<()>>) {
+        crate::data_layer::runtime::DataCheckout::wait_for_document_lists(lists);
     }
 
     /// Notes that a session called a tool on this root. Waits for nothing.

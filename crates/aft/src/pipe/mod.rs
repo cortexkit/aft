@@ -517,9 +517,10 @@ pub(crate) fn run(dispatch: Dispatch) {
     aft::slog_info!("shutdown phase=pending_responses_drained");
     aft::slog_info!("shutdown phase=runtime_cleanup_start");
     let mut clients = Vec::new();
+    let mut document_lists = Vec::new();
     for runtime in registry.iter() {
         runtime.provisional_identity_retry().shutdown();
-        runtime.checkpoint_documents_on_exit();
+        document_lists.extend(runtime.checkpoint_documents_on_exit());
         clients.extend(runtime.lsp().take_all_clients());
         runtime.bash_background().detach();
     }
@@ -527,6 +528,7 @@ pub(crate) fn run(dispatch: Dispatch) {
         clients,
         registry.app().lsp_child_registry(),
     );
+    AppContext::wait_for_document_lists(document_lists);
     aft::slog_info!("shutdown phase=runtime_cleanup_done");
     aft::slog_info!(
         "shutdown phase=complete elapsed_ms={}",

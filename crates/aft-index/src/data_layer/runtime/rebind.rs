@@ -410,6 +410,9 @@ impl Work {
                         settle.note_change();
                     }
                     work.catch_up(Publish::WhenMany, false);
+                    // A few changes alone start no publication, which would
+                    // otherwise prepare new documents for search by meaning.
+                    work.documents_changed();
                 }
             });
     }
@@ -473,6 +476,7 @@ impl Work {
                     settle.note_change();
                 }
                 work.catch_up(Publish::WhenMany, false);
+                work.documents_changed();
                 let weak = Arc::downgrade(&work);
                 let at = Instant::now() + LATE_REPORTS;
                 let timer = crate::shared_timer::Timer::at(at, move || {

@@ -129,15 +129,15 @@ impl DocumentGrep {
                             answer: source::Outcome::Pending,
                             ..
                         }) => self.report.pending += 1,
-                        _ => {}
+                        Ok(source::ReadOutcome {
+                            answer: source::Outcome::NotDocument,
+                            ..
+                        }) => {}
+                        Err(error) => note_lost_read(&mut self.report, &path, &error, deadline),
                     }
                 }
             } else if let Err(error) = checked {
-                if aft_base::cloud_files::is_cloud_only_error(&error) {
-                    aft_base::cloud_files::note_omission(&path);
-                } else if error.kind() == std::io::ErrorKind::TimedOut {
-                    self.report.pending += 1;
-                }
+                note_lost_read(&mut self.report, &path, &error, deadline);
             }
             removed.insert(path);
         }
@@ -165,6 +165,25 @@ impl DocumentGrep {
             self.matches.rows.pop_last();
         }
         true
+    }
+}
+
+/// A counted document that can't be read again leaves the answer, so the
+/// answer has to say what is missing. One that is gone or closed by now is
+/// treated as if the search had never met it.
+fn note_lost_read(
+    report: &mut DocumentReport,
+    path: &Path,
+    error: &std::io::Error,
+    deadline: Instant,
+) {
+    use std::io::ErrorKind::{NotFound, PermissionDenied, TimedOut};
+    if aft_base::cloud_files::is_cloud_only_error(error) {
+        aft_base::cloud_files::note_omission(path);
+    } else if error.kind() == TimedOut || Instant::now() >= deadline {
+        report.pending += 1;
+    } else if !matches!(error.kind(), NotFound | PermissionDenied) {
+        crate::bounded_io::note_skipped_file(path, &error.to_string());
     }
 }
 
@@ -716,5 +735,65 @@ mod tests {
             saved.text
         );
         assert_eq!(rows[0].place.as_deref(), Some("page 4, scan"));
+    }
+}
+
+#[cfg(test)]
+mod page_check_tests {
+    use super::*;
+    use crate::pattern_compile::{compile, CompileOpts, CompileResult};
+    use std::io::{Error, ErrorKind};
+
+    fn counted(path: &Path, pattern: &CompiledPattern, deadline: Instant) -> DocumentGrep {
+        let mail = b"Subject: Invoice\n\nbacklogitem\n";
+        let text = aft_documents::read(Format::Email, mail, &Default::default()).unwrap();
+        std::fs::write(path, mail).unwrap();
+        let stamp = NativeStat::read(path).unwrap();
+        let matches = PatternMatches::new(pattern, deadline, 10);
+        matches.visit_ordered(
+            path,
+            &text,
+            Some(MatchEvidence {
+                order: FileOrder::from_stamp(&stamp, true),
+                deferred: Some(&stamp),
+            }),
+        );
+        let result = DocumentGrep {
+            matches: matches.matches.into_inner(),
+            report: DocumentReport::default(),
+        };
+        assert_eq!(result.matches.total, 1);
+        result
+    }
+
+    #[test]
+    fn a_counted_document_whose_second_read_fails_is_reported_as_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.eml");
+        let CompileResult::Ok(pattern) = compile("backlogitem", CompileOpts::default()) else {
+            panic!("pattern");
+        };
+        let deadline = Instant::now() + std::time::Duration::from_secs(600);
+        for (kind, pending) in [(ErrorKind::TimedOut, 1), (ErrorKind::NotFound, 0)] {
+            let mut result = counted(&path, &pattern, deadline);
+            std::fs::write(&path, b"Subject: Changed meanwhile\n\nbacklogitem again\n").unwrap();
+            let now = NativeStat::read(&path).unwrap();
+            let changed = result.check_page(
+                vec![path.clone()],
+                &pattern,
+                10,
+                deadline,
+                |_| {
+                    Ok(Some(CheckedStat {
+                        stamp: now.clone(),
+                        regular_leaf: true,
+                    }))
+                },
+                |_| Err(Error::from(kind)),
+            );
+            assert!(changed, "{kind:?}");
+            assert_eq!(result.matches.total, 0, "{kind:?}");
+            assert_eq!(result.report.pending, pending, "{kind:?}");
+        }
     }
 }

@@ -292,6 +292,11 @@ impl DocumentList {
         self.entries.get(relative)
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_path_for_test(&self, relative: &Path) -> bool {
+        self.entry(relative).is_some()
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }

@@ -12,6 +12,7 @@ use crate::document_list::{document_limit, source, DocumentList};
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,12 @@ pub(super) struct Fill {
 }
 
 impl Fill {
+    #[cfg(test)]
+    pub(super) fn idle_for_test(&self) -> bool {
+        let state = self.state.lock();
+        !self.running.load(Ordering::Acquire) && !state.dirty && state.round.is_none()
+    }
+
     fn publish_outside_state<'a, T>(
         &'a self,
         state: parking_lot::MutexGuard<'a, State>,
@@ -150,9 +157,45 @@ impl DataCheckout {
         }
     }
 
+    /// Start saving a project's partial document list at AFT's end. A document
+    /// that is being read can take twenty seconds, and a stalled volume can hold
+    /// the write for good, so this waits for neither. Pass what it returns to
+    /// [`Self::wait_for_document_lists`], once for all projects.
     #[doc(hidden)]
-    pub fn checkpoint_documents_on_exit(&self) {
-        self.work.stop_and_checkpoint_documents();
+    pub fn checkpoint_documents_on_exit(&self) -> Option<Receiver<()>> {
+        self.work.stopped.store(true, Ordering::Release);
+        let documents = &self.work.documents;
+        if !documents.running.load(Ordering::Acquire) {
+            let state = documents.state.lock();
+            if state.round.is_none() && state.scans.is_none() {
+                return None;
+            }
+        }
+        documents
+            .checkpoint_requested
+            .store(true, Ordering::Release);
+        let work = self.work.clone();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("document-checkpoint".into())
+            .spawn(move || {
+                if let Some(slice) = work.documents.slice.try_lock_for(EXIT_WAIT) {
+                    work.checkpoint_parked_documents(slice);
+                }
+                drop(done);
+            })
+            .ok()?;
+        Some(finished)
+    }
+
+    /// Give all projects' lists the same half second. What isn't written by then
+    /// costs the next start at most a minute's files again.
+    #[doc(hidden)]
+    pub fn wait_for_document_lists(lists: Vec<Receiver<()>>) {
+        let until = Instant::now() + EXIT_WAIT;
+        for list in lists {
+            let _ = list.recv_timeout(until.saturating_duration_since(Instant::now()));
+        }
     }
 
     pub(super) fn configure_documents(&self, ctx: &dyn IndexHost) {
@@ -201,18 +244,6 @@ impl DataCheckout {
 }
 
 impl Work {
-    pub(super) fn stop_and_checkpoint_documents(&self) {
-        self.stopped.store(true, Ordering::Release);
-        self.documents
-            .checkpoint_requested
-            .store(true, Ordering::Release);
-        // A document that is being read can take twenty seconds. AFT's end
-        // doesn't wait for it: the next start reads at most a minute's files again.
-        if let Some(slice) = self.documents.slice.try_lock_for(EXIT_WAIT) {
-            self.checkpoint_parked_documents(slice);
-        }
-    }
-
     fn checkpoint_parked_documents(&self, _slice: parking_lot::MutexGuard<'_, ()>) {
         let mut state = self.documents.state.lock();
         if let Some(settings) = state.settings.clone() {
