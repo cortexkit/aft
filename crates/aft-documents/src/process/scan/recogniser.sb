@@ -22,6 +22,10 @@
     (literal "/") (literal "/Users") (literal "/private/tmp") (literal "/private")
     (literal (param "AFT_EXECUTABLE_DIR"))
     (literal (param "AFT_HOME_PARENT")))
+; Inside an app, Apple's picture and text libraries look at the app's folder and
+; crash if they can't. Its Info.plist stays closed on purpose: once they know the
+; app's name, Metal looks for a file of that app, doesn't find it and aborts.
+(allow file-read-data file-read-metadata (literal (param "AFT_APP_FOLDER")))
 (allow mach-lookup (global-name "com.apple.appleneuralengine" "com.apple.MTLCompilerService"))
 (allow iokit-open (iokit-user-client-class "IOSurfaceRootUserClient"))
 (allow iokit-open (iokit-user-client-class "AGXDeviceUserClient"))

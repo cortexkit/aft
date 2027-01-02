@@ -145,6 +145,8 @@ mod lsp_hints_test;
 mod lsp_inspect_test;
 mod lsp_manager_test;
 mod lsp_rename_test;
+#[cfg(target_os = "macos")]
+mod mac_app_pictures_test;
 mod markdown_test;
 mod metal_test;
 mod move_file_test;
