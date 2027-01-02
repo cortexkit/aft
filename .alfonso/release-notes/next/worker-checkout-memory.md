@@ -1,1 +1,1 @@
-- AFT uses less memory when many workers have similar checkouts, and reads edited files again only when it needs their contents.
+- **AFT needs less memory with many workers.** Their checkouts of a project are nearly alike, and AFT now keeps what they have in common once instead of per checkout: 12 MB instead of 237 MB in a test with eight.
