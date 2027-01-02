@@ -184,6 +184,14 @@ const BIND_PROMOTION_AGE: Duration = Duration::from_millis(500);
 }
 #[rustfmt::skip]
 test_support_visibility! {
+/// Age at which the registration of a new session's scope stops new reads.
+/// Nobody waits for it, and every session that opens the project queues one, so
+/// it must not turn one long read into a wait for all the others. An edit that
+/// queues behind it still promotes the lane at its own age.
+const SCOPE_BIND_PROMOTION_AGE: Duration = Duration::from_secs(60);
+}
+#[rustfmt::skip]
+test_support_visibility! {
 /// How long other route binds may start ahead of one that waits for exclusive
 /// use of its root, counted from the first one that did. Together with the
 /// rule that they start only while a reader or maintenance job holds the root
@@ -1887,6 +1895,21 @@ fn is_configure_request(request_id: &str) -> bool {
     request_id.starts_with("subc-bind-")
 }
 
+/// Names the job that registers a new session's scope; its request id starts
+/// with this.
+pub const SCOPE_BIND_REQUEST: &str = "scope-bind-";
+
+/// How long a queued interactive writer lets new reads pass it.
+fn writer_promotion_age(request_id: &str) -> Duration {
+    if is_configure_request(request_id) {
+        BIND_PROMOTION_AGE
+    } else if request_id.starts_with(SCOPE_BIND_REQUEST) {
+        SCOPE_BIND_PROMOTION_AGE
+    } else {
+        INTERACTIVE_WRITER_PROMOTION_AGE
+    }
+}
+
 fn is_bind_job(job_class: JobClass, lane: Lane, request_id: &str) -> bool {
     job_class == JobClass::Interactive && lane == Lane::Mutating && is_configure_request(request_id)
 }
@@ -2326,9 +2349,8 @@ impl<C: ExecutorContext> ClassQueues<C> {
     test_support_visibility! {
 
     /// Interactive admission order: a starved writer preempts everything so
-    /// its deadline survives. A queued RouteBind configure counts as starved
-    /// after `BIND_PROMOTION_AGE`, any other writer after
-    /// `INTERACTIVE_WRITER_PROMOTION_AGE`. Otherwise pure reads go first (they
+    /// its deadline survives. `writer_promotion_age` says when a queued writer
+    /// counts as starved. Otherwise pure reads go first (they
     /// overlap each other and never barrier the actor), then remaining lanes
     /// in arrival order. Maintenance keeps strict arrival order via
     /// `front_lane`.
@@ -2347,11 +2369,7 @@ impl<C: ExecutorContext> ClassQueues<C> {
         let stuck_readers_started_by = newest_reader_started_at
             .filter(|started| now.saturating_duration_since(*started) >= READER_STUCK_CENSUS_AGE);
         let starved_writer = self.mutating.iter().any(|job| {
-            let promotion_age = if is_configure_request(&job.request_id) {
-                BIND_PROMOTION_AGE
-            } else {
-                INTERACTIVE_WRITER_PROMOTION_AGE
-            };
+            let promotion_age = writer_promotion_age(&job.request_id);
             let waits_only_on_stuck_readers =
                 stuck_readers_started_by.is_some_and(|newest| newest <= job.queued_at);
             now.saturating_duration_since(job.queued_at) >= promotion_age

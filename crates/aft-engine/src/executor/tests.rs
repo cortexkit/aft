@@ -2170,6 +2170,49 @@ fn starved_bind_promotes_over_pure_reads() {
 }
 
 #[test]
+fn a_waiting_scope_registration_lets_reads_pass_until_an_edit_waits_too() {
+    let now = Instant::now();
+    let pick = |writers: &[(&str, Duration)]| {
+        let (tx, _rx) = crossbeam_channel::bounded::<Response>(1);
+        let mut actor = ActorState::new(test_ctx());
+        let waiting = [("read-1", Duration::ZERO)];
+        for (lane, jobs) in [(Lane::Mutating, writers), (Lane::PureRead, &waiting[..])] {
+            for (request_id, age) in jobs {
+                let job = QueuedJob {
+                    request_id: request_id.to_string(),
+                    command: format!("executor::Interactive::{lane:?}"),
+                    job: Box::new(|_ctx| ok("unused")),
+                    completion: CompletionSender::Sync(tx.clone()),
+                    queued_at: now - *age,
+                    cancellation: None,
+                    maintenance_coalesce_key: None,
+                    rerun: None,
+                    force_exclusive: false,
+                    not_before: None,
+                    exclusive_attempts: 0,
+                    passed_since: None,
+                    provider_generation: None,
+                };
+                actor.push_job(JobClass::Interactive, lane, job);
+            }
+        }
+        actor
+            .class_queues(JobClass::Interactive)
+            .next_interactive_lane(now, None)
+    };
+    let registration = format!("{}4", crate::executor::SCOPE_BIND_REQUEST);
+    let second = Duration::from_secs(1);
+    let edit_age = INTERACTIVE_WRITER_PROMOTION_AGE + second;
+    assert_eq!(pick(&[(&registration, edit_age)]), Some(Lane::PureRead));
+    assert_eq!(
+        pick(&[(&registration, edit_age), ("edit-1", edit_age)]),
+        Some(Lane::Mutating)
+    );
+    let too_long = SCOPE_BIND_PROMOTION_AGE + second;
+    assert_eq!(pick(&[(&registration, too_long)]), Some(Lane::Mutating));
+}
+
+#[test]
 fn fresh_bind_does_not_preempt_pure_reads() {
     // A configure queued just now stays behind pure reads (reads-first), only
     // age promotes it.

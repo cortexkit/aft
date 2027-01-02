@@ -26,7 +26,7 @@ pub(super) fn register_bound_scope(
     let _ = executor.submit_async(
         identity.root.clone(),
         Lane::Mutating,
-        format!("scope-bind-{}", route.channel),
+        format!("{}{}", crate::executor::SCOPE_BIND_REQUEST, route.channel),
         Box::new(move |ctx| {
             crate::database_open::run_staged_open(
                 ctx,
