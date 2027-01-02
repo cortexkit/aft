@@ -149,6 +149,10 @@ pub fn native_profile(
                 translated.keychain_deny.clear();
                 let read_deny = &profile.read_deny;
                 translated.write_deny.retain(|path| {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    if crate::rm_guard::is_protected_root(path, &data_policy.read_allow) {
+                        return true;
+                    }
                     // The door's scripts and manifest stay immutable even
                     // when Credentials otherwise leaves task storage writable.
                     read_deny.contains(path)

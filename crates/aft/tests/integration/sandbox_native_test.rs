@@ -93,6 +93,116 @@ fn foreground(aft: &mut AftProcess, id: &str, command: &str) -> Value {
     foreground_in_session(aft, id, "native-sandbox-session", command)
 }
 
+#[test]
+fn rm_guard_shell_tool_checks_scripts_with_or_without_balanced_sandbox() {
+    use std::os::unix::fs::PermissionsExt;
+
+    skip_if_landlock_absent!();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let project = root.join("project");
+    let home = root.join("home");
+    let storage = root.join("storage");
+    let inside = project.join("home");
+    for path in [&home, &inside, &storage] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let planted = inside.join("planted");
+    std::fs::write(&planted, "keep me").unwrap();
+    std::fs::write(
+        project.join("s.sh"),
+        "test \"${PATH#*:}\" = \"$PWD\" || exit 99\nHOME=$PWD/home; export HOME; D=; rm -rf \"$D$HOME\"\n",
+    )
+    .unwrap();
+    let fake = project.join("rm");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\nfor arg do printf 'stand-in: %s\\n' \"$arg\"; done\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let provider_json = json!({"PATH": project}).to_string().replace('\'', "'\\''");
+    let provider = format!("printf '%s\\n' '{provider_json}'");
+
+    let mut aft = AftProcess::spawn_with_env(&[("HOME", home.as_os_str())]);
+    let run = |aft: &mut AftProcess, id: &str, command: &str| {
+        let mut request = json!({
+            "id": id, "method": "bash", "session_id": "native-sandbox-session",
+            "params": { "command": command, "foreground_orchestrate": true, "compressed": false }
+        });
+        let reply = aft.send(&request.to_string());
+        if reply["code"] != "permission_required" {
+            return reply;
+        }
+        let grants = reply["asks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|ask| ask["patterns"].as_array())
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(!grants.is_empty(), "{reply:?}");
+        request["id"] = json!(format!("{id}-approved"));
+        request["params"]["permissions_granted"] = json!(grants);
+        aft.send(&request.to_string())
+    };
+    for level in ["off", "credentials"] {
+        let configured = aft.send(&json!({
+            "id": format!("rm-guard-configure-{level}"), "command": "configure", "harness": "opencode",
+            "project_root": project, "storage_dir": storage, "bash_permissions": level != "off",
+            "config": user_config(json!({
+                "bash": { "background": true, "shell": "/bin/bash" },
+                "sandbox": { "profile": { "worker": "strict", "head": level } },
+                "github": { "shim": false }, "git": { "co_author": "off" },
+                "shell": { "env_provider": { "kind": "custom", "command": ["/bin/sh", "-c", provider] } }
+            })),
+        }).to_string());
+        assert_eq!(configured["success"], true, "{configured:?}");
+        let refusal = run(&mut aft, "rm-script", "/bin/bash ./s.sh");
+        assert_eq!(refusal["status"], "failed", "{level}: {refusal:?}");
+        let output = refusal["output"].as_str().unwrap();
+        assert!(
+            output.contains(
+                "AFT checks every rm, because a path with an empty variable starts at /."
+            ),
+            "{level}: {refusal:?}"
+        );
+        assert!(!output.contains("stand-in:"), "{level}: {refusal:?}");
+        assert_eq!(std::fs::read_to_string(&planted).unwrap(), "keep me");
+    }
+    let protected = run(&mut aft, "rm-guard-permissions",
+        "dir=${PATH%%:*}; case $dir in */aft-guards/*) ;; *) exit 99;; esac; test \"$(command -v rm)\" = \"$dir/rm\" && test -r \"$dir/rm\" && test -x \"$dir/rm\" || exit 98; printf 'guard=%s\\n' \"$dir\"; if (printf x > \"$dir/write-probe\"); then echo RM_GUARD_WRITABLE; else echo RM_GUARD_READ_ONLY; fi");
+    assert_eq!(protected["status"], "completed", "{protected:?}");
+    let output = protected["output"].as_str().unwrap();
+    #[cfg(target_os = "linux")]
+    if launch_report::logged(&storage).contains("profile=credentials backend=landlock") {
+        assert!(output.contains("RM_GUARD_WRITABLE"), "{protected:?}");
+        let directory = output
+            .lines()
+            .find_map(|line| line.strip_prefix("guard="))
+            .unwrap();
+        let directory = Path::new(directory).canonicalize().unwrap();
+        assert!(directory.starts_with(&storage), "{directory:?}");
+        std::fs::remove_file(directory.join("write-probe")).unwrap();
+        let script = directory.join("rm");
+        let original = std::fs::read(&script).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&script, "#!/bin/sh\nexit 99\n").unwrap();
+        let repaired = run(&mut aft, "rm-script-repaired", "/bin/bash ./s.sh");
+        assert!(
+            repaired["output"]
+                .as_str()
+                .unwrap()
+                .contains("AFT checks every rm"),
+            "{repaired:?}"
+        );
+        assert_eq!(std::fs::read(script).unwrap(), original);
+        return;
+    }
+    assert!(output.contains("RM_GUARD_READ_ONLY"), "{protected:?}");
+}
+
 fn foreground_in_session(aft: &mut AftProcess, id: &str, session: &str, command: &str) -> Value {
     aft.send(
         &json!({

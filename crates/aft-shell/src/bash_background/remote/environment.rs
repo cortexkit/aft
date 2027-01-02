@@ -41,5 +41,7 @@ pub(super) fn for_build_server(
         crate::agent_child_env::cargo_git_fetch::without_added_value(environment, request);
     let mut environment = environment;
     crate::agent_child_env::remove_local_git_settings(&mut environment, storage_root);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    crate::rm_guard::remove_from_snapshot(&mut environment);
     environment
 }

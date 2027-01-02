@@ -19,11 +19,7 @@ pub(crate) fn prepend(
         .get("PATH")
         .map(OsString::from)
         .unwrap_or_else(|| crate::effective_path::effective_path().to_os_string());
-    let new = std::env::join_paths(
-        std::iter::once(dir.clone())
-            .chain(std::env::split_paths(&old).filter(|entry| entry != &dir)),
-    )
-    .map_err(|error| error.to_string())?;
+    let new = crate::rm_guard::with_extra_shim(&old, &dir).map_err(|error| error.to_string())?;
     env.insert(
         "PATH".into(),
         new.into_string()

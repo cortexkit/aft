@@ -35,7 +35,7 @@ pub(super) struct Prepared {
 
 impl Prepared {
     fn needs_analysis_image(&self) -> bool {
-        !self.managed_path.is_empty() && self.backend.is_some()
+        self.managed_path.needs_protected_image() && self.backend.is_some()
     }
 }
 
@@ -78,12 +78,28 @@ pub(super) fn prepare_environment(
     let mut overrides = input.clone();
     let (failure, preflight_layout) = host_preflight(ctx, cwd, &mut overrides);
     let list_environment = agent_names_are_inert(input, &overrides);
-    let managed_path =
-        HostPathEntries::inject(ctx.config().as_ref(), storage, worker, &mut overrides)?;
+    let backend = managed_path_backend();
+    // Direct Landlock cannot protect the guard at the broad-write levels.
+    // Leave it out of the PATH approved for commands running outside the
+    // sandbox so existing grants still match.
+    let level = sandbox_spawn::effective_sandbox_mode(
+        ctx,
+        &sandbox_spawn::current_authenticated_principal(),
+    );
+    let use_rm_guard = !cfg!(target_os = "linux")
+        || backend.is_some()
+        || !matches!(
+            level,
+            crate::config::SandboxMode::Credentials | crate::config::SandboxMode::Standard
+        );
+    let managed_path = HostPathEntries::inject(
+        ctx.config().as_ref(),
+        storage,
+        worker,
+        &mut overrides,
+        use_rm_guard,
+    )?;
     crate::agent_child_env::managed_chat::apply_local(&mut overrides);
-    let backend = (!managed_path.is_empty())
-        .then(managed_path_backend)
-        .flatten();
     Ok(Prepared {
         snapshot: ProviderApprovalSnapshot::new(
             input.clone(),
@@ -499,7 +515,7 @@ impl Escape<'_> {
         let managed_path = if prepared.managed_path.is_empty() {
             None
         } else {
-            Some((&prepared.managed_path, payload.task_io(), prepared.backend?))
+            Some((&prepared.managed_path, payload.task_io(), prepared.backend))
         };
         analyze_project(
             self,
@@ -531,7 +547,7 @@ fn analyze_project(
     saved: &SavedAuthority,
     env: &BTreeMap<OsString, OsString>,
     known_roots: &[PathBuf],
-    managed_path: Option<(&HostPathEntries, &Path, ManagedPathBackend)>,
+    managed_path: Option<(&HostPathEntries, &Path, Option<ManagedPathBackend>)>,
 ) -> Option<Result<Analysis, NotProvable>> {
     let ctx = escape.ctx;
     let sources = ctx.config_live().sources()?;

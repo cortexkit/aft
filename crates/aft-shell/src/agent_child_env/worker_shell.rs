@@ -136,14 +136,17 @@ pub(crate) fn add_task_mktemp_path(
         .get(OsStr::new("PATH"))
         .map(|path| std::env::split_paths(path).collect::<Vec<_>>())
         .unwrap_or_default();
-    // Keep the PATH entry named by PATH_MARKER (the yes/stress shims) first.
-    let refusal_first = entries.first().is_some_and(|entry| {
+    // Keep the rm guard and the wrappers that refuse yes and stress ahead of mktemp.
+    let guarded = entries
+        .first()
+        .is_some_and(|entry| crate::rm_guard::inherited_guard(entry));
+    let refusal_first = entries.get(usize::from(guarded)).is_some_and(|entry| {
         environment
             .get(OsStr::new(PATH_MARKER))
             .map(OsString::as_os_str)
             == Some(entry.as_os_str())
     });
-    entries.insert(usize::from(refusal_first), bin);
+    entries.insert(usize::from(guarded) + usize::from(refusal_first), bin);
     if let Ok(path) = std::env::join_paths(entries) {
         environment.insert("PATH".into(), path);
     }

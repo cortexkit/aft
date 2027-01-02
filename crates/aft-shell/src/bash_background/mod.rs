@@ -1421,6 +1421,18 @@ pub fn spawn_with_secrets(
     let mut env = env.unwrap_or_default();
     let config = ctx.config();
     let child_storage_root = self::storage_dir(config.storage_dir.as_deref());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let rm_guard = remote
+        .as_ref()
+        .is_none_or(|job| !job.explicit_runon)
+        .then(|| {
+            if host_escalation.is_some() {
+                crate::rm_guard::prepare(&child_storage_root)
+            } else {
+                crate::rm_guard::prepare(&ctx.storage_dir())
+            }
+        })
+        .flatten();
     // Windows has no native `yes`, so only a worker's build jobs get these
     // shims there.
     #[cfg(windows)]
@@ -1473,6 +1485,10 @@ pub fn spawn_with_secrets(
         #[cfg(unix)]
         if let Some(shims) = worker_shims.as_ref() {
             shims.prepend_path(env)?;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if remote.as_ref().is_none_or(|job| !job.explicit_runon) {
+            crate::rm_guard::apply_path(env, rm_guard.as_deref());
         }
         let view = crate::gh_shim_speech::start_view::inject(
             gh_shim_ticket.value(),

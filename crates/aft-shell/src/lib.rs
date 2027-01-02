@@ -96,3 +96,5 @@ use aft_net::secret;
 use bash_background::gh_ticket as gh_shim_ticket;
 
 pub use aft_base::{task_watch_lines, task_watches};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod rm_guard;

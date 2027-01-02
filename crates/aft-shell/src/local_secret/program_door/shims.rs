@@ -340,11 +340,7 @@ pub(super) fn prepend_to_path(
         .get(OsStr::new("PATH"))
         .map(OsString::as_os_str)
         .unwrap_or_else(|| OsStr::new("/usr/bin:/bin"));
-    let path = std::env::join_paths(
-        std::iter::once(shims.clone())
-            .chain(std::env::split_paths(old).filter(|entry| entry != &shims)),
-    )
-    .map_err(io::Error::other)?;
+    let path = crate::rm_guard::with_extra_shim(old, &shims).map_err(io::Error::other)?;
     environment.insert("PATH".into(), path.clone());
     Ok(path)
 }

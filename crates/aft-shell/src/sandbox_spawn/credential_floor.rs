@@ -47,6 +47,8 @@ pub(super) fn add_local_credential_floor(
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let protected = [results];
     apply_floor(profile, home, &account, roots, protected)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    crate::rm_guard::allow_in_profile(profile, &storage);
     #[cfg(target_os = "linux")]
     if let Some(mounts) = &mut profile.linux_mounts {
         mounts.require_bubblewrap = super::sign_in_floor::require_bubblewrap();
