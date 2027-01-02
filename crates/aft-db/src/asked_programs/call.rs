@@ -123,6 +123,10 @@ impl GlobalOptions {
         }
         Some(args)
     }
+
+    pub(super) fn has_command(self, args: &[impl AsRef<str>]) -> bool {
+        self.command(args).is_none_or(|words| !words.is_empty())
+    }
 }
 
 /// Also used for names added by the user, which do not have a program row.

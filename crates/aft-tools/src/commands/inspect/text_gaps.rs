@@ -227,6 +227,9 @@ fn root_gap(gap: &Value) -> Gap {
             "Files: recent file changes aren't applied yet, so results may miss them. Retry."
                 .into(),
         ),
+        Some("watcher_unavailable") => {
+            Gap::missing_result(crate::response_finalize::WATCHER_UNAVAILABLE_NOTICE.into())
+        }
         Some("scope_inventory_pending") => not_counted(),
         Some("view_pending") => Gap::missing_result("Dead code: still building. Retry.".into()),
         _ if gap["reason"]
@@ -276,6 +279,7 @@ pub(super) fn update_status(payload: &mut Map<String, Value>, sections: &Section
         out.push('\n');
         let body = body
             .strip_suffix(crate::response_finalize::WATCHER_PENDING_NOTICE)
+            .or_else(|| body.strip_suffix(crate::response_finalize::WATCHER_UNAVAILABLE_NOTICE))
             .map_or(body, str::trim_end);
         out.push_str(body);
     }

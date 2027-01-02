@@ -117,6 +117,19 @@ pub(super) fn meaning_off(root: &RootHealthSnapshot) -> Option<MeaningOff> {
     root.semantic_index.as_ref()?.meaning_off_reason()
 }
 
+pub(super) fn meaning_paused_on_battery(root: &RootHealthSnapshot) -> bool {
+    root.semantic_index
+        .as_ref()
+        .is_some_and(|index| index.status == aft_base::semantic_status::BATTERY_PAUSE_STATE)
+        || root
+            .data_store
+            .as_ref()
+            .and_then(|store| store.document_meaning)
+            .is_some_and(|progress| {
+                progress.cause == Some("on_battery") && progress.ready < progress.total
+            })
+}
+
 pub(super) fn disk_full_detail(root: &RootHealthSnapshot) -> Option<&str> {
     if let Some(store) = &root.data_store {
         return store

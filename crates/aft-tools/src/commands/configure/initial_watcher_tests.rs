@@ -69,16 +69,18 @@ fn attaching_a_parent_folders_watcher_looks_for_repositories_added_before() {
         let hold = parent::hold_discovery_for_test(&root);
         fs::create_dir_all(root.join(added).join(".git")).unwrap();
         assert!(session.coverage().unchecked.is_empty(), "before {added}");
-        let result = configure_project_watcher(&ctx, ctx.configure_generation(), |wait| {
-            prepare_project_watcher_runtime(
-                &ctx,
-                &root,
-                Vec::new(),
-                |_, _, tx| Ok::<_, &'static str>(tx),
-                |builder, job| builder.spawn(job),
-                wait,
-            )
-        });
+        let result =
+            configure_project_watcher(&ctx, ctx.configure_generation(), |startup, wait| {
+                prepare_project_watcher_runtime(
+                    &ctx,
+                    startup,
+                    &root,
+                    Vec::new(),
+                    |_, _, tx| Ok::<_, &'static str>(tx),
+                    |builder, job| builder.spawn(job),
+                    wait,
+                )
+            });
         assert_eq!(result, Some(true));
         wait_for("the attachment's request to look again", &|| {
             session.coverage().unchecked == [root.clone()]
@@ -102,19 +104,25 @@ fn initial_standalone_watcher_spawn_refusal_leaves_text_ready() {
     let root = project.path().canonicalize().unwrap();
     fs::write(root.join("kept.ts"), "export const marker = true;\n").unwrap();
     let ctx = standalone(&root, storage.path());
-    let result = configure_project_watcher(&ctx, ctx.configure_generation(), |await_backend| {
-        prepare_project_watcher_runtime(
-            &ctx,
-            &root,
-            Vec::new(),
-            |_, _, tx| Ok::<_, &'static str>(tx),
-            |_, _| Err(std::io::Error::other("thread spawn refused")),
-            await_backend,
-        )
-    });
+    let result = configure_project_watcher(
+        &ctx,
+        ctx.configure_generation(),
+        |startup, await_backend| {
+            prepare_project_watcher_runtime(
+                &ctx,
+                startup,
+                &root,
+                Vec::new(),
+                |_, _, tx| Ok::<_, &'static str>(tx),
+                |_, _| Err(std::io::Error::other("thread spawn refused")),
+                await_backend,
+            )
+        },
+    );
     assert_eq!(result, Some(false));
     assert!(!ctx.watcher_runtime_active());
     assert!(matches!(IndexHost::text_view(&ctx), TextView::Ready(_)));
+    assert_unwatched_index_answer(&ctx);
 }
 
 #[test]
@@ -124,16 +132,21 @@ fn initial_standalone_watcher_native_attach_failure_leaves_text_ready() {
     let root = project.path().canonicalize().unwrap();
     fs::write(root.join("kept.ts"), "export const marker = true;\n").unwrap();
     let ctx = standalone(&root, storage.path());
-    let result = configure_project_watcher(&ctx, ctx.configure_generation(), |await_backend| {
-        prepare_project_watcher_runtime(
-            &ctx,
-            &root,
-            Vec::new(),
-            |_, _, _| Err::<(), _>("native attach refused"),
-            |builder, job| builder.spawn(job),
-            await_backend,
-        )
-    });
+    let result = configure_project_watcher(
+        &ctx,
+        ctx.configure_generation(),
+        |startup, await_backend| {
+            prepare_project_watcher_runtime(
+                &ctx,
+                startup,
+                &root,
+                Vec::new(),
+                |_, _, _| Err::<(), _>("native attach refused"),
+                |builder, job| builder.spawn(job),
+                await_backend,
+            )
+        },
+    );
     assert_eq!(result, Some(true));
     let deadline = Instant::now() + Duration::from_secs(15);
     while !ctx
@@ -150,6 +163,25 @@ fn initial_standalone_watcher_native_attach_failure_leaves_text_ready() {
     }
     assert!(!ctx.watcher_runtime_active());
     assert!(matches!(IndexHost::text_view(&ctx), TextView::Ready(_)));
+    assert_unwatched_index_answer(&ctx);
+}
+
+fn assert_unwatched_index_answer(ctx: &AppContext) {
+    use crate::response_finalize::{attach_watcher_gap, query_pending};
+    use serde_json::json;
+
+    for command in ["search", "grep", "call_tree"] {
+        let (gap, _) = query_pending(ctx, command);
+        let mut response =
+            Response::success("unwatched", json!({"text": "No matches", "complete": true}));
+        attach_watcher_gap(&mut response, gap);
+        assert_eq!(response.data["complete"], false, "{command}: {response:?}");
+        assert_eq!(response.data["gaps"][0]["kind"], "watcher_unavailable");
+        assert!(response.data["text"].as_str().unwrap().ends_with(
+            "AFT can't watch this folder right now, so changes made outside AFT may be missing here."
+        ));
+    }
+    assert!(query_pending(ctx, "read").0.is_none());
 }
 
 #[test]
@@ -172,20 +204,25 @@ fn initial_standalone_watcher_reconciles_delete_before_attach() {
     assert!(contains_deleted());
     let (entered, attaching) = mpsc::channel();
     let (release, arm) = mpsc::channel();
-    let result = configure_project_watcher(&ctx, ctx.configure_generation(), |await_backend| {
-        prepare_project_watcher_runtime(
-            &ctx,
-            &root,
-            Vec::new(),
-            move |_, _, tx| {
-                entered.send(()).unwrap();
-                arm.recv().map_err(|_| "attachment cancelled")?;
-                Ok::<_, &'static str>(tx)
-            },
-            |builder, job| builder.spawn(job),
-            await_backend,
-        )
-    });
+    let result = configure_project_watcher(
+        &ctx,
+        ctx.configure_generation(),
+        |startup, await_backend| {
+            prepare_project_watcher_runtime(
+                &ctx,
+                startup,
+                &root,
+                Vec::new(),
+                move |_, _, tx| {
+                    entered.send(()).unwrap();
+                    arm.recv().map_err(|_| "attachment cancelled")?;
+                    Ok::<_, &'static str>(tx)
+                },
+                |builder, job| builder.spawn(job),
+                await_backend,
+            )
+        },
+    );
     assert_eq!(result, Some(true));
     attaching.recv_timeout(Duration::from_secs(30)).unwrap();
     // Attachment is held through configure and a maintenance pass. A
@@ -243,19 +280,24 @@ fn a_daemon_finds_a_caller_added_between_its_scan_and_the_watchers_attachment() 
     checkout.wait_for_memory_profile_idle_for_test();
 
     let (release, arm) = mpsc::channel();
-    let result = configure_project_watcher(&ctx, ctx.configure_generation(), |await_backend| {
-        prepare_project_watcher_runtime(
-            &ctx,
-            &root,
-            Vec::new(),
-            move |_, _, tx| {
-                arm.recv().map_err(|_| "attachment cancelled")?;
-                Ok::<_, &'static str>(tx)
-            },
-            |builder, job| builder.spawn(job),
-            await_backend,
-        )
-    });
+    let result = configure_project_watcher(
+        &ctx,
+        ctx.configure_generation(),
+        |startup, await_backend| {
+            prepare_project_watcher_runtime(
+                &ctx,
+                startup,
+                &root,
+                Vec::new(),
+                move |_, _, tx| {
+                    arm.recv().map_err(|_| "attachment cancelled")?;
+                    Ok::<_, &'static str>(tx)
+                },
+                |builder, job| builder.spawn(job),
+                await_backend,
+            )
+        },
+    );
     assert_eq!(result, Some(true));
     fs::write(
         root.join("caller.ts"),

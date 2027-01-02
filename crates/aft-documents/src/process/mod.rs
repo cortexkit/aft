@@ -1,6 +1,7 @@
-//! One process-wide reader, separate from the tools' deadlines.
+//! Confined readers for documents and picture attachments.
 
 mod child;
+mod media;
 mod platform;
 pub(crate) mod scan;
 mod transport;
@@ -29,6 +30,12 @@ use crate::{
 pub use child::probe_confinement;
 pub(crate) use child::recover_pdf;
 pub use child::{run_entry, ENTRY_ARG};
+pub use media::{
+    decode_picture, picture_is_opaque, resized_picture_dimensions, shrink_picture, DecodedPicture,
+    MediaFormat, INLINE_PICTURE_SIDE,
+};
+#[cfg(feature = "test-support")]
+pub use media::{decode_picture_for_unit_test, decode_pictures_in_this_process_for_test};
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use scan::heic::{

@@ -213,6 +213,7 @@ impl BgTask {
             secret_restart_notice_at: metadata.secret_restart_notice_at(),
             macos_exec_refusal: metadata.macos_exec_refusal,
             windows_msys_refusal: metadata.windows_msys_refusal,
+            linux_namespace_refusal: metadata.linux_namespace_refusal.clone(),
             settings_protection_notice: metadata.settings_protection_notice,
             changed_files: None,
             info: BgTaskInfo {

@@ -262,6 +262,108 @@ fn windows_msys_refusal_is_saved_and_shown_once_without_changing_the_capture() {
 }
 
 #[test]
+fn linux_namespace_refusal_requires_failed_local_bubblewrap_command() {
+    let registry = BgTaskRegistry::default();
+    let dir = tempfile::tempdir().unwrap();
+    let task = lifecycle_running_fixture(&registry, &dir);
+    std::fs::write(
+        &task.paths.stderr,
+        "unshare: unshare failed: No space left on device\n",
+    )
+    .unwrap();
+    let mut metadata = task.lock_state().unwrap().metadata.clone();
+    let buffer = BgBuffer::registered(&task.paths, BgMode::Pipes);
+    let found = |metadata: &PersistedTask, code, mounts| {
+        Found::search(
+            metadata,
+            code,
+            &buffer,
+            &Enforced {
+                mounts,
+                ..Enforced::default()
+            },
+        )
+        .linux_namespace_refusal
+        .is_some()
+    };
+
+    assert!(!found(&metadata, Some(1), Some(true)));
+    metadata.sandbox_native = true;
+    assert_eq!(
+        found(&metadata, Some(1), Some(true)),
+        cfg!(target_os = "linux")
+    );
+    assert!(!found(&metadata, Some(0), Some(true)));
+    assert!(!found(&metadata, None, Some(true)));
+    assert!(!found(&metadata, Some(1), Some(false)));
+    assert!(!found(&metadata, Some(1), None));
+    // A build prints more than AFT searches before it reaches the container step.
+    let mut long = "Compiling another part\n".repeat(200_000);
+    long.push_str("basil: fork/exec /proc/self/exe: no space left on device\n");
+    std::fs::write(&task.paths.stderr, long).unwrap();
+    assert_eq!(
+        found(&metadata, Some(1), Some(true)),
+        cfg!(target_os = "linux")
+    );
+    metadata.remote = Some(
+        serde_json::from_value(serde_json::json!({
+            "harness":"h", "session":"s", "stdout_len":0, "stderr_len":0,
+            "cancel_requested":false, "explicit_runon":true,
+        }))
+        .unwrap(),
+    );
+    assert!(!found(&metadata, Some(1), Some(true)));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_namespace_refusal_survives_reload_and_ends_the_completion_preview() {
+    use crate::bash_background::closed_login::{ClosedLogins, EscapeAdvice};
+
+    const LINE: &str = "The sandbox doesn't let a command create its own user namespace, which container builds need.";
+    const DIAGNOSTIC: &str = "unshare: No space left on device\n";
+    for (can_ask, program, ending) in [
+        (false, "unshare", ""),
+        (true, "unshare", " Ask to run this command outside the sandbox."),
+        (true, "'/usr/bin/buildah'", " Start `buildah` by its name, without a path: the person is asked, and only it runs outside."),
+    ] {
+        let registry = BgTaskRegistry::default();
+        let dir = tempfile::tempdir().unwrap();
+        let task = lifecycle_running_fixture(&registry, &dir);
+        std::fs::write(&task.paths.stdout, DIAGNOSTIC).unwrap();
+        assert!(read_task(&task.paths.json).unwrap().linux_namespace_refusal.is_none());
+        {
+            let mut state = task.lock_state().unwrap();
+            state.metadata.command = format!("{program} build .");
+            state.metadata.sandbox_native = true;
+            let mut closed = serde_json::to_value(ClosedLogins {
+                escape_advice: EscapeAdvice::from_schema(can_ask, Some(can_ask)),
+                ..ClosedLogins::default()
+            }).unwrap();
+            closed["places"] = serde_json::json!({
+                "home": dir.path(), "targets": [], "ssh_config": false, "supplied_ssh_files": false,
+                "programs": { "floor": {}, "calls": { "buildah": true }, "other_calls": [] },
+            });
+            state.metadata.closed_logins = Some(serde_json::from_value(closed).unwrap());
+            let mut metadata = terminal_metadata_from_marker(state.metadata.clone(), ExitMarker::Code(1), None);
+            let enforced = Enforced { mounts: Some(true), ..Enforced::default() };
+            Found::search(&metadata, metadata.exit_code, &state.buffer, &enforced).save(&mut metadata);
+            write_task(&task.paths.json, &metadata).unwrap();
+            state.metadata = metadata;
+        }
+
+        let completion = registry.completion_snapshot_for_task(&task).unwrap();
+        let expected = format!("{LINE}{ending}");
+        assert!(completion.output_preview.trim_end().ends_with(&expected), "{}", completion.output_preview);
+        assert_eq!(completion.output_preview.matches(LINE).count(), 1);
+        let saved = read_task(&task.paths.json).unwrap();
+        assert!(saved.linux_namespace_refusal.is_some());
+        assert_eq!(terminal_metadata_snapshot(saved.clone()).linux_namespace_refusal, saved.linux_namespace_refusal);
+        assert_eq!(std::fs::read_to_string(&task.paths.stdout).unwrap(), DIAGNOSTIC);
+    }
+}
+
+#[test]
 fn macos_exec_refusal_reports_only_a_failed_native_sandbox_diagnostic() {
     const PS: &str = "/bin/bash: line 1: /bin/ps: Operation not permitted\n";
 

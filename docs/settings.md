@@ -210,7 +210,7 @@ Values: `allow`, `ask`. This setting must be at the top level of the user settin
 
 Map program names to `ask` or `inside`. The map is empty by default. It controls [approval at program start](module/aft.md#when-a-program-starts), not approvals for a whole command. Set it in your user settings; project settings can't set it. Changes take effect for new commands without restarting. With Settings protection on, changing the map asks you to **Verify it's you**.
 
-- `ask` uses the normal rules for a listed program. For your own program name, it asks on calls other than help, version and shell completion. The program must be on the command's `PATH` when the command starts.
+- `ask` uses the normal rules for a listed program, such as `podman` or `buildah`. For your own program name, it asks on calls other than help, version and shell completion. The program must be on the command's `PATH` when the command starts.
 - `inside` turns off the question for that name without opening its login files or service sockets. You can't set `sudo`, `su`, `doas` or `pkexec` to `inside`.
 - Remove an entry to restore the default for that name.
 

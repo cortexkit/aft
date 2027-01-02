@@ -23,7 +23,10 @@ use cortexkit_role_llm_runner::{
     delivery_order::{render, template_digest, DeliveryOrder, Mode, TemplateUse},
     errors::{MODEL_UNKNOWN, PROVIDER_NOT_SIGNED_IN, SPEND_LIMIT_REACHED},
     run::{RunStatus, RunStatusRequest},
-    send::{states, DeliveredAs, SendReply, SendRequest, REASON_START_REFUSED},
+    send::{
+        states, DeliveredAs, SendReply, SendRequest, REASON_ROUTING_REFUSED as ROUTING_REFUSED,
+        REASON_START_REFUSED,
+    },
     send_status::SendStatusRequest,
 };
 use subc_client_rs::{CallError, CallOptions, CloseRouteOptions, ConsumerOptions, SubcConsumer};
@@ -36,8 +39,8 @@ const MAX_ATTEMPTS: usize = 10;
 const MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
 const MAX_ACCOUNT_AGE_MS: u64 = 7 * MAX_AGE_MS;
 const MAX_GENERATIONS: u8 = 5;
-/// The runner had no free account for the run that would have read the words.
-const ROUTING_REFUSED: &str = "routing_refused";
+/// A person refused this spend, rather than a limit that may reopen later.
+const SPEND_DECLINED: &str = "spend_declined";
 /// The runner couldn't ask whether the run stays within the spending limits. It
 /// waits a minute for the answer and then gives the words back.
 const SPEND_CHECK_UNAVAILABLE: &str = "spend_check_unavailable";
@@ -2092,8 +2095,11 @@ fn decode_send_reply_with_ack(bytes: &[u8], receipt_semantics: bool) -> (Outcome
             // llm-runner 0.8.53 CONTRACT §9: not_delivered is final for this
             // send_id; only a new send_id may try the same words again.
             if reply.state == states::NOT_DELIVERED {
+                let reason = reply.reason.as_deref().unwrap_or("unknown");
                 return (
-                    Outcome::NotDelivered(reply.reason.unwrap_or_else(|| "unknown".into())),
+                    Outcome::NotDelivered(
+                        not_delivered_reason(reason, reply.detail.as_ref()).into(),
+                    ),
                     None,
                 );
             }
@@ -2136,6 +2142,9 @@ fn decode_send_reply_with_ack(bytes: &[u8], receipt_semantics: bool) -> (Outcome
             if let Ok(body) = serde_json::from_slice::<Value>(bytes) {
                 let refusal_body = body.get("error").unwrap_or(&body);
                 if let Some(code) = refusal_body.get("code").and_then(Value::as_str) {
+                    if not_delivered_reason(code, refusal_body.get("detail")) == SPEND_DECLINED {
+                        return (Outcome::NotDelivered(SPEND_DECLINED.into()), None);
+                    }
                     let mut outcome = refusal(code);
                     if let Outcome::Final(failure) | Outcome::Retry(failure) = &mut outcome {
                         failure.field = refusal_body
@@ -2150,6 +2159,19 @@ fn decode_send_reply_with_ack(bytes: &[u8], receipt_semantics: bool) -> (Outcome
             }
             (retry(FailureClass::ReplyDecode, error), None)
         }
+    }
+}
+
+fn not_delivered_reason<'a>(reason: &'a str, detail: Option<&Value>) -> &'a str {
+    if reason == SPEND_LIMIT_REACHED
+        && detail
+            .and_then(|detail| detail.pointer("/limit/reason"))
+            .and_then(Value::as_str)
+            == Some("declined")
+    {
+        SPEND_DECLINED
+    } else {
+        reason
     }
 }
 
@@ -2854,7 +2876,7 @@ fn offer_with_clock(
                         .then(|| without_idle_start(&request))
                         .flatten();
                     // These refusals are permanent: sending the same request again cannot help.
-                    let refused_for_good = matches!(reason.as_str(), "host_refused" | REASON_START_REFUSED)
+                    let refused_for_good = matches!(reason.as_str(), "host_refused" | REASON_START_REFUSED | SPEND_DECLINED)
                         || no_run_can_start(reason) && queued_only.is_none();
                     let (request, next_generation, phase) = if refused_for_good {
                         crate::slog_info!("runner notice task={task_id} session={} not_delivered reason={reason}; retired", owner.session);

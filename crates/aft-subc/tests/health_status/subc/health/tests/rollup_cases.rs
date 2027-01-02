@@ -2490,6 +2490,83 @@ fn health_payload_exposes_root_local_query_embed_timeout_and_p50_metrics() {
 }
 
 #[test]
+fn health_explains_battery_pause_once_and_clears_the_note_when_filling_resumes() {
+    use crate::synapse_embed::route_fixture::{Computer, Daemon, Reply};
+    use std::sync::{atomic::AtomicBool, Mutex};
+
+    const NOTE: &str = "Preparing files for search by meaning is paused until this computer is plugged in.";
+    let on_battery = Arc::new(AtomicBool::new(true));
+    let power = Arc::clone(&on_battery);
+    let daemon = Daemon::with_computer(Arc::new(Mutex::new(Computer {
+        module_version: "0.1.0-alpha.13",
+        replies: Some(Arc::new(move |request| {
+            (power.load(Ordering::Acquire)
+                && request["method"] == "embed.batch"
+                && request["params"]["can_wait"] == true)
+                .then(|| {
+                    Reply::Error(json!({"code":"on_battery", "message":"CPU on battery",
+                        "detail":{"class":"transient", "details":{"retry_after_ms":900_000}}}))
+                })
+        })),
+        ..Computer::with_model()
+    })));
+    let (dir, root) = test_root("health-battery-pause");
+    std::fs::write(root.as_path().join("lib.rs"), "pub fn sample() {}\n").unwrap();
+    let ctx = Arc::new(crate::test_context(
+        Box::new(crate::parser::TreeSitterProvider::new()),
+        crate::config::Config {
+            project_root: Some(root.as_path().into()),
+            storage_dir: Some(dir.path().join("storage")),
+            ..crate::config::Config::default()
+        },
+    ));
+    ctx.set_canonical_cache_root(root.as_path().to_path_buf());
+    let checkout = ctx.data_checkout().expect("bound checkout");
+    assert!(matches!(
+        checkout.fresh_view(Duration::from_secs(30)),
+        aft_engine::data_layer::runtime::Fresh::Ready(_)
+    ));
+    let executor = Executor::new();
+    assert!(executor.register_actor(root.clone(), ctx));
+    let cache = HealthRollupCache::new();
+    let app = crate::test_app();
+    let report_when = |status| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let report = refresh_until_root_count(&cache, &executor, &app, 1);
+            if report.metrics.as_ref().unwrap()["roots"][0]["semantic_index"]["status"] == status {
+                return report;
+            }
+            assert!(Instant::now() < deadline, "expected {status}: {report:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    let mut semantic = crate::config::SemanticBackendConfig {
+        backend: crate::config::SemanticBackend::Synapse,
+        model: "qwen3-embedding-0.6b-ane".into(),
+        subc_connection_file: Some(daemon.path.clone()),
+        route_project_root: Some(root.as_path().into()),
+        ..Default::default()
+    };
+    checkout.configure_meaning(Some(&semantic));
+    let paused = report_when("paused_on_battery");
+    assert_eq!(paused.status, HealthStatus::Ok);
+    assert_eq!(
+        paused.detail.as_deref().unwrap_or_default().matches(NOTE).count(),
+        1
+    );
+
+    on_battery.store(false, Ordering::Release);
+    // Changing the semantic index's file limit starts a new fill without waiting fifteen minutes.
+    semantic.max_files += 1;
+    checkout.configure_meaning(Some(&semantic));
+    let ready = report_when("ready");
+    assert_eq!(ready.status, HealthStatus::Ok);
+    assert!(!ready.detail.as_deref().unwrap_or_default().contains(NOTE));
+}
+
+#[test]
 fn semantic_backend_planned_pause_is_information_but_does_not_hide_outages() {
     let executor = Executor::new();
     let (dir, root) = test_root("semantic-planned-pause-health");

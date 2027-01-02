@@ -9,15 +9,18 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub(crate) mod capture;
 use aft_base::native_stat::NativeStat;
 use std::fs;
-use std::io::{BufRead, Cursor, ErrorKind, Read, Seek, SeekFrom};
+#[cfg(test)]
+use std::io::Cursor;
+use std::io::{BufRead, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use aft_index::zero_gaps::{self, is_binary_bytes as is_binary};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use image::metadata::Orientation;
-use image::{DynamicImage, GenericImageView, ImageDecoder};
+#[cfg(test)]
+use image::GenericImageView;
 use serde_json::Value;
 
 use crate::context::AppContext;
@@ -29,15 +32,22 @@ use crate::github_read::{
 use crate::protocol::{RawRequest, Response};
 use crate::response_finalize::{DispatchOutcome, PendingResponse};
 
+#[cfg(all(test, target_os = "macos"))]
+use aft_documents::process::INLINE_PICTURE_SIDE as MAX_INLINE_IMAGE_DIMENSION;
+#[cfg(test)]
+use aft_documents::process::{
+    picture_is_opaque as image_is_opaque, resized_picture_dimensions as resized_dimensions,
+};
+use image_encode::caller_is_broca;
 #[cfg(test)]
 use image_encode::encode_jpeg;
-use image_encode::{caller_is_broca, encode_fitted_image, encode_resized_image, image_is_opaque};
 mod document;
 #[cfg(target_os = "macos")]
 mod heic;
 mod image_encode;
 mod image_resize;
 mod image_webp;
+mod media;
 mod missing;
 mod opened_checks;
 mod picture;
@@ -76,12 +86,9 @@ thread_local! {
     static UNRANGED_READ_RETENTION: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 const MAX_INLINE_BASE64_BYTES: usize = 9 * 1024 * 1024 / 2; // 4.5 MiB encoded payload cap
-const MAX_INLINE_IMAGE_DIMENSION: u32 = 1024;
 const MIN_FITTED_IMAGE_DIMENSION: u32 = 256;
 const MAX_IMAGE_FIT_STEPS: usize = 6;
 const IMAGE_REPLY_MARGIN_BYTES: usize = 64 * 1024;
-const MAX_DECODE_IMAGE_DIMENSION: u32 = 16_384;
-const MAX_IMAGE_DECODE_ALLOC: u64 = 128 * 1024 * 1024;
 /// Debug builds get a wider budget: unoptimized image codecs on large test
 /// fixtures routinely exceed 10s under parallel test load, and the timeout
 /// exists to bound production hangs, not to assert codec speed.
@@ -113,17 +120,6 @@ impl ImageKind {
             ImageKind::WebP => "image/webp",
             #[cfg(target_os = "macos")]
             ImageKind::Heic => "image/heic",
-        }
-    }
-
-    fn format(self) -> image::ImageFormat {
-        match self {
-            ImageKind::Png => image::ImageFormat::Png,
-            ImageKind::Jpeg => image::ImageFormat::Jpeg,
-            ImageKind::Gif => image::ImageFormat::Gif,
-            ImageKind::WebP => image::ImageFormat::WebP,
-            #[cfg(target_os = "macos")]
-            ImageKind::Heic => unreachable!("HEIC must be decoded in the confined child"),
         }
     }
 }
@@ -655,6 +651,8 @@ fn process_image_with_budget_timeout(
     // The route's task identity is thread-local, so ask who the caller is here
     // and carry only the answer onto the image worker thread.
     let allow_webp = caller_is_broca();
+    let decoding = Arc::new(AtomicBool::new(false));
+    let worker_decoding = Arc::clone(&decoding);
     // The worker owns admission until decoding actually ends, including after a
     // caller timeout.
     let spawned = std::thread::Builder::new()
@@ -672,12 +670,14 @@ fn process_image_with_budget_timeout(
                 let _ = tx.send(heic::process(raw_bytes, budget, deadline));
                 return;
             }
-            let result = match budget {
-                Some(budget) => {
-                    process_image_fitting(raw_bytes, kind, budget, deadline, allow_webp)
-                }
-                None => process_image(raw_bytes, kind, allow_webp, deadline),
-            };
+            let result = media::process(
+                raw_bytes,
+                kind,
+                budget,
+                deadline,
+                allow_webp,
+                &worker_decoding,
+            );
             let _ = tx.send(result);
         });
     if let Err(error) = spawned {
@@ -694,7 +694,12 @@ fn process_image_with_budget_timeout(
     match rx.recv_timeout(timeout) {
         Ok(result) => result,
         Err(crossbeam_channel::RecvTimeoutError::Timeout) => Err(format!(
-            "image processing timed out after {} seconds",
+            "{}image processing timed out after {} seconds",
+            if decoding.load(Ordering::Acquire) {
+                "image decode failed: "
+            } else {
+                ""
+            },
             IMAGE_PROCESS_TIMEOUT.as_secs()
         )),
         Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
@@ -702,301 +707,6 @@ fn process_image_with_budget_timeout(
         }
     }
     .map_err(ImageReadError::Omitted)
-}
-
-fn process_image_fitting(
-    raw_bytes: Vec<u8>,
-    kind: ImageKind,
-    budget: usize,
-    deadline: Instant,
-    allow_webp: bool,
-) -> Result<ProcessedImage, String> {
-    if Instant::now() >= deadline {
-        return Err("image processing timed out while fitting reply".into());
-    }
-    let mut reader =
-        image::ImageReader::with_format(Cursor::new(raw_bytes.as_slice()), kind.format());
-    reader.limits(image_decode_limits());
-    let mut decoder = reader
-        .into_decoder()
-        .map_err(format_image_processing_error)?;
-    let orientation = decoder
-        .orientation()
-        .map_err(format_image_processing_error)?;
-    let mut decoded = DynamicImage::from_decoder(decoder).map_err(format_image_processing_error)?;
-    if Instant::now() >= deadline {
-        return Err("image processing timed out while fitting reply".into());
-    }
-    let (width, height) = decoded.dimensions();
-    let animated = is_animated_image(&raw_bytes, kind);
-    if width.max(height) <= MAX_INLINE_IMAGE_DIMENSION
-        && base64_len(raw_bytes.len()).is_some_and(|bytes| bytes <= budget)
-    {
-        return Ok(ProcessedImage {
-            bytes: raw_bytes,
-            mime: kind.mime(),
-            width,
-            height,
-            source_width: width,
-            source_height: height,
-            resized: false,
-            source_mime: None,
-            animation: if animated { "preserved" } else { "none" },
-            orientation_applied: false,
-        });
-    }
-    let allow_lossy = image_is_opaque(&decoded) && !animated;
-    let orientation_applied = orientation != Orientation::NoTransforms;
-    if orientation_applied {
-        decoded.apply_orientation(orientation);
-    }
-    let (source_width, source_height) = decoded.dimensions();
-    let (target_width, target_height) = resized_dimensions(source_width, source_height);
-    let current = if source_width.max(source_height) > MAX_INLINE_IMAGE_DIMENSION {
-        image_resize::shrink(&decoded, target_width, target_height)
-    } else {
-        decoded
-    };
-    let result = if source_width.max(source_height) > MAX_INLINE_IMAGE_DIMENSION {
-        let (bytes, mime) = encode_fitted_image(&current, kind, allow_lossy, allow_webp, deadline)?;
-        ProcessedImage {
-            bytes,
-            mime,
-            width: target_width,
-            height: target_height,
-            source_width,
-            source_height,
-            resized: true,
-            source_mime: Some(kind.mime()),
-            animation: if animated { "first_frame" } else { "none" },
-            orientation_applied,
-        }
-    } else {
-        ProcessedImage {
-            bytes: raw_bytes,
-            mime: kind.mime(),
-            width: source_width,
-            height: source_height,
-            source_width,
-            source_height,
-            resized: false,
-            source_mime: None,
-            animation: if animated { "preserved" } else { "none" },
-            orientation_applied: false,
-        }
-    };
-    image_encode::fit_image(
-        current,
-        result,
-        kind,
-        allow_lossy,
-        allow_webp,
-        budget,
-        deadline,
-    )
-}
-
-fn image_decode_limits() -> image::Limits {
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_DECODE_IMAGE_DIMENSION);
-    limits.max_image_height = Some(MAX_DECODE_IMAGE_DIMENSION);
-    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC);
-    limits
-}
-
-fn process_image(
-    raw_bytes: Vec<u8>,
-    kind: ImageKind,
-    allow_webp: bool,
-    deadline: Instant,
-) -> Result<ProcessedImage, String> {
-    let source_mime = kind.mime();
-    let mut reader =
-        image::ImageReader::with_format(Cursor::new(raw_bytes.as_slice()), kind.format());
-    reader.limits(image_decode_limits());
-    let mut decoder = reader
-        .into_decoder()
-        .map_err(format_image_processing_error)?;
-    let orientation = decoder
-        .orientation()
-        .map_err(format_image_processing_error)?;
-    let mut decoded = DynamicImage::from_decoder(decoder).map_err(format_image_processing_error)?;
-    let (decoded_width, decoded_height) = decoded.dimensions();
-    let animated = is_animated_image(&raw_bytes, kind);
-
-    if decoded_width.max(decoded_height) <= MAX_INLINE_IMAGE_DIMENSION {
-        return Ok(ProcessedImage {
-            bytes: raw_bytes,
-            mime: source_mime,
-            width: decoded_width,
-            height: decoded_height,
-            source_width: decoded_width,
-            source_height: decoded_height,
-            resized: false,
-            source_mime: None,
-            animation: if animated { "preserved" } else { "none" },
-            orientation_applied: false,
-        });
-    }
-
-    let orientation_applied = orientation != Orientation::NoTransforms;
-    if orientation_applied {
-        decoded.apply_orientation(orientation);
-    }
-    let (oriented_width, oriented_height) = decoded.dimensions();
-    let (target_width, target_height) = resized_dimensions(oriented_width, oriented_height);
-    let resized = image_resize::shrink(&decoded, target_width, target_height);
-    let (bytes, mime) = encode_resized_image(&resized, kind, allow_webp, deadline)?;
-
-    Ok(ProcessedImage {
-        bytes,
-        mime,
-        width: target_width,
-        height: target_height,
-        source_width: oriented_width,
-        source_height: oriented_height,
-        resized: true,
-        source_mime: Some(source_mime),
-        animation: if animated { "first_frame" } else { "none" },
-        orientation_applied,
-    })
-}
-
-fn format_image_processing_error(err: image::ImageError) -> String {
-    match err {
-        image::ImageError::Limits(_) => format!("image exceeds processing limits: {err}"),
-        _ => format!("image decode failed: {err}"),
-    }
-}
-
-fn resized_dimensions(width: u32, height: u32) -> (u32, u32) {
-    let longer = width.max(height) as f64;
-    let scale = MAX_INLINE_IMAGE_DIMENSION as f64 / longer;
-    let target_width = ((width as f64 * scale).round() as u32).max(1);
-    let target_height = ((height as f64 * scale).round() as u32).max(1);
-    (target_width, target_height)
-}
-
-fn is_animated_image(bytes: &[u8], kind: ImageKind) -> bool {
-    match kind {
-        ImageKind::Gif => gif_has_multiple_frames(bytes),
-        ImageKind::Png => png_has_animation_control_chunk(bytes),
-        ImageKind::WebP => webp_has_animation(bytes),
-        ImageKind::Jpeg => false,
-        #[cfg(target_os = "macos")]
-        ImageKind::Heic => false,
-    }
-}
-
-fn gif_has_multiple_frames(bytes: &[u8]) -> bool {
-    if bytes.len() < 13 || !bytes.starts_with(b"GIF8") {
-        return false;
-    }
-    let packed = bytes[10];
-    let global_color_table_len = if packed & 0x80 != 0 {
-        3usize.saturating_mul(1usize << ((packed & 0x07) + 1))
-    } else {
-        0
-    };
-    let mut index = 13usize.saturating_add(global_color_table_len);
-    let mut frames = 0usize;
-    while index < bytes.len() {
-        match bytes[index] {
-            0x2C => {
-                frames += 1;
-                if frames > 1 {
-                    return true;
-                }
-                if index + 10 > bytes.len() {
-                    return false;
-                }
-                let packed = bytes[index + 9];
-                index += 10;
-                if packed & 0x80 != 0 {
-                    index = index
-                        .saturating_add(3usize.saturating_mul(1usize << ((packed & 0x07) + 1)));
-                }
-                if index >= bytes.len() {
-                    return false;
-                }
-                index += 1; // LZW minimum code size.
-                index = skip_gif_sub_blocks(bytes, index);
-            }
-            0x21 => {
-                if index + 2 > bytes.len() {
-                    return false;
-                }
-                index = skip_gif_sub_blocks(bytes, index + 2);
-            }
-            0x3B => return false,
-            _ => return false,
-        }
-    }
-    false
-}
-
-fn skip_gif_sub_blocks(bytes: &[u8], mut index: usize) -> usize {
-    while index < bytes.len() {
-        let len = bytes[index] as usize;
-        index += 1;
-        if len == 0 {
-            break;
-        }
-        index = index.saturating_add(len);
-    }
-    index
-}
-
-fn png_has_animation_control_chunk(bytes: &[u8]) -> bool {
-    if bytes.len() < 8 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return false;
-    }
-    let mut index = 8usize;
-    while index + 12 <= bytes.len() {
-        let length = u32::from_be_bytes([
-            bytes[index],
-            bytes[index + 1],
-            bytes[index + 2],
-            bytes[index + 3],
-        ]) as usize;
-        let chunk_type = &bytes[index + 4..index + 8];
-        if chunk_type == b"acTL" {
-            return true;
-        }
-        if chunk_type == b"IDAT" || chunk_type == b"IEND" {
-            return false;
-        }
-        index = index.saturating_add(12).saturating_add(length);
-    }
-    false
-}
-
-fn webp_has_animation(bytes: &[u8]) -> bool {
-    if bytes.len() < 12 || !bytes.starts_with(b"RIFF") || &bytes[8..12] != b"WEBP" {
-        return false;
-    }
-    let mut index = 12usize;
-    while index + 8 <= bytes.len() {
-        let chunk_type = &bytes[index..index + 4];
-        let chunk_len = u32::from_le_bytes([
-            bytes[index + 4],
-            bytes[index + 5],
-            bytes[index + 6],
-            bytes[index + 7],
-        ]) as usize;
-        let payload_start = index + 8;
-        if chunk_type == b"VP8X" && payload_start < bytes.len() && bytes[payload_start] & 0x02 != 0
-        {
-            return true;
-        }
-        if chunk_type == b"ANIM" || chunk_type == b"ANMF" {
-            return true;
-        }
-        index = payload_start
-            .saturating_add(chunk_len)
-            .saturating_add(chunk_len % 2);
-    }
-    false
 }
 
 /// Refusal for a line window whose start comes after its end. Clamping such a

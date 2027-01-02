@@ -1,6 +1,6 @@
 [package]
 name = "aft-shell"
-version = "0.90.0"
+version = "0.91.0"
 edition = "2021"
 description = "Shell execution and background tasks for Agent Foundational Toolkit"
 license = "MIT"
@@ -25,16 +25,16 @@ test-timing-hooks = ["aft-base/test-timing-hooks", "aft-db/test-timing-hooks", "
 test-hooks = ["aft-base/test-hooks", "aft-base/test-support", "aft-compress/test-support", "aft-db/test-hooks", "aft-db/test-support", "aft-edit/test-hooks", "aft-edit/test-support", "aft-github/test-hooks", "aft-github/test-support", "aft-parse/test-hooks", "aft-parse/test-support", "aft-net/test-hooks", "aft-net/test-support"]
 
 [dependencies]
-aft-base = { path = "../aft-base", version = "0.90.0" }
-aft-net = { path = "../aft-net", version = "0.90.0" }
-aft-compress = { path = "../aft-compress", version = "0.90.0" }
-aft-db = { path = "../aft-db", version = "0.90.0" }
-aft-edit = { path = "../aft-edit", version = "0.90.0" }
-aft-github = { path = "../aft-github", version = "0.90.0" }
-aft-parse = { path = "../aft-parse", version = "0.90.0" }
-aft-store = { path = "../aft-store", version = "0.90.0" }
-aft-tokenizer = { path = "../aft-tokenizer", version = "0.90.0" }
-secret-rules = { path = "../secret-rules", version = "0.90.0", package = "aft-secret-rules" }
+aft-base = { path = "../aft-base", version = "0.91.0" }
+aft-net = { path = "../aft-net", version = "0.91.0" }
+aft-compress = { path = "../aft-compress", version = "0.91.0" }
+aft-db = { path = "../aft-db", version = "0.91.0" }
+aft-edit = { path = "../aft-edit", version = "0.91.0" }
+aft-github = { path = "../aft-github", version = "0.91.0" }
+aft-parse = { path = "../aft-parse", version = "0.91.0" }
+aft-store = { path = "../aft-store", version = "0.91.0" }
+aft-tokenizer = { path = "../aft-tokenizer", version = "0.91.0" }
+secret-rules = { path = "../secret-rules", version = "0.91.0", package = "aft-secret-rules" }
 async-nats = { version = "0.50", default-features = false, features = ["jetstream", "ring"] }
 base64 = "0.22"
 blake3 = "1"
@@ -44,7 +44,7 @@ cortexkit-bus-naming = "=0.5.41"
 cortexkit-exec-remote-types = "=0.2.27"
 cortexkit-worktree-include = "=0.1.1"
 cortexkit-role-agent-orchestrator = "=0.3.0"
-cortexkit-role-llm-runner = "=0.10.120"
+cortexkit-role-llm-runner = "=0.10.136"
 cortexkit-role-tool-display = "=0.1.19"
 cortexkit-role-tool-provider = "=0.15.50"
 crossbeam-channel = "0.5"
@@ -72,10 +72,10 @@ ssh-key = { version = "0.6.7", features = ["ed25519", "p256", "p384", "rsa", "en
 ssh-signature = { package = "signature", version = "2" }
 rsa = "0.9"
 similar = "2"
-subc-client-rs = "=0.52.50"
+subc-client-rs = "=0.52.53"
 subc-os = { version = "=0.1.105", features = ["tokio"] }
 subc-protocol = "=0.40.32"
-subc-transport = "=0.20.7"
+subc-transport = "=0.20.8"
 tempfile = { version = "3.27.0", optional = true }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros", "process"] }
 tokio-util = { version = "0.7", features = ["io"] }
@@ -110,14 +110,14 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 futures-util = "0.3"
-aft-base = { path = "../aft-base", version = "0.90.0", features = ["test-support"] }
-aft-net = { path = "../aft-net", version = "0.90.0", features = ["test-support"] }
-aft-db = { path = "../aft-db", version = "0.90.0", features = ["test-support"] }
-aft-github = { path = "../aft-github", version = "0.90.0", features = ["test-support"] }
+aft-base = { path = "../aft-base", version = "0.91.0", features = ["test-support"] }
+aft-net = { path = "../aft-net", version = "0.91.0", features = ["test-support"] }
+aft-db = { path = "../aft-db", version = "0.91.0", features = ["test-support"] }
+aft-github = { path = "../aft-github", version = "0.91.0", features = ["test-support"] }
 # Tests only: the library must compile without waiting for these two.
-aft-index = { path = "../aft-index", version = "0.90.0", features = ["test-support"] }
-aft-inspect = { path = "../aft-inspect", version = "0.90.0", features = ["test-support"] }
-cortexkit-role-llm-runner = { version = "=0.10.120", features = ["test-vectors"] }
+aft-index = { path = "../aft-index", version = "0.91.0", features = ["test-support"] }
+aft-inspect = { path = "../aft-inspect", version = "0.91.0", features = ["test-support"] }
+cortexkit-role-llm-runner = { version = "=0.10.136", features = ["test-vectors"] }
 cortexkit-role-tool-provider = { version = "=0.15.50", features = ["test-vectors"] }
 cortexkit-test-support = "=0.1.21"
 filetime = "0.2"

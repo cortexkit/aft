@@ -6,34 +6,30 @@ use std::time::Instant;
 
 use crate::cache::Cached;
 
-use super::{child, ended, platform, wire, DocumentError};
+use super::{child, ended, media, platform, wire, DocumentError};
 
 #[cfg(all(feature = "test-support", not(test)))]
 pub(super) static TEST_EXECUTABLE: std::sync::OnceLock<std::path::PathBuf> =
     std::sync::OnceLock::new();
 
 struct Transfer {
-    request: wire::Request,
     bytes: Vec<u8>,
     operation: Operation,
 }
 
 enum Operation {
-    Read(mpsc::Sender<io::Result<wire::Answer>>),
-    Edit(wire::EditText, mpsc::Sender<io::Result<wire::EditAnswer>>),
+    Read(wire::Request, mpsc::Sender<io::Result<wire::Answer>>),
+    Edit(
+        wire::Request,
+        wire::EditText,
+        mpsc::Sender<io::Result<wire::EditAnswer>>,
+    ),
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    Scan(mpsc::Sender<io::Result<super::scan::pixels::Picture>>),
-}
-
-impl Operation {
-    fn edit_text(&self) -> Option<&wire::EditText> {
-        match self {
-            Self::Read(_) => None,
-            Self::Edit(text, _) => Some(text),
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            Self::Scan(_) => None,
-        }
-    }
+    Scan(
+        wire::Request,
+        mpsc::Sender<io::Result<super::scan::pixels::Picture>>,
+    ),
+    Media(media::Request, mpsc::Sender<io::Result<media::Reply>>),
 }
 
 pub(super) struct Reader {
@@ -46,6 +42,14 @@ pub(super) struct Reader {
 
 impl Reader {
     pub(super) fn start(deadline: Instant) -> io::Result<Self> {
+        Self::start_mode(deadline, false)
+    }
+
+    pub(super) fn start_media(deadline: Instant) -> io::Result<Self> {
+        Self::start_mode(deadline, true)
+    }
+
+    fn start_mode(deadline: Instant, media: bool) -> io::Result<Self> {
         #[cfg(all(feature = "test-support", not(test)))]
         let executable = TEST_EXECUTABLE.get().cloned();
         #[cfg(any(not(feature = "test-support"), test))]
@@ -65,6 +69,9 @@ impl Reader {
         command.arg(child::ENTRY_ARG).arg(parent);
         #[cfg(test)]
         super::tests::configure_fixture(&mut command, parent);
+        if media {
+            command.arg(media::MODE);
+        }
         platform::configure(&mut command);
 
         let child = aft_base::process_spawn::with_spawn_lock(|held| held.spawn(&mut command))?;
@@ -130,9 +137,8 @@ impl Reader {
             .as_ref()
             .unwrap()
             .send(Transfer {
-                request,
                 bytes,
-                operation: Operation::Read(tx),
+                operation: Operation::Read(request, tx),
             })
             .map_err(|_| ended("document reader closed its pipes"))?;
         let answer = self.wait(rx, deadline)?;
@@ -155,9 +161,8 @@ impl Reader {
             .as_ref()
             .unwrap()
             .send(Transfer {
-                request,
                 bytes,
-                operation: Operation::Edit(edit, tx),
+                operation: Operation::Edit(request, edit, tx),
             })
             .map_err(|_| ended("document reader closed its pipes"))?;
         let answer = self.wait(rx, deadline)?;
@@ -179,6 +184,24 @@ impl Reader {
             .ok_or_else(|| ended("document reader work was cancelled"))
     }
 
+    pub(super) fn media(
+        &mut self,
+        request: media::Request,
+        bytes: Vec<u8>,
+        deadline: Instant,
+    ) -> Result<media::Reply, DocumentError> {
+        let (tx, rx) = mpsc::channel();
+        self.tx
+            .as_ref()
+            .unwrap()
+            .send(Transfer {
+                bytes,
+                operation: Operation::Media(request, tx),
+            })
+            .map_err(|_| ended("document reader closed its pipes"))?;
+        self.wait(rx, deadline)
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(super) fn scan(
         &mut self,
@@ -192,9 +215,8 @@ impl Reader {
             .as_ref()
             .unwrap()
             .send(Transfer {
-                request,
                 bytes,
-                operation: Operation::Scan(tx),
+                operation: Operation::Scan(request, tx),
             })
             .map_err(|_| ended("document reader closed its pipes"))?;
         self.wait_while(rx, deadline, true, keep_running)
@@ -277,25 +299,29 @@ fn transfer_frames(
     if ready.send(startup).is_err() || !started {
         return;
     }
-    for transfer in rx {
-        let written = wire::write_request(
-            &mut input,
-            transfer.request,
-            &transfer.bytes,
-            transfer.operation.edit_text(),
-        );
-        let still_open = match transfer.operation {
-            Operation::Read(tx) => {
-                send_answer(tx, written.and_then(|()| wire::read_answer(&mut output)))
-            }
-            Operation::Edit(_, tx) => send_answer(
+    for Transfer { bytes, operation } in rx {
+        let still_open = match operation {
+            Operation::Read(request, tx) => send_answer(
                 tx,
-                written.and_then(|()| wire::read_edit_answer(&mut output)),
+                wire::write_request(&mut input, request, &bytes, None)
+                    .and_then(|()| wire::read_answer(&mut output)),
+            ),
+            Operation::Edit(request, edit, tx) => send_answer(
+                tx,
+                wire::write_request(&mut input, request, &bytes, Some(&edit))
+                    .and_then(|()| wire::read_edit_answer(&mut output)),
             ),
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            Operation::Scan(tx) => send_answer(
+            Operation::Scan(request, tx) => send_answer(
                 tx,
-                written.and_then(|()| super::scan::pixels::Picture::read(&mut output)),
+                wire::write_request(&mut input, request, &bytes, None)
+                    .and_then(|()| super::scan::pixels::Picture::read(&mut output)),
+            ),
+            Operation::Media(request, tx) => send_answer(
+                tx,
+                request
+                    .write(&mut input, &bytes)
+                    .and_then(|()| media::read_reply(&mut output, request, bytes)),
             ),
         };
         if !still_open {

@@ -3446,6 +3446,12 @@ fn handle_configure_inner(
 
     let refresh_project_runtime =
         project_root_changed || watcher_topology_changed || !ctx.watcher_runtime_active();
+    let watcher_startup =
+        if refresh_project_runtime && !root_too_broad && !file_watcher_disabled_for_test() {
+            ctx.expect_project_watcher(configure_generation, ctx.watcher_gap_epoch())
+        } else {
+            None
+        };
     let sync_bash_compress_flag = !equivalent_warm_config
         || previous_config.experimental_bash_compress != next_config.experimental_bash_compress;
     // Bash can finish before deferred maintenance reaches ProcessFlags. Publish
@@ -3477,6 +3483,9 @@ fn handle_configure_inner(
         supersede_semantic_artifact_persistence: !equivalent_warm_config && !semantic_build_adopted,
     });
     if enqueue_result.is_err() {
+        if let Some(startup) = watcher_startup.filter(|startup| startup.claim()) {
+            startup.failed();
+        }
         if first_session_bind {
             ctx.forget_configure_session_binding(&canonical_cache_root, req.session());
         }
@@ -4581,8 +4590,13 @@ fn run_configure_maintenance_unit_inner(
                             false
                         })
                     } else {
-                        configure_project_watcher(ctx, job.generation, |await_backend| {
-                            prepare_project_watcher(ctx, &job.canonical_cache_root, await_backend)
+                        configure_project_watcher(ctx, job.generation, |startup, await_backend| {
+                            prepare_project_watcher(
+                                ctx,
+                                startup,
+                                &job.canonical_cache_root,
+                                await_backend,
+                            )
                         })
                     };
                     if published.is_none() {
@@ -4592,6 +4606,8 @@ fn run_configure_maintenance_unit_inner(
                         forget_configure_job_binding(ctx, job);
                         return ConfigureMaintenanceUnitResult::Complete;
                     }
+                } else {
+                    ctx.keep_existing_project_watcher(job.generation);
                 }
             }
             ctx.project_watcher_start_decided();

@@ -1,0 +1,11 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "crates/aft-tools/src/commands/semantic_search/checkout_gaps.rs",
+    "crates/aft-tools/src/commands/semantic_search/response.rs"
+  ],
+  "note": "A project without a working file watcher gets a line below its answers that outside changes may be missing, and a scan of a folder outside the project no longer carries the project's watcher note. Which files are searched, how rows are ranked and how they are printed stay the same."
+}

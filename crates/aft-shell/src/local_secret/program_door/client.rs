@@ -236,6 +236,7 @@ fn may_fall_back_with(
     set().any(|name| rule.program.env.is_carrying(name))
         || (launch.no_login
             && !rule.is_sign_in(words)
+            && !rule.needs_own_namespace(words)
             && !current
                 .keys()
                 .filter_map(|name| name.to_str())
@@ -481,6 +482,19 @@ mod tests {
             &["whoami"],
             &empty
         ));
+    }
+
+    #[test]
+    fn buildah_does_not_fall_back_inside_for_calls_that_create_a_linux_namespace() {
+        let mut launch = client("buildah");
+        launch.no_login = true;
+        let rule = asked_programs::lookup("buildah");
+        let empty = Environment::new();
+        assert_eq!(
+            may_fall_back(&launch, rule, &["build", "."], &empty),
+            !cfg!(target_os = "linux")
+        );
+        assert!(may_fall_back(&launch, rule, &["mount"], &empty));
     }
 
     #[test]

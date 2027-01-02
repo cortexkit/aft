@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "aft-base"
-version = "0.90.0"
+version = "0.91.0"
 dependencies = [
  "aft-store",
  "blake3",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "aft-compress"
-version = "0.90.0"
+version = "0.91.0"
 dependencies = [
  "aft-base",
  "regex",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "aft-db"
-version = "0.90.0"
+version = "0.91.0"
 dependencies = [
  "aft-base",
  "blake3",
@@ -158,13 +158,14 @@ dependencies = [
 
 [[package]]
 name = "aft-documents"
-version = "0.90.0"
+version = "0.91.0"
 dependencies = [
  "aft-base",
  "aft-store",
  "calamine",
  "cfb",
  "cortexkit-sandbox",
+ "fast_image_resize",
  "flate2",
  "html5ever",
  "icu_casemap",
@@ -194,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "aft-edit"
-version = "0.90.0"
+version = "0.91.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -233,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "aft-engine"
-version = "0.90.0"
+version = "0.91.0"
 dependencies = [
  "aft-base",
  "aft-compress",
@@ -370,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "aft-github"
-version = "0.90.0"
+version = "0.91.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -412,7 +413,7 @@ dependencies = [
 
 [[package]]
 name = "aft-index"
-version = "0.90.0"
+version = "0.91.0"
 dependencies = [
  "aft-base",
  "aft-compress",
@@ -476,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "aft-inspect"
-version = "0.90.0"
+version = "0.91.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -522,7 +523,7 @@ dependencies = [
 
 [[package]]
 name = "aft-lsp-install"
-version = "0.90.0"
+version = "0.91.0"
 dependencies = [
  "aft-base",
  "chrono",
@@ -560,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "aft-net"
-version = "0.90.0"
+version = "0.91.0"
 dependencies = [
  "aft-base",
  "aft-secret-rules",
@@ -606,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "aft-parse"
-version = "0.90.0"
+version = "0.91.0"
 dependencies = [
  "aft-base",
  "aft-store",
@@ -669,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "aft-secret-rules"
-version = "0.90.0"
+version = "0.91.0"
 dependencies = [
  "idna",
  "serde",
@@ -680,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "aft-shell"
-version = "0.90.0"
+version = "0.91.0"
 dependencies = [
  "aft-base",
  "aft-compress",
@@ -757,7 +758,7 @@ dependencies = [
 
 [[package]]
 name = "aft-store"
-version = "0.90.0"
+version = "0.91.0"
 dependencies = [
  "blake3",
  "content_inspector",
@@ -777,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "aft-subc"
-version = "0.90.0"
+version = "0.91.0"
 dependencies = [
  "aft-base",
  "aft-compress",
@@ -870,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "aft-tokenizer"
-version = "0.90.0"
+version = "0.91.0"
 dependencies = [
  "criterion",
  "fancy-regex 0.18.0",
@@ -881,7 +882,7 @@ dependencies = [
 
 [[package]]
 name = "aft-tools"
-version = "0.90.0"
+version = "0.91.0"
 dependencies = [
  "aft-base",
  "aft-compress",
@@ -908,7 +909,6 @@ dependencies = [
  "cortexkit-test-support",
  "crossbeam-channel",
  "dekobon-tree-sitter-groovy",
- "fast_image_resize",
  "filetime",
  "futures-util",
  "glob",
@@ -949,7 +949,7 @@ dependencies = [
 
 [[package]]
 name = "agent-file-tools"
-version = "0.90.0"
+version = "0.91.0"
 dependencies = [
  "aft-base",
  "aft-compress",
@@ -2153,9 +2153,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-approval-statement"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "adb24892abb4c7d4082150aab9ad57290c1a9433e8eac13584e7dc4e7225ecce"
+checksum = "a14bf45350c6baff451fdf5e16122426447258b6d7362d5fa877b3289703ebb8"
 dependencies = [
  "p256",
  "ring",
@@ -2255,9 +2255,9 @@ checksum = "93564d3d05e1bb17282f80074a618270515c946b121d2163bb99a99b9548eab7"
 
 [[package]]
 name = "cortexkit-doctor"
-version = "0.7.9"
+version = "0.7.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "99bccda6d3a384d46117218675564aed62c16d440ec9ac6ffb483bb4e6259441"
+checksum = "133defac21592d01c516cdc014c652c8b93f4439d2abd591295cb33742b48694"
 dependencies = [
  "chrono",
  "cortexkit-causes",
@@ -2278,9 +2278,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-doctor-conformance"
-version = "0.7.9"
+version = "0.7.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "450e92f8d3767b0473e1479523ec2751f4de0bcd5087a709ee5b9ca439c9145d"
+checksum = "dd7debc162953be441f1face03d5d157dbc4d6208a1f3769c4dd4e0fd5bbf503"
 dependencies = [
  "cortexkit-doctor",
  "rustix",
@@ -2435,9 +2435,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-restore"
-version = "0.1.22"
+version = "0.1.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8f335b54cdedd266dbe5901c623801162cadd4f1cc343b549e9ad30962793d1"
+checksum = "3387773dfd8cacd440ecf55cbcd07cced35cf13d00ed7661b071b95ef22959dc"
 dependencies = [
  "cortexkit-causes",
  "serde",
@@ -2479,9 +2479,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-budget"
-version = "0.1.33"
+version = "0.1.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f75dda6508bfbc6715b901c76aa35a1abe6a9484126512ef36ae4fc10004a602"
+checksum = "7b6c03a9659f1860f94b9ee7d6e6ca4bb74dc10a7903285b036a7e8db6f9cfa0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2498,9 +2498,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner"
-version = "0.10.120"
+version = "0.10.136"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0233641b56749b595767168b0cf5f4ee80cfbb32f921c59429034ec6d4b32bf"
+checksum = "f2d19a42604e1fb5b07d5678706f3bdb3c3c1c10bf26c2e680c55badde864454"
 dependencies = [
  "base64 0.22.1",
  "cortexkit-causes",
@@ -2572,15 +2572,17 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-store"
-version = "0.5.15"
+version = "0.5.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc41fac81f850ad79840676332f69b7c9b7219730d74b1c8db25e5c774e3e569"
+checksum = "670815201d7363133a33c6a0718b4e4ee1e2a2a49967dfe53d31267653ba380c"
 dependencies = [
  "cortexkit-causes",
  "cortexkit-lease",
  "cortexkit-store-types",
+ "libc",
  "rusqlite",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -7764,9 +7766,9 @@ dependencies = [
 
 [[package]]
 name = "subc-client-rs"
-version = "0.52.50"
+version = "0.52.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c5a270213d904c5bf71f43157ad6e8c7acf309173470ab6cd7ca7466be395c3"
+checksum = "53cf1043a42b64c38eec28a160652a17bef33a7a223f44e91da4d86f280adac5"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -7799,9 +7801,9 @@ dependencies = [
 
 [[package]]
 name = "subc-control"
-version = "0.52.42"
+version = "0.52.43"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8d89998375064a3c5b23ae23f3eb84ccb66883acda5598c32645ae77206c432"
+checksum = "d91334587fa259c7dbfa59b7904a695ea23e3e63fc1161257700dfaee0c6a2eb"
 dependencies = [
  "serde",
  "serde_json",
@@ -7811,9 +7813,9 @@ dependencies = [
 
 [[package]]
 name = "subc-daemon"
-version = "0.84.3"
+version = "0.84.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c822d05fa05e9b5dc8bb0e0ad9b7c4d0803f5e50e311447ebc40d4c7b0fa47e8"
+checksum = "17b443f8d1ad04267db6b97922a8ba32a86f799063c47e849a0ef902d77e12c1"
 dependencies = [
  "async-io",
  "async-trait",
@@ -7933,9 +7935,9 @@ dependencies = [
 
 [[package]]
 name = "subc-transport"
-version = "0.20.7"
+version = "0.20.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a235d24cc949fcb19e728f478f3473ca63b8eb31da5b9d38181fbb3d6db5944"
+checksum = "321b92859f955455deb941458c3fdd84b609865612319f526d0d6ca979118289"
 dependencies = [
  "getrandom 0.2.17",
  "hmac",

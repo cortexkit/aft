@@ -2195,6 +2195,7 @@ fn protected_health_field(field: &str) -> bool {
 pub struct HealthDiagnosticRollup {
     pub status: HealthStatus,
     pub detail: Option<String>,
+    meaning_paused_on_battery: bool,
     summary_reasons: Vec<summary::Reason>,
     failed_projects: usize,
     pub busy_roots: usize,
@@ -2269,6 +2270,7 @@ impl HealthDiagnosticRollup {
         Self {
             status: HealthStatus::Degraded,
             detail: Some("health diagnostic snapshot is being refreshed".to_string()),
+            meaning_paused_on_battery: false,
             summary_reasons: vec![summary::Reason::FirstHealthCheck],
             failed_projects: 0,
             busy_roots: 0,
@@ -3636,6 +3638,9 @@ pub fn build_health_diagnostic_rollup_from_actors(
             .as_ref()?
             .model_selection_note
     });
+    let meaning_paused_on_battery = candidates
+        .iter()
+        .any(|candidate| index_planes::meaning_paused_on_battery(&candidate.health));
     let disk_full_detail = candidates
         .iter()
         .map(|candidate| &candidate.health)
@@ -3987,6 +3992,7 @@ pub fn build_health_diagnostic_rollup_from_actors(
     HealthDiagnosticRollup {
         status,
         detail,
+        meaning_paused_on_battery,
         summary_reasons,
         failed_projects: data_store_failures.count,
         busy_roots,
@@ -4320,15 +4326,26 @@ fn assemble_health_report_with_settings(
     let meaning = rollup.metrics[MEANING_OFF_METRIC]
         .as_str()
         .map(|state| format!("Search by meaning: {state}"));
-    let detail = match (detail, meaning) {
+    let mut detail = match (detail, meaning) {
         (Some(detail), Some(meaning)) => Some(format!("{detail}; {meaning}")),
         (detail, meaning) => detail.or(meaning),
     };
-    let detail = match (detail, rollup.metrics[MEANING_MODEL_NOTE_METRIC].as_str()) {
-        (Some(detail), Some(note)) => Some(format!("{detail} {note}")),
-        (None, Some(note)) => Some(note.to_owned()),
-        (detail, None) => detail,
-    };
+    for note in [
+        rollup.metrics[MEANING_MODEL_NOTE_METRIC].as_str(),
+        rollup.meaning_paused_on_battery.then_some(
+            "Preparing files for search by meaning is paused until this computer is plugged in.",
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(detail) = &mut detail {
+            detail.push(' ');
+            detail.push_str(note);
+        } else {
+            detail = Some(note.to_owned());
+        }
+    }
     let mut report = HealthReport::ok();
     report.status = if scheduler_degraded || watch_gap_unresolved {
         HealthStatus::Degraded

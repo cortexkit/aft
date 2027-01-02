@@ -7,6 +7,9 @@ use aft_engine::test_bridge::bash_remote::ScheduledTestExt as _;
 use aft_engine::test_bridge::bash_remote::SchedulerTestExt as _;
 use aft_engine::test_bridge::bash_remote::{BgTaskTestExt as _, PersistedTaskTestExt as _};
 
+#[path = "runner_notices_tests/declined_spend.rs"]
+mod declined_spend;
+
 fn notice_route(session: &str) -> CodeSearchNotice {
     CodeSearchNotice {
         address: Some(Address {
