@@ -1575,7 +1575,14 @@ fn callgraph_pending_notice(response: &Response) -> Option<String> {
     ))
 }
 
-pub fn attach_watcher_query_gap(response: &mut Response, gap: Option<WatcherQueryGap>) {
+/// [`attach_watcher_gap`] for the recorded replies, which only know changes
+/// that wait.
+#[cfg(any(test, feature = "test-support"))]
+pub fn attach_watcher_query_gap(response: &mut Response, pending: bool) {
+    attach_watcher_gap(response, pending.then_some(WatcherQueryGap::Pending));
+}
+
+pub fn attach_watcher_gap(response: &mut Response, gap: Option<WatcherQueryGap>) {
     let Some(gap) = gap else { return };
     if !response.success || response.notices.side_copy_callgraph || response.notices.read_from_disk
     {

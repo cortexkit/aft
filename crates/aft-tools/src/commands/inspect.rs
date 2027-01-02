@@ -1510,7 +1510,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
                     request_deadline_terminal(next_phase(&applicability), deadline),
                 ),
             };
-            crate::response_finalize::attach_watcher_query_gap(&mut response, watcher_gap);
+            crate::response_finalize::attach_watcher_gap(&mut response, watcher_gap);
             if response.success {
                 if let Some(payload) = response.data.as_object_mut() {
                     let sections = parse_sections(request.params.get("sections"))
@@ -2333,7 +2333,7 @@ pub(crate) fn attach_tool_call_watcher_gap(
     response: &mut Response,
     gap: Option<crate::response_finalize::WatcherQueryGap>,
 ) {
-    crate::response_finalize::attach_watcher_query_gap(response, gap);
+    crate::response_finalize::attach_watcher_gap(response, gap);
     if gap.is_some() && response.success {
         if let Some(payload) = response.data.as_object_mut() {
             let sections = parse_sections(req.params.get("sections"))

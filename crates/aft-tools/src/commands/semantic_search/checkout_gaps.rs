@@ -565,7 +565,7 @@ mod tests {
             response.notices.search_gaps_unrelated = unrelated;
             assert_eq!(says_partial(&response), shown);
             // A reason found after the search is always reported.
-            crate::response_finalize::attach_watcher_query_gap(
+            crate::response_finalize::attach_watcher_gap(
                 &mut response,
                 Some(crate::response_finalize::WatcherQueryGap::Pending),
             );

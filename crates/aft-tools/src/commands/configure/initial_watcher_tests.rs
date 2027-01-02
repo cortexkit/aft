@@ -167,14 +167,14 @@ fn initial_standalone_watcher_native_attach_failure_leaves_text_ready() {
 }
 
 fn assert_unwatched_index_answer(ctx: &AppContext) {
-    use crate::response_finalize::{attach_watcher_query_gap, query_pending};
+    use crate::response_finalize::{attach_watcher_gap, query_pending};
     use serde_json::json;
 
     for command in ["search", "grep", "call_tree"] {
         let (gap, _) = query_pending(ctx, command);
         let mut response =
             Response::success("unwatched", json!({"text": "No matches", "complete": true}));
-        attach_watcher_query_gap(&mut response, gap);
+        attach_watcher_gap(&mut response, gap);
         assert_eq!(response.data["complete"], false, "{command}: {response:?}");
         assert_eq!(response.data["gaps"][0]["kind"], "watcher_unavailable");
         assert!(response.data["text"].as_str().unwrap().ends_with(

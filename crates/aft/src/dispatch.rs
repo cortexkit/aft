@@ -129,7 +129,7 @@ fn dispatch_on_route_inner(req: RawRequest, ctx: &AppContext) -> Response {
     if !wraps_tool {
         aft::context::confinement::count_denied(&mut response);
     }
-    aft::response_finalize::attach_watcher_query_gap(&mut response, watcher_gap);
+    aft::response_finalize::attach_watcher_gap(&mut response, watcher_gap);
     aft::response_finalize::attach_request_callgraph_pending_gaps(
         &mut response,
         callgraph_pending.as_ref(),

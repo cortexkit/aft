@@ -1345,7 +1345,7 @@ fn run_tool_call_with_origin(
             glob_summary = glob_phases.and_then(|scope| scope.finish());
             response = crate::bounded_io::finish_response(response);
             if !is_inspect {
-                crate::response_finalize::attach_watcher_query_gap(&mut response, watcher_gap);
+                crate::response_finalize::attach_watcher_gap(&mut response, watcher_gap);
             }
             if let Some((req_id, session)) = &requester {
                 crate::response_finalize::attach_request_callgraph_pending_gaps(
