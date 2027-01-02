@@ -35,7 +35,7 @@ pub(super) struct Prepared {
 
 impl Prepared {
     fn needs_analysis_image(&self) -> bool {
-        !self.managed_path.is_empty() && self.backend.is_some()
+        self.managed_path.needs_protected_image() && self.backend.is_some()
     }
 }
 
@@ -81,7 +81,8 @@ pub(super) fn prepare_environment(
     let managed_path =
         HostPathEntries::inject(ctx.config().as_ref(), storage, worker, &mut overrides)?;
     crate::agent_child_env::managed_chat::apply_local(&mut overrides);
-    let backend = (!managed_path.is_empty())
+    let backend = managed_path
+        .needs_protected_image()
         .then(managed_path_backend)
         .flatten();
     Ok(Prepared {
@@ -499,7 +500,7 @@ impl Escape<'_> {
         let managed_path = if prepared.managed_path.is_empty() {
             None
         } else {
-            Some((&prepared.managed_path, payload.task_io(), prepared.backend?))
+            Some((&prepared.managed_path, payload.task_io(), prepared.backend))
         };
         analyze_project(
             self,
@@ -531,7 +532,7 @@ fn analyze_project(
     saved: &SavedAuthority,
     env: &BTreeMap<OsString, OsString>,
     known_roots: &[PathBuf],
-    managed_path: Option<(&HostPathEntries, &Path, ManagedPathBackend)>,
+    managed_path: Option<(&HostPathEntries, &Path, Option<ManagedPathBackend>)>,
 ) -> Option<Result<Analysis, NotProvable>> {
     let ctx = escape.ctx;
     let sources = ctx.config_live().sources()?;

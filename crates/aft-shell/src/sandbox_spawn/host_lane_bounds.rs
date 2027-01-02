@@ -68,11 +68,13 @@ fn derive_with_home(
             .any(|mode| matches!(mode, SandboxMode::Standard | SandboxMode::Credentials))
     });
     let managed_paths_protected = project.managed_path.is_some_and(|(_, _, backend)| {
-        user_resolutions.iter().all(|(_, sandbox)| {
-            levels(sandbox).into_iter().all(|mode| match mode {
-                SandboxMode::Off | SandboxMode::Strict => true,
-                SandboxMode::Standard => matches!(backend, ManagedPathBackend::Seatbelt),
-                SandboxMode::Credentials => false,
+        backend.is_some_and(|backend| {
+            user_resolutions.iter().all(|(_, sandbox)| {
+                levels(sandbox).into_iter().all(|mode| match mode {
+                    SandboxMode::Off | SandboxMode::Strict => true,
+                    SandboxMode::Standard => matches!(backend, ManagedPathBackend::Seatbelt),
+                    SandboxMode::Credentials => false,
+                })
             })
         })
     });

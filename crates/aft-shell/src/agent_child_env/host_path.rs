@@ -11,6 +11,8 @@ use crate::{config::Config, pinned_executable, sandbox_spawn};
 pub struct HostPathEntries {
     gh: Option<PathBuf>,
     worker: Option<PathBuf>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    rm: Option<PathBuf>,
 }
 
 impl HostPathEntries {
@@ -31,14 +33,30 @@ impl HostPathEntries {
         let gh = (crate::gh_shim::automatic::interposed(&config.github)
             || sandbox_spawn::worker_jail_active())
         .then(|| pinned_executable::shims_dir(storage));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let rm = {
+            let directory = crate::rm_guard::prepare(storage);
+            crate::rm_guard::apply_path(environment, directory.as_deref());
+            directory
+        };
         Ok(Self {
             gh,
             worker: worker_dir,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            rm,
         })
     }
 
+    pub fn needs_protected_image(&self) -> bool {
+        self.gh.is_some() || self.worker.is_some()
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.gh.is_none() && self.worker.is_none()
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.rm.is_some() {
+            return false;
+        }
+        !self.needs_protected_image()
     }
 
     pub(crate) fn retained(
@@ -46,7 +64,11 @@ impl HostPathEntries {
         storage: &Path,
         task_io: &Path,
         env: &sandbox_spawn::ChildEnvironment,
+        image_protected: bool,
     ) -> io::Result<Vec<ManagedPathEntry>> {
+        if self.needs_protected_image() && !image_protected {
+            return Err(unverified());
+        }
         let storage = storage.canonicalize()?;
         let legacy = storage.join(super::SHIMS_DIR_NAME);
         let launcher = pinned_executable::task_executable(task_io);
@@ -74,6 +96,14 @@ impl HostPathEntries {
             let entry = ManagedPathEntry::capture(dir.clone(), &storage, path)?;
             entry.verify_worker()?;
             entries.push(entry);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(dir) = &self.rm {
+            if let Ok(entry) = ManagedPathEntry::capture(dir.clone(), &storage, path) {
+                if crate::rm_guard::verified(&storage, dir) {
+                    entries.push(entry);
+                }
+            }
         }
         Ok(entries)
     }

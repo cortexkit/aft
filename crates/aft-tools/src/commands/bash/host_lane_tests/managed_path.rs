@@ -31,6 +31,23 @@ fn with_backend<T>(
 }
 
 #[test]
+fn rm_guard_preserves_saved_escape_permissions_without_legacy_shim_backend() {
+    let (_dir, _base, project, ctx, _reader) = drained_project();
+    grant(&ctx, &project, &[], &["seq"]);
+    with_backend(None, false, || {
+        let saved = request("seq 2");
+        assert_header(&output(&ctx, &saved, &launch(&saved, &ctx)));
+
+        let mut once = request("command -v rm");
+        let id = card(&launch(&once, &ctx));
+        once.params["params"]["permissions_granted"] = json!([id]);
+        sandbox_escape::approve_worker_grant(&ctx, &id);
+        let text = output(&ctx, &once, &launch(&once, &ctx));
+        assert!(text.contains("/aft-guards/") && text.trim_end().ends_with("/rm"), "{text}");
+    });
+}
+
+#[test]
 fn sandbox_escape_saves_and_uses_programs_with_enforced_managed_shims() {
     const CHILD: &str = "AFT_TEST_HOST_LANE_PIN_STORAGE";
     let Some(storage) = std::env::var_os(CHILD) else {

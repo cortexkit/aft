@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -51,24 +51,39 @@ impl Guard {
         // against accidents, not against deliberate changes by that user.
         crate::private_storage::tighten_open_dir(storage, &directory);
         let directory = directory.canonicalize()?;
-        let path = directory.join("rm");
-        if fs::symlink_metadata(&path).is_ok_and(|meta| {
-            meta.is_file()
-                && meta.permissions().mode() & 0o7777 == MODE
-                && meta.len() == self.script.len() as u64
-        }) && fs::read(&path).is_ok_and(|bytes| bytes == self.script)
+        if !fs::read_dir(&directory)?
+            .all(|entry| entry.is_ok_and(|entry| entry.file_name() == "rm"))
         {
+            return Err(io::Error::other(
+                "the rm guard directory contains an unexpected entry",
+            ));
+        }
+        let path = directory.join("rm");
+        if self.has_script(&path) {
             return Ok(directory);
         }
         // A running shell always sees a complete executable, even when two
         // daemons install or repair the same version at the same time.
-        let mut replacement = tempfile::NamedTempFile::new_in(&directory)?;
+        let parent = directory.parent().expect("guard version has a parent");
+        let mut replacement = tempfile::NamedTempFile::new_in(parent)?;
         replacement.write_all(&self.script)?;
         replacement
             .as_file()
             .set_permissions(fs::Permissions::from_mode(MODE))?;
         replacement.persist(path)?;
         Ok(directory)
+    }
+
+    fn has_script(&self, path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|meta| {
+            // SAFETY: geteuid takes no arguments and cannot fail.
+            let uid = unsafe { libc::geteuid() };
+            meta.is_file()
+                && meta.uid() == uid
+                && meta.nlink() == 1
+                && meta.permissions().mode() & 0o7777 == MODE
+                && meta.len() == self.script.len() as u64
+        }) && fs::read(path).is_ok_and(|bytes| bytes == self.script)
     }
 }
 
@@ -118,6 +133,30 @@ pub(crate) fn prepare(storage: &Path) -> Option<PathBuf> {
             None
         }
     }
+}
+
+/// Verify the directory and contents selected by AFT, not a path supplied by
+/// the agent. The host PATH verifier separately checks the directory chain.
+pub(crate) fn verified(storage: &Path, directory: &Path) -> bool {
+    let Ok(guard) = guard() else {
+        return false;
+    };
+    let expected = guard.directory(storage);
+    if directory != expected
+        || ![directory, directory.parent().expect("version parent")]
+            .into_iter()
+            .all(|path| {
+                fs::symlink_metadata(path)
+                    .is_ok_and(|meta| meta.is_dir() && meta.permissions().mode() & 0o7777 == 0o700)
+            })
+    {
+        return false;
+    }
+    fs::read_dir(directory).is_ok_and(|entries| {
+        entries
+            .into_iter()
+            .all(|entry| entry.is_ok_and(|entry| entry.file_name() == "rm"))
+    }) && guard.has_script(&directory.join("rm"))
 }
 
 pub(crate) fn allow_in_profile(

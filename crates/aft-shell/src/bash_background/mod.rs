@@ -1425,7 +1425,13 @@ pub fn spawn_with_secrets(
     let rm_guard = remote
         .as_ref()
         .is_none_or(|job| !job.explicit_runon)
-        .then(|| crate::rm_guard::prepare(&ctx.storage_dir()))
+        .then(|| {
+            if host_escalation.is_some() {
+                crate::rm_guard::prepare(&child_storage_root)
+            } else {
+                crate::rm_guard::prepare(&ctx.storage_dir())
+            }
+        })
         .flatten();
     // Windows has no native `yes`, so only a worker's build jobs get these
     // shims there.

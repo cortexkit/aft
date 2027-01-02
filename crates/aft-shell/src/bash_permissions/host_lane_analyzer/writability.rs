@@ -34,10 +34,12 @@ pub fn analyze_for_project(
     let policy = (|| {
         let bounds = host_lane_bounds::derive(project)?;
         let managed = match managed {
-            Some((entries, task_io, _)) if bounds.managed_paths_protected => {
-                entries.retained(storage, task_io, environment)?
-            }
-            Some(_) => return Err(ProgramRefusal::PolicyUnavailable),
+            Some((entries, task_io, _)) => entries.retained(
+                storage,
+                task_io,
+                environment,
+                bounds.managed_paths_protected,
+            )?,
             None => Vec::new(),
         };
         let mut policy = ProgramPolicy::new(bounds, managed)?;

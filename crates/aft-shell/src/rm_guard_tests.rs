@@ -398,6 +398,42 @@ fn rm_guard_replaces_a_nested_entry_and_repairs_its_script() {
 }
 
 #[test]
+fn rm_guard_host_path_does_not_trust_extra_files_or_changed_scripts() {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = temp.path().canonicalize().unwrap();
+    let mut config = crate::config::Config::default();
+    config.github.shim = false;
+    config.git.co_author = "off".into();
+    let mut environment = HashMap::from([("PATH".into(), "/usr/bin:/bin".into())]);
+    let entries =
+        crate::agent_child_env::HostPathEntries::inject(&config, &storage, false, &mut environment)
+            .unwrap();
+    assert!(!entries.needs_protected_image());
+    let dir = std::env::split_paths(&environment["PATH"]).next().unwrap();
+    let snapshot = environment
+        .into_iter()
+        .map(|(name, value)| (name.into(), value.into()))
+        .collect();
+    let trusted = || {
+        entries
+            .retained(&storage, &storage, &snapshot, false)
+            .unwrap()
+    };
+    assert_eq!(trusted()[0].path, dir);
+    let extra = dir.join("unexpected");
+    executable(&extra, b"unexpected");
+    assert!(trusted().is_empty());
+    fs::remove_file(extra).unwrap();
+    let rm = dir.join("rm");
+    let mut bytes = fs::read(&rm).unwrap();
+    // Keep ownership, mode and length unchanged so only the exact byte check
+    // can detect the changed script.
+    bytes[0] = b'!';
+    executable(&rm, &bytes);
+    assert!(trusted().is_empty());
+}
+
+#[test]
 fn rm_guard_passes_ordinary_deletes_to_rm_and_measures_cost() {
     let fixture = Fixture::new();
     // Real rm can only receive the one known local filename, even if the guard

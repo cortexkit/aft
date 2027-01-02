@@ -46,7 +46,7 @@ pub struct ProjectInputs<'a> {
     pub managed_path: Option<(
         &'a crate::agent_child_env::HostPathEntries,
         &'a Path,
-        ManagedPathBackend,
+        Option<ManagedPathBackend>,
     )>,
 }
 
