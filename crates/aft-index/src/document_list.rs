@@ -233,16 +233,6 @@ impl DocumentIdentity {
         }
     }
 
-    pub(crate) fn leaves_out_words(&self) -> bool {
-        matches!(
-            self,
-            Self::Document {
-                leaves_out_words: true,
-                ..
-            }
-        )
-    }
-
     pub(crate) fn lacks_trigrams(&self) -> bool {
         matches!(
             self,

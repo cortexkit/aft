@@ -17,6 +17,7 @@ use crate::pattern_compile::{compile, CompileOpts, CompileResult, CompiledPatter
 pub(super) struct Candidate {
     pub(super) path: PathBuf,
     pub(super) list_root: Arc<Path>,
+    pub(super) listed_name: bool,
     modified: SystemTime,
     pub(super) picture: bool,
     pub(super) recognize_picture: bool,
@@ -171,9 +172,11 @@ pub(super) fn candidates(
                     .and_modify(|candidate: &mut Candidate| {
                         candidate.recognize_picture |= recognize_picture;
                         candidate.omit_picture &= omit_picture;
+                        candidate.listed_name &= !named_file;
                     })
                     .or_insert_with(|| Candidate {
                         path: PathBuf::new(),
+                        listed_name: !named_file,
                         picture,
                         recognize_picture,
                         omit_picture,

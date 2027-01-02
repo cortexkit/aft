@@ -8,7 +8,9 @@ use aft_index::document_list::source::{self, Outcome, ReadOutcome};
 
 #[cfg(test)]
 mod discovery_tests;
-use aft_index::grep_executor::documents::{DocumentReport, PictureRead, PictureSelection};
+use aft_index::grep_executor::documents::{
+    CheckedStat, DocumentReport, PictureRead, PictureSelection,
+};
 use serde_json::{json, Value};
 
 use crate::commands::document::{self, Input, Mode, Opened};
@@ -69,11 +71,18 @@ fn check_read_path(path: &Path) -> io::Result<()> {
 }
 
 fn checked_file(path: &Path) -> io::Result<(std::fs::File, std::fs::Metadata)> {
+    checked_file_with_observation(path).map(|(file, metadata, _)| (file, metadata))
+}
+
+fn checked_file_with_observation(
+    path: &Path,
+) -> io::Result<(std::fs::File, std::fs::Metadata, bool)> {
     check_read_path(path)?;
     aft_base::cloud_files::require_local(path)?;
-    let (file, metadata) = aft_base::project_content::open_with_metadata(path)?;
+    let (file, metadata, regular_leaf) =
+        aft_base::project_content::open_with_path_observation(path)?;
     aft_base::cloud_files::require_local_metadata(path, &metadata)?;
-    Ok((file, metadata))
+    Ok((file, metadata, regular_leaf))
 }
 
 fn checked(path: &Path) -> io::Result<Opened> {
@@ -85,11 +94,19 @@ fn optional<T>(result: Option<io::Result<T>>) -> io::Result<T> {
     result.unwrap_or_else(|| Err(io::Error::from(io::ErrorKind::TimedOut)))
 }
 
-pub(in crate::commands) fn stamp(path: &Path, deadline: Instant) -> io::Result<Option<NativeStat>> {
+pub(in crate::commands) fn stamp(
+    path: &Path,
+    deadline: Instant,
+) -> io::Result<Option<CheckedStat>> {
     optional(crate::bounded_io::with_optional_read(|| {
         crate::bounded_io::run(path, Some(deadline), |path| {
-            let (file, metadata) = checked_file(&path)?;
-            Ok(NativeStat::from_open_file_metadata(&file, &metadata, &path).ok())
+            let (file, metadata, regular_leaf) = checked_file_with_observation(&path)?;
+            Ok(NativeStat::from_open_file_metadata(&file, &metadata, &path)
+                .ok()
+                .map(|stamp| CheckedStat {
+                    stamp,
+                    regular_leaf,
+                }))
         })
     }))
 }

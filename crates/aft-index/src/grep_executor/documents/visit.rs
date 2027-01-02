@@ -7,7 +7,7 @@ use aft_documents::passages::Totals;
 use aft_documents::{DocumentText, Format, PartSource};
 use rayon::prelude::*;
 
-use super::{scope, GrepParams, GrepScope, PathFilters, PictureSelection};
+use super::{scope, FileOrder, GrepParams, GrepScope, PathFilters, PictureSelection};
 use crate::data_layer::host::IndexHost;
 use crate::document_list::{
     source, DocumentFilter, DocumentIdentity, DocumentList, DocumentSnapshot,
@@ -76,6 +76,11 @@ pub struct PictureRead<'a> {
     pub remaining: &'a mut usize,
 }
 
+pub struct CheckedStat {
+    pub stamp: NativeStat,
+    pub regular_leaf: bool,
+}
+
 #[derive(Clone, Copy)]
 pub enum FilterDecision {
     Read,
@@ -99,7 +104,7 @@ pub fn scan(
     deadline: Instant,
     reuse_walk: bool,
     probe: impl Fn(&Path, Instant) -> std::io::Result<Option<NativeStat>> + Sync,
-    open: impl Fn(&Path, Instant) -> std::io::Result<Option<NativeStat>> + Sync,
+    open: impl Fn(&Path, Instant) -> std::io::Result<Option<CheckedStat>> + Sync,
     read: impl Fn(
             &Path,
             &Path,
@@ -144,7 +149,7 @@ pub fn scan_with_notes(
     deadline: Instant,
     reuse_walk: bool,
     probe: impl Fn(&Path, Instant) -> std::io::Result<Option<NativeStat>> + Sync,
-    open: impl Fn(&Path, Instant) -> std::io::Result<Option<NativeStat>> + Sync,
+    open: impl Fn(&Path, Instant) -> std::io::Result<Option<CheckedStat>> + Sync,
     read: impl Fn(
             &Path,
             &Path,
@@ -172,7 +177,7 @@ pub fn scan_with_notes(
         open,
         |path, cache, at, scans, _, picture| read(path, cache, at, scans, picture),
         filter_match,
-        visit,
+        |path, text, _| visit(path, text),
         note,
         false,
     )
@@ -191,7 +196,7 @@ pub(super) fn scan_documents(
     deadline: Instant,
     reuse_walk: bool,
     probe: impl Fn(&Path, Instant) -> std::io::Result<Option<NativeStat>> + Sync,
-    open: impl Fn(&Path, Instant) -> std::io::Result<Option<NativeStat>> + Sync,
+    open: impl Fn(&Path, Instant) -> std::io::Result<Option<CheckedStat>> + Sync,
     read: impl Fn(
             &Path,
             &Path,
@@ -202,7 +207,7 @@ pub(super) fn scan_documents(
         ) -> std::io::Result<source::ReadOutcome>
         + Sync,
     filter_match: impl Fn(&Path, DocumentFilter<'_>) -> FilterDecision + Sync,
-    visit: impl Fn(&Path, &DocumentText) + Sync,
+    visit: impl Fn(&Path, &DocumentText, Option<FileOrder>) + Sync,
     note: Option<impl Fn(&Path, &str) + Sync>,
     parallel_mail: bool,
 ) -> Option<DocumentReport> {
@@ -348,15 +353,14 @@ pub(super) fn scan_documents(
                     Ok(stamp) => stamp,
                     Err(error) => return Lookup::Error(error),
                 };
-                if saved
-                    .as_ref()
-                    .is_some_and(|(observed, _)| Some(observed) != stamp.as_ref())
-                {
+                let stamp = stamp.as_ref();
+                if saved.as_ref().is_some_and(|(observed, _)| {
+                    Some(observed) != stamp.map(|checked| &checked.stamp)
+                }) {
                     return missed(candidate);
                 }
                 let Some(entry) = stamp
-                    .as_ref()
-                    .filter(|stamp| entry.matches(stamp))
+                    .filter(|checked| entry.matches(&checked.stamp))
                     .map(|_| entry)
                 else {
                     return missed(candidate);
@@ -390,7 +394,13 @@ pub(super) fn scan_documents(
                 });
                 match known {
                     Some(answer) => looked_up(answer, path, &stopped, &|path, text| {
-                        matching.time(profile, || visit(path, text))
+                        let order = stamp.map(|checked| {
+                            FileOrder::from_stamp(
+                                &checked.stamp,
+                                candidate.listed_name && checked.regular_leaf,
+                            )
+                        });
+                        matching.time(profile, || visit(path, text, order))
                     }),
                     None => missed(candidate),
                 }
@@ -408,7 +418,15 @@ pub(super) fn scan_documents(
             }
             match read(path, &cache, deadline, scans, batch, picture) {
                 Ok(source::ReadOutcome { answer, remembered }) => {
-                    (looked_up(answer, path, &stopped, &visit), remembered)
+                    let order = remembered
+                        .as_ref()
+                        .map(|(stamp, _)| FileOrder::from_stamp(stamp, false));
+                    (
+                        looked_up(answer, path, &stopped, &|path, text| {
+                            visit(path, text, order)
+                        }),
+                        remembered,
+                    )
                 }
                 Err(error) => (Lookup::Error(error), None),
             }

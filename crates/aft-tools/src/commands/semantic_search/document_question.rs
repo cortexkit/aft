@@ -333,7 +333,7 @@ impl Materialize {
             let known = stamp
                 .as_ref()
                 .zip(path.strip_prefix(root).ok())
-                .and_then(|(stamp, relative)| list.known(relative, stamp))
+                .and_then(|(checked, relative)| list.known(relative, &checked.stamp))
                 .and_then(|identity| source::known(cache, &identity, scans));
             let text = known.or_else(|| {
                 crate::commands::grep::documents::read(path, cache, deadline, scans, None)

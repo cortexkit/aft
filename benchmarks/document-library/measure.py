@@ -217,12 +217,12 @@ class Bridge:
             with self.lock:
                 self.pending.pop(ident)
 
-    def configure(self, root=None, meaning=False, vector_url=None, **params):
+    def configure(self, root=None, meaning=False, vector_url=None):
         semantic = {"documents": "on_device" if meaning else "off"}
         if vector_url is not None:
             semantic = {"documents": "provider", "backend": "ollama", "model": "fixture-384",
                         "base_url": vector_url, "max_batch_size": 8}
-        return self.call("configure", **params, project_root=str(root or self.root), harness="opencode", config=[{
+        return self.call("configure", project_root=str(root or self.root), harness="opencode", config=[{
             "tier": "user", "doc": json.dumps({"indexes": {"trigram": True, "semantic": meaning and not vector_url,
                                                             "callgraph": False}, "semantic": semantic,
                                                 "documents": {"scans": False}}),
@@ -339,22 +339,18 @@ def compact(wall, reply, include_text):
     return {"wall_ms": wall, **fields}
 
 
-def probes(bridge, stop, results, neighbor=None):
+def probes(bridge, stop, results):
     commands = [("read", {"file": "probe.rs"}),
                 ("grep", {"pattern": "libraryprobe", "include": "*.rs", "max_results": 3}),
                 ("bash", {"params": {"command": "printf benchmark", "timeout": 3000}})]
-    if neighbor:
-        commands.append(("read", {"file": str(neighbor / "neighbor.rs"), "session_id": "neighbor"}))
-
     def run(command, params):
-        label = "neighbor_read" if params.get("session_id") == "neighbor" else command
         while not stop.is_set():
             started = now()
             try:
                 wall, reply = bridge.call(command, **params)
-                results[label].append((wall, reply.get("success") is True, reply.get("code")))
+                results[command].append((wall, reply.get("success") is True, reply.get("code")))
             except (OSError, RuntimeError) as err:
-                results[label].append((milliseconds(now() - started), False, str(err)))
+                results[command].append((milliseconds(now() - started), False, str(err)))
             stop.wait(max(0, 1 - (now() - started)))
 
     threads = [threading.Thread(target=run, args=spec, daemon=True) for spec in commands]
@@ -407,18 +403,12 @@ def measure(args, emit, fixture=None):
             emit("first_grep_resources", bridge.resources())
 
     with Bridge(*bridge_args) as bridge:
-        neighbor = None
-        if args.neighbor:
-            neighbor = args.output / "small-project"
-            neighbor.mkdir()
-            (neighbor / "neighbor.rs").write_text("fn small_project() {}\n", encoding="utf-8")
-            emit("neighbor_open", compact(*bridge.configure(neighbor, session_id="neighbor"), True))
         emit("open", compact(*bridge.configure(meaning=args.meaning, vector_url=fixture[0] if fixture else None), True))
         emit("open_resources", bridge.resources())
 
         values = defaultdict(list)
         stop = threading.Event()
-        threads = probes(bridge, stop, values, neighbor)
+        threads = probes(bridge, stop, values)
         try:
             start = now()
             until = start + args.wait
@@ -543,7 +533,6 @@ def main():
     parser.add_argument("--wait", type=float, default=240, help="maximum seconds to wait for an idle round or a change")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--changes", action="store_true", help="modify files in a disposable library")
-    parser.add_argument("--neighbor", action="store_true", help="probe a small project bound to a separate session")
     parser.add_argument("--settle-seconds", type=float, default=0, help="sample current AFT RSS after idle fill settles")
     parser.add_argument("--meaning", action="store_true", help="enable the provisioned local document model")
     parser.add_argument("--fake-vectors", action="store_true", help="measure a loopback stand-in with normalized 384-D rows")

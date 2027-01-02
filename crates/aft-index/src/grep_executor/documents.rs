@@ -2,14 +2,18 @@ pub mod rank;
 mod scope;
 mod visit;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use aft_documents::{DocumentText, Format, Part, PartKind, PartSource};
 use parking_lot::Mutex;
 
-use super::{empty_grep_result, merge::GrepMerge, GrepParams, GrepScope, PathFilters};
+use super::{
+    empty_grep_result,
+    merge::{FileOrder, GrepMerge},
+    GrepParams, GrepScope, PathFilters,
+};
 use crate::data_layer::host::IndexHost;
 use crate::document_list::{source, DocumentFilter};
 use crate::large_read::{MatchTextKept, ScanLines, WholeLines};
@@ -27,6 +31,8 @@ impl DocumentGrep {
         if files_searched == 0 {
             return text;
         }
+        #[cfg(feature = "test-support")]
+        let started = Instant::now();
         let mut documents = empty_grep_result(text.index_status, false);
         documents.total_matches = self.matches.total;
         documents.matches = std::mem::take(&mut self.matches.rows)
@@ -36,8 +42,16 @@ impl DocumentGrep {
         documents.files_with_matches = self.matches.files_with_matches;
         let mut merge = GrepMerge::new(project, max_results);
         merge.add(text);
-        merge.add(documents);
-        merge.finish()
+        merge.add_ranked(documents, &self.matches.order);
+        let merged = merge.finish();
+        #[cfg(feature = "test-support")]
+        if std::env::var_os("AFT_BENCH_DOCUMENT_PHASES").is_some() {
+            eprintln!(
+                "document_phase grep_merge_ms={:.3}",
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        merged
     }
 }
 
@@ -47,11 +61,12 @@ struct Accumulator {
     files_searched: usize,
     files_with_matches: usize,
     rows: BTreeMap<(PathBuf, u32), GrepMatch>,
+    order: HashMap<PathBuf, FileOrder>,
 }
 
 pub use scope::PictureSelection;
 pub use scope::{is_plain, Omitted};
-pub use visit::{scan, scan_with_notes, DocumentReport, FilterDecision, PictureRead};
+pub use visit::{scan, scan_with_notes, CheckedStat, DocumentReport, FilterDecision, PictureRead};
 
 /// A grep matcher that shares the original-file access check and text read
 /// with passage ranking.
@@ -81,6 +96,10 @@ impl<'a> PatternMatches<'a> {
     }
 
     pub fn visit(&self, path: &Path, text: &DocumentText) {
+        self.visit_ordered(path, text, None);
+    }
+
+    fn visit_ordered(&self, path: &Path, text: &DocumentText, order: Option<FileOrder>) {
         let count = match_document(
             path,
             &text.text,
@@ -91,7 +110,7 @@ impl<'a> PatternMatches<'a> {
             self.deadline,
             &self.matches,
         );
-        self.note_counts(count);
+        self.note_counts(count, path, order);
     }
 
     pub fn visit_note(&self, path: &Path, text: &str) {
@@ -105,14 +124,17 @@ impl<'a> PatternMatches<'a> {
             self.deadline,
             &self.matches,
         );
-        self.note_counts(count);
+        self.note_counts(count, path, None);
     }
 
-    fn note_counts(&self, count: usize) {
+    fn note_counts(&self, count: usize, path: &Path, order: Option<FileOrder>) {
         let mut matches = self.matches.lock();
         matches.total += count;
         matches.files_searched += 1;
         matches.files_with_matches += usize::from(count > 0);
+        if let Some(order) = order.filter(|_| count > 0) {
+            matches.order.insert(path.to_path_buf(), order);
+        }
     }
 
     pub fn into_rows(self) -> (Vec<GrepMatch>, usize, usize) {
@@ -139,7 +161,7 @@ pub fn search(
     pattern: &CompiledPattern,
     deadline: Instant,
     probe: impl Fn(&Path, Instant) -> std::io::Result<Option<aft_base::native_stat::NativeStat>> + Sync,
-    open: impl Fn(&Path, Instant) -> std::io::Result<Option<aft_base::native_stat::NativeStat>> + Sync,
+    open: impl Fn(&Path, Instant) -> std::io::Result<Option<CheckedStat>> + Sync,
     read: impl Fn(
             &Path,
             &Path,
@@ -172,7 +194,7 @@ pub fn search(
                 FilterDecision::Reject(Default::default())
             }
         },
-        |path, text| matches.visit(path, text),
+        |path, text, order| matches.visit_ordered(path, text, order),
         None::<fn(&Path, &str)>,
         true,
     )?;

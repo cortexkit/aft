@@ -40,9 +40,8 @@ lists, the text cache limit, and ordinary RPC time budgets are unchanged.
 
 For admission checks, give `build.py --documents 100000` to bring the number
 of document candidates (not total files) to 100,000 by adjusting the email
-count. Give `measure.py --neighbor --settle-seconds 60` to sample `read` in a
-small project opened by another session of the same AFT process during fill,
-and sample current AFT RSS after a minute of idle. With
+count. The `read` probe runs in the project being filled. Give `measure.py
+--settle-seconds 60` to also sample current AFT RSS after a minute of idle. With
 `AFT_BENCH_DOCUMENT_PHASES=1`, the `test-support` binary logs list
 read/parse and candidate discovery/sort wall times. The per-file phases add time
 across parallel workers; do not sum them into an RPC wall time.
