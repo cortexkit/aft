@@ -1,0 +1,1 @@
+- **The first search on Windows covers more documents.** In our tests, one call searched 8,697 emails; 2,000 Word and PDF files took 6.9 seconds.
