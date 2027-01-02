@@ -21,7 +21,8 @@ from build import ADDED, CHANGE, FREQUENT, RARE, email
 
 
 CLOCK = os.sysconf("SC_CLK_TCK")
-FIELDS = ("success", "code", "search_ms", "files_searched", "total_matches", "total_results", "result_count",
+FIELDS = ("success", "code", "message", "search_ms", "files_searched", "files_examined", "entries_examined",
+          "files_read_directly", "index_status", "total_matches", "total_results", "result_count",
           "documents_pending", "documents_unreadable", "documents_over_limit", "document_walk_incomplete",
           "documents_partly_searched", "document_errors", "document_meaning", "complete", "search_index")
 READY = re.compile(r"the text of documents is ready.*candidates=(\d+).*cloud_only=(\d+).*over_limit=(\d+).*ms=(\d+)")
@@ -80,12 +81,17 @@ def milliseconds(seconds):
 def proc_stats(pid):
     base = Path("/proc", str(pid))
     try:
-        stat = (base / "stat").read_text().rsplit(")", 1)[1].split()
+        raw = (base / "stat").read_text()
+        stat = raw.rsplit(")", 1)[1].split()
+        image = raw[raw.index("(") + 1:raw.rindex(")")]
         status = (base / "status").read_text()
         peak = re.search(r"^VmHWM:\s+(\d+)", status, re.M)
         rss = re.search(r"^VmRSS:\s+(\d+)", status, re.M)
-        command = (base / "cmdline").read_bytes().split(b"\0")
-        return int(stat[11]) + int(stat[12]), int(peak[1]) if peak else 0, int(rss[1]) if rss else 0, command
+        try:
+            command = (base / "cmdline").read_bytes().split(b"\0")
+        except PermissionError:
+            command = []
+        return int(stat[11]) + int(stat[12]), int(peak[1]) if peak else 0, int(rss[1]) if rss else 0, command, image
     except (OSError, IndexError, ValueError):
         return None
 
@@ -97,11 +103,23 @@ def children(pid):
     except OSError:
         return set()
     result = set()
+    has_children_file = False
     for thread in threads:
         try:
             result.update(map(int, (thread / "children").read_text().split()))
+            has_children_file = True
         except OSError:
             pass
+    if not has_children_file:
+        for task in Path("/proc").iterdir():
+            if not task.name.isdecimal():
+                continue
+            try:
+                ppid = int((task / "stat").read_text().rsplit(")", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                continue
+            if ppid == pid:
+                result.add(int(task.name))
     return result
 
 
@@ -159,12 +177,14 @@ class Bridge:
     def sample(self):
         pid = self.proc.pid
         while not self.ended.is_set():
+            image = None
             if row := proc_stats(pid):
                 self.aft = (row[0], row[1], max(self.aft[2], row[2]))
+                image = row[4]
             total_rss = 0
             for child in children(pid):
                 row = proc_stats(child)
-                if row and b"--aft-document-reader" in row[3]:
+                if row and (b"--aft-document-reader" in row[3] or (not row[3] and row[4] == image)):
                     self.readers[child] = row[:2]
                     total_rss += row[2]
             self.reader_rss = max(self.reader_rss, total_rss)
@@ -447,8 +467,11 @@ def measure(args, emit, fixture=None):
                 for i in count():
                     reply = grep(bridge, f"{label}_{i}", word, i == 0, **params)
                     elapsed = now() - started
-                    if reply.get("total_matches") == desired or elapsed >= args.wait:
-                        emit(label, {"observed": reply.get("total_matches"), "expected": desired,
+                    observed = reply.get("total_matches")
+                    if desired == 0 and reply.get("code") == "path_not_found":
+                        observed = 0
+                    if observed == desired or elapsed >= args.wait:
+                        emit(label, {"observed": observed, "expected": desired,
                                      "elapsed_ms": milliseconds(elapsed), "requests": i + 1})
                         break
                     time.sleep(1)
