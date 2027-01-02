@@ -72,7 +72,6 @@ pub(super) fn process_owners(blocks_in_use: Option<u64>) -> (Value, u64) {
         ),
         (
             "callgraph_files",
-            "unpublished_overlay_contents",
             aft_index::data_layer::owner_memory::callgraph_files_memory(),
         ),
         ("applicability_root_metrics", applicability_metrics),
@@ -190,6 +189,7 @@ mod tests {
             "path_names",
             "vector_indexes",
             "callgraph_files",
+            "unpublished_overlay_contents",
             "inspect_file_metrics",
             "applicability_completed_snapshots",
             "shell_task_records",
