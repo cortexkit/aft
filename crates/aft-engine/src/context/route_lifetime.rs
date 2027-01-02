@@ -52,7 +52,6 @@ impl AppContext {
         self.rerank_slot.suspend();
         crate::lsp_install::unbind_context(&self.app, self);
         self.repeat_breaker.clear();
-        self.symbol_prewarm.forget_calls();
     }
 
     #[doc(hidden)]
@@ -65,11 +64,6 @@ impl AppContext {
     #[doc(hidden)]
     pub fn wait_for_document_lists(lists: Vec<std::sync::mpsc::Receiver<()>>) {
         crate::data_layer::runtime::DataCheckout::wait_for_document_lists(lists);
-    }
-
-    /// Notes that a session called a tool on this root. Waits for nothing.
-    pub fn note_tool_call(&self) {
-        self.symbol_prewarm.note_call();
     }
 
     /// Standing ownership exempts a root from idle artifact eviction only. It
@@ -102,9 +96,6 @@ impl AppContext {
     fn sync_background_callgraph_refresh(&self) {
         if let Some(checkout) = self.data_checkout.lock().as_ref() {
             checkout.set_background_refresh(self.background_callgraph_refresh_allowed());
-        }
-        if self.background_callgraph_refresh_allowed() {
-            self.symbol_prewarm.release();
         }
     }
 

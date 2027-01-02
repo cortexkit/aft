@@ -1454,9 +1454,6 @@ pub(super) async fn handle_tool_call_with_capabilities(
         if let Some(meta) = live_roots.get_mut(&identity.root) {
             route_census::note_tool_call(meta, route_id, Instant::now());
         }
-        if let Some(ctx) = executor.actor_context(&identity.root) {
-            ctx.note_tool_call();
-        }
     }
 
     if matches!(bare_name.as_str(), "bash" | "powershell") {

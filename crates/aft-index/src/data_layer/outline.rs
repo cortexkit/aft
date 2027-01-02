@@ -16,15 +16,12 @@
 //! the checkout's recorded stat evidence still proves a file's content, by
 //! the rule the store's own binds trust, the file is not read either.
 
-mod symbol_prewarm;
+mod symbol_source;
 #[doc(hidden)]
 pub mod tables;
 
-#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub use symbol_prewarm::already_claimed_for_test;
-#[doc(hidden)]
-pub use symbol_prewarm::{fill_owed, root_bound, SymbolPrewarm};
+pub use symbol_source::{bind_symbol_source, symbols_published};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -162,7 +159,45 @@ pub fn stored_symbols(view: &CheckoutView, file: &Path) -> Option<Arc<Vec<Symbol
         return None;
     }
     let table = stored_table(view, &relative, &path).ok()??;
-    Some(Arc::clone(&table.symbols))
+    table.symbols()
+}
+
+fn snapshot_symbols(
+    view: &CheckoutView,
+    file: &Path,
+    snapshot: &crate::parser::ParsedFile,
+) -> Option<Arc<Vec<Symbol>>> {
+    let (relative, path) = member(view, file)?;
+    let record = view.unchanged_record(&relative)?;
+    if path.file_name() != file.file_name() || !parsed_as(&path, &record.language) {
+        return None;
+    }
+    let (size, hash, content) = source_facts(&snapshot.source, snapshot.content_hash());
+    if content != record.content {
+        return None;
+    }
+    verified_table(view, &relative, record, size, hash)
+        .ok()??
+        .symbols()
+}
+
+/// A fresh count from the publication, without keeping the file's table hot.
+pub fn stored_symbol_count(view: &CheckoutView, file: &Path) -> Option<usize> {
+    let (relative, path) = member(view, file)?;
+    let record = view.unchanged_record(&relative)?;
+    if path.file_name() != file.file_name() || !parsed_as(&path, &record.language) {
+        return None;
+    }
+    if !stat_proves_content(&path, record) {
+        let (_, _, content) = source_key(&path)?;
+        if content != record.content {
+            return None;
+        }
+    }
+    let key = super::content::record_key(record.content, &record.language);
+    tables::shared()
+        .count(key)
+        .or_else(|| view.outline_count(&relative).ok().flatten())
 }
 
 /// The name of `file` in `view`, relative to the root with `/` separators, and
@@ -234,32 +269,30 @@ fn stored_table(
     let key = crate::data_layer::content::record_key(record.content, &record.language);
     // The checkout's stat evidence proves the file still holds the bytes
     // its record was read from: a shared table needs no read of the file.
-    if record.kind.has_content()
-        && aft_store::stat::observe(path)
-            .ok()
-            .flatten()
-            .is_some_and(|now| record.stat.proves_unchanged(&now))
-    {
+    if stat_proves_content(path, record) {
         if let Some(table) = tables::shared().get(key) {
             return Ok(Some(table));
         }
     }
     // A parse reads the file as UTF-8 text and fails otherwise, so a file
     // that is not text is left to fail the same way.
-    let Ok(source) = crate::parser::read_source(path) else {
+    let Some((size, content_hash, content)) = source_key(path) else {
         return Ok(None);
-    };
-    // The cache's content hash is the bytes' BLAKE3 hash up to its size cap,
-    // and a content key is the first half of the same hash.
-    let content_hash = crate::parser::content_hash_for_source(&source);
-    let content = if source.len() as u64 > crate::cache_freshness::CONTENT_HASH_SIZE_CAP {
-        ContentKey::of(source.as_bytes())
-    } else {
-        ContentKey::from_digest(aft_store::ids::Digest128::from_hash(&content_hash))
     };
     if content != record.content {
         return Ok(None);
     }
+    verified_table(view, relative, record, size, content_hash)
+}
+
+fn verified_table(
+    view: &CheckoutView,
+    relative: &[u8],
+    record: &aft_store::checkout::PathRecord,
+    size: u64,
+    content_hash: blake3::Hash,
+) -> Result<Option<Arc<ContentSymbols>>, DataError> {
+    let key = super::content::record_key(record.content, &record.language);
     if let Some(table) = tables::shared().get(key) {
         return Ok(Some(table));
     }
@@ -277,9 +310,34 @@ fn stored_table(
     Ok(Some(tables::shared().share(
         key,
         symbols,
-        source.len() as u64,
+        size,
         content_hash,
     )))
+}
+
+fn stat_proves_content(path: &Path, record: &aft_store::checkout::PathRecord) -> bool {
+    record.kind.has_content()
+        && aft_store::stat::observe(path)
+            .ok()
+            .flatten()
+            .is_some_and(|now| record.stat.proves_unchanged(&now))
+}
+
+fn source_key(path: &Path) -> Option<(u64, blake3::Hash, ContentKey)> {
+    let source = crate::parser::read_source(path).ok()?;
+    let hash = crate::parser::content_hash_for_source(&source);
+    Some(source_facts(&source, hash))
+}
+
+fn source_facts(source: &str, hash: blake3::Hash) -> (u64, blake3::Hash, ContentKey) {
+    let size = source.len() as u64;
+    // The cache's content hash is capped; a content key always hashes all bytes.
+    let content = if size > crate::cache_freshness::CONTENT_HASH_SIZE_CAP {
+        ContentKey::of(source.as_bytes())
+    } else {
+        ContentKey::from_digest(aft_store::ids::Digest128::from_hash(&hash))
+    };
+    (size, hash, content)
 }
 
 /// Inserts a file's table into `cache` while it is at `generation`.

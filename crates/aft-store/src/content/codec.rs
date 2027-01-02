@@ -183,7 +183,12 @@ impl<'a> Decoder<'a> {
     }
 
     pub fn string(&mut self) -> Result<String, DecodeError> {
+        self.visit_string(|_| ())
+    }
+
+    pub(super) fn visit_string(&mut self, visit: impl FnOnce(&str)) -> Result<String, DecodeError> {
         let value = self.str()?;
+        visit(value);
         Ok(if self.keep_strings {
             value.to_owned()
         } else {

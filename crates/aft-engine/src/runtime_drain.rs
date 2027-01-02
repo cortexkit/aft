@@ -402,13 +402,11 @@ pub fn standalone_root_configured(ctx: &AppContext) {
         ctx.request_standalone_watcher_reconcile();
     }
     crate::data_layer::runtime::root_bound(ctx);
-    crate::data_layer::outline::root_bound(ctx, ctx.subc_lifecycle_admission());
 }
 
 pub fn drain_deferred_configure_maintenance(ctx: &AppContext) {
     (configure::hooks().drain)(ctx);
     crate::data_layer::runtime::root_bound(ctx);
-    crate::data_layer::outline::root_bound(ctx, ctx.subc_lifecycle_admission());
 }
 
 /// Once per configure of a standalone AFT: the root's checkout binds and

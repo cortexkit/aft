@@ -15,6 +15,7 @@ impl SymbolCache {
     pub fn take_for_reset(&mut self) -> Self {
         let empty = Self {
             generation: self.generation.wrapping_add(1),
+            stored: self.stored.clone(),
             ..Self::new()
         };
         std::mem::replace(self, empty)

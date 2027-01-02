@@ -4136,7 +4136,6 @@ fn drain_configure_tail(ctx: &AppContext, allow_step_aside: bool) -> bool {
             // Indexing the root must not wait for the remaining batches.
             state.root_bound_before_scan_ended = true;
             aft_engine::data_layer::runtime::root_bound(ctx);
-            aft_engine::data_layer::outline::root_bound(ctx, ctx.subc_lifecycle_admission());
         }
         if scan_waits || crate::executor::current_actor_writer_waiting() {
             state.replay_retry_cutoff = None;

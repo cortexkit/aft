@@ -104,7 +104,7 @@ fn trigram_ready(state: &TrigramReadiness) -> bool {
 
 fn symbol_ready(state: &SymbolReadiness) -> bool {
     state.status == SymbolIndexStatus::Ready
-        && state.snapshot.is_some()
+        && (state.published || state.snapshot.is_some())
         && !state.evicted
         && !state.lock_contended
 }
@@ -150,6 +150,7 @@ fn symbol_reason(state: &SymbolReadiness) -> String {
         SymbolIndexStatus::Failed(code) => format!("failed:{code}"),
         _ if state.evicted
             || (state.status == SymbolIndexStatus::Ready
+                && !state.published
                 && state.snapshot.is_none()
                 && !state.lock_contended) =>
         {

@@ -23,7 +23,11 @@ mod cached_symbols;
 mod data_langs;
 mod file_language;
 mod freshness;
-pub use cached_symbols::{cached_symbol_count_shared, fresh_cached_symbols};
+use cached_symbols::stored_source;
+pub use cached_symbols::{
+    cached_symbol_count_shared, fresh_cached_symbols, stored_symbol_count_shared,
+    StoredSymbolSource,
+};
 pub use file_language::dynamic_language_for_extension;
 mod grammar_selection;
 pub(crate) mod hlsl;
@@ -835,6 +839,7 @@ fn cached_query_for(lang: LangId) -> Result<Option<&'static Query>, AftError> {
 }
 }
 
+mod snapshot_symbols;
 mod source_read;
 pub use source_read::read_source;
 
@@ -1048,12 +1053,12 @@ thread_local! {
     pub static CACHE_REFRESH_TEST_BARRIERS: std::cell::RefCell<Option<(std::sync::Arc<std::sync::Barrier>, std::sync::Arc<std::sync::Barrier>)>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Shared symbol cache that can be pre-warmed in a background thread
-/// and read by all parser instances.
+/// Shared symbol cache and optional checkout-backed lookup for parser instances.
 #[derive(Clone, Default)]
 pub struct SymbolCache {
     entries: SymbolEntries,
     generation: u64,
+    stored: Option<Arc<dyn StoredSymbolSource>>,
     // Revisions distinguish real entry changes from successful parses that reuse cached data.
     mutation_revision: u64,
 }
@@ -1169,7 +1174,7 @@ impl SymbolCache {
                 && cached.content.content_hash == content.content_hash
                 && (content.content_hash != cache_freshness::zero_hash()
                     || extra.stamp.is_some() && cached.stamp() == extra.stamp)
-                && cached.content.symbols == content.symbols
+                && cached.content.symbols() == content.symbols()
         });
         if same {
             // Same content: keep what was already derived from it. A
@@ -1212,11 +1217,13 @@ impl SymbolCache {
     pub fn get(&self, path: &Path, _mtime: SystemTime) -> Option<Vec<Symbol>> {
         self.entries.get(path).and_then(|cached| {
             let content = &cached.content;
-            fresh_file_stamp(path, cached.stamp(), content.size, content.content_hash).map(|_| {
-                #[cfg(any(test, feature = "test-support"))]
-                work_counters::OWNED_SYMBOL_COPIES.with(|count| count.set(count.get() + 1));
-                content.symbols.as_ref().clone()
-            })
+            fresh_file_stamp(path, cached.stamp(), content.size, content.content_hash).and_then(
+                |_| {
+                    #[cfg(any(test, feature = "test-support"))]
+                    work_counters::OWNED_SYMBOL_COPIES.with(|count| count.set(count.get() + 1));
+                    content.symbols().map(|symbols| symbols.as_ref().clone())
+                },
+            )
         })
     }
 
@@ -1233,7 +1240,7 @@ impl SymbolCache {
     ) -> Option<usize> {
         self.entries.get(path).and_then(|cached| {
             let content = &cached.content;
-            (cached.mtime == mtime && content.size == size).then_some(content.symbols.len())
+            (cached.mtime == mtime && content.size == size).then_some(content.len())
         })
     }
 
@@ -1279,7 +1286,7 @@ impl SymbolCache {
 
     /// A copy of `path`'s entry, to use after the cache's lock is released.
     fn cached(&self, path: &Path) -> Option<CachedSymbols> {
-        self.entries.get(path).map(|entry| entry.cached())
+        self.entries.get(path).and_then(|entry| entry.cached())
     }
 }
 
@@ -1528,58 +1535,6 @@ impl FileParser {
         })
     }
 
-    /// Reuse a validated request snapshot rather than reopening its source.
-    pub fn extract_symbols_from_snapshot(
-        &mut self,
-        path: &Path,
-        parsed: &ParsedFile,
-    ) -> Result<Arc<Vec<Symbol>>, AftError> {
-        let cached = self
-            .symbol_cache
-            .read()
-            .map_err(|_| AftError::ParseError {
-                message: "symbol cache lock poisoned".into(),
-            })?
-            .cached(path);
-        let symbols = match cached {
-            Some(cached)
-                if cached.size == parsed.size
-                    && cached.content_hash == parsed.content_hash
-                    && (parsed.content_hash != cache_freshness::zero_hash()
-                        || parsed.stamp.is_some() && cached.stamp == parsed.stamp) =>
-            {
-                cached.symbols
-            }
-            _ => Arc::new(navigation_symbols::extract(
-                &parsed.source,
-                &parsed.tree,
-                parsed.lang,
-            )?),
-        };
-        let modules = parsed.modules.clone();
-        let mut cache = self
-            .symbol_cache
-            .write()
-            .map_err(|_| AftError::ParseError {
-                message: "symbol cache lock poisoned".into(),
-            })?;
-        if self
-            .symbol_cache_generation
-            .is_none_or(|generation| cache.generation == generation)
-        {
-            let content =
-                ContentSymbols::private(Arc::clone(&symbols), parsed.size, parsed.content_hash);
-            let extra = Extra {
-                stamp: parsed.stamp,
-                modules,
-                outline_facts: None,
-            };
-            let has_error = Some(parsed.tree.root_node().has_error());
-            cache.insert_entry(path, parsed.mtime, content, has_error, extra);
-        }
-        Ok(symbols)
-    }
-
     /// The syntax verdict recorded with a still-fresh cache entry for `path`:
     /// `Some(true)` when the file had syntax errors. `None` when there is no
     /// entry, the entry has no verdict, or the file changed since.
@@ -1651,7 +1606,7 @@ impl FileParser {
             })?
             .entries
             .get(path)
-            .filter(|entry| Arc::ptr_eq(&entry.content.symbols, &symbols))
+            .filter(|entry| entry.content.points_to(&symbols))
             .and_then(|entry| entry.extra()?.modules.clone());
         if let Some(modules) = modules {
             return Ok((symbols, modules));
@@ -1848,7 +1803,9 @@ impl FileParser {
                     return Ok((cached.symbols, false, true));
                 }
             }
-
+            if let Some(symbols) = stored_source(&self.symbol_cache).and_then(|s| s.symbols(path)) {
+                return Ok((symbols, false, true));
+            }
             let source = read_source(path).map_err(|e| AftError::FileNotFound {
                 path: format!("{}: {}", path.display(), e),
             })?;
@@ -1902,9 +1859,7 @@ impl FileParser {
 
     /// Drop one local parse tree while preserving its shared extracted symbols.
     ///
-    /// Whole-corpus prewarming visits each file once, so retaining finished trees
-    /// only increases its peak memory. Other parsing operations keep the default
-    /// tree-cache reuse behavior unless they explicitly call this method.
+    /// Multi-file readers can discard finished trees to limit peak memory.
     pub fn evict_parse_tree(&mut self, path: &Path) {
         self.cache.remove(path);
     }

@@ -392,7 +392,7 @@ impl Runner {
             Pool::Build if request_id == BUILD_REQUEST => Turn::Build {
                 waiters: Arc::clone(&self.waiters),
             },
-            Pool::Build | Pool::Fill | Pool::Symbols | Pool::Documents => Turn::InOrder,
+            Pool::Build | Pool::Fill | Pool::Documents => Turn::InOrder,
         }
     }
 

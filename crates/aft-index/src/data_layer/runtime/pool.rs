@@ -14,6 +14,7 @@
 //! checkout is queued there at once. Builds take long, so the oldest job in
 //! the queue gets a turn after [`OVERTAKES`] builds went before it.
 
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -31,8 +32,6 @@ pub(in crate::data_layer) enum Pool {
     Documents,
     /// Call-graph refreshes and rescans after edits: short, and wanted soon.
     Refresh,
-    /// Filling a root's symbol cache from the store's records.
-    Symbols,
 }
 
 /// What decides when a queued job starts.
@@ -54,8 +53,6 @@ pub(in crate::data_layer) enum Turn {
     /// The refresh pool's comparison after a watcher's start, which no call
     /// ever waits for.
     AfterWatcherStart,
-    /// Before the others once a tool call has reached the root.
-    Symbols { called: Arc<AtomicBool> },
 }
 
 impl Turn {
@@ -64,7 +61,6 @@ impl Turn {
         match self {
             Turn::InOrder | Turn::AfterWatcherStart => false,
             Turn::Build { waiters } | Turn::Checkout { waiters, .. } => waiters.any(),
-            Turn::Symbols { called } => called.load(Ordering::SeqCst),
         }
     }
 }
@@ -77,7 +73,7 @@ impl Pool {
     pub(super) fn cap(self) -> usize {
         match self {
             Pool::Build => crate::data_layer::checkout::COLD_BUILD_CAP,
-            Pool::Fill | Pool::Symbols => 2,
+            Pool::Fill => 2,
             Pool::Documents => 1,
             Pool::Refresh => 4,
         }
@@ -88,13 +84,11 @@ impl Pool {
         static FILL: parking_lot::Mutex<PoolState> = parking_lot::Mutex::new(PoolState::new());
         static DOCUMENTS: parking_lot::Mutex<PoolState> = parking_lot::Mutex::new(PoolState::new());
         static REFRESH: parking_lot::Mutex<PoolState> = parking_lot::Mutex::new(PoolState::new());
-        static SYMBOLS: parking_lot::Mutex<PoolState> = parking_lot::Mutex::new(PoolState::new());
         match self {
             Pool::Build => &BUILD,
             Pool::Fill => &FILL,
             Pool::Documents => &DOCUMENTS,
             Pool::Refresh => &REFRESH,
-            Pool::Symbols => &SYMBOLS,
         }
     }
 
@@ -338,7 +332,7 @@ impl PoolState {
         self.queue.iter().position(|(turn, _)| match turn {
             Turn::AfterWatcherStart => unasked + 1 < cap && after_start == 0,
             Turn::Checkout { refresh, .. } => unasked + 1 < cap && (!refresh || refreshes == 0),
-            Turn::InOrder | Turn::Build { .. } | Turn::Symbols { .. } => true,
+            Turn::InOrder | Turn::Build { .. } => true,
         })
     }
 }
@@ -565,31 +559,5 @@ mod tests {
         release.store(true, Ordering::SeqCst);
         let ended = (0..JOBS).map(|_| ended.recv_timeout(limit).unwrap());
         assert_eq!(ended.filter(|ok| *ok).count(), JOBS - 1);
-    }
-
-    #[test]
-    fn symbols_of_a_called_root_go_before_the_ones_nobody_called() {
-        let called = (0..4)
-            .map(|_| Arc::default())
-            .collect::<Vec<Arc<AtomicBool>>>();
-        let (started, order) = std::sync::mpsc::channel();
-        let mut state = PoolState::new();
-        for (index, called) in called.iter().enumerate() {
-            let started = started.clone();
-            state.queue.push_back((
-                Turn::Symbols {
-                    called: Arc::clone(called),
-                },
-                Box::new(move || started.send(index).unwrap()),
-            ));
-        }
-        called[2].store(true, Ordering::Release);
-        for _ in 0..4 {
-            let (place, job) = state.admit(1).unwrap();
-            assert!(state.admit(1).is_none());
-            job();
-            state.leave(place);
-        }
-        assert_eq!(order.try_iter().collect::<Vec<_>>(), [2, 0, 1, 3]);
     }
 }

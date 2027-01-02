@@ -2042,7 +2042,6 @@ pub struct AppContext {
     standing_artifact_exempt: AtomicBool,
     /// Reconciled from the daemon's installed routes, never from root paths.
     worker_only_routes: AtomicBool,
-    symbol_prewarm: Arc<crate::data_layer::outline::SymbolPrewarm>,
     project_folder_index_held: AtomicBool,
     cold_build_limiter: RwLock<Arc<crate::cold_build_limiter::ColdBuildLimiter>>,
     /// This root's checkout in the data layer that replaces the views and
@@ -2585,7 +2584,6 @@ impl AppContext {
             heavy_root_work_allowed: Arc::clone(&heavy_root_work_allowed),
             standing_artifact_exempt: AtomicBool::new(false),
             worker_only_routes: AtomicBool::new(false),
-            symbol_prewarm: Arc::default(),
             project_folder_index_held: AtomicBool::new(false),
             cold_build_limiter: RwLock::new(crate::cold_build_limiter::global_limiter()),
             data_checkout: parking_lot::Mutex::new(None),
@@ -5149,6 +5147,7 @@ impl AppContext {
                 Ok(checkout) => {
                     *self.data_bind_failure.lock() = None;
                     checkout.follow_read_deny(self.read_deny_source());
+                    crate::data_layer::outline::bind_symbol_source(&self.symbol_cache(), &checkout);
                     // Status pushes follow the data layer's builds and
                     // refreshes. Only a context its transport owns can push.
                     let context = self
@@ -5195,6 +5194,7 @@ impl AppContext {
             .as_ref()
             .is_some_and(|pinned| Arc::ptr_eq(pinned, &checkout))
         {
+            crate::data_layer::outline::bind_symbol_source(&self.symbol_cache(), &checkout);
             *slot = Some(checkout);
         }
         self.data_checkout_pinned.store(true, Ordering::Release);

@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf, MAIN_SEPARATOR};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aft_store::heap::{hash_table_bytes, COUNTS};
@@ -29,12 +29,17 @@ pub struct ContentSymbols {
     /// Shared so a lookup can take the symbols under the cache's read lock
     /// with a reference-count bump, and copy them only after the lock is
     /// released and only if the entry turns out to be fresh.
-    pub symbols: Arc<Vec<Symbol>>,
+    symbols: SymbolPayload,
     pub size: u64,
     pub content_hash: blake3::Hash,
     /// The process counts this once where every checkout's cache finds it
     /// (see [`Self::shared`]); a cache leaves it out of its own estimate.
     shared: bool,
+}
+
+enum SymbolPayload {
+    Owned(Arc<Vec<Symbol>>),
+    Borrowed(Weak<Vec<Symbol>>, usize),
 }
 
 impl ContentSymbols {
@@ -43,7 +48,7 @@ impl ContentSymbols {
     /// any cache holds them.
     pub fn shared(symbols: Arc<Vec<Symbol>>, size: u64, content_hash: blake3::Hash) -> Arc<Self> {
         Arc::new(Self {
-            symbols,
+            symbols: SymbolPayload::Owned(symbols),
             size,
             content_hash,
             shared: true,
@@ -53,11 +58,45 @@ impl ContentSymbols {
     /// Symbols one cache holds and counts.
     pub fn private(symbols: Arc<Vec<Symbol>>, size: u64, content_hash: blake3::Hash) -> Arc<Self> {
         Arc::new(Self {
-            symbols,
+            symbols: SymbolPayload::Owned(symbols),
             size,
             content_hash,
             shared: false,
         })
+    }
+
+    pub(super) fn borrowed(
+        symbols: &Arc<Vec<Symbol>>,
+        size: u64,
+        content_hash: blake3::Hash,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            symbols: SymbolPayload::Borrowed(Arc::downgrade(symbols), symbols.len()),
+            size,
+            content_hash,
+            shared: false,
+        })
+    }
+
+    pub fn symbols(&self) -> Option<Arc<Vec<Symbol>>> {
+        match &self.symbols {
+            SymbolPayload::Owned(symbols) => Some(Arc::clone(symbols)),
+            SymbolPayload::Borrowed(symbols, _) => symbols.upgrade(),
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match &self.symbols {
+            SymbolPayload::Owned(symbols) => symbols.len(),
+            SymbolPayload::Borrowed(_, len) => *len,
+        }
+    }
+
+    pub(super) fn points_to(&self, symbols: &Arc<Vec<Symbol>>) -> bool {
+        match &self.symbols {
+            SymbolPayload::Owned(own) => Arc::ptr_eq(own, symbols),
+            SymbolPayload::Borrowed(weak, _) => weak.as_ptr() == Arc::as_ptr(symbols),
+        }
     }
 
     /// The bytes of one of these beyond the symbols in it.
@@ -134,6 +173,7 @@ pub(super) struct CachedSymbols {
     pub(super) size: u64,
     pub(super) content_hash: blake3::Hash,
     pub(super) symbols: Arc<Vec<Symbol>>,
+    pub(super) borrowed: bool,
     pub(super) modules: Option<Arc<Vec<RustModule>>>,
     pub(super) has_error: Option<bool>,
     pub(super) outline_facts: Option<Arc<OutlineParseFacts>>,
@@ -186,22 +226,24 @@ impl Entry {
         self.extra().and_then(|extra| extra.stamp)
     }
 
-    pub(super) fn cached(&self) -> CachedSymbols {
+    pub(super) fn cached(&self) -> Option<CachedSymbols> {
+        let symbols = self.content.symbols()?;
         let Extra {
             stamp,
             modules,
             outline_facts,
         } = self.extra().cloned().unwrap_or_default();
-        CachedSymbols {
+        Some(CachedSymbols {
             mtime: self.mtime,
             stamp,
             size: self.content.size,
             content_hash: self.content.content_hash,
-            symbols: Arc::clone(&self.content.symbols),
+            symbols,
+            borrowed: matches!(self.content.symbols, SymbolPayload::Borrowed(..)),
             modules,
             has_error: self.has_error,
             outline_facts,
-        }
+        })
     }
 
     pub(super) fn change_extra(&mut self, change: impl FnOnce(&mut Extra)) {
@@ -217,8 +259,10 @@ impl Entry {
         let content = if self.content.shared {
             0
         } else {
-            usize_to_u64(ContentSymbols::OWN_BYTES)
-                .saturating_add(symbols_estimated_bytes(&self.content.symbols))
+            usize_to_u64(ContentSymbols::OWN_BYTES).saturating_add(match &self.content.symbols {
+                SymbolPayload::Owned(symbols) => symbols_estimated_bytes(symbols),
+                SymbolPayload::Borrowed(_, _) => 0,
+            })
         };
         content.saturating_add(self.extra_bytes())
     }
@@ -345,7 +389,7 @@ impl SymbolEntries {
 
     /// Puts `entry` in place of the one `path` had.
     pub(super) fn insert(&mut self, path: &Path, entry: Entry) {
-        self.symbols = self.symbols.saturating_add(entry.content.symbols.len());
+        self.symbols = self.symbols.saturating_add(entry.content.len());
         self.bytes = self.bytes.saturating_add(entry.bytes());
         let previous = match self.key(path) {
             Key::Below(name) => {
@@ -387,7 +431,7 @@ impl SymbolEntries {
 
     /// Takes an entry that left the maps out of the totals.
     fn forget(&mut self, entry: &Entry) {
-        self.symbols = self.symbols.saturating_sub(entry.content.symbols.len());
+        self.symbols = self.symbols.saturating_sub(entry.content.len());
         self.bytes = self.bytes.saturating_sub(entry.bytes());
     }
 
@@ -418,7 +462,7 @@ impl SymbolEntries {
             entries()
                 .map(|entry| &entry.content)
                 .chain(self.settled.iter().map(|(_, _, content)| content))
-                .map(|content| content.symbols.len())
+                .map(|content| content.len())
                 .sum(),
             entries().map(Entry::bytes).sum::<u64>()
                 + self
@@ -526,7 +570,7 @@ mod tests {
             "./src/.hidden/a.rs",
         ] {
             let found = entries.get(&root.join(same)).expect(same);
-            assert_eq!(found.content.symbols.len(), 2);
+            assert_eq!(found.content.len(), 2);
         }
         for other in ["src/.hidden", "src/hidden/a.rs", "a.rs"] {
             assert!(entries.get(&root.join(other)).is_none(), "{other}");

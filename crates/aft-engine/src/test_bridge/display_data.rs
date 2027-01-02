@@ -305,14 +305,6 @@ pub mod outline {
         outline::prewarm(view, cache, generation, stop).map(Prewarm)
     }
 
-    pub fn already_claimed_for_test(
-        cache: &SharedSymbolCache,
-        generation: u64,
-        root: &Path,
-    ) -> bool {
-        outline::already_claimed_for_test(cache, generation, root)
-    }
-
     pub fn complete_rust_outline(
         symbols: Vec<OutlineSymbol>,
         surface: &Surface,

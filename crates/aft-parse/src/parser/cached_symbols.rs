@@ -6,8 +6,26 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use super::{fresh_file_stamp, SharedSymbolCache};
+use super::{fresh_file_stamp, ParsedFile, SharedSymbolCache, SymbolCache};
 use crate::symbols::Symbol;
+
+/// Reads published symbols without putting them in a checkout's private cache.
+pub trait StoredSymbolSource: Send + Sync {
+    fn symbols(&self, path: &Path) -> Option<Arc<Vec<Symbol>>>;
+    fn snapshot_symbols(&self, path: &Path, snapshot: &ParsedFile) -> Option<Arc<Vec<Symbol>>>;
+    fn symbol_count(&self, path: &Path) -> Option<usize>;
+}
+
+impl SymbolCache {
+    /// The source must not keep the checkout alive after it is unbound.
+    pub fn set_stored_source(&mut self, source: Option<Arc<dyn StoredSymbolSource>>) {
+        self.stored = source;
+    }
+}
+
+pub(super) fn stored_source(cache: &SharedSymbolCache) -> Option<Arc<dyn StoredSymbolSource>> {
+    cache.read().ok()?.stored.clone()
+}
 
 /// The symbol table `cache` holds for `path`, shared rather than copied, when
 /// it still describes the file on disk. `None` means the caller must parse.
@@ -35,8 +53,12 @@ pub fn cached_symbol_count_shared(
     current
         .entries
         .get(path)
-        .filter(|entry| Arc::ptr_eq(&entry.content.symbols, &cached.symbols))
+        .filter(|entry| entry.content.points_to(&cached.symbols))
         .map(|_| cached.symbols.len())
+}
+
+pub fn stored_symbol_count_shared(cache: &SharedSymbolCache, path: &Path) -> Option<usize> {
+    stored_source(cache)?.symbol_count(path)
 }
 
 #[cfg(test)]

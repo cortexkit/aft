@@ -4398,65 +4398,7 @@ impl CheckoutView {
     }
 }
 
-/// Outline's symbols for one file, from its stored content record.
-impl CheckoutView {
-    /// The record of the file at `path` (relative to the root,
-    /// `/`-separated) in the view's current state, when the file has not
-    /// changed since the publication and is in a parsed language: the files
-    /// whose published records [`outline_symbols`](Self::outline_symbols)
-    /// reads.
-    pub(crate) fn unchanged_record(&self, path: &[u8]) -> Option<&aft_store::checkout::PathRecord> {
-        let published = self.published.state.get(path)?;
-        let current = self.current_state().get(path)?;
-        (current.content == published.content
-            && current.language == published.language
-            && super::content::is_parsed_language(&published.language))
-        .then_some(current)
-    }
-
-    /// The symbols outline lists for the file at `path` (relative to the
-    /// root, `/`-separated), as the record of its published content holds
-    /// them, with that content's key. `None` when the path
-    /// changed since the publication, is not parsed, or its record holds no
-    /// outline. The file on disk may still have moved on: compare its bytes
-    /// with the key before using the symbols.
-    ///
-    /// # Errors
-    ///
-    /// When the record cannot be read.
-    pub(crate) fn outline_symbols(
-        &self,
-        path: &[u8],
-    ) -> Result<Option<super::outline::StoredOutline>, DataError> {
-        let Some(published) = self.unchanged_record(path) else {
-            return Ok(None);
-        };
-        let key = crate::data_layer::content::record_key(published.content, &published.language);
-        for segment in self.published.segments.iter().rev() {
-            let Some(content) = ContentSegment::open(segment).map_err(DataError::store)? else {
-                continue;
-            };
-            let Some(ordinal) = content.find(key).map_err(DataError::store)? else {
-                continue;
-            };
-            #[cfg(any(test, all(unix, feature = "test-support")))]
-            super::outline::note_record_read();
-            let record = content.record(ordinal).map_err(DataError::store)?;
-            let RecordBody::Parsed { surface, body } = record.data else {
-                return Ok(None);
-            };
-            return Ok(body.outline.map(|symbols| super::outline::StoredOutline {
-                content: published.content,
-                symbols: if published.language == "rust" {
-                    super::content::complete_rust_outline(symbols, &surface)
-                } else {
-                    symbols
-                },
-            }));
-        }
-        Ok(None)
-    }
-}
+mod outline_records;
 
 #[doc(hidden)]
 pub use super::todo_counts::{PathTodoCounts, PathTodos, TodoSummary};

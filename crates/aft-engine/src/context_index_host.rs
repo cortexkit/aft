@@ -215,12 +215,6 @@ impl IndexHost for AppContext {
     ) -> Option<Arc<crate::data_layer::dead_code_snapshot::CallgraphSnapshot>> {
         self.inspect_manager().try_callgraph_projection_snapshot()
     }
-    fn symbol_cache(&self) -> SharedSymbolCache {
-        self.symbol_cache()
-    }
-    fn symbol_prewarm(&self) -> &Arc<crate::data_layer::outline::SymbolPrewarm> {
-        &self.symbol_prewarm
-    }
 }
 
 impl ReadPolicy for AppContext {
