@@ -7,6 +7,7 @@ from pathlib import Path
 import runpy
 import shutil
 import subprocess
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -60,6 +61,25 @@ class BackgroundScanTests(unittest.TestCase):
             self.assertTrue(SCAN["check"](aft, ROOT, ROOT))
         sent = list(map(json.loads, aft.stdin.getvalue().splitlines()))
         self.assertEqual([frame["command"] for frame in sent], ["configure", "grep", "grep"])
+
+    def test_a_reader_that_ends_late_is_waited_for_and_one_that_stays_fails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp) / "check"
+            folder.mkdir()
+            real, held = shutil.rmtree, [PermissionError("in use"), PermissionError("in use")]
+
+            def rmtree(path):
+                if held:
+                    raise held.pop()
+                real(path)
+
+            with patch("shutil.rmtree", rmtree), patch("time.sleep"):
+                SCAN["remove"](folder)
+            self.assertFalse(folder.exists())
+            folder.mkdir()
+            with patch("shutil.rmtree", side_effect=PermissionError("in use")), patch("time.sleep"):
+                with self.assertRaisesRegex(SystemExit, "still uses the check's folder 0 seconds after"):
+                    SCAN["remove"](folder, 0)
 
     def test_only_a_confirmed_and_unrecovered_download_failure_is_retryable(self):
         network = "ONNX Runtime install failed error=ONNX Runtime HTTP request failed"
