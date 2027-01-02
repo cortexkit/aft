@@ -116,7 +116,7 @@ def check(aft, base, project):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description="Check background scan reading with the shipped AFT binary.")
     parser.add_argument("program", type=Path, help="path to the built AFT executable")
     program = parser.parse_args().program.resolve()
     try:

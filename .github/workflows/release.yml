@@ -1376,6 +1376,7 @@ jobs:
       - e2e-darwin-x64
       - e2e-win32-x64
       - e2e-linux-x64
+      - e2e-linux-arm64-scans
       - installer-assets
       - step-from-release
     steps:
