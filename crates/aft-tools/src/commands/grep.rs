@@ -157,6 +157,9 @@ thread_local! {
     static AFTER_SEARCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+mod deadline_tests;
+
 fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     let pattern = match req.params.get("pattern").and_then(|value| value.as_str()) {
         Some(pattern) => pattern,
@@ -408,6 +411,9 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             hook();
         }
     });
+    if file_roots.len() < scope.roots.len() {
+        grep_executor::preserve_walk_at_read_deadline(&mut result, false);
+    }
     let scope_probe_started = std::time::Instant::now();
     let walk_incomplete = result.walk_truncated
         || result.skipped_foreign_mounts > 0
