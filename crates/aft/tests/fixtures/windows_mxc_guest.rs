@@ -29,6 +29,11 @@ fn main() -> io::Result<()> {
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => { println!("WRITE_DENIED"); 31 }
             Err(error) => return Err(error),
         },
+        "file-changes" => file_changes(Path::new(&args[1])),
+        "temp-file-changes" => {
+            let folder = tempfile_changes_fixture()?;
+            file_changes(&folder)
+        },
         "connect" => {
             let endpoint = args[1].parse::<SocketAddr>().unwrap();
             match TcpStream::connect_timeout(&endpoint, Duration::from_secs(3)) {
@@ -132,6 +137,38 @@ fn main() -> io::Result<()> {
         _ => panic!("unknown MXC guest test mode"),
     };
     std::process::exit(code);
+}
+
+fn tempfile_changes_fixture() -> io::Result<std::path::PathBuf> {
+    let folder = std::env::temp_dir();
+    for name in ["overwrite.txt", "delete.txt", "move.txt"] {
+        std::fs::write(folder.join(name), b"original")?;
+    }
+    Ok(folder)
+}
+
+fn file_changes(folder: &Path) -> i32 {
+    let overwrite = folder.join("overwrite.txt");
+    let delete = folder.join("delete.txt");
+    let source = folder.join("move.txt");
+    let destination = folder.join("moved.txt");
+    let add = folder.join("added.txt");
+    let mut failures = 0;
+    for (operation, path, result) in [
+        ("overwrite", &overwrite, std::fs::write(&overwrite, b"changed")),
+        ("delete", &delete, std::fs::remove_file(&delete)),
+        ("move", &source, std::fs::rename(&source, &destination)),
+        ("add", &add, std::fs::write(&add, b"new")),
+    ] {
+        match result {
+            Ok(()) => println!("{operation} OK"),
+            Err(error) => {
+                eprintln!("{operation} {}: {error}", path.display());
+                failures += 1;
+            }
+        }
+    }
+    failures
 }
 
 /// Ask an ssh agent pipe to list keys and report what came back.

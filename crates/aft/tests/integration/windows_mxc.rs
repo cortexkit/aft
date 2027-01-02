@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 #[path = "windows_mxc/secrets.rs"]
 mod secrets;
+#[path = "windows_mxc/balanced_delete.rs"]
+mod balanced_delete;
 
 const SESSION: &str = "windows-mxc-integration";
 
@@ -65,6 +67,18 @@ impl Fixture {
         shell: &OsStr,
         env_provider: Option<Value>,
     ) -> AftProcess {
+        self.configure_profile(deny_egress, memory, shell, env_provider, "strict", &[])
+    }
+
+    fn configure_profile(
+        &self,
+        deny_egress: bool,
+        memory: u64,
+        shell: &OsStr,
+        env_provider: Option<Value>,
+        level: &str,
+        write_allow: &[PathBuf],
+    ) -> AftProcess {
         let mut env = vec![("SHELL", shell)];
         if let Some(home) = &self.home {
             env.extend([
@@ -86,7 +100,7 @@ impl Fixture {
         }
         let mut config = json!({
             "bash": bash,
-            "sandbox": {"profile": {"head":"strict", "worker":"strict"}, "read_deny": [self.project.join("blocked.txt")]},
+            "sandbox": {"profile": {"head":level, "worker":level}, "read_deny": [self.project.join("blocked.txt")], "write_allow": write_allow},
         });
         if let Some(env_provider) = env_provider {
             config["shell"] = json!({"env_provider": env_provider});
