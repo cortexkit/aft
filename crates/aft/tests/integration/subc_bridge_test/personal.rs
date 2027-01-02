@@ -574,6 +574,39 @@ fn personal_trial_patch_rechecks_every_file_before_the_first_write() {
     );
 }
 
+#[test]
+fn personal_trial_patch_asks_with_a_cut_diff_when_the_patch_is_large() {
+    run_subc_bridge_test(
+        "personal_trial_patch_asks_with_a_cut_diff_when_the_patch_is_large",
+        Duration::from_secs(60),
+        |input| async move {
+            let FakeDaemonSession {
+                mut stream, root1, ..
+            } = open_fake_daemon_session(input).await;
+            bind(&mut stream, &root1).await;
+            let large = root1.join("large.txt");
+            let tail = root1.join("tail.txt");
+            std::fs::write(&large, format!("{}\n", "é".repeat(150_000))).unwrap();
+            std::fs::write(&tail, "second\n").unwrap();
+            let patch = "*** Begin Patch\n*** Delete File: large.txt\n*** Delete File: tail.txt\n*** End Patch";
+            send(&mut stream, 411, "patch", json!({"patchText":patch}), None).await;
+            let (approval, request) = question(&mut stream).await;
+            assert_eq!(request["permission"], "edit");
+            assert_eq!(request["patterns"], json!(["large.txt", "tail.txt"]));
+            let diff = request["metadata"]["diff"].as_str().unwrap();
+            assert!(diff.contains("large.txt"));
+            assert!(diff.ends_with("2 files not shown in full (diff truncated)"));
+            assert!((250 * 1024..=256 * 1024).contains(&diff.len()));
+            assert!(large.is_file() && tail.is_file());
+            allow(&mut stream, approval).await;
+            assert!(!tool_result_is_error(&terminal(&mut stream, 411).await));
+            assert!(!large.exists() && !tail.exists());
+            send_connection_goodbye(&mut stream).await;
+        },
+        |_, _, _| {},
+    );
+}
+
 fn shell_rule_denial_for_harness(name: &'static str, harness: &'static str) {
     run_subc_bridge_test(
         name,

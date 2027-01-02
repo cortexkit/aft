@@ -10,7 +10,9 @@ use std::{
 };
 
 const DIFF_LIMIT: usize = 256 * 1024;
-const TRUNCATED: &str = "\n... (diff truncated)";
+// Leave space for the marker, including the decimal file count. Appending it
+// must not cut a preceding file that the omitted count did not include.
+const DIFF_MARK_SPACE: usize = 80;
 pub const STALE_APPROVAL: &str = "personal_approval_stale";
 
 #[derive(Clone)]
@@ -178,6 +180,10 @@ pub(super) fn active() -> bool {
     STAGE.with_borrow(Option::is_some)
 }
 
+pub(super) fn previewing() -> bool {
+    STAGE.with_borrow(|stage| matches!(stage, Some(Stage::Preview(_))))
+}
+
 /// Capture or compare all the file observations made by one edit plan before
 /// it touches any file. The writer still checks the same versions under lock.
 pub(super) fn versions<'a>(
@@ -243,43 +249,67 @@ pub(super) fn attach_preview_diff(
     before: &str,
     after: &str,
 ) {
-    if !STAGE.with_borrow(|stage| matches!(stage, Some(Stage::Preview(_)))) {
+    if !previewing() {
         crate::edit::attach_preview_diff(result, params, file, before, after);
         return;
     }
-    // Permission questions carry a single diff. Ordinary tool responses have a
-    // shared budget for multiple copies and omit the entire diff at that limit.
-    let mut diff = DiffPrefix(String::new());
-    let rendered = write!(
-        diff,
-        "Index: {file}\n===================================================================\n"
-    )
-    .and_then(|()| {
-        if before == after {
-            write!(diff, "--- {file}\n+++ {file}\n")
-        } else {
-            write!(
-                diff,
-                "{}",
-                crate::edit::construct_diff(before, after)
-                    .unified_diff()
-                    .header(file, file)
-            )
-        }
-    });
-    if rendered.is_err() {
-        diff.0
-            .truncate(diff.0.floor_char_boundary(DIFF_LIMIT - TRUNCATED.len()));
-        diff.0.push_str(TRUNCATED);
-    }
-    result["preview_diff"] = serde_json::Value::String(diff.0);
+    let mut diff = QuestionDiff::default();
+    diff.text(file, file, file, before, after);
+    result["preview_diff"] = diff.finish().into();
 }
 
+/// A question carries one copy of the diff. Keep its prefix rather than using
+/// the smaller all-or-nothing budget for agent-facing preview responses.
+#[derive(Default)]
+pub(super) struct QuestionDiff {
+    prefix: DiffPrefix,
+    omitted: usize,
+}
+
+impl QuestionDiff {
+    pub(super) fn text(&mut self, file: &str, old: &str, new: &str, before: &str, after: &str) {
+        self.file(|sink| {
+            write!(
+                sink,
+                "Index: {file}\n===================================================================\n"
+            )?;
+            if before == after {
+                writeln!(sink, "--- {old}\n+++ {new}")
+            } else {
+                write!(
+                    sink,
+                    "{}",
+                    crate::edit::construct_diff(before, after)
+                        .unified_diff()
+                        .header(old, new)
+                )
+            }
+        });
+    }
+
+    pub(super) fn file(&mut self, render: impl FnOnce(&mut dyn Write) -> fmt::Result) {
+        if self.omitted != 0 || render(&mut self.prefix).is_err() {
+            self.omitted += 1;
+        }
+    }
+
+    pub(super) fn finish(mut self) -> String {
+        if self.omitted != 0 {
+            let count = self.omitted;
+            let noun = if count == 1 { "file" } else { "files" };
+            let mark = format!("\n... {count} {noun} not shown in full (diff truncated)");
+            self.prefix.0.push_str(&mark);
+        }
+        self.prefix.0
+    }
+}
+
+#[derive(Default)]
 struct DiffPrefix(String);
 
 impl fmt::Write for DiffPrefix {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        let remaining = DIFF_LIMIT - self.0.len();
+        let remaining = DIFF_LIMIT - DIFF_MARK_SPACE - self.0.len();
         if text.len() <= remaining {
             self.0.push_str(text);
             Ok(())

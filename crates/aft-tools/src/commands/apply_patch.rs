@@ -920,6 +920,15 @@ fn build_preview_response(
     let mut document_files = Vec::new();
     let mut patches = Vec::new();
     let mut budget = edit::DiffBudget::new(1);
+    let mut question_diff =
+        super::edit_approval::previewing().then(super::edit_approval::QuestionDiff::default);
+    let mut render = |file: &str, before: &str, after: &str| {
+        if let Some(diff) = &mut question_diff {
+            diff.text(file, file, file, before, after);
+        } else {
+            patches.push(budget.render(file, before, after));
+        }
+    };
     let filepath = affected_rel
         .first()
         .cloned()
@@ -953,7 +962,7 @@ fn build_preview_response(
                     return Response::from_error(&req.id, &error);
                 }
                 let after = ensure_trailing_newline(contents);
-                patches.push(budget.render(&display_slash(&resolved_hunk.source.abs), "", &after));
+                render(&display_slash(&resolved_hunk.source.abs), "", &after);
                 virtual_files.insert(resolved_hunk.source.abs.clone(), Some(after));
             }
             Hunk::Delete { path } => {
@@ -966,7 +975,7 @@ fn build_preview_response(
                     Ok(content) => content,
                     Err(error) => return Response::error(&req.id, "invalid_request", error),
                 };
-                patches.push(budget.render(&display_slash(&resolved_hunk.source.abs), &before, ""));
+                render(&display_slash(&resolved_hunk.source.abs), &before, "");
                 virtual_files.insert(resolved_hunk.source.abs.clone(), None);
             }
             Hunk::Update {
@@ -1035,7 +1044,7 @@ fn build_preview_response(
                         virtual_documents.insert(source.clone(), document);
                     }
                 }
-                patches.push(budget.render(&display_slash(&target.abs), &before, &after));
+                render(&display_slash(&target.abs), &before, &after);
                 if resolved_hunk.move_dest.is_some() {
                     virtual_files.insert(resolved_hunk.source.abs.clone(), None);
                 }
@@ -1044,7 +1053,7 @@ fn build_preview_response(
         }
     }
 
-    let mut preview_diff = String::new();
+    let mut preview_diff = question_diff.map_or_else(String::new, |diff| diff.finish());
     for (index, patch) in patches.into_iter().enumerate() {
         if index > 0 {
             budget.separator(&mut preview_diff, "\n");
