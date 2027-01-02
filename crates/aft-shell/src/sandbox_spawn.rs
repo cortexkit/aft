@@ -127,14 +127,14 @@ use credential_floor::add_relaxed_cargo_credential_denies;
 mod launcher_image;
 mod level_policy;
 pub use level_policy::*;
-
+#[cfg(test)]
+mod delete_rule;
 #[cfg(unix)]
 mod linux_mount_policy;
 #[cfg(any(unix, windows))]
 mod protected_folders;
 #[cfg(unix)]
 use linux_mount_policy::{build_relaxed_profile, configured_shell_read_denies};
-
 mod plan_access;
 
 pub mod remote;

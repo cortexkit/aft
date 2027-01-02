@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-#[path = "windows_mxc/secrets.rs"]
-mod secrets;
 #[path = "windows_mxc/balanced_delete.rs"]
 mod balanced_delete;
+#[path = "windows_mxc/secrets.rs"]
+mod secrets;
 
 const SESSION: &str = "windows-mxc-integration";
 
