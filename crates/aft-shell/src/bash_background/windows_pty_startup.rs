@@ -57,7 +57,11 @@ impl StartupFilter {
                     break;
                 }
             }
-            match cmd_title(bytes) {
+            let title = match self.echo {
+                Some(_) => cmd_title(bytes),
+                None => late_title(bytes),
+            };
+            match title {
                 Title::Cmd(len) => offset += len,
                 Title::Incomplete => break,
                 Title::Other => {
@@ -81,6 +85,28 @@ enum Title {
     Cmd(usize),
     Incomplete,
     Other,
+}
+
+/// The console can send the gate's title, and a control before it, only after
+/// the gate's echo. The command may begin with the same control, so that
+/// belongs to the gate only if the gate's title follows.
+fn late_title(bytes: &[u8]) -> Title {
+    let mut controls = 0;
+    for _ in STARTUP_CONTROLS {
+        let rest = &bytes[controls..];
+        match STARTUP_CONTROLS.iter().find(|code| rest.starts_with(code)) {
+            Some(control) => controls += control.len(),
+            None => break,
+        }
+    }
+    let rest = &bytes[controls..];
+    if STARTUP_CONTROLS.iter().any(|code| code.starts_with(rest)) {
+        return Title::Incomplete;
+    }
+    match cmd_title(rest) {
+        Title::Cmd(len) => Title::Cmd(controls + len),
+        title => title,
+    }
 }
 
 fn cmd_title(bytes: &[u8]) -> Title {
@@ -141,6 +167,20 @@ mod tests {
         let mut bytes = b"\x1b[6n\x1b[?9001h\x1b[?1004h\x1b[m\x1b]0;C:\\Windows\\system32\\cmd.exe\x07\x1b[?25haft-memory-ready\r\n\x1b]0;Administrator: C:\\Windows\\system32\\cmd.exe\x07".to_vec();
         bytes.extend_from_slice(payload);
         assert_every_split(&bytes, payload);
+    }
+
+    #[test]
+    fn windows_pty_startup_removes_a_title_that_comes_after_the_echo() {
+        let gate = b"\x1b[?9001haft-memory-ready\r\n";
+        let title = b"\x1b[?25h\x1b]0;Administrator: C:\\Windows\\system32\\cmd.exe\x07";
+        assert_every_split(&[&gate[..], title, b"hi\r\n"].concat(), b"hi\r\n");
+        for payload in [
+            &b"\x1b[?25hhi\r\n"[..],
+            b"\x1b[?25h",
+            b"\x1b[?25h\x1b]0;editor\x07",
+        ] {
+            assert_every_split(&[&gate[..], payload].concat(), payload);
+        }
     }
 
     #[test]
