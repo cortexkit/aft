@@ -99,14 +99,12 @@ through `aft_engine::test_bridge` with `aft-engine/test-support`.
 or a route call in subc mode. Both use the pipeline in `aft-tools`: map
 arguments and path aliases to a native command, run the handler, format the
 result on the server, and append alerts and the status bar. List results use
-the truncation envelope in `crates/aft-base/src/list_envelope.rs`, whose
-trailer reads `shown N of M <unit> (<reason>) · narrow: <knobs>`.
+the truncation envelope in `crates/aft-base/src/list_envelope.rs`.
 
 **Tool-provider role.** `crates/aft-subc/src/subc/tool_provider.rs` serves
 `role.describe`, `tool.catalog`, `tool.views`, `tool.call`, `tool.withdraw`,
-and `late_results`. The preset (`head`, `worker`, `reader`) selects the tools;
-when the runner names the model, GPT gets `apply_patch` and other models get
-`edit` and `write`. The worker's catalog fetch freezes remote execution and
+and `late_results`. The preset (`head`, `worker`, `reader`) and the model the
+runner names select the tools. The worker's catalog fetch freezes remote execution and
 sibling checkout settings for that bind identity and scope. The call ledger
 makes keyed replies available as late results after a restart. Long calls
 send keepalives; background completions go only to the launching caller.
@@ -156,16 +154,17 @@ Parent-folder sessions query child checkouts; standing roots are indexed
 independently of sessions.
 
 **Documents.** `read`, `outline` and `zoom` work on the extracted text of Word,
-Excel, PowerPoint, EPUB, email and PDF files. `grep` and `search` look into a
-document that is named or matched by `include`, and into all documents in
-folders confirmed to be outside a Git repository. `edit`, `write` and `patch`
-change Word and Excel files through that text, and the reader process proves
-each change before AFT writes it. On a Mac, a second confined process reads
-scanned PDF pages. `aft-documents` owns text and source locations; AFT
-passes opened, hashed bytes to a separate, bounded reader process. Compressed
-text is cached by content, format and reader version outside the project index
-families. A per-checkout list (`crates/aft-index/src/document_list/`) lets
-`grep` skip documents that cannot match; it never grants read access.
+Excel, PowerPoint, OpenDocument, EPUB, email and PDF files. `grep` and `search`
+look into a document that is named or matched by `include`, and into all
+documents in folders outside a Git repository, where `search` also ranks
+passages by meaning (`crates/aft-index/src/document_plane/`) unless
+`semantic.documents` is off. `edit`, `write` and `patch` change Word and Excel
+files through that text, and the reader process proves each change before AFT
+writes it. A second process reads scanned PDF pages and pictures on macOS,
+Linux and Windows unless `documents.scans` is off. `aft-documents` reads and
+edits in a separate, bounded process that gets opened, hashed bytes. A
+per-checkout list (`crates/aft-index/src/document_list/`) lets `grep` skip
+documents that cannot match; it never grants read access.
 
 **Edit, patch, and hashline.** `aft-edit` provides the shared snapshot, mutate,
 diff, and validate path for writes, edits, and refactors, and runs configured
@@ -207,8 +206,7 @@ them.
 local command can use SSH keys, git credentials or a sudo password without
 seeing them. Each use needs a daemon approval or saved rule. `aft-shell` holds
 the material (per-call ssh agent, git proxy route, direct sudo outside the
-sandbox) and masks output. Remote and PTY commands are ineligible, and the
-bash `sudo` argument needs a foreground command. Separately, on macOS and Linux
+sandbox) and masks output. Separately, on macOS and Linux
 a command of the form `<program> <args> <<< '{{ck-secret:label}}'` can, once
 approved, hand that program a vault password on stdin.
 
@@ -260,8 +258,7 @@ belong to its agent rather than the chat (`backup/namespace.rs`).
 
 **Health and alerts.** `aft-inspect` ingests authoritative LSP diagnostics.
 `aft-tools` tracks what is new per session and root, appends reminders and the
-status bar to tool results, and warns about repeat calls. The management
-operation `health.digest` returns current counts with freshness evidence. The
+status bar to tool results, and warns about repeat calls. The
 subc health report exposes readiness, memory, and anything keeping an idle
 root from being reclaimed.
 
