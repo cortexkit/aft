@@ -262,7 +262,6 @@ pub mod outline {
     use crate::data_layer::{checkout, content, outline};
     use crate::parser::SharedSymbolCache;
     use aft_store::content::{OutlineSymbol, Surface};
-    use std::path::Path;
 
     #[derive(Debug, PartialEq, Eq)]
     pub struct Prewarm(outline::Prewarm);

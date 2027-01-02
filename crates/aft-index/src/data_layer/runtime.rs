@@ -2447,12 +2447,6 @@ impl DataCheckout {
         }
     }
 
-    /// Whether only workers' routes bind the root (see
-    /// [`Self::set_background_refresh`]).
-    pub(in crate::data_layer) fn only_workers(&self) -> bool {
-        !self.work.background_refresh.load(Ordering::SeqCst)
-    }
-
     /// Records the watcher's changed `paths` (absolute).
     #[doc(hidden)]
     pub fn note_paths(&self, paths: &[PathBuf]) {
