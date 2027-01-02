@@ -1207,7 +1207,7 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
             for step in release_steps(job):
                 run = step.get("run", "")
                 # --dry-run must follow directly, so no other command on the line can supply it.
-                publishes = re.search(r"\b(?:cargo|npm) publish\b(?! --dry-run )", run) or "publish-crates.sh" in run
+                publishes = re.search(r"\b(?:cargo|npm) publish\b(?! --dry-run )", run) or re.search(r"\bpublish-(?:crates|npm)\.sh\b", run)
                 mutates_release = re.search(r"\b(?:gh release (?:create|upload|edit)|git (?:push|tag))\b", run)
                 external_action = "github-releases-to-discord@" in step.get("uses", "")
                 if publishes or mutates_release or external_action:
