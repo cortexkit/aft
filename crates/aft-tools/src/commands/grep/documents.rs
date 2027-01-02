@@ -402,7 +402,9 @@ mod tests {
         use std::time::{Duration, SystemTime};
 
         let dir = tempfile::tempdir().unwrap();
-        let root = crate::policy_path::policy_path(dir.path());
+        // The saved list header uses the canonical path spelling,
+        // including the verbatim path prefix on Windows.
+        let root = dir.path().canonicalize().unwrap();
         let path = root.join("mixed.pdf");
         let bytes = b"%PDF-1.4\nfixture for cached native and scanned text";
         std::fs::write(&path, bytes).unwrap();
@@ -456,9 +458,12 @@ mod tests {
         assert_eq!(reply.data["total_matches"], 1, "{:?}", reply.data);
 
         let list = DocumentList::load(&cache, &root);
+        let stamp = NativeStat::read(&path).unwrap();
         let saved = list
-            .known(Path::new("mixed.pdf"), &NativeStat::read(&path).unwrap())
-            .unwrap();
+            .known(Path::new("mixed.pdf"), &stamp)
+            .unwrap_or_else(|| {
+                panic!("grep did not save a usable entry at {root:?} for {stamp:?}")
+            });
         assert_eq!(
             json!(saved),
             json!(DocumentIdentity::from_native_text(key, &native))
