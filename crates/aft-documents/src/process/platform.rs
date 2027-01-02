@@ -24,6 +24,15 @@ pub(super) fn configure(command: &mut Command) {
     }
 }
 
+/// Lowers a reader for background work. A confined reader may not do it itself:
+/// the kernel's filter ends its work at `setpriority`. It has one thread, which
+/// is what `PRIO_PROCESS` means on Linux. A child that has just died can't be
+/// lowered; the request that follows reports that.
+#[cfg(target_os = "linux")]
+pub(super) fn lower_priority(reader: &std::process::Child) {
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, reader.id(), 19) };
+}
+
 #[cfg(windows)]
 pub(super) fn configure(command: &mut Command) {
     use std::os::windows::process::CommandExt;

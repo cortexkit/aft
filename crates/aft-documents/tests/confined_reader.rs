@@ -64,7 +64,9 @@ fn main() -> ExitCode {
     );
     confined::every_format_is_read();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    confined::empty_picture_is_saved_without_starting_recognition();
+    for idle in [false, true] {
+        confined::empty_picture_is_saved_without_starting_recognition(idle);
+    }
     #[cfg(target_os = "macos")]
     confined::recogniser_box_denies_files_and_connections();
     #[cfg(target_os = "macos")]
@@ -127,11 +129,15 @@ mod confined {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub fn empty_picture_is_saved_without_starting_recognition() {
+    pub fn empty_picture_is_saved_without_starting_recognition(idle: bool) {
         use aft_documents::process::ScanInput;
         use image::{DynamicImage, GrayImage, ImageFormat, Luma};
         use std::sync::Arc;
 
+        if idle && !aft_documents::process::scans_can_fill() {
+            println!("confined_reader: on battery, so nothing is read in the background");
+            return;
+        }
         let directory = aft_base::private_storage::create_temp_dir_in(
             &std::env::temp_dir(),
             "aft-confined-picture",
@@ -163,7 +169,7 @@ mod confined {
                 bytes: &bytes,
                 base: Arc::clone(&base),
                 page: 1,
-                idle: false,
+                idle,
                 deadline: Instant::now() + Duration::from_secs(10),
                 #[cfg(target_os = "linux")]
                 prepare: |_| panic!("a white picture must not need a recogniser"),
@@ -171,12 +177,12 @@ mod confined {
                 model_storage: directory.path(),
             })
             .unwrap();
-        assert!(!finished.leaves_out_words());
+        assert!(!finished.leaves_out_words(), "in the background: {idle}");
         let again = reader.with_saved_scans(directory.path(), content, base);
         assert_eq!(finished, again);
         assert!(again.scan_candidates().next().is_none());
         assert!(again.parts.iter().all(|part| part.source.is_none()));
-        println!("confined_reader: a picture without ink was saved without recognition");
+        println!("confined_reader: a picture without ink was saved without recognition (in the background: {idle})");
     }
 
     #[cfg(target_os = "macos")]

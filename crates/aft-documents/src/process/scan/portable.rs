@@ -171,6 +171,8 @@ pub(in crate::process) fn draw_page(
     scan: ScanRequest,
     limits: Limits,
 ) -> io::Result<Picture> {
+    // On Linux AFT has lowered this reader already (`platform::lower_priority`).
+    #[cfg(windows)]
     if scan.idle {
         background_priority()?;
     }
