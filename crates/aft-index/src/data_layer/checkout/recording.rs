@@ -157,15 +157,16 @@ impl Checkout {
         &self,
         base: &CheckoutState,
         scopes: Option<&[Vec<u8>]>,
+        policy: &ScanPolicy,
     ) -> Result<RecordingScan, DataError> {
         let sink = ChangeSink::default();
+        let scan_error = super::comparison::scan_error;
         let (state, changed, updated) = if let Some(scopes) = scopes {
-            let scanned = scan_paths(&self.root, &self.layer.policy, base, scopes, &sink)
-                .map_err(|error| DataError::Scan(error.to_string()))?;
+            let scanned =
+                scan_paths(&self.root, policy, base, scopes, &sink).map_err(scan_error)?;
             (scanned.state, scanned.changed, Some(scanned.updated))
         } else {
-            let scanned = scan(&self.root, &self.layer.policy, Some(base), &sink)
-                .map_err(|error| DataError::Scan(error.to_string()))?;
+            let scanned = scan(&self.root, policy, Some(base), &sink).map_err(scan_error)?;
             let changed = changed_members(base, &scanned.state);
             (scanned.state, changed, None)
         };
@@ -477,43 +478,43 @@ impl Checkout {
         })
     }
 
-    /// Makes `state` the checkout's current state, recording each path in
-    /// `changed` (compared with `base`) as a change, with the files the scan
-    /// read in `read`.
+    /// Makes the scan's state current, recording its changes and their content.
     /// Returns `false`, applying nothing, when a publication served since
     /// `generation` replaced the one `base` came from.
     pub(super) fn apply_scan(
         &self,
         base: &CheckoutState,
         generation: u64,
-        state: CheckoutState,
-        changed: &[Vec<u8>],
-        updated: Option<&[Vec<u8>]>,
-        read: HashMap<Vec<u8>, Vec<u8>>,
-    ) -> bool {
+        (state, changed, updated, read): RecordingScan,
+        policy: &ScanPolicy,
+    ) -> Result<bool, DataError> {
+        let updated = updated.as_deref();
         if changed.is_empty()
             && updated.is_some_and(<[_]>::is_empty)
             && state.skipped_directories() == base.skipped_directories()
         {
-            return self
+            return Ok(self
                 .live
                 .read()
                 .expect("no panics while holding it")
                 .generation
-                == generation;
+                == generation);
         }
-        let scan = PreparedScan::new(base, state, changed, updated, read);
+        let scan = PreparedScan::new(base, state, &changed, updated, read);
         let mut live = self.write_live();
+        if policy.cancelled() {
+            return Err(DataError::Cancelled);
+        }
         if live.generation != generation {
-            return false;
+            return Ok(false);
         }
         scan.install(&mut live);
         self.touch_memory();
-        true
+        Ok(true)
     }
 }
 
-type RecordingScan = (
+pub(super) type RecordingScan = (
     CheckoutState,
     Vec<Vec<u8>>,
     Option<Vec<Vec<u8>>>,

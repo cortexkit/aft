@@ -2123,7 +2123,7 @@ pub struct AppContext {
     watcher_drains_in_flight: AtomicUsize,
     /// Advances when a watcher drain starts and when it ends.
     watcher_drain_activity: AtomicU64,
-    watcher_thread: parking_lot::Mutex<Option<WatcherThreadHandle>>,
+    watcher_thread: Arc<parking_lot::Mutex<Option<WatcherThreadHandle>>>,
     watcher_runtime_identity: parking_lot::Mutex<Option<WatcherRuntimeIdentity>>,
     watcher_counters: RwLock<Arc<WatcherCounters>>,
     lsp_manager: Arc<parking_lot::Mutex<LspManager>>,
@@ -2302,7 +2302,7 @@ impl Drop for AppContext {
         self.project_applicability.stop_waiting();
         self.subc_lifecycle
             .mark_unbound(self.configure_generation.as_ref());
-        if let Some(runtime) = self.watcher_thread.get_mut().take() {
+        if let Some(runtime) = { self.watcher_thread.lock().take() } {
             let root = self
                 .canonical_cache_root
                 .get_mut()
@@ -2635,7 +2635,7 @@ impl AppContext {
             deleted_root_cleanup: parking_lot::Mutex::new(None),
             watcher_drains_in_flight: AtomicUsize::new(0),
             watcher_drain_activity: AtomicU64::new(0),
-            watcher_thread: parking_lot::Mutex::new(None),
+            watcher_thread: Arc::default(),
             watcher_runtime_identity: parking_lot::Mutex::new(None),
             watcher_counters: RwLock::new(watcher_counters),
             lsp_rust_worker_policy,

@@ -46,12 +46,30 @@ const LATE_REPORTS: Duration = Duration::from_secs(5);
 
 /// The executor request of a comparison that follows a watcher's start.
 pub(super) const AFTER_WATCHER_START: &str = "data-layer-watcher-start-compare";
+pub(super) const WITHOUT_WATCHER: &str = "data-layer-unwatched-compare";
+
+const UNWATCHED_PAUSE: Duration = Duration::from_secs(3 * 60);
+
+struct FinishedComparison {
+    ended: Instant,
+    pause: Duration,
+}
+
+impl FinishedComparison {
+    fn new(started: Instant, ended: Instant) -> Self {
+        Self {
+            ended,
+            pause: UNWATCHED_PAUSE.max(ended.saturating_duration_since(started).saturating_mul(10)),
+        }
+    }
+}
 
 /// What the watcher can vouch for, and who waits for its word.
 #[derive(Default)]
 pub(super) struct Rebind {
     /// When the last scan of every file that has ended began.
     scanned: Option<Instant>,
+    last_comparison: Option<FinishedComparison>,
     /// When the root's newest watcher began to report, until a comparison
     /// for it starts.
     pub(super) watching: Option<Instant>,
@@ -62,6 +80,15 @@ pub(super) struct Rebind {
     /// Reports the changes a background comparison found, once late events
     /// have had time to arrive.
     late_reports: Option<crate::shared_timer::Timer>,
+    #[cfg(any(test, feature = "test-support"))]
+    unwatched_walk_gate: Option<UnwatchedWalkGate>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+struct UnwatchedWalkGate {
+    reached: crossbeam_channel::Sender<()>,
+    resume: crossbeam_channel::Receiver<()>,
+    checkpoints: std::sync::atomic::AtomicUsize,
 }
 
 impl Rebind {
@@ -69,8 +96,15 @@ impl Rebind {
     pub(super) fn scanned_at(scanned: Instant) -> Self {
         Self {
             scanned: Some(scanned),
+            last_comparison: Some(FinishedComparison::new(scanned, Instant::now())),
             ..Self::default()
         }
+    }
+
+    fn unwatched_due(&self, now: Instant) -> bool {
+        self.last_comparison
+            .as_ref()
+            .is_none_or(|last| now.saturating_duration_since(last.ended) > last.pause)
     }
 }
 
@@ -136,6 +170,7 @@ impl Work {
     pub(super) fn note_scanned(&self, scanned: Instant) {
         let mut rebind = self.rebind.lock();
         rebind.scanned = rebind.scanned.max(Some(scanned));
+        rebind.last_comparison = Some(FinishedComparison::new(scanned, Instant::now()));
     }
 
     /// Compares every file once the root's watcher reports, from `watching`
@@ -307,6 +342,71 @@ impl Work {
             });
     }
 
+    fn compare_without_watcher(
+        self: &Arc<Self>,
+        clock: impl Fn() -> Instant + Send + 'static,
+        still_unwatched: impl FnOnce() -> bool + Send + 'static,
+        cancelled: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
+        if !self.rebind.lock().unwatched_due(clock())
+            || self.comparing_in_background.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let flag = ClearOnDrop(Arc::clone(&self.comparing_in_background));
+        let work = Arc::clone(self);
+        self.runner.run_deferred(WITHOUT_WATCHER, Pool::Refresh, move || {
+            let _flag = flag;
+            let started = clock();
+            if cancelled()
+                || work.stopped.load(Ordering::Acquire)
+                || crate::executor::current_job_cancelled()
+                || !still_unwatched()
+                || work.rescanning.load(Ordering::Acquire)
+                || !work.rebind.lock().unwatched_due(started)
+                || work.checkout.state_now().is_none()
+            {
+                return;
+            }
+            let cancellation = aft_store::scan::ScanCancellation::new({
+                let work = Arc::clone(&work);
+                let job = crate::executor::current_job_cancellation();
+                #[cfg(any(test, feature = "test-support"))]
+                let gate = work.rebind.lock().unwatched_walk_gate.take();
+                move || {
+                    #[cfg(any(test, feature = "test-support"))]
+                    if let Some(gate) = &gate {
+                        if gate.checkpoints.fetch_add(1, Ordering::Relaxed) == 3 {
+                            let _ = gate.reached.send(());
+                            let _ = gate.resume.recv();
+                        }
+                    }
+                    cancelled()
+                        || work.stopped.load(Ordering::Acquire)
+                        || job.as_ref().is_some_and(|job| job.cancel_already_requested())
+                }
+            });
+            let compared = work.checkout.rescan_quietly(Some(cancellation));
+            let ended = clock();
+            work.rebind.lock().last_comparison = Some(FinishedComparison::new(started, ended));
+            let (files, changed) = compared.as_ref().map_or((0, 0), |scan| (scan.files, scan.changed.len()));
+            crate::slog_debug!(
+                "data layer unwatched comparison of {}: {files} file(s) compared, {changed} changed in {:?} ({})",
+                work.checkout.root().display(),
+                ended.saturating_duration_since(started),
+                if compared.is_ok() { "finished" } else { "not applied" }
+            );
+            // This scan cannot prove the watcher reported every later
+            // change or finish a separately requested loss recovery.
+            if changed != 0 {
+                if let Some(settle) = &work.settle {
+                    settle.note_change();
+                }
+                work.catch_up(Publish::WhenMany, false);
+            }
+        });
+    }
+
     /// Compares every file on one thread, without holding up a query, when
     /// the last whole comparison is old. A change it finds that nothing
     /// reported tells of a kind of change the watcher misses, so it is
@@ -402,6 +502,52 @@ impl Work {
                 self.checkout.root().display()
             );
         }
+    }
+}
+
+impl DataCheckout {
+    /// Compares the files after an answer from an unwatched checkout. Unlike
+    /// loss recovery, this leaves the current view available to exact readers
+    /// while the comparison runs.
+    #[doc(hidden)]
+    pub fn compare_without_watcher(
+        &self,
+        clock: impl Fn() -> Instant + Send + 'static,
+        still_unwatched: impl FnOnce() -> bool + Send + 'static,
+        cancelled: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
+        self.work
+            .compare_without_watcher(clock, still_unwatched, cancelled);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_unwatched_comparison_end_for_test(&self, ended: Instant) {
+        self.work.rebind.lock().last_comparison = Some(FinishedComparison::new(ended, ended));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn unwatched_comparison_in_flight_for_test(&self) -> bool {
+        self.work.comparing_in_background.load(Ordering::Acquire)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn hold_unwatched_walk_for_test(
+        &self,
+    ) -> (
+        crossbeam_channel::Receiver<()>,
+        crossbeam_channel::Sender<()>,
+    ) {
+        let (reached, entered) = crossbeam_channel::bounded(1);
+        let (release, resume) = crossbeam_channel::bounded(1);
+        self.work.rebind.lock().unwatched_walk_gate = Some(UnwatchedWalkGate {
+            reached,
+            resume,
+            checkpoints: Default::default(),
+        });
+        (entered, release)
     }
 }
 

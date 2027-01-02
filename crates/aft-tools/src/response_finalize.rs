@@ -1582,10 +1582,31 @@ pub fn attach_watcher_query_gap(response: &mut Response, pending: bool) {
     attach_watcher_gap(response, pending.then_some(WatcherQueryGap::Pending));
 }
 
+/// Answer from the current view before asking for a quiet comparison. The
+/// comparison is not part of this answer, even if it finishes quickly.
+#[doc(hidden)]
+pub fn finish_watcher_query(
+    ctx: &AppContext,
+    generation: u64,
+    response: &mut Response,
+    gap: Option<WatcherQueryGap>,
+) {
+    attach_watcher_gap(response, gap);
+    if gap == Some(WatcherQueryGap::Unavailable) && watcher_gap_applies(response) {
+        ctx.compare_unwatched_after_query(generation);
+    }
+}
+
+fn watcher_gap_applies(response: &Response) -> bool {
+    response.success
+        && !response.notices.side_copy_callgraph
+        && !response.notices.read_from_disk
+        && response.data.is_object()
+}
+
 pub fn attach_watcher_gap(response: &mut Response, gap: Option<WatcherQueryGap>) {
     let Some(gap) = gap else { return };
-    if !response.success || response.notices.side_copy_callgraph || response.notices.read_from_disk
-    {
+    if !watcher_gap_applies(response) {
         return;
     }
     if let Some(data) = response.data.as_object_mut() {

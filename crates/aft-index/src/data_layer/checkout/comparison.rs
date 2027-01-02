@@ -7,6 +7,18 @@ use super::*;
 /// files.
 pub(crate) const COMPARE_STAGE: &str = "compare";
 
+pub(crate) struct Compared {
+    pub(crate) files: usize,
+    pub(crate) changed: Vec<Vec<u8>>,
+}
+
+pub(super) fn scan_error(error: aft_store::scan::ScanError) -> DataError {
+    match error {
+        aft_store::scan::ScanError::Cancelled => DataError::Cancelled,
+        error => DataError::Scan(error.to_string()),
+    }
+}
+
 /// Whether the checkout's state may lack a change that a comparison with its
 /// files would find.
 #[derive(Default)]
@@ -93,33 +105,54 @@ impl Checkout {
     /// When the checkout cannot be scanned.
     pub fn rescan(&self) -> Result<usize, DataError> {
         self.rescan_under(&self.layer.policy)
-            .map(|changed| changed.len())
+            .map(|compared| compared.changed.len())
     }
 
     /// [`Self::rescan`] on one thread, for a comparison nobody waits for.
     /// Returns the paths that differed.
     pub(crate) fn rescan_on_one_thread(&self) -> Result<Vec<Vec<u8>>, DataError> {
+        self.rescan_quietly(None).map(|compared| compared.changed)
+    }
+
+    pub(crate) fn rescan_quietly(
+        &self,
+        cancellation: Option<aft_store::scan::ScanCancellation>,
+    ) -> Result<Compared, DataError> {
         self.rescan_under(&ScanPolicy {
             threads: 1,
+            cancellation,
             ..self.layer.policy.clone()
         })
     }
 
-    fn rescan_under(&self, policy: &ScanPolicy) -> Result<Vec<Vec<u8>>, DataError> {
+    fn rescan_under(&self, policy: &ScanPolicy) -> Result<Compared, DataError> {
         let Some(current) = self.state_now() else {
-            return Ok(Vec::new());
+            return Ok(Compared {
+                files: 0,
+                changed: Vec::new(),
+            });
         };
         note_source_work(&self.root, |work| work.comparisons += 1);
-        let scanned = scan(&self.root, policy, Some(&current), &ChangeSink::default())
-            .map_err(|error| DataError::Scan(error.to_string()))?;
+        let scanned =
+            scan(&self.root, policy, Some(&current), &ChangeSink::default()).map_err(scan_error)?;
         let changed = changed_members(&current, &scanned.state);
         let mut retry = changed.iter().cloned().collect::<BTreeSet<_>>();
         retry.extend(current.skipped_directories().keys().cloned());
         retry.extend(scanned.state.skipped_directories().keys().cloned());
         // Recording scans each path again under the same rules, so a change
         // recorded meanwhile is taken from the disk once more, not lost.
-        self.record_paths(&retry.into_iter().collect::<Vec<_>>())?;
-        Ok(changed)
+        // The quiet lane uses the same one-thread and cancellation policy
+        // for the second walk. Other rescans keep their normal recording policy.
+        let recording = if policy.cancellation.is_some() {
+            policy
+        } else {
+            &self.layer.policy
+        };
+        self.record_paths_under(&retry.into_iter().collect::<Vec<_>>(), false, recording)?;
+        Ok(Compared {
+            files: scanned.counters.files,
+            changed,
+        })
     }
 
     /// The state queries see now, or `None` before the first publication.

@@ -1305,6 +1305,7 @@ fn run_tool_call_with_origin(
             // Keep these clocks on the diagnostic path, not in response text.
             let outline_started =
                 (prepared.request.command == "outline" && phase_trace.is_some()).then(Instant::now);
+            let generation = app_ctx.configure_generation();
             let (watcher_gap, callgraph_pending) =
                 crate::response_finalize::query_pending(app_ctx, &prepared.request.command);
             let requester = callgraph_pending.as_ref().map(|_| {
@@ -1325,6 +1326,8 @@ fn run_tool_call_with_origin(
                 let mut response =
                     crate::commands::inspect::handle_inspect_tool_call(&prepared.request, app_ctx);
                 crate::commands::inspect::attach_tool_call_watcher_gap(
+                    app_ctx,
+                    generation,
                     &prepared.request,
                     &mut response,
                     watcher_gap,
@@ -1345,7 +1348,12 @@ fn run_tool_call_with_origin(
             glob_summary = glob_phases.and_then(|scope| scope.finish());
             response = crate::bounded_io::finish_response(response);
             if !is_inspect {
-                crate::response_finalize::attach_watcher_gap(&mut response, watcher_gap);
+                crate::response_finalize::finish_watcher_query(
+                    app_ctx,
+                    generation,
+                    &mut response,
+                    watcher_gap,
+                );
             }
             if let Some((req_id, session)) = &requester {
                 crate::response_finalize::attach_request_callgraph_pending_gaps(

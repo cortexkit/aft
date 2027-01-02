@@ -184,6 +184,146 @@ fn assert_unwatched_index_answer(ctx: &AppContext) {
     assert!(query_pending(ctx, "read").0.is_none());
 }
 
+fn unwatched_comparison_fixture() -> (tempfile::TempDir, tempfile::TempDir, AppContext) {
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    fs::write(
+        root.join("kept.ts"),
+        "export const originalMarker = true;\n",
+    )
+    .unwrap();
+    fs::write(root.join("another.ts"), "export const another = true;\n").unwrap();
+    let ctx = standalone(&root, storage.path());
+    let checkout = ctx.data_checkout().unwrap();
+    checkout.set_unwatched_comparison_end_for_test(Instant::now() - Duration::from_secs(181));
+    (project, storage, ctx)
+}
+
+fn refuse_unwatched_comparison_fixture_watcher(ctx: &AppContext) {
+    ctx.expect_project_watcher(ctx.configure_generation(), ctx.watcher_gap_epoch())
+        .unwrap()
+        .failed();
+}
+
+fn unwatched_comparison_grep(ctx: &AppContext) -> Response {
+    use crate::response_finalize::{finish_watcher_query, query_pending};
+    let req = serde_json::from_value(serde_json::json!({
+        "id": "unwatched-grep", "command": "grep", "pattern": "newOutsideMarker",
+    }))
+    .unwrap();
+    let generation = ctx.configure_generation();
+    let (gap, _) = query_pending(ctx, "grep");
+    let mut response = crate::commands::grep::handle_grep(&req, ctx);
+    assert!(response.success, "{response:?}");
+    assert!(!response.notices.read_from_disk, "{response:?}");
+    finish_watcher_query(ctx, generation, &mut response, gap);
+    response
+}
+
+fn wait_for_unwatched_comparison(checkout: &crate::data_layer::runtime::DataCheckout) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while checkout.unwatched_comparison_in_flight_for_test() {
+        assert!(
+            Instant::now() < deadline,
+            "unwatched comparison did not finish"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn unwatched_comparison_answers_from_the_current_index_then_finds_the_change() {
+    use aft_index::data_layer::checkout::source_work_for_test;
+
+    let (_project, _storage, ctx) = unwatched_comparison_fixture();
+    refuse_unwatched_comparison_fixture_watcher(&ctx);
+    let checkout = ctx.data_checkout().unwrap();
+    let root = checkout.root();
+    let count = source_work_for_test(root).comparisons;
+    fs::write(
+        root.join("new.ts"),
+        "export const newOutsideMarker = true;\n",
+    )
+    .unwrap();
+
+    let (walk, release) = checkout.hold_unwatched_walk_for_test();
+    let first = unwatched_comparison_grep(&ctx);
+    assert_eq!(first.data["total_matches"], 0, "{first:?}");
+    assert_eq!(first.data["gaps"][0]["kind"], "watcher_unavailable");
+    assert!(first.data["text"]
+        .as_str()
+        .unwrap()
+        .contains(crate::response_finalize::WATCHER_UNAVAILABLE_NOTICE));
+    walk.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(unwatched_comparison_grep(&ctx).data["total_matches"], 0);
+    release.send(()).unwrap();
+    wait_for_unwatched_comparison(&checkout);
+
+    let next = unwatched_comparison_grep(&ctx);
+    assert_eq!(next.data["total_matches"], 1, "{next:?}");
+    assert_eq!(next.data["gaps"][0]["kind"], "watcher_unavailable");
+    assert!(!checkout.unwatched_comparison_in_flight_for_test());
+    assert_eq!(source_work_for_test(root).comparisons, count + 1);
+}
+
+#[test]
+fn unwatched_comparison_close_cancels_the_walk_without_recording_a_partial_result() {
+    use aft_index::data_layer::checkout::source_work_for_test;
+
+    let (_project, _storage, ctx) = unwatched_comparison_fixture();
+    refuse_unwatched_comparison_fixture_watcher(&ctx);
+    let checkout = ctx.data_checkout().unwrap();
+    let root = checkout.root();
+    let count = source_work_for_test(root).comparisons;
+    fs::remove_file(root.join("kept.ts")).unwrap();
+    fs::write(
+        root.join("new.ts"),
+        "export const newOutsideMarker = true;\n",
+    )
+    .unwrap();
+
+    let (walk, release) = checkout.hold_unwatched_walk_for_test();
+    assert_eq!(unwatched_comparison_grep(&ctx).data["total_matches"], 0);
+    walk.recv_timeout(Duration::from_secs(30)).unwrap();
+    ctx.mark_subc_unbound();
+    release.send(()).unwrap();
+    wait_for_unwatched_comparison(&checkout);
+    assert_eq!(source_work_for_test(root).comparisons, count + 1);
+    let view = checkout.view().unwrap();
+    assert!(view.current_state().get(b"kept.ts").is_some());
+    assert!(view.current_state().get(b"new.ts").is_none());
+}
+
+#[test]
+fn unwatched_comparison_leaves_unrequested_working_and_closed_watchers_alone() {
+    let (_project, _storage, ctx) = unwatched_comparison_fixture();
+    let checkout = ctx.data_checkout().unwrap();
+    let ask = || {
+        assert!(unwatched_comparison_grep(&ctx).data["gaps"].is_null());
+        assert!(!checkout.unwatched_comparison_in_flight_for_test());
+    };
+    ask();
+
+    let (_send, receive) = watcher_filter::watcher_dispatch_channel();
+    let (release, stay_alive) = mpsc::channel::<()>();
+    let thread = thread::spawn(move || {
+        let _ = stay_alive.recv();
+    });
+    ctx.install_watcher_runtime(
+        receive,
+        WatcherThreadHandle::new(Arc::new(AtomicBool::new(false)), thread),
+    );
+    assert!(ctx.watcher_runtime_active());
+    ask();
+    drop(release);
+    ctx.stop_watcher_runtime();
+
+    refuse_unwatched_comparison_fixture_watcher(&ctx);
+    ctx.mark_subc_unbound();
+    ask();
+}
+
 #[test]
 fn initial_standalone_watcher_reconciles_delete_before_attach() {
     let project = tempfile::tempdir().unwrap();
