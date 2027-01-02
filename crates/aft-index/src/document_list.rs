@@ -14,6 +14,8 @@ use aft_documents::{DocumentError, DocumentText, Format};
 use aft_store::{ContentKey, Digest128};
 use serde::{Deserialize, Serialize};
 
+pub use disk::DocumentSnapshot;
+
 pub const MAX_DOCUMENTS: usize = 20_000;
 
 /// Document admission is fixed in production. Benchmark binaries may raise
@@ -49,14 +51,6 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    pub(crate) fn filter_identity(&self) -> Option<&DocumentIdentity> {
-        // A path-only rejection cannot emit a named incomplete-text or failure notice.
-        matches!(&self.identity, DocumentIdentity::Document {
-            format, version, failure: None, leaves_out_words: false, trigrams: Some(_), ..
-        } if *version == format.version())
-        .then_some(&self.identity)
-    }
-
     pub(crate) fn known(&self, current: &NativeStat) -> Option<&DocumentIdentity> {
         if let DocumentIdentity::Document {
             format, version, ..
@@ -69,6 +63,46 @@ impl Entry {
         self.stamp
             .reusable(current, self.observed_ns)
             .then_some(&self.identity)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct DocumentFilter<'a> {
+    trigrams: Option<trigrams::Filter<'a>>,
+    totals: Option<aft_documents::passages::Totals>,
+}
+
+impl DocumentFilter<'_> {
+    pub(crate) fn may_match(self, required: &[usize]) -> bool {
+        self.trigrams.is_none_or(|saved| saved.may_match(required))
+    }
+
+    pub(crate) fn passage_totals(self) -> Option<aft_documents::passages::Totals> {
+        self.totals
+    }
+}
+
+impl<'a> From<&'a aft_documents::ScanSummary> for DocumentFilter<'a> {
+    fn from(summary: &'a aft_documents::ScanSummary) -> Self {
+        Self {
+            trigrams: Some(trigrams::Filter::Hex(&summary.trigrams)),
+            totals: Some(summary.totals),
+        }
+    }
+}
+
+impl<'a> From<&'a DocumentIdentity> for DocumentFilter<'a> {
+    fn from(identity: &'a DocumentIdentity) -> Self {
+        let trigrams = match identity {
+            DocumentIdentity::Document { trigrams, .. } => {
+                trigrams.as_deref().map(trigrams::Filter::Hex)
+            }
+            DocumentIdentity::NotDocument => None,
+        };
+        Self {
+            trigrams,
+            totals: identity.passage_totals(),
+        }
     }
 }
 
@@ -220,16 +254,6 @@ impl DocumentIdentity {
             }
         )
     }
-
-    pub(crate) fn may_match(&self, required: &[usize]) -> bool {
-        match self {
-            Self::Document {
-                trigrams: Some(saved),
-                ..
-            } => trigrams::may_match(saved, required),
-            _ => true,
-        }
-    }
 }
 
 impl DocumentList {
@@ -246,12 +270,13 @@ impl DocumentList {
         let Ok(relative) = path.strip_prefix(root) else {
             return;
         };
-        let mut list = Self::load(cache, root);
+        let list = DocumentSnapshot::load(cache, root);
         if list.known(relative, &stamp).is_none() {
             let identity =
                 DocumentIdentity::from_content(base.format, content, None).with_text(base);
-            list.insert(relative.to_path_buf(), stamp, identity);
-            let _ = list.publish(cache, root);
+            let mut changes = Self::default();
+            changes.insert(relative.to_path_buf(), stamp, identity);
+            let _ = list.publish_updates(cache, root, &changes);
         }
     }
 
@@ -270,7 +295,7 @@ impl DocumentList {
         &self,
         publication: &aft_documents::list_storage::Publication,
     ) -> std::io::Result<()> {
-        publication.publish(&serde_json::to_vec(self)?)
+        publication.publish(|output| disk::encode(self, output))
     }
 
     pub(crate) fn entry(&self, relative: &Path) -> Option<&Entry> {
@@ -365,7 +390,7 @@ mod tests {
 
         list.publish(temp.path(), &root).unwrap();
         let bytes = std::fs::read(&path).unwrap();
-        let frame = bytes.strip_prefix(b"AFT Document List 3\n").unwrap();
+        let frame = bytes.strip_prefix(b"AFT Document List 4\n").unwrap();
         // The 0.87.0 reader checks the old prefix before checking the root or
         // any entry, so the new list is as unusable to it as an absent list.
         assert!(!bytes.starts_with(OLD_MAGIC));

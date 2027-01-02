@@ -9,10 +9,16 @@ fn document_list_rejects_an_older_snapshot_at_rename() {
     let older = Publication::reserve(&cache, &root);
     let newer = Publication::reserve(&cache, &root);
 
-    newer.publish(b"new checkpoint").unwrap();
-    assert!(older.publish(b"old checkpoint").is_err());
+    let write = |bytes: &'static [u8]| {
+        move |out: &mut Vec<u8>| {
+            out.extend_from_slice(bytes);
+            Ok(())
+        }
+    };
+    newer.publish(write(b"new checkpoint")).unwrap();
+    assert!(older.publish(write(b"old checkpoint")).is_err());
     assert_eq!(
-        load(&cache, &root).as_deref(),
-        Some(b"new checkpoint".as_slice())
+        load(&cache, &root).map(|saved| saved.bytes),
+        Some(b"new checkpoint".to_vec())
     );
 }

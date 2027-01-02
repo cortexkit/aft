@@ -40,13 +40,14 @@ fn document_grep_measure() {
         let mut reader_peak = 0;
         loop {
             reader_peak = reader_peak.max(reader_rss(aft.pid()));
-            let ready = aft_documents::list_storage::load(&cache, &root)
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                .is_some_and(|list| {
-                    list["entries"]
-                        .as_object()
-                        .is_some_and(|entries| entries.len() == count)
-                });
+            let ready =
+                serde_json::to_value(aft_index::document_list::DocumentList::load(&cache, &root))
+                    .ok()
+                    .is_some_and(|list| {
+                        list["entries"]
+                            .as_object()
+                            .is_some_and(|entries| entries.len() == count)
+                    });
             if ready {
                 break;
             }

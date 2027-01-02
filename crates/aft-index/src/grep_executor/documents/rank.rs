@@ -7,7 +7,7 @@ use std::time::Instant;
 use aft_documents::{fold, passages, DocumentText};
 use aho_corasick::AhoCorasick;
 
-use crate::document_list::{trigrams, DocumentIdentity};
+use crate::document_list::{trigrams, DocumentFilter};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Exact {
@@ -131,11 +131,12 @@ impl Query {
 
     /// Return the contribution to BM25's corpus totals only if none of the
     /// query words or their allowed variations can occur in any scored field.
-    pub fn absent_totals(
+    pub fn absent_totals<'a>(
         &self,
         path: &Path,
-        identity: &DocumentIdentity,
+        identity: impl Into<DocumentFilter<'a>>,
     ) -> Option<passages::Totals> {
+        let identity = identity.into();
         let mut totals = identity.passage_totals()?;
         if self.is_empty()
             || self
@@ -149,7 +150,9 @@ impl Query {
         if self.seeds.as_ref()?.is_match(fold::text(name).as_bytes()) {
             return None;
         }
-        totals.words += totals.passages * fold::word_count(name);
+        totals.words = totals
+            .words
+            .saturating_add(totals.passages.saturating_mul(fold::word_count(name)));
         Some(totals)
     }
 
@@ -372,8 +375,8 @@ impl Corpus {
     }
 
     pub fn add_absent(&mut self, totals: passages::Totals) {
-        self.passages += totals.passages;
-        self.length += totals.words;
+        self.passages = self.passages.saturating_add(totals.passages);
+        self.length = self.length.saturating_add(totals.words);
     }
 
     pub fn ranked(self) -> Vec<Hit> {

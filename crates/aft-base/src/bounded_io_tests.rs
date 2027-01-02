@@ -1170,3 +1170,22 @@ fn opened_floor_receives_the_explicit_regular_read_deadline() {
         Some(at),
     );
 }
+#[test]
+fn document_scan_preserves_progress_at_a_queue_deadline_but_not_a_blocked_read() {
+    with_budget(
+        Some(Budget::after(std::time::Duration::from_secs(2))),
+        || {
+            let path = Path::new("saved.docx");
+            let _ = failure(
+                path,
+                "read_io_queue_timeout",
+                "did not start before the deadline",
+            );
+            assert!(take_scan_read_deadline());
+            assert!(prior_failure().is_none());
+            let _ = failure(path, "read_blocked", "a read is still blocked");
+            assert!(!take_scan_read_deadline());
+            assert!(prior_failure().is_some());
+        },
+    );
+}

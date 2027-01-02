@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 
 use super::{empty_grep_result, merge::GrepMerge, GrepParams, GrepScope, PathFilters};
 use crate::data_layer::host::IndexHost;
-use crate::document_list::{source, DocumentIdentity};
+use crate::document_list::{source, DocumentFilter};
 use crate::large_read::{MatchTextKept, ScanLines, WholeLines};
 use crate::pattern_compile::CompiledPattern;
 use crate::search_index::{GrepMatch, GrepResult};
@@ -76,7 +76,7 @@ impl<'a> PatternMatches<'a> {
         }
     }
 
-    pub fn may_match(&self, identity: &DocumentIdentity) -> bool {
+    pub fn may_match(&self, identity: DocumentFilter<'_>) -> bool {
         identity.may_match(&self.required)
     }
 

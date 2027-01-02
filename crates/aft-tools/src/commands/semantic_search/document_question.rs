@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use aft_documents::passages::{self, Passage};
 use aft_index::data_layer::runtime::{DataCheckout, DocumentSearch};
-use aft_index::document_list::{source, DocumentList};
+use aft_index::document_list::{source, DocumentSnapshot};
 use aft_index::document_plane::{self, PassageKey};
 use aft_index::grep_executor::documents::{self, rank, DocumentReport};
 use aft_index::semantic_index::QueryBudget;
@@ -102,7 +102,7 @@ impl Request {
             cache: ctx.cache_dir(),
             scans: aft_documents::SCANS_SUPPORTED && ctx.config().documents_scans,
             root: root.to_path_buf(),
-            list: DocumentList::load(&ctx.cache_dir(), root),
+            list: DocumentSnapshot::load(&ctx.cache_dir(), root),
             files: HashMap::new(),
             plain: HashMap::new(),
             deadline,
@@ -246,7 +246,7 @@ struct Materialize {
     cache: PathBuf,
     scans: bool,
     root: PathBuf,
-    list: DocumentList,
+    list: DocumentSnapshot,
     files: HashMap<PathBuf, Vec<Candidate>>,
     plain: HashMap<PathBuf, bool>,
     deadline: Instant,
@@ -318,7 +318,7 @@ impl Materialize {
         root: &Path,
         cache: &Path,
         scans: bool,
-        list: &DocumentList,
+        list: &DocumentSnapshot,
         deadline: Instant,
     ) -> Option<(Option<Arc<aft_documents::DocumentText>>, Option<String>)> {
         if Instant::now() >= deadline || crate::data_layer::read_fence::refuses(path) {
@@ -334,7 +334,7 @@ impl Materialize {
                 .as_ref()
                 .zip(path.strip_prefix(root).ok())
                 .and_then(|(stamp, relative)| list.known(relative, stamp))
-                .and_then(|identity| source::known(cache, identity, scans));
+                .and_then(|identity| source::known(cache, &identity, scans));
             let text = known.or_else(|| {
                 crate::commands::grep::documents::read(path, cache, deadline, scans, None)
                     .ok()

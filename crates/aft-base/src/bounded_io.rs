@@ -699,14 +699,16 @@ pub fn redact_failure_message(redact: impl FnOnce(&mut String)) {
 }
 
 /// A broad scan that already made progress can report its own coverage gap.
-/// Clear only the elapsed read deadline, not access refusals or unavailable I/O.
+/// Clear a read or queue deadline, not access refusals or a blocked operation.
 pub fn take_scan_read_deadline() -> bool {
     current().is_some_and(|budget| {
         let mut failure = budget.failure.lock().unwrap_or_else(|e| e.into_inner());
-        if failure
-            .as_ref()
-            .is_some_and(|error| error.code == "read_deadline_exceeded")
-        {
+        if failure.as_ref().is_some_and(|error| {
+            matches!(
+                error.code,
+                "read_deadline_exceeded" | "read_io_queue_timeout"
+            )
+        }) {
             *failure = None;
             budget.failed.store(false, Ordering::Release);
             true

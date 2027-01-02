@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import struct
 import subprocess
 import threading
 import time
@@ -170,7 +171,7 @@ class Bridge:
         for line in self.stderr:
             line = re.sub(r"\x1b\[[0-9;]*m", "", line)
             self.log.write(line)
-            if m := READY.search(line):
+            if (m := READY.search(line)) and int(m[1]) != 0:
                 self.fill.put({"since_spawn_ms": milliseconds(now() - self.started),
                                **dict(zip(("candidates", "cloud_only", "over_limit", "round_ms"), map(int, m.groups())))})
 
@@ -276,12 +277,24 @@ def memberships(storage):
         try:
             with path.open("rb") as handle:
                 header = handle.readline()
-                root = json.loads(handle.readline())
-                if header != b"AFT Document List 3\n":
+                if header == b"AFT Document List 3\n":
+                    root = json.loads(handle.readline())
+                    handle.read(16)
+                    entries = json.load(handle)["entries"]
+                elif header == b"AFT Document List 4\n":
+                    size, = struct.unpack("<I", handle.read(4))
+                    root = handle.read(size).decode()
+                    handle.read(16)
+                    count, path_bytes = struct.unpack("<II", handle.read(8))
+                    # The first eight bytes of each 660-byte record locate its path.
+                    records = handle.read(count * 660)
+                    paths = handle.read(path_bytes)
+                    entries = [paths[at:at + size].decode()
+                               for at, size in (struct.unpack_from("<II", records, 660 * i)
+                                                for i in range(count))]
+                else:
                     continue
-                handle.read(16)
-                entries = json.load(handle)["entries"]
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, struct.error):
             continue
         names = sorted(entries)
         digest = hashlib.sha256()
@@ -326,12 +339,12 @@ def compact(wall, reply, include_text):
     return {"wall_ms": wall, **fields}
 
 
-def probes(bridge, stop, results, neighbor=False):
+def probes(bridge, stop, results, neighbor=None):
     commands = [("read", {"file": "probe.rs"}),
                 ("grep", {"pattern": "libraryprobe", "include": "*.rs", "max_results": 3}),
                 ("bash", {"params": {"command": "printf benchmark", "timeout": 3000}})]
     if neighbor:
-        commands.append(("read", {"file": "neighbor.rs", "session_id": "neighbor"}))
+        commands.append(("read", {"file": str(neighbor / "neighbor.rs"), "session_id": "neighbor"}))
 
     def run(command, params):
         label = "neighbor_read" if params.get("session_id") == "neighbor" else command
@@ -394,6 +407,7 @@ def measure(args, emit, fixture=None):
             emit("first_grep_resources", bridge.resources())
 
     with Bridge(*bridge_args) as bridge:
+        neighbor = None
         if args.neighbor:
             neighbor = args.output / "small-project"
             neighbor.mkdir()
@@ -404,7 +418,7 @@ def measure(args, emit, fixture=None):
 
         values = defaultdict(list)
         stop = threading.Event()
-        threads = probes(bridge, stop, values, args.neighbor)
+        threads = probes(bridge, stop, values, neighbor)
         try:
             start = now()
             until = start + args.wait

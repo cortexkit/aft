@@ -5,7 +5,9 @@ use std::sync::{Arc, OnceLock};
 
 use aft_base::native_stat::NativeStat;
 use aft_documents::{Format, HEAD_BYTES};
-use aft_index::document_list::{source, DocumentList};
+#[cfg(test)]
+use aft_index::document_list::DocumentList;
+use aft_index::document_list::{source, DocumentSnapshot};
 
 use crate::commands::document::{self, Input, Mode, Opened, Outcome, Summary};
 use crate::context::AppContext;
@@ -83,7 +85,7 @@ fn document_outline_row(
 pub(super) struct DocumentSummaries {
     cache: PathBuf,
     root: Option<PathBuf>,
-    list: OnceLock<DocumentList>,
+    list: OnceLock<DocumentSnapshot>,
     scans: bool,
 }
 
@@ -200,9 +202,9 @@ impl DocumentSummaries {
                 let relative = below(root, path)?;
                 let list = self
                     .list
-                    .get_or_init(|| DocumentList::load(&self.cache, root));
+                    .get_or_init(|| DocumentSnapshot::load(&self.cache, root));
                 let stamp = NativeStat::read_open_file(file, path).ok()?;
-                match source::known(&self.cache, list.known(&relative, &stamp)?, self.scans) {
+                match source::known(&self.cache, &list.known(&relative, &stamp)?, self.scans) {
                     Some(source::Outcome::Text(text)) if text.format == format => {
                         Some(Outcome::Text(text))
                     }

@@ -88,8 +88,8 @@ fn optional<T>(result: Option<io::Result<T>>) -> io::Result<T> {
 pub(in crate::commands) fn stamp(path: &Path, deadline: Instant) -> io::Result<Option<NativeStat>> {
     optional(crate::bounded_io::with_optional_read(|| {
         crate::bounded_io::run(path, Some(deadline), |path| {
-            let opened = checked(&path)?;
-            Ok(NativeStat::read_open_file(opened.file(), &path).ok())
+            let (file, metadata) = checked_file(&path)?;
+            Ok(NativeStat::from_open_file_metadata(&file, &metadata, &path).ok())
         })
     }))
 }

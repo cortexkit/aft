@@ -52,7 +52,7 @@ impl NativeStat {
         #[cfg(windows)]
         {
             let _ = path;
-            windows_file_stat(file)
+            windows_file_stat(file, None)
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -61,6 +61,29 @@ impl NativeStat {
                 io::ErrorKind::Unsupported,
                 "stable file identity unavailable",
             ))
+        }
+    }
+
+    /// Like `read_open_file`, with metadata already obtained from that handle.
+    pub fn from_open_file_metadata(
+        file: &fs::File,
+        metadata: &fs::Metadata,
+        path: &Path,
+    ) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            let _ = file;
+            Self::from_unix_metadata(metadata, path)
+        }
+        #[cfg(windows)]
+        {
+            let _ = path;
+            windows_file_stat(file, Some(metadata.len()))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = metadata;
+            Self::read_open_file(file, path)
         }
     }
 
@@ -177,11 +200,11 @@ fn windows_stat(path: &Path) -> io::Result<NativeStat> {
         .share_mode(7)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
-    windows_file_stat(&file)
+    windows_file_stat(&file, None)
 }
 
 #[cfg(windows)]
-fn windows_file_stat(file: &fs::File) -> io::Result<NativeStat> {
+fn windows_file_stat(file: &fs::File, size: Option<u64>) -> io::Result<NativeStat> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
@@ -238,7 +261,10 @@ fn windows_file_stat(file: &fs::File) -> io::Result<NativeStat> {
             id: id.FileId.Identifier,
             creation: basic.CreationTime,
         },
-        size: file.metadata()?.len(),
+        size: match size {
+            Some(size) => size,
+            None => file.metadata()?.len(),
+        },
         modified_ns: unix_ns(basic.LastWriteTime),
         changed_ns: unix_ns(basic.ChangeTime),
         mode: basic.FileAttributes,

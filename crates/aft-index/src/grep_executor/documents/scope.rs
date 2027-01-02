@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use aft_documents::Format;
@@ -15,7 +16,7 @@ use crate::pattern_compile::{compile, CompileOpts, CompileResult, CompiledPatter
 
 pub(super) struct Candidate {
     pub(super) path: PathBuf,
-    pub(super) list_root: PathBuf,
+    pub(super) list_root: Arc<Path>,
     modified: SystemTime,
     pub(super) picture: bool,
     pub(super) recognize_picture: bool,
@@ -76,9 +77,10 @@ pub(super) fn candidates(
     let mut omitted = Omitted::default();
     let mut incomplete = false;
     let current = view(ctx);
-    let canonical_root = ctx
+    let canonical_root: Arc<Path> = ctx
         .canonical_cache_root_opt()
-        .unwrap_or_else(|| project.to_path_buf());
+        .unwrap_or_else(|| project.to_path_buf())
+        .into();
     for root in &mut scope.roots {
         let named_file = named_files.contains(&root.search_root);
         if named_file
@@ -99,6 +101,10 @@ pub(super) fn candidates(
             .map(|(request, session, resolved)| {
                 ctx.external_grep_member_check(request, session, resolved.as_deref())
             });
+        let list_root: Arc<Path> = root.held_source.as_ref().map_or_else(
+            || Arc::from(root.search_root.as_path()),
+            |source| Arc::from(source.0.view.root()),
+        );
         let mut consider =
             |path: &Path, time: Option<SystemTime>, single_name, can_note_omission| {
                 let format = Format::candidate(path, scans);
@@ -113,7 +119,7 @@ pub(super) fn candidates(
                 if format.is_none() && !(notes && plain && crate::document_plane::is_note(path)) {
                     return;
                 }
-                if Instant::now() >= deadline {
+                if !files.is_empty() && Instant::now() >= deadline {
                     incomplete = true;
                     return;
                 }
@@ -144,12 +150,10 @@ pub(super) fn candidates(
                 let recognize_picture = named_picture && (named_file || pictures.only);
                 let list_root = if path.starts_with(&canonical_root) {
                     canonical_root.clone()
-                } else if let Some(source) = &root.held_source {
-                    source.0.view.root().to_path_buf()
-                } else if named_file {
-                    path.parent().unwrap_or(path).to_path_buf()
+                } else if root.held_source.is_none() && named_file {
+                    Arc::from(path.parent().unwrap_or(path))
                 } else {
-                    root.search_root.clone()
+                    list_root.clone()
                 };
                 let omit_picture = outside_picture_scope
                     || (picture && !recognize_picture && {
@@ -169,7 +173,7 @@ pub(super) fn candidates(
                         candidate.omit_picture &= omit_picture;
                     })
                     .or_insert_with(|| Candidate {
-                        path: path.to_path_buf(),
+                        path: PathBuf::new(),
                         picture,
                         recognize_picture,
                         omit_picture,
@@ -276,7 +280,14 @@ pub(super) fn candidates(
     if files.is_empty() && omitted.paths.is_empty() && !incomplete {
         return None;
     }
-    let mut files = files.into_values().collect::<Vec<_>>();
+    // The map key already owns the path; move it into the candidate for reading.
+    let mut files = files
+        .into_iter()
+        .map(|(path, mut candidate)| {
+            candidate.path = path;
+            candidate
+        })
+        .collect::<Vec<_>>();
     #[cfg(feature = "test-support")]
     let sort_started = Instant::now();
     files.sort_unstable_by(|a, b| {
