@@ -113,7 +113,10 @@ pub(super) fn candidates(
                 if format.is_none() && !(notes && plain && crate::document_plane::is_note(path)) {
                     return;
                 }
-                if Instant::now() >= deadline {
+                // The first document counts even when the time is up. Without
+                // one, a late search would blame the index instead of saying
+                // that documents are still being read.
+                if !files.is_empty() && Instant::now() >= deadline {
                     incomplete = true;
                     return;
                 }
