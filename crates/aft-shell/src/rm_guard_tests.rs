@@ -193,7 +193,7 @@ fn rm_guard_uses_the_account_home_even_if_a_script_changes_home() {
         .unwrap();
     let reason = if passwd_home == Path::new("/") {
         "the whole computer"
-    } else if passwd_home.parent() == Some(Path::new("/")) {
+    } else if passwd_home.parent() == Some(Path::new("/")) && passwd_home.is_dir() {
         "a top folder"
     } else {
         "the home folder or lies above it"
@@ -387,7 +387,7 @@ fn rm_guard_replaces_a_nested_entry_and_repairs_its_script() {
     assert_eq!(outgoing[OsStr::new("PATH")], "::/bin:");
     assert_eq!(
         with_extra_shim(OsStr::new(&environment["PATH"]), Path::new("/shim")).unwrap(),
-        format!("{}:/shim:::/bin:", fixture.guard.display())
+        OsString::from(format!("{}:/shim:::/bin:", fixture.guard.display()))
     );
 
     let installed = fixture.guard.join("rm");

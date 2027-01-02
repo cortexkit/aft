@@ -111,7 +111,7 @@ fn rm_guard_shell_tool_checks_scripts_with_or_without_balanced_sandbox() {
     std::fs::write(&planted, "keep me").unwrap();
     std::fs::write(
         project.join("s.sh"),
-        "HOME=$PWD/home; export HOME; D=; rm -rf \"$D$HOME\"\n",
+        "test \"${PATH#*:}\" = \"$PWD\" || exit 99\nHOME=$PWD/home; export HOME; D=; rm -rf \"$D$HOME\"\n",
     )
     .unwrap();
     let fake = project.join("rm");
@@ -121,25 +121,26 @@ fn rm_guard_shell_tool_checks_scripts_with_or_without_balanced_sandbox() {
     )
     .unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let provider_json = json!({"PATH": project}).to_string().replace('\'', "'\\''");
+    let provider = format!("printf '%s\\n' '{provider_json}'");
 
     let mut aft = AftProcess::spawn_with_env(&[("HOME", home.as_os_str())]);
     for level in ["off", "credentials"] {
         let configured = aft.send(&json!({
             "id": format!("rm-guard-configure-{level}"), "command": "configure", "harness": "opencode",
-            "project_root": project, "storage_dir": storage, "bash_permissions": true,
+            "project_root": project, "storage_dir": storage, "bash_permissions": level != "off",
             "config": user_config(json!({
                 "bash": { "background": true, "shell": "/bin/bash" },
                 "sandbox": { "profile": { "worker": "strict", "head": level } },
-                "github": { "shim": false }, "git": { "co_author": "off" }
+                "github": { "shim": false }, "git": { "co_author": "off" },
+                "shell": { "env_provider": { "kind": "custom", "command": ["/bin/sh", "-c", provider] } }
             })),
         }).to_string());
         assert_eq!(configured["success"], true, "{configured:?}");
-        let refusal = foreground_env(
-            &mut aft,
-            "rm-script",
-            "/bin/bash ./s.sh",
-            json!({"PATH": project}),
-        );
+        let refusal = aft.send(&json!({
+            "id": "rm-script", "method": "bash", "session_id": "native-sandbox-session",
+            "params": { "command": "/bin/bash ./s.sh", "foreground_orchestrate": true, "compressed": false }
+        }).to_string());
         assert_eq!(refusal["status"], "failed", "{level}: {refusal:?}");
         let output = refusal["output"].as_str().unwrap();
         assert!(
