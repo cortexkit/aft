@@ -125,6 +125,28 @@ fn rm_guard_shell_tool_checks_scripts_with_or_without_balanced_sandbox() {
     let provider = format!("printf '%s\\n' '{provider_json}'");
 
     let mut aft = AftProcess::spawn_with_env(&[("HOME", home.as_os_str())]);
+    let run = |aft: &mut AftProcess, id: &str, command: &str| {
+        let mut request = json!({
+            "id": id, "method": "bash", "session_id": "native-sandbox-session",
+            "params": { "command": command, "foreground_orchestrate": true, "compressed": false }
+        });
+        let reply = aft.send(&request.to_string());
+        if reply["code"] != "permission_required" {
+            return reply;
+        }
+        let grants = reply["asks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|ask| ask["patterns"].as_array())
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(!grants.is_empty(), "{reply:?}");
+        request["id"] = json!(format!("{id}-approved"));
+        request["params"]["permissions_granted"] = json!(grants);
+        aft.send(&request.to_string())
+    };
     for level in ["off", "credentials"] {
         let configured = aft.send(&json!({
             "id": format!("rm-guard-configure-{level}"), "command": "configure", "harness": "opencode",
@@ -137,10 +159,7 @@ fn rm_guard_shell_tool_checks_scripts_with_or_without_balanced_sandbox() {
             })),
         }).to_string());
         assert_eq!(configured["success"], true, "{configured:?}");
-        let refusal = aft.send(&json!({
-            "id": "rm-script", "method": "bash", "session_id": "native-sandbox-session",
-            "params": { "command": "/bin/bash ./s.sh", "foreground_orchestrate": true, "compressed": false }
-        }).to_string());
+        let refusal = run(&mut aft, "rm-script", "/bin/bash ./s.sh");
         assert_eq!(refusal["status"], "failed", "{level}: {refusal:?}");
         let output = refusal["output"].as_str().unwrap();
         assert!(
@@ -152,7 +171,7 @@ fn rm_guard_shell_tool_checks_scripts_with_or_without_balanced_sandbox() {
         assert!(!output.contains("stand-in:"), "{level}: {refusal:?}");
         assert_eq!(std::fs::read_to_string(&planted).unwrap(), "keep me");
     }
-    let protected = foreground(&mut aft, "rm-guard-permissions",
+    let protected = run(&mut aft, "rm-guard-permissions",
         "dir=${PATH%%:*}; case $dir in */aft-guards/*) ;; *) exit 99;; esac; test \"$(command -v rm)\" = \"$dir/rm\" && test -r \"$dir/rm\" && test -x \"$dir/rm\" && ! (printf x > \"$dir/write-probe\") && echo RM_GUARD_READ_ONLY");
     assert_eq!(protected["status"], "completed", "{protected:?}");
     assert!(
