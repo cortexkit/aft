@@ -1,6 +1,6 @@
 [package]
 name = "aft-tokenizer"
-version = "0.91.0"
+version = "1.0.0-alpha1"
 edition = "2021"
 description = "Claude lookup-encoding tokenizer for Agent Foundational Toolkit"
 license = "MIT"
