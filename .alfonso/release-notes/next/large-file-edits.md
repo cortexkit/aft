@@ -1,1 +1,0 @@
-- **Changing a very large source file takes about half the time to check.** When the new text has no syntax error, AFT parses it once instead of parsing the old one, too.
