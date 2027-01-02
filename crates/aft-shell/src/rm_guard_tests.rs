@@ -233,9 +233,10 @@ fn rm_guard_catches_rm_in_bash_sh_make_xargs_and_env() {
         "all:\n\t@D=; rm -rf \"$$D/home\"\n",
     )
     .unwrap();
-    // Both names are real top-level folders on their respective platforms.
     // The made-up root also covers hosts where /home does not exist.
     fs::create_dir(fixture.root.join("home")).unwrap();
+    let xargs_input = fixture.root.join("xargs-input");
+    fs::write(&xargs_input, "/home\n").unwrap();
     let script_file = String::from_utf8(render(&fixture.home))
         .unwrap()
         .replace("-d \"$path\"", "-d \"${PWD_FOR_TEST}$path\"");
@@ -244,7 +245,7 @@ fn rm_guard_catches_rm_in_bash_sh_make_xargs_and_env() {
     for (program, args) in [
         ("/bin/bash", vec!["s.sh"]),
         ("/bin/sh", vec!["-c", script]),
-        ("/usr/bin/xargs", vec!["rm", "-rf", "/home"]),
+        ("/usr/bin/xargs", vec!["rm", "-rf"]),
         ("/usr/bin/env", vec!["rm", "-rf", "/home"]),
         ("/usr/bin/make", vec!["all"]),
     ] {
@@ -252,10 +253,15 @@ fn rm_guard_catches_rm_in_bash_sh_make_xargs_and_env() {
             println!("make unavailable; skipping Makefile case");
             continue;
         }
+        let input = if program.ends_with("/xargs") {
+            Stdio::from(fs::File::open(&xargs_input).unwrap())
+        } else {
+            Stdio::null()
+        };
         let output = fixture
             .command(program)
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(input)
             .env("PWD_FOR_TEST", &fixture.root)
             .output()
             .unwrap();

@@ -172,14 +172,18 @@ pub(crate) fn allow_in_profile(
         .to_path_buf();
     profile.write_deny.push(root.clone());
     profile.data_policy.read_allow.push(directory);
-    // The other levels expose these approved reads read-only within private
-    // storage. Balanced leaves storage open, so it needs a read-only mount.
+    // Keep the entire guard folder read-only even when the profile would
+    // normally let the shell write to the surrounding storage.
     #[cfg(target_os = "linux")]
     if let Some(mounts) = &mut profile.linux_mounts {
-        if profile.mode == crate::config::SandboxMode::Credentials {
-            mounts.read_only.push(root);
-        }
+        mounts.read_only.push(root);
     }
+}
+
+pub(crate) fn is_protected_root(root: &Path, readable: &[PathBuf]) -> bool {
+    readable
+        .iter()
+        .any(|entry| inherited_guard(entry) && entry.parent() == Some(root))
 }
 
 pub(crate) fn inherited_guard(path: &Path) -> bool {

@@ -5,7 +5,7 @@ mac_data_volume=@MAC_DATA_VOLUME@
 # Reduce names as written, without resolving symlinks. Write the result to
 # path instead of stdout so trailing newlines in filenames survive.
 reduce() {
-    rest=$1 path=
+    rest=$1 path= data_prefix=$mac_data_volume
     while :; do
         part=${rest%%/*}
         case $part in
@@ -13,8 +13,8 @@ reduce() {
             ..) path=${path%/*} ;;
             *) path=$path/$part ;;
         esac
-        if [ -n "$mac_data_volume" ] && [ "$path" = "$mac_data_volume" ]; then
-            path=
+        if [ -n "$data_prefix" ] && [ "$path" = "$data_prefix" ]; then
+            path= data_prefix=
         fi
         case $rest in
             */*) rest=${rest#*/} ;;
