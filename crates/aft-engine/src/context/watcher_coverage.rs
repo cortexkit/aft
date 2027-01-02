@@ -122,6 +122,7 @@ impl AppContext {
         epoch: u64,
     ) -> Option<Arc<WatcherStartup>> {
         let mut runtime = self.watcher_runtime_lock.lock();
+        runtime.wanted = true;
         if generation != self.configure_generation() || epoch != self.watcher_gap_epoch() {
             return None;
         }
@@ -159,6 +160,9 @@ impl AppContext {
             return false;
         }
         let state = self.watcher_runtime_lock.lock();
+        if !state.wanted {
+            return false;
+        }
         let runtime = self.watcher_thread.lock();
         let runtime_live = runtime
             .as_ref()

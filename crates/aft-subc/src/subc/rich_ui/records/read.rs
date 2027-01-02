@@ -128,7 +128,6 @@ mod tests {
 
     #[test]
     fn read_reply_matches_pre_capture_wire_goldens() {
-        crate::tools_test_support::decode_pictures_in_this_process();
         let (dir, mut route) = setup("read-reply-golden");
         let ctx = subc::test_support::inspect_context(route.project_root.as_path());
         std::fs::write(dir.path().join("short.txt"), "zero\nquoted \"é\"\nlast\n").unwrap();

@@ -60,11 +60,7 @@ fn padded_reply_key_uses_callgraph_callers_format() {
         json!({"op ": "callers", "path": "main.rs", "symbol": "main"}),
     );
     assert!(result.response.success, "{:?}", result.response);
-    // This project has no watcher, which the reply names below the answer.
-    assert_eq!(
-        result.text.lines().next(),
-        Some("0 callers · 0 file groups")
-    );
+    assert_eq!(result.text, "0 callers · 0 file groups");
 }
 
 #[test]

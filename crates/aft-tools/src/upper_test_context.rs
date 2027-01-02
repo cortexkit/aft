@@ -21,7 +21,10 @@ pub fn test_context(provider: Box<dyn LanguageProvider>, config: Config) -> AppC
 }
 
 /// [`test_context`] for tests of the daemon's module, see [`daemon_test_app`].
+/// Their test program can't be started as AFT's picture reader, so they decode
+/// pictures themselves.
 pub fn daemon_test_context(provider: Box<dyn LanguageProvider>, config: Config) -> AppContext {
+    aft_documents::process::decode_pictures_in_this_process_for_test();
     context_of(crate::context::App::for_daemon, provider, config)
 }
 
