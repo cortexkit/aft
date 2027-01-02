@@ -355,56 +355,63 @@ impl Work {
         }
         let flag = ClearOnDrop(Arc::clone(&self.comparing_in_background));
         let work = Arc::clone(self);
-        self.runner.run_deferred(WITHOUT_WATCHER, Pool::Refresh, move || {
-            let _flag = flag;
-            let started = clock();
-            if cancelled()
-                || work.stopped.load(Ordering::Acquire)
-                || crate::executor::current_job_cancelled()
-                || !still_unwatched()
-                || work.rescanning.load(Ordering::Acquire)
-                || !work.rebind.lock().unwatched_due(started)
-                || work.checkout.state_now().is_none()
-            {
-                return;
-            }
-            let cancellation = aft_store::scan::ScanCancellation::new({
-                let work = Arc::clone(&work);
-                let job = crate::executor::current_job_cancellation();
-                #[cfg(any(test, feature = "test-support"))]
-                let gate = work.rebind.lock().unwatched_walk_gate.take();
-                move || {
+        self.runner
+            .run_deferred(WITHOUT_WATCHER, Pool::Refresh, move || {
+                let _flag = flag;
+                let started = clock();
+                if cancelled()
+                    || work.stopped.load(Ordering::Acquire)
+                    || crate::executor::current_job_cancelled()
+                    || !still_unwatched()
+                    || work.rescanning.load(Ordering::Acquire)
+                    || !work.rebind.lock().unwatched_due(started)
+                    || work.checkout.state_now().is_none()
+                {
+                    return;
+                }
+                let cancellation = aft_store::scan::ScanCancellation::new({
+                    let work = Arc::clone(&work);
+                    let job = crate::executor::current_job_cancellation();
                     #[cfg(any(test, feature = "test-support"))]
-                    if let Some(gate) = &gate {
-                        if gate.checkpoints.fetch_add(1, Ordering::Relaxed) == 3 {
-                            let _ = gate.reached.send(());
-                            let _ = gate.resume.recv();
+                    let gate = work.rebind.lock().unwatched_walk_gate.take();
+                    move || {
+                        #[cfg(any(test, feature = "test-support"))]
+                        if let Some(gate) = &gate {
+                            if gate.checkpoints.fetch_add(1, Ordering::Relaxed) == 3 {
+                                let _ = gate.reached.send(());
+                                let _ = gate.resume.recv();
+                            }
                         }
+                        cancelled()
+                            || work.stopped.load(Ordering::Acquire)
+                            || job
+                                .as_ref()
+                                .is_some_and(|job| job.cancel_already_requested())
                     }
-                    cancelled()
-                        || work.stopped.load(Ordering::Acquire)
-                        || job.as_ref().is_some_and(|job| job.cancel_already_requested())
+                });
+                let compared = work.checkout.rescan_quietly(Some(cancellation));
+                let ended = clock();
+                work.rebind.lock().last_comparison = Some(FinishedComparison::new(started, ended));
+                let (files, changed) = compared
+                    .as_ref()
+                    .map_or((0, 0), |scan| (scan.files, scan.changed.len()));
+                tracing::debug!(
+                    root = %work.checkout.root().display(),
+                    files,
+                    changed,
+                    ms = ended.saturating_duration_since(started).as_millis() as u64,
+                    applied = compared.is_ok(),
+                    "a project without a file watcher was compared with its index"
+                );
+                // This scan cannot prove the watcher reported every later
+                // change or finish a separately requested loss recovery.
+                if changed != 0 {
+                    if let Some(settle) = &work.settle {
+                        settle.note_change();
+                    }
+                    work.catch_up(Publish::WhenMany, false);
                 }
             });
-            let compared = work.checkout.rescan_quietly(Some(cancellation));
-            let ended = clock();
-            work.rebind.lock().last_comparison = Some(FinishedComparison::new(started, ended));
-            let (files, changed) = compared.as_ref().map_or((0, 0), |scan| (scan.files, scan.changed.len()));
-            crate::slog_debug!(
-                "data layer unwatched comparison of {}: {files} file(s) compared, {changed} changed in {:?} ({})",
-                work.checkout.root().display(),
-                ended.saturating_duration_since(started),
-                if compared.is_ok() { "finished" } else { "not applied" }
-            );
-            // This scan cannot prove the watcher reported every later
-            // change or finish a separately requested loss recovery.
-            if changed != 0 {
-                if let Some(settle) = &work.settle {
-                    settle.note_change();
-                }
-                work.catch_up(Publish::WhenMany, false);
-            }
-        });
     }
 
     /// Compares every file on one thread, without holding up a query, when
