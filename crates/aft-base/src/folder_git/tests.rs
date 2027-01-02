@@ -310,7 +310,9 @@ mod unix {
         fs::write(repo.path.join("tracked"), "original\n").unwrap();
         repo.must_git(&["add", "."]);
         repo.commit();
-        fs::write(repo.path.join("tracked"), "different content\n").unwrap();
+        // Keep the size so Git checks the clean-filtered content instead of
+        // detecting the edit from the file length alone.
+        fs::write(repo.path.join("tracked"), "changed!\n").unwrap();
         repo
     }
 

@@ -55,7 +55,8 @@ mod macos {
         !aft_engine::data_layer::bound_checkouts::newest_bound_checkouts()
             .iter()
             .any(|checkout| {
-                covers(&usual_spelling(checkout.root()), &path) && checkout.view().is_some()
+                covers(&usual_spelling(checkout.root()), &path)
+                    && checkout.checkout().status_view().1.is_some()
             })
     }
 

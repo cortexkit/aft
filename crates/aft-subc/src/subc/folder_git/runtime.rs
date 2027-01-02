@@ -285,7 +285,9 @@ impl Service {
             }
             let initial = state.latest.as_ref().expect("initial sample").state.clone();
             let (send, receive) = mpsc::channel(1);
-            state.subscribers.retain(|subscriber| !subscriber.is_closed());
+            state
+                .subscribers
+                .retain(|subscriber| !subscriber.is_closed());
             state.subscribers.push(send);
             (initial, receive)
         };

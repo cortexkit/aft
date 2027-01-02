@@ -34,7 +34,7 @@ pub(super) fn folder(body: &Value) -> Result<PathBuf, ErrorBody> {
         })
 }
 
-pub(super) fn operator_required() -> ErrorBody {
+pub(in crate::subc) fn operator_required() -> ErrorBody {
     ErrorBody::new(
         "folder_git_operator_required",
         "folder Git operations require an operator route",

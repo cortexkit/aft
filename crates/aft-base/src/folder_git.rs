@@ -251,12 +251,11 @@ impl Git<'_> {
             Head::Branch(branch) if !remotes.is_empty() => self
                 .value(&["config", "--get", &format!("branch.{branch}.merge")])
                 .and_then(|_| self.value(&["config", "--get", &format!("branch.{branch}.remote")]))
-                .and_then(|remote| String::from_utf8(remote).ok()),
+                .and_then(|remote| Some(std::str::from_utf8(line(&remote)?).ok()?.to_owned())),
             _ => None,
         };
         let remote = tracking
             .as_deref()
-            .and_then(|remote| remote.strip_suffix('\n'))
             .filter(|remote| remotes.contains(remote))
             .or_else(|| remotes.contains(&"origin").then_some("origin"))
             .or_else(|| {
@@ -343,6 +342,8 @@ impl Git<'_> {
 
 fn line(bytes: &[u8]) -> Option<&[u8]> {
     let bytes = bytes.strip_suffix(b"\n")?;
+    #[cfg(windows)]
+    let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
     (!bytes.is_empty()).then_some(bytes)
 }
 
