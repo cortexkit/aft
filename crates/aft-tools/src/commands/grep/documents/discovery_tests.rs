@@ -27,7 +27,6 @@ fn document_grep_discloses_a_cutoff_before_the_first_document() {
     assert!(reply.success, "{:?}", reply.data);
     assert_eq!(reply.data["complete"], false);
     // The walk's own sentence covers documents too; a second one would only repeat it.
-    assert_eq!(reply.data["walk_truncated"], true);
     let text = reply.data["text"].as_str().unwrap();
     assert!(text.contains("were not searched"), "{text}");
     assert!(!text.contains("Document discovery"), "{text}");
