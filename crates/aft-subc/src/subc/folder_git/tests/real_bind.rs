@@ -38,7 +38,9 @@ async fn matching(daemon: &mut DuplexStream, channel: u16, corr: u64) -> Frame {
 async fn receive(daemon: &mut DuplexStream, channel: u16, corr: u64) -> Frame {
     tokio::time::timeout(Duration::from_secs(15), matching(daemon, channel, corr))
         .await
-        .expect("folder Git frame")
+        .unwrap_or_else(|_| {
+            panic!("folder Git frame timed out: channel {channel}, correlation {corr}")
+        })
 }
 
 async fn request(daemon: &mut DuplexStream, channel: u16, corr: u64, body: Value) -> Frame {
@@ -164,6 +166,7 @@ async fn folder_git_real_bind_admits_only_operators_and_streams_changes_until_go
         ),
         (45, "fed-computer:person", callosum(), None, false),
         (46, "operator", Principal::Direct, None, false),
+        (47, "fed-phone:person", Principal::Direct, None, false),
     ] {
         let binding = request(
             &mut daemon,
@@ -172,21 +175,30 @@ async fn folder_git_real_bind_admits_only_operators_and_streams_changes_until_go
             bind(channel, harness, principal, app),
         )
         .await;
-        if admitted {
+        if channel == 45 {
             assert_eq!(
                 binding.header.ty,
-                FrameType::Response,
+                FrameType::Error,
                 "{harness}: {binding:?}"
             );
-            let reply = request(&mut daemon, channel, 1, read()).await;
+            assert_eq!(body(&binding)["code"], "shells_operator_required");
+            continue;
+        }
+        assert_eq!(
+            binding.header.ty,
+            FrameType::Response,
+            "{harness}: {binding:?}"
+        );
+        let reply = request(&mut daemon, channel, 1, read()).await;
+        if admitted {
             assert_eq!(reply.header.ty, FrameType::Response, "{harness}: {reply:?}");
             assert_eq!(
                 body(&reply)["result"],
                 json!({"state":"repository","branch":"main","usual_branch":"main","changed_files":0})
             );
         } else {
-            let reply = request(&mut daemon, channel, 1, read()).await;
             assert_eq!(reply.header.ty, FrameType::Error, "{harness}: {reply:?}");
+            assert_eq!(body(&reply)["code"], "operator_carrier_required");
         }
     }
 
