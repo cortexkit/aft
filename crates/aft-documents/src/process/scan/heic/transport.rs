@@ -55,6 +55,10 @@ pub(super) fn sandbox_command(
     for (name, value) in [
         ("AFT_EXECUTABLE", executable.as_path()),
         ("AFT_EXECUTABLE_DIR", executable_dir),
+        (
+            "AFT_APP_FOLDER",
+            crate::process::scan::macos::app_folder(&executable),
+        ),
         ("AFT_HOME_PARENT", directory.as_path()),
         ("AFT_CALLER_HOME", caller_home.as_path()),
     ] {

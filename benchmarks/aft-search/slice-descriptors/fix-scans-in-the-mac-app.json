@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Only the closed processes that read scanned pages and iPhone pictures on a Mac change. Search, its ranking and its rows stay the same."
+}
